@@ -3,7 +3,7 @@
  * (`omp --mode rpc --no-session --no-extensions -e <home>/ext/teleflock-mcp.ts`, cwd = the folder
  * the answer is about) to look at MCP servers with omp's own code: discovery (every config source
  * omp reads), connecting the way a session does (auth, env expansion, `!command` values), OAuth
- * sign-in (`/mcp reauth` engine), sign-out (`/mcp unauth`), and the Smithery registry search.
+ * sign-in (`/mcp reauth` engine) and sign-out (`/mcp unauth`).
  *
  * Embedded in tf-hostd (`crates/tf-hostd/src/ops/mcp/helper.rs`) and written next to the companion
  * extension; architecture §3.15 has the protocol:
@@ -19,24 +19,29 @@
  *
  * `deadlineAt` (epoch ms) is when tf-hostd stops waiting: the connect window, the auth lookups and
  * disconnecting every server all end before it, and the servers this helper started are gone when
- * it answers (tf-hostd stops whatever is left of a helper that overran).
+ * it answers (tf-hostd stops whatever is left of a helper that overran). A status is what the
+ * server answers now: omp ≥ 19.1 would answer for a server it has seen from its MCP host's store
+ * without starting it, so connections there are live (see `hostModules`).
  */
 import * as fs from "node:fs";
 import * as path from "node:path";
 import { setTimeout as sleep } from "node:timers/promises";
 
-const HELPER_VERSION = "1.1.0";
+/** 1.2.0: live connections on omp ≥ 19.1, omp ≥ 19.1's MCPManager, no `search` (Smithery is gone). */
+const HELPER_VERSION = "1.2.0";
 /** Tool descriptions are clipped: the app shows one or two lines. */
 const MAX_DESCRIPTION = 400;
 const MAX_TOOLS = 500;
 /** OAuth metadata lookup for servers that refused the connection (at most). */
 const AUTH_LOOKUP_MS = 5000;
-/** Disconnecting every server at the end (omp's stdio close: SIGTERM, ≤ 1 s, SIGKILL). */
+/** Disconnecting every server at the end (omp's stdio close: stdin, then SIGTERM, then SIGKILL, ≤ 1 s each). */
 const DISCONNECT_MS = 1500;
 /** Then servers started here that still run get this long to exit before they are killed. */
 const STOP_MS = 1000;
+/** Left over after the cleanup for writing the answer (and `probe`'s sign-in checks). */
+const SLACK_MS = 500;
 /** Kept free before the deadline after the connect window: some auth lookup, then the cleanup. */
-const AFTER_WINDOW_MS = 1500 + DISCONNECT_MS + STOP_MS;
+const AFTER_WINDOW_MS = 1500 + DISCONNECT_MS + STOP_MS + SLACK_MS;
 /** Without a deadline from tf-hostd. */
 const DEFAULT_BUDGET_MS = 30_000;
 
@@ -48,9 +53,31 @@ interface ManagerLike {
 	setAuthStorage(s: unknown): void;
 	discoverAndConnect(o?: Json): Promise<unknown>;
 	waitForStartup(ms: number): Promise<{ connected: string[]; pending: string[]; failed: { name: string; error: string }[] }>;
-	getConnection(name: string): { serverInfo?: { name?: string; version?: string } } | undefined;
+	getConnection(name: string): { serverInfo?: ServerInfo } | undefined;
 	getTools(): { name: string; description?: string; mcpServerName?: string; mcpToolName?: string }[];
 	disconnectAll(): Promise<void>;
+	prepareConfig(c: ServerConfig): Promise<ServerConfig>;
+}
+type ConfigLoader = () => Promise<{ configs: Record<string, ServerConfig>; sources: Record<string, SourceMeta>; exaApiKeys: string[] }>;
+type ManagerClass = new (cwd: string, second?: unknown, third?: unknown) => ManagerLike;
+type ServerInfo = { name?: string; version?: string };
+type Tool = { name: string; description?: string };
+/** omp ≥ 19.1's MCP host: its client (`mcp/client`) and the host inside this process (`mcp/host/local`). */
+interface HostModules {
+	connectToServer(name: string, config: ServerConfig, o: Json): Promise<{ serverInfo?: ServerInfo }>;
+	listTools(c: { serverInfo?: ServerInfo }, o: Json): Promise<Tool[]>;
+	disconnectServer(c: { serverInfo?: ServerInfo }): Promise<void>;
+	localMcpHost(): unknown;
+	disposeLocalMcpHost(): Promise<void>;
+}
+
+/** omp's MCPManager reading its servers from `loader`: omp ≥ 19.1 takes `(cwd, loadConfigs, idleMs, hostAccess)`,
+ *  older omp `(cwd, toolCache, loadConfigs, reconnectPolicy)`. The constructors only store their arguments, so
+ *  the current shape is tried first and kept when the loader landed in `loadConfigs`. */
+function newManager(MCPManager: ManagerClass, cwd: string, loader: ConfigLoader): ManagerLike {
+	const current = new MCPManager(cwd, loader);
+	const stored = "loadConfigs" in current ? current.loadConfigs : undefined;
+	return stored === loader ? current : new MCPManager(cwd, null, loader);
 }
 interface SourceMeta {
 	provider: string;
@@ -95,7 +122,7 @@ async function need<T>(load: () => Promise<unknown>, what: string, version: stri
 }
 
 const mcpManagerModule = (v: string) =>
-	need<{ MCPManager: new (cwd: string, cache: unknown, loader: unknown) => ManagerLike }>(
+	need<{ MCPManager: ManagerClass }>(
 		() => import("@oh-my-pi/pi-coding-agent/mcp/manager"),
 		"mcp/manager",
 		v,
@@ -105,6 +132,7 @@ const mcpConfigModule = (v: string) =>
 		loadAllMCPConfigs(cwd: string, o?: Json): Promise<{ configs: Record<string, ServerConfig>; sources: Record<string, SourceMeta> }>;
 		filterExaMCPServers(c: Record<string, ServerConfig>, s: Record<string, SourceMeta>): { configs: Record<string, ServerConfig> };
 		filterBrowserMCPServers(c: Record<string, ServerConfig>, s: Record<string, SourceMeta>): { configs: Record<string, ServerConfig> };
+		validateServerConfig?(name: string, c: ServerConfig): string[];
 	}>(() => import("@oh-my-pi/pi-coding-agent/mcp/config"), "mcp/config", v);
 const writerModule = (v: string) =>
 	need<{ readMCPConfigFile(p: string): Promise<Json>; updateMCPServer(p: string, n: string, c: Json): Promise<void> }>(
@@ -170,16 +198,15 @@ async function authKind(error: string, url: string | undefined, lookupMs: number
 	return /\b401\b|unauthori[sz]ed|invalid[_ ]token|authenticat|www-authenticate/i.test(error) ? "unknown" : undefined;
 }
 
-function toolsOf(manager: ManagerLike, name: string): { name: string; description?: string }[] {
-	return manager
-		.getTools()
-		.filter(t => t.mcpServerName === name)
+/** Tools as the app lists them: in omp's order (by name), descriptions clipped. */
+function toolList(tools: readonly Tool[]): Tool[] {
+	return [...tools]
+		.sort((a, b) => (a.name < b.name ? -1 : a.name > b.name ? 1 : 0))
 		.slice(0, MAX_TOOLS)
-		.map(t => ({ name: t.mcpToolName ?? t.name, description: clip(t.description, MAX_DESCRIPTION) }));
+		.map(t => ({ name: t.name, description: clip(t.description, MAX_DESCRIPTION) }));
 }
 
-function serverInfoOf(manager: ManagerLike, name: string): { name: string; version?: string } | undefined {
-	const info = manager.getConnection(name)?.serverInfo;
+function infoOf(info: ServerInfo | undefined): { name: string; version?: string } | undefined {
 	return info?.name ? { name: info.name, version: info.version || undefined } : undefined;
 }
 
@@ -187,9 +214,9 @@ const urlOf = (c: ServerConfig | undefined): string | undefined => (typeof c?.ur
 
 /**
  * Linux: this process's live children, each with whether it leads a process group of its own (omp
- * starts stdio servers in sessions of their own there, so they outlive this process). omp's worker
- * daemons (`__omp_worker_*`) are left out: shared with other omp processes, they outlive this one
- * on purpose. Elsewhere omp's own close of each server is all there is.
+ * starts stdio servers in sessions or process groups of their own there, so they outlive this
+ * process). omp's worker daemons (`__omp_worker_*`) are left out: shared with other omp processes,
+ * they outlive this one on purpose. Elsewhere omp's own close of each server is all there is.
  */
 function children(): Map<number, boolean> {
 	const out = new Map<number, boolean>();
@@ -234,10 +261,135 @@ async function stopStarted(before: ReadonlySet<number>): Promise<void> {
 }
 
 /**
- * Connects `configs` in a manager of its own (omp's session code path) and reports each, with the
- * time until their status was known. The connect window is `timeoutMs`, shorter when the auth
- * lookups and the cleanup would not fit before `deadline` otherwise; every server is disconnected,
- * and the ones still running stopped, before this returns.
+ * omp ≥ 19.1 reaches every MCP server through its MCP host, whose store (shared by every omp of
+ * the user) answers discovery and tool lists for a server it has seen without starting it: a
+ * session, or an `MCPManager`, would report a server that no longer starts as connected. omp's
+ * own `/mcp test` connects `live` instead, which this helper does there, in the host inside this
+ * process (omp's daemon would keep a shared server running for minutes after the helper let go).
+ * Undefined on older omp, whose connections always ask the server.
+ */
+async function hostModules(version: string): Promise<HostModules | undefined> {
+	let local: Partial<HostModules>;
+	try {
+		// Feature check: omp before 19.1 has no such module (a static import would refuse the extension).
+		local = (await import("@oh-my-pi/pi-coding-agent/mcp/host/local")) as Partial<HostModules>;
+	} catch {
+		return undefined;
+	}
+	const client = await need<Partial<HostModules>>(() => import("@oh-my-pi/pi-coding-agent/mcp/client"), "mcp/client", version);
+	const mods: Partial<HostModules> = {
+		connectToServer: client.connectToServer,
+		listTools: client.listTools,
+		disconnectServer: client.disconnectServer,
+		localMcpHost: local.localMcpHost,
+		disposeLocalMcpHost: local.disposeLocalMcpHost,
+	};
+	for (const [name, fn] of Object.entries(mods)) {
+		if (typeof fn !== "function") throw new HelperError("unsupported", `omp ${version} has an MCP host without ${name}: update TeleFlock`);
+	}
+	return mods as HostModules;
+}
+
+/** What connecting found out within the window. */
+interface Outcome {
+	connected: Map<string, { tools: Tool[]; serverInfo?: { name: string; version?: string } }>;
+	/** omp's error per server. */
+	failed: Map<string, string>;
+	/** Until every status was known, or the window ended (the others are pending). */
+	ms: number;
+}
+
+/** One way of connecting a request's servers; `close` disconnects (and stops) every one it started. */
+interface Connector {
+	connect(windowMs: number): Promise<Outcome>;
+	close(): Promise<void>;
+}
+
+/** omp < 19.1: the manager connects every server the way a session does and is asked how they did. */
+function managedConnector(manager: ManagerLike): Connector {
+	return {
+		async connect(windowMs) {
+			const started = Date.now();
+			// A positive discovery window returns at once (0 would wait for every first connection, each up
+			// to its own timeout, which may be none); the wait happens below, bounded.
+			await manager.discoverAndConnect({ startupTimeoutMs: 1, filterExa: false, filterBrowser: false });
+			// `waitForStartup(0)` would wait without a limit.
+			const status = await manager.waitForStartup(windowMs);
+			const ms = Date.now() - started;
+			const tools = (name: string) =>
+				toolList(manager.getTools().filter(t => t.mcpServerName === name).map(t => ({ name: t.mcpToolName ?? t.name, description: t.description })));
+			return {
+				connected: new Map(status.connected.map(name => [name, { tools: tools(name), serverInfo: infoOf(manager.getConnection(name)?.serverInfo) }])),
+				failed: new Map(status.failed.map(f => [f.name, f.error])),
+				ms,
+			};
+		},
+		close: () => manager.disconnectAll(),
+	};
+}
+
+/**
+ * omp ≥ 19.1: every server connected live, as omp's `/mcp test` does: the manager resolves its
+ * definition (OAuth credential, `!command` values), `connectToServer(…, { live: true })` asks the
+ * server itself and stores nothing, in the in-process host, whose servers are this process's
+ * children and stop when it lets go of them.
+ */
+function liveConnector(
+	mods: HostModules,
+	manager: ManagerLike,
+	validate: ((name: string, c: ServerConfig) => string[]) | undefined,
+	cwd: string,
+	configs: Record<string, ServerConfig>,
+): Connector {
+	const abort = new AbortController();
+	const { signal } = abort;
+	return {
+		async connect(windowMs) {
+			const access = mods.localMcpHost();
+			const one = async (name: string, config: ServerConfig) => {
+				const problems = validate?.(name, config) ?? [];
+				if (problems.length > 0) throw new Error(problems.join("; "));
+				const resolved = await manager.prepareConfig(config);
+				signal.throwIfAborted();
+				const connection = await mods.connectToServer(name, resolved, { live: true, cwd, signal, access });
+				try {
+					return { tools: toolList(await mods.listTools(connection, { signal })), serverInfo: infoOf(connection.serverInfo) };
+				} finally {
+					void mods.disconnectServer(connection).catch(() => {});
+				}
+			};
+			const outcome: Outcome = { connected: new Map(), failed: new Map(), ms: 0 };
+			const started = Date.now();
+			const all = Promise.all(
+				Object.entries(configs).map(([name, config]) =>
+					one(name, config).then(
+						found => {
+							if (!signal.aborted) outcome.connected.set(name, found);
+						},
+						(e: unknown) => {
+							if (!signal.aborted) outcome.failed.set(name, message(e));
+						},
+					),
+				),
+			);
+			await Promise.race([all, sleep(windowMs, undefined, { signal }).catch(() => {})]);
+			outcome.ms = Date.now() - started;
+			// What hasn't answered yet stays pending; its connect is given up.
+			abort.abort();
+			return outcome;
+		},
+		async close() {
+			abort.abort();
+			await mods.disposeLocalMcpHost();
+		},
+	};
+}
+
+/**
+ * Connects `configs` and reports each, with the time until their status was known. The connect
+ * window is `timeoutMs`, shorter when the auth lookups and the cleanup would not fit before
+ * `deadline` otherwise; every server is disconnected, and the ones still running stopped, before
+ * this returns.
  */
 async function connectAll(
 	pi: Json,
@@ -252,33 +404,32 @@ async function connectAll(
 	const names = Object.keys(configs);
 	if (names.length === 0) return { results, ms: 0 };
 	const { MCPManager } = await mcpManagerModule(version);
-	const manager = new MCPManager(cwd, null, async () => ({ configs, sources, exaApiKeys: [] }));
+	const manager = newManager(MCPManager, cwd, async () => ({ configs, sources, exaApiKeys: [] }));
 	manager.setAuthStorage(await authStorage(pi));
+	const mods = await hostModules(version);
+	const connector = mods ? liveConnector(mods, manager, (await mcpConfigModule(version)).validateServerConfig, cwd, configs) : managedConnector(manager);
 	const before = new Set(children().keys());
-	const started = Date.now();
 	let ms = 0;
 	try {
-		// A positive discovery window returns at once (0 would wait for every first connection, each up
-		// to its own timeout, which may be none); the wait happens below, bounded.
-		await manager.discoverAndConnect({ startupTimeoutMs: 1, filterExa: false, filterBrowser: false });
-		// `waitForStartup(0)` would wait without a limit.
-		const status = await manager.waitForStartup(Math.max(1, Math.min(timeoutMs, deadline - Date.now() - AFTER_WINDOW_MS)));
-		ms = Date.now() - started;
-		const failed = new Map(status.failed.map(f => [f.name, f.error]));
-		const lookupMs = Math.max(0, Math.min(AUTH_LOOKUP_MS, deadline - Date.now() - DISCONNECT_MS - STOP_MS));
-		const kinds = new Map(await Promise.all([...failed].map(async ([name, error]) => [name, await authKind(error, urlOf(configs[name]), lookupMs)] as const)));
+		const outcome = await connector.connect(Math.max(1, Math.min(timeoutMs, deadline - Date.now() - AFTER_WINDOW_MS)));
+		ms = outcome.ms;
+		const lookupMs = Math.max(0, Math.min(AUTH_LOOKUP_MS, deadline - Date.now() - DISCONNECT_MS - STOP_MS - SLACK_MS));
+		const kinds = new Map(
+			await Promise.all([...outcome.failed].map(async ([name, error]) => [name, await authKind(error, urlOf(configs[name]), lookupMs)] as const)),
+		);
 		for (const name of names) {
-			if (status.connected.includes(name)) {
-				results[name] = { status: "connected", tools: toolsOf(manager, name), serverInfo: serverInfoOf(manager, name) };
-			} else if (failed.has(name)) {
+			const connected = outcome.connected.get(name);
+			if (connected) {
+				results[name] = { status: "connected", ...connected };
+			} else if (outcome.failed.has(name)) {
 				const auth = kinds.get(name);
-				results[name] = { status: auth ? "needsAuth" : "failed", error: clip(failed.get(name) ?? "failed", 2000), authType: auth };
+				results[name] = { status: auth ? "needsAuth" : "failed", error: clip(outcome.failed.get(name) ?? "failed", 2000), authType: auth };
 			} else {
 				results[name] = { status: "pending" };
 			}
 		}
 	} finally {
-		await Promise.race([manager.disconnectAll().catch(() => {}), sleep(DISCONNECT_MS)]);
+		await Promise.race([connector.close().catch(() => {}), sleep(DISCONNECT_MS)]);
 		await stopStarted(before);
 	}
 	return { results, ms };
@@ -513,49 +664,6 @@ async function unauth(pi: Json, version: string, cwd: string, req: Json): Promis
 	return { removed: removed || !!current, scope: found.scope };
 }
 
-async function search(version: string, req: Json, deadline: number): Promise<Json> {
-	const query = String(req.query ?? "").trim();
-	const limit = Math.min(Math.max(Number(req.limit) || 12, 1), 30);
-	const reg = await need<{ searchSmitheryRegistry(q: string, o: Json): Promise<Json[]> }>(
-		() => import("@oh-my-pi/pi-coding-agent/mcp/smithery-registry"),
-		"mcp/smithery-registry",
-		version,
-	);
-	let apiKey: string | undefined;
-	try {
-		const authMod = (await import("@oh-my-pi/pi-coding-agent/mcp/smithery-auth")) as { getSmitheryApiKey?(): Promise<string | undefined> | string | undefined };
-		apiKey = (await authMod.getSmitheryApiKey?.()) || undefined;
-	} catch {
-		/* the registry answers without a key */
-	}
-	let results: Json[];
-	try {
-		results = await reg.searchSmitheryRegistry(query, { limit, apiKey, signal: AbortSignal.timeout(Math.max(1000, deadline - Date.now())) });
-	} catch (e) {
-		if (e instanceof Error && (e.name === "TimeoutError" || e.name === "AbortError")) throw new HelperError("timeout", "The Smithery registry didn't answer in time");
-		throw e;
-	}
-	return {
-		entries: results.map(r => {
-			const d = (r.display ?? {}) as Json;
-			return {
-				id: r.id,
-				name: r.name,
-				title: d.displayName ?? r.title ?? r.name,
-				description: clip((r.description as string) ?? (d.description as string), 600),
-				useCount: d.useCount ?? r.useCount ?? 0,
-				verified: d.verified === true,
-				remote: r.sourceType === "remote",
-				homepage: d.homepage,
-				config: r.config,
-				inputs: r.requiredInputs ?? [],
-				warnings: r.warnings ?? [],
-				tools: Array.isArray(d.tools) ? (d.tools as Json[]).slice(0, MAX_TOOLS).map(t => ({ name: t.name, description: clip(t.description as string, MAX_DESCRIPTION) })) : [],
-			};
-		}),
-	};
-}
-
 export default async function teleflockMcp(api: Json & { pi?: Json }) {
 	const inPath = process.env.TF_MCP_IN;
 	const out = process.env.TF_MCP_OUT;
@@ -587,9 +695,6 @@ export default async function teleflockMcp(api: Json & { pi?: Json }) {
 				break;
 			case "unauth":
 				result = await unauth(pi, version, cwd, req);
-				break;
-			case "search":
-				result = await search(version, req, deadline);
 				break;
 			default:
 				throw new HelperError("invalid_params", `unknown op ${String(req.op)}`);

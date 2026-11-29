@@ -1,9 +1,9 @@
 /**
- * Pure helpers of the MCP servers page: secrets, names, the shell-like argument line, registry
- * inputs, the editor form ⇄ `McpServerDraft`, row summaries and status labels, reload notes, a
- * row's state after its test, and spotting the same server set up twice.
+ * Pure helpers of the MCP servers page: secrets, names, the shell-like argument line, the editor
+ * form ⇄ `McpServerDraft`, row summaries and status labels, reload notes, a row's state after its
+ * test, and spotting the same server set up twice.
  */
-import type { McpKeyValue, McpList, McpOAuthSettings, McpReload, McpRegistryInput, McpScope, McpServer, McpServerDraft, McpStatus, McpTestResult, McpTool, McpTransport, Workspace } from "@/core/gen";
+import type { McpKeyValue, McpList, McpOAuthSettings, McpReload, McpScope, McpServer, McpServerDraft, McpStatus, McpTestResult, McpTool, McpTransport, Workspace } from "@/core/gen";
 import { basename, expandTilde, tildify } from "@/features/workspace/shared/paths";
 import type { McpTemplateInput } from "./templates";
 
@@ -190,50 +190,6 @@ export function startHint(error: string): string | undefined {
     return `“${missing}” is not on this host's PATH (TeleFlock uses your login shell's). Install it on the host, or enter its full path under Command: “command -v ${missing}” in a terminal there shows it.`;
   }
   return `“${program}” couldn't start: there is no such file on the host, or the interpreter its first line (#!) names is missing. Arguments go under Arguments; quote a path with spaces.`;
-}
-
-/** The arguments with the JSON after `--config` replaced (appended with `--config` when absent). */
-export function withConfigArg(args: readonly string[], json: string): string[] {
-  const i = args.indexOf("--config");
-  if (i < 0) return [...args, "--config", json];
-  const next = [...args];
-  if (i + 1 < next.length) next[i + 1] = json;
-  else next.push(json);
-  return next;
-}
-
-/** The JSON object a registry server's `--config` argument carries, typed per input kind (blank inputs left out). */
-export function registryConfig(inputs: readonly McpRegistryInput[], values: Readonly<Record<string, string>>): Record<string, unknown> {
-  const out: Record<string, unknown> = {};
-  for (const input of inputs) {
-    const raw = (values[input.key] ?? "").trim();
-    if (input.kind === "boolean") {
-      if (raw === "true" || raw === "false") out[input.key] = raw === "true";
-    } else if (raw === "") {
-      continue;
-    } else if (input.kind === "number") {
-      const n = Number(raw);
-      out[input.key] = Number.isFinite(n) ? n : raw;
-    } else {
-      out[input.key] = raw;
-    }
-  }
-  return out;
-}
-
-/** The starting values of registry inputs: their defaults (booleans as "true"/"false"). */
-export function registryDefaults(inputs: readonly McpRegistryInput[]): Record<string, string> {
-  const out: Record<string, string> = {};
-  for (const input of inputs) out[input.key] = input.defaultValue ?? (input.kind === "boolean" ? "false" : "");
-  return out;
-}
-
-/** A required registry input that is still blank, or a number input that isn't one. */
-export function registryInputError(input: McpRegistryInput, value: string): string | null {
-  const v = value.trim();
-  if (input.required && v === "" && input.kind !== "boolean") return `${input.label} is required`;
-  if (input.kind === "number" && v !== "" && !Number.isFinite(Number(v))) return `${input.label} must be a number`;
-  return null;
 }
 
 // ---------------------------------------------------------------- summaries
@@ -728,13 +684,6 @@ export function applyTemplateInput(f: McpForm, input: McpTemplateInput, value: s
   const typed = prefix ? typeValue({ prefix }, value) : { value };
   const row: KvRow = { ...(rows[i] ?? kvRow({ key })), key, prefix, ...typed, secret: input.secret ?? looksSecret(key), stored: false };
   return { ...f, [field]: i >= 0 ? rows.map((r, j) => (j === i ? row : r)) : [...rows, row] };
-}
-
-/** The form with the registry inputs' JSON after `--config` (a local Smithery server's settings). */
-export function applyRegistryInputs(f: McpForm, inputs: readonly McpRegistryInput[], values: Readonly<Record<string, string>>): McpForm {
-  const { args, error } = splitArgs(f.argsText);
-  if (error) return f;
-  return { ...f, argsText: joinArgs(withConfigArg(args, JSON.stringify(registryConfig(inputs, values)))) };
 }
 
 const HEADER_NAME = /^[!#$%&'*+.^_`|~0-9A-Za-z-]+$/;

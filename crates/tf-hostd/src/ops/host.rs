@@ -7,6 +7,7 @@
 //! [`refresh_global_bridge`], which only replaces a global bridge copy the user installed.
 
 use std::collections::HashMap;
+use std::ffi::OsStr;
 use std::io::{BufRead, Read};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -24,7 +25,7 @@ use tracing::{info, warn};
 
 use crate::clients::ClientHandle;
 use crate::ops::fs::{home_dir, resolve_path};
-use crate::ops::git::{resolve_bin_all, run_cmd};
+use crate::ops::git::{resolve_bin_all, run_cmd, CmdOut};
 use crate::ops::install;
 use crate::ops::scope::{self, FIX_HERDR_SCOPE};
 use crate::ops::{herdr_err, to_value, Ctx};
@@ -90,6 +91,52 @@ pub(crate) fn omp_agent_dir() -> PathBuf {
 pub(crate) fn omp_bin() -> Option<PathBuf> {
     let all = resolve_bin_all("omp");
     all.iter().find(|b| crate::userenv::missing_interpreter(b).is_none()).or(all.first()).cloned()
+}
+
+/// Pause before [`run_omp`] starts omp again.
+const OMP_SQLITE_RETRY: Duration = Duration::from_millis(300);
+
+/// Runs omp like [`run_cmd`], and once more when omp's schema migration lost a race. omp migrates
+/// its databases (`agent.db`, `models.db`) whenever it starts, and the migrations race between
+/// processes: after an omp update every omp that starts at the same moment sees the new column
+/// missing and adds it, and all but one fail (omp 19.3.0: `SQLiteError: … duplicate column name:
+/// salt`). The winner has migrated by the time the others fail, so the second run starts on the
+/// new schema. hostd's own omp commands are not the only racers: agents start omp too. Only such
+/// conflicts are retried: they happen while omp opens its databases, before the command did
+/// anything, so a second run never repeats an action (a `database is locked` could come later).
+pub(crate) async fn run_omp<S: AsRef<OsStr>>(
+    bin: &Path,
+    args: &[S],
+    cwd: Option<&Path>,
+    env: &[(&str, &str)],
+    stdin: Option<&[u8]>,
+    timeout: Duration,
+) -> std::io::Result<CmdOut> {
+    let out = run_cmd(bin, args, cwd, env, stdin, timeout).await?;
+    if out.ok() || !lost_migration_race(&out.stderr) {
+        return Ok(out);
+    }
+    info!("omp's schema migration raced another omp ({}); running it again", omp_message(&out));
+    tokio::time::sleep(OMP_SQLITE_RETRY).await;
+    run_cmd(bin, args, cwd, env, stdin, timeout).await
+}
+
+/// omp failed on a schema change another omp made first: a column or table it adds exists already.
+fn lost_migration_race(stderr: &str) -> bool {
+    stderr.lines().any(|l| l.contains("SQLiteError") && (l.contains("duplicate column name") || l.contains("already exists")))
+}
+
+/// What a failed omp run says, without Bun's crash report around it: the `…Error: …` line of an
+/// uncaught exception (Bun prints the code frame above it and the stack below), else the whole
+/// message.
+pub(crate) fn omp_message(out: &CmdOut) -> String {
+    let message = out.message();
+    message
+        .lines()
+        .map(|l| l.trim_start_matches(|c: char| c == '^' || c.is_whitespace()))
+        .find(|l| l.split_once(": ").is_some_and(|(name, _)| name.ends_with("Error") && !name.contains(char::is_whitespace)))
+        .map(str::to_string)
+        .unwrap_or(message)
 }
 
 // ───────────────────────────── health ─────────────────────────────
@@ -306,7 +353,7 @@ async fn fetch_models() -> Result<ModelCatalog, ApiError> {
         Ok(v) => v,
         Err(rpc_err) => {
             tracing::warn!("rpc get_available_models failed ({rpc_err}); falling back to `omp models --json`");
-            let out = run_cmd(&bin, &["models", "--json"], Some(&std::env::temp_dir()), &[("NO_COLOR", "1")], None, OMP_TIMEOUT)
+            let out = run_omp(&bin, &["models", "--json"], Some(&std::env::temp_dir()), &[("NO_COLOR", "1")], None, OMP_TIMEOUT)
                 .await
                 .map_err(|e| ApiError::new("omp_error", format!("omp models: {e}")))?;
             if !out.ok() {
@@ -322,7 +369,7 @@ async fn fetch_models() -> Result<ModelCatalog, ApiError> {
 
 /// `omp config get <key> --json` (read-only).
 async fn omp_config_get(bin: &Path, key: &str) -> Result<Value, ApiError> {
-    let out = run_cmd(bin, &["config", "get", key, "--json"], Some(&std::env::temp_dir()), &[("NO_COLOR", "1")], None, OMP_TIMEOUT)
+    let out = run_omp(bin, &["config", "get", key, "--json"], Some(&std::env::temp_dir()), &[("NO_COLOR", "1")], None, OMP_TIMEOUT)
         .await
         .map_err(|e| ApiError::new("omp_error", format!("omp config get {key}: {e}")))?;
     if !out.ok() {
@@ -1051,7 +1098,7 @@ async fn apply_fix(ctx: &Arc<Ctx>, fix: &str) -> Result<(), ApiError> {
             let bin = omp_bin().ok_or_else(omp_missing)?;
             let url = relay_url(ctx.relay_port);
             for (key, value) in [("collab.autoStart", "control"), ("collab.relayUrl", url.as_str())] {
-                let out = run_cmd(&bin, &["config", "set", key, value], Some(&home_dir()), &[("NO_COLOR", "1")], None, OMP_TIMEOUT)
+                let out = run_omp(&bin, &["config", "set", key, value], Some(&home_dir()), &[("NO_COLOR", "1")], None, OMP_TIMEOUT)
                     .await
                     .map_err(|e| ApiError::new("omp_error", format!("omp config set {key}: {e}")))?;
                 if !out.ok() {
@@ -1273,6 +1320,65 @@ mod tests {
         assert_eq!(parse_version("herdr 0.9.0"), Some((0, 9, 0)));
         assert_eq!(parse_version("v2"), Some((2, 0, 0)));
         assert_eq!(version_string("omp/18.12.3"), "18.12.3");
+    }
+
+    /// How Bun reports omp's uncaught exception for the migration race (omp 19.3.0, abridged).
+    const MIGRATION_RACE: &str = "6220 |     if (!e.some((n) => n.name === \"salt\")) {\n6221 |       this.#e.run(\"ALTER TABLE auth_credentials ADD COLUMN salt TEXT DEFAULT NULL\");\n       ^\nSQLiteError: Database \"/home/u/.omp/agent/agent.db\": duplicate column name: salt\n      errno: 1,\n byteOffset: -1,\n       code: \"SQLITE_ERROR\"\n\n      at run (unknown:1:1)\n      at #xe (/$bunfs/root/chunks/packages/coding-agent/src/cli-acqcrtfb.js:6221:18)\n";
+
+    #[test]
+    fn omp_message_is_the_error_line() {
+        let crash = CmdOut { code: 1, stdout: vec![], stderr: MIGRATION_RACE.into() };
+        assert_eq!(omp_message(&crash), "SQLiteError: Database \"/home/u/.omp/agent/agent.db\": duplicate column name: salt");
+        let plain = CmdOut { code: 1, stdout: vec![], stderr: "error: unknown command \"usage\"\n".into() };
+        assert_eq!(omp_message(&plain), "error: unknown command \"usage\"");
+    }
+
+    /// A stand-in omp that prints `stderr` and fails on its first `fails` runs, then answers; it
+    /// counts its runs in `<dir>/runs`.
+    #[cfg(unix)]
+    fn flaky_omp(dir: &Path, fails: u32, stderr: &str) -> PathBuf {
+        use std::os::unix::fs::PermissionsExt;
+        let bin = dir.join("omp");
+        let runs = dir.join("runs");
+        let script = format!(
+            "#!/bin/sh\necho run >> '{runs}'\nif [ $(($(wc -l < '{runs}'))) -le {fails} ]; then printf '%s\\n' '{stderr}' >&2; exit 1; fi\necho '{{\"reports\":[]}}'\n",
+            runs = runs.display()
+        );
+        std::fs::write(&bin, script).unwrap();
+        std::fs::set_permissions(&bin, std::fs::Permissions::from_mode(0o755)).unwrap();
+        bin
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn run_omp_starts_omp_again_after_the_migration_race() {
+        let td = tempfile::tempdir().unwrap();
+        let bin = flaky_omp(td.path(), 1, "SQLiteError: Database \"agent.db\": duplicate column name: salt");
+        let out = run_omp(&bin, &["usage", "--json"], None, &[], None, Duration::from_secs(10)).await.unwrap();
+        assert!(out.ok(), "{}", out.message());
+        assert_eq!(out.line(), "{\"reports\":[]}");
+        assert_eq!(std::fs::read_to_string(td.path().join("runs")).unwrap().lines().count(), 2);
+    }
+
+    /// How many times `run_omp` started a stand-in omp that fails with `stderr` on its first
+    /// `fails` runs.
+    #[cfg(unix)]
+    async fn runs_for(fails: u32, stderr: &str) -> (bool, usize) {
+        let td = tempfile::tempdir().unwrap();
+        let bin = flaky_omp(td.path(), fails, stderr);
+        let out = run_omp(&bin, &["usage", "--json"], None, &[], None, Duration::from_secs(10)).await.unwrap();
+        (out.ok(), std::fs::read_to_string(td.path().join("runs")).unwrap().lines().count())
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn run_omp_retries_only_a_lost_migration_race_and_only_once() {
+        assert_eq!(runs_for(1, "SQLiteError: table usage_history already exists").await, (true, 2));
+        assert_eq!(runs_for(9, "SQLiteError: Database \"agent.db\": duplicate column name: salt").await, (false, 2), "one retry, not a loop");
+        // Not a migration: the command may have done its work before omp failed.
+        assert_eq!(runs_for(9, "SQLiteError: database is locked").await, (false, 1));
+        assert_eq!(runs_for(9, "SQLiteError: database disk image is malformed").await, (false, 1));
+        assert_eq!(runs_for(9, "error: unknown command").await, (false, 1));
     }
 
     #[test]

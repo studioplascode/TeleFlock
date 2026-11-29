@@ -1,6 +1,6 @@
 import { describe, expect, test } from "bun:test";
 import { CoreError } from "../errors";
-import type { AuthFlow, McpChanged, McpList, McpReload, McpSearchResult, McpServer, McpTestResult } from "../gen";
+import type { AuthFlow, McpChanged, McpList, McpReload, McpServer, McpTestResult } from "../gen";
 import { DemoAuthFlows } from "./auth";
 import { ManualClock } from "./clock";
 import { DemoEngine } from "./engine";
@@ -107,12 +107,12 @@ describe("demo mcp", () => {
     });
 
     // Secret flags and JSON config keys in arguments are masked too, and kept on save.
-    const args = ["-y", "@smithery/cli", "run", "@smithery-ai/brave-search", "--config", JSON.stringify({ braveApiKey: "BSA-real-key-123" }), "--api-key=abc123", "--token", "t0k3n"];
-    const brave = await r.call<McpChanged>("mcp.save", { scope: "user", name: "brave", server: { transport: "stdio", command: "bunx", args } });
-    const shown = byName(brave.list, "brave").server.args;
-    expect(shown.slice(5)).toEqual([JSON.stringify({ braveApiKey: MASK }), `--api-key=${MASK}`, "--token", MASK]);
-    await r.call("mcp.save", { scope: "user", name: "brave", previousName: "brave", server: byName(brave.list, "brave").server });
-    expect((await r.call<McpTestResult>("mcp.test", { name: "brave", scope: "user" }, 3000)).status).toBe("connected");
+    const args = ["-y", "@modelcontextprotocol/server-filesystem", "/srv/docs", "--config", JSON.stringify({ apiKey: "sk-real-key-123" }), "--api-key=abc123", "--token", "t0k3n"];
+    const files = await r.call<McpChanged>("mcp.save", { scope: "user", name: "files", server: { transport: "stdio", command: "npx", args } });
+    const shown = byName(files.list, "files").server.args;
+    expect(shown.slice(4)).toEqual([JSON.stringify({ apiKey: MASK }), `--api-key=${MASK}`, "--token", MASK]);
+    await r.call("mcp.save", { scope: "user", name: "files", previousName: "files", server: byName(files.list, "files").server });
+    expect((await r.call<McpTestResult>("mcp.test", { name: "files", scope: "user" }, 3000)).status).toBe("connected");
   });
 
   test("an authorization header is listed with its scheme readable; the mask behind a scheme keeps the credential", async () => {
@@ -215,26 +215,6 @@ describe("demo mcp", () => {
     const all = await r.call<McpReload>("mcp.reload");
     const sum = (x: McpReload) => x.reloaded + x.queued + x.restartNeeded;
     expect(sum(shadow.reload)).toBeLessThanOrEqual(sum(all));
-  });
-
-  test("search filters the registry; stdio entries carry their inputs and a --config argument", async () => {
-    const r = rig();
-    const gh = await r.call<McpSearchResult>("mcp.search", { query: "github" }, 2500);
-    const entry = gh.entries.find((e) => e.id === "@smithery-ai/github");
-    expect(entry).toBeDefined();
-    expect(entry?.remote).toBe(false);
-    expect(entry?.server.args).toContain("--config");
-    expect(entry?.inputs.find((i) => i.secret)).toMatchObject({ key: "githubPersonalAccessToken", required: true });
-    const top = await r.call<McpSearchResult>("mcp.search", { query: "s", limit: 3 }, 2500);
-    expect(top.entries.map((e) => e.useCount)).toEqual([...top.entries.map((e) => e.useCount)].sort((a, b) => b - a));
-    expect(top.entries).toHaveLength(3);
-    expect((await r.call<McpSearchResult>("mcp.search", { query: "zzzz-nothing" }, 2500)).entries).toEqual([]);
-    // Like hostd: a blank query finds nothing, the limit is clamped to 1–30.
-    expect((await r.call<McpSearchResult>("mcp.search", { query: "  " })).entries).toEqual([]);
-    expect((await r.call<McpSearchResult>("mcp.search", { query: "s", limit: 0 }, 2500)).entries).toHaveLength(1);
-    // A registry server missing a required input fails its test.
-    const draft = entry?.server;
-    expect((await r.call<McpTestResult>("mcp.test", { name: "github-smithery", server: draft }, 3000)).error).toContain("githubPersonalAccessToken");
   });
 
   test("OAuth sign-in through the host's auth flows, then sign out", async () => {

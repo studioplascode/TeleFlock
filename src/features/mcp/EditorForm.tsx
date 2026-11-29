@@ -1,7 +1,6 @@
 import { ChevronDown, Eye, EyeOff, FolderGit2, Globe, Globe2, Lock, LockOpen, Plus, TerminalSquare, X } from "lucide-react";
 import { type ReactNode, useState } from "react";
-import type { McpRegistryEntry, McpRegistryInput } from "@/core/gen";
-import { Button, cn, Field, IconButton, Input, SegmentedControl, Select, Switch } from "@/design";
+import { Button, cn, Field, IconButton, Input, SegmentedControl, Switch } from "@/design";
 import { tildify } from "@/features/workspace/shared/paths";
 import { dropScheme, type FormErrors, hasAdvanced, type KvRow, kvRow, looksSecret, type McpForm, nameAdvice, NAME_MAX, splitCommandLine, typeValue } from "./model";
 import type { McpTemplateInput } from "./templates";
@@ -144,58 +143,6 @@ export function TemplateInputs({ inputs, values, errors, onChange }: { inputs: r
   );
 }
 
-/** A registry server's settings: fields for a local one (they go into `--config`), a list for a hosted one. */
-export function RegistryInputs({ entry, values, errors, onChange }: { entry: McpRegistryEntry; values: Readonly<Record<string, string>>; errors: Readonly<Record<string, string>>; onChange(input: McpRegistryInput, value: string): void }) {
-  if (entry.server.transport !== "stdio") {
-    return (
-      <div className="flex flex-col gap-1.5 rounded-md well px-3 py-2.5">
-        <p className="text-xs text-ink-2">Smithery asks for these settings when you sign in to it:</p>
-        <ul className="flex flex-col gap-0.5">
-          {entry.inputs.map((i) => (
-            <li key={i.key} className="text-2xs text-mute">
-              <span className="font-semibold text-ink-2">{i.label}</span>
-              {i.required && " (required)"}
-              {i.description && ` — ${i.description}`}
-            </li>
-          ))}
-        </ul>
-      </div>
-    );
-  }
-  return (
-    <div className="flex flex-col gap-3.5">
-      {entry.inputs.map((input) => {
-        const v = values[input.key] ?? "";
-        const err = errors[input.key];
-        if (input.kind === "boolean") {
-          return (
-            <label key={input.key} className="flex cursor-pointer items-center gap-3 rounded-md well px-3.5 py-2.5">
-              <span className="flex min-w-0 flex-1 flex-col">
-                <span className="text-sm font-bold">{input.label}</span>
-                {input.description && <span className="text-2xs text-mute-2">{input.description}</span>}
-              </span>
-              <Switch checked={v === "true"} onCheckedChange={(on) => onChange(input, on ? "true" : "false")} label={input.label} />
-            </label>
-          );
-        }
-        return (
-          <Field key={input.key} label={input.label} hint={input.required ? "required" : undefined} description={input.description} error={err}>
-            {(id) =>
-              input.choices.length > 0 ? (
-                <Select id={id} value={v || undefined} onValueChange={(x) => onChange(input, x)} options={input.choices.map((c) => ({ value: c, label: c }))} className="w-full" aria-label={input.label} />
-              ) : input.secret ? (
-                <SecretInput id={id} value={v} onChange={(x) => onChange(input, x)} label={input.label} invalid={!!err} />
-              ) : (
-                <Input id={id} value={v} onChange={(e) => onChange(input, e.target.value)} inputMode={input.kind === "number" ? "decimal" : undefined} invalid={!!err} spellCheck={false} autoCapitalize="off" />
-              )
-            }
-          </Field>
-        );
-      })}
-    </div>
-  );
-}
-
 export interface EditorFormProps {
   form: McpForm;
   onChange(update: (f: McpForm) => McpForm): void;
@@ -205,7 +152,7 @@ export interface EditorFormProps {
   /** Editing: where the server is saved. */
   savedIn?: string;
   home?: string;
-  /** Settings of the picked template / registry server, above the definition. */
+  /** Settings of the picked template, above the definition. */
   sourceInputs?: ReactNode;
   /** Under the URL / the command line: the server they already reach (`SameServerNote`). */
   sameNote?: ReactNode;

@@ -1,4 +1,4 @@
-import { Blocks, CircleAlert, FolderGit2, Globe2, Library, Plus, RefreshCw, RotateCw, Server } from "lucide-react";
+import { Blocks, CircleAlert, FolderGit2, Globe2, Plus, RefreshCw, RotateCw, Server } from "lucide-react";
 import { type ReactNode, useCallback, useEffect, useMemo, useState } from "react";
 import { core, navigate, toApiError, useHostIds, useHosts, useHostState } from "@/core";
 import type { McpServer } from "@/core/gen";
@@ -287,15 +287,10 @@ export function McpView({ hostId: routeHost }: { hostId?: string }) {
     );
   } else {
     const intro = "MCP servers give omp extra tools — GitHub, docs, databases, your own scripts.";
-    const addButtons = (
-      <>
-        <Button variant="primary" icon={<Plus />} onClick={() => openEditor(undefined, "popular")}>
-          Add a server
-        </Button>
-        <Button variant="secondary" icon={<Library />} onClick={() => openEditor(undefined, "registry")}>
-          Browse the registry
-        </Button>
-      </>
+    const addButton = (
+      <Button variant="primary" icon={<Plus />} onClick={() => openEditor(undefined, "popular")}>
+        Add a server
+      </Button>
     );
     const row = (s: McpServer) => {
       const k = serverKey(s);
@@ -317,13 +312,13 @@ export function McpView({ hostId: routeHost }: { hostId?: string }) {
     };
     body =
       data.servers.length === 0 ? (
-        <EmptyState icon={<Blocks />} title="No MCP servers yet" description={intro} action={addButtons} className="mt-4" />
+        <EmptyState icon={<Blocks />} title="No MCP servers yet" description={intro} action={addButton} className="mt-4" />
       ) : (
         <div className="flex flex-col gap-5">
           <section aria-label="omp's servers" className="flex flex-col gap-2">
             <GroupHeader title="omp" count={groups.omp.length} detail={!mobile && tildify(cwd && data.projectPath ? `${data.projectPath} · ${data.userPath}` : data.userPath, home)} />
             {groups.omp.length === 0 ? (
-              <EmptyState compact icon={<Blocks />} title="None of omp's own yet" description={intro} action={addButtons} className="rounded-tile bg-ink/[0.018] shadow-hairline" />
+              <EmptyState compact icon={<Blocks />} title="None of omp's own yet" description={intro} action={addButton} className="rounded-tile bg-ink/[0.018] shadow-hairline" />
             ) : (
               groups.omp.map(row)
             )}

@@ -40,7 +40,7 @@ describe("slash catalog", () => {
     expect(mode("model")).toBe("native");
     expect(mode("model", "roles")).toBe("terminal");
     expect(mode("fast", "on")).toBe("native");
-    expect(mode("fast", "status")).toBe("report");
+    expect(mode("slow", "status")).toBe("report");
     expect(mode("goal", "show")).toBe("report");
     expect(mode("compact", "remote focus")).toBe("direct");
     expect(mode("resume")).toBe("terminal");

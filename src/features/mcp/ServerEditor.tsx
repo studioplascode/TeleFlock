@@ -1,14 +1,13 @@
-import { ArrowLeft, Blocks, ExternalLink, FlaskConical, Library, Search, Sparkles, SquarePen } from "lucide-react";
+import { ArrowLeft, Blocks, ExternalLink, FlaskConical, Sparkles, SquarePen } from "lucide-react";
 import { type ReactNode, useEffect, useRef, useState } from "react";
 import { core, linkProps, toApiError } from "@/core";
-import type { McpList, McpRegistryEntry, McpRegistryInput, McpScope, McpServer, McpServerDraft } from "@/core/gen";
+import type { McpList, McpScope, McpServer, McpServerDraft } from "@/core/gen";
 import { Button, cn, SegmentedControl, Switch, useIsMobile } from "@/design";
 import { tildify } from "@/features/workspace/shared/paths";
 import { ResponsiveDialog } from "@/features/workspace/shared/ResponsiveDialog";
-import { RegistrySearch, TemplateGrid, useRegistrySearch } from "./Chooser";
-import { EditorForm, RegistryInputs, TemplateInputs } from "./EditorForm";
+import { TemplateGrid } from "./Chooser";
+import { EditorForm, TemplateInputs } from "./EditorForm";
 import {
-  applyRegistryInputs,
   applyTemplateInput,
   draftFromForm,
   emptyForm,
@@ -21,8 +20,6 @@ import {
   type FormErrors,
   formFromDraft,
   type McpForm,
-  registryDefaults,
-  registryInputError,
   rowActions,
   type RowTest,
   scopeOf,
@@ -33,9 +30,7 @@ import { Banner, DefinitionSummary, LetterMark, SameServerNote, TestOutcome } fr
 import type { McpTemplate } from "./templates";
 import type { McpQuery } from "./useMcp";
 
-export type EditorTab = "popular" | "registry" | "custom";
-
-type Source = { kind: "template"; template: McpTemplate } | { kind: "registry"; entry: McpRegistryEntry };
+export type EditorTab = "popular" | "custom";
 
 export interface ServerEditorProps {
   hostId: string;
@@ -59,24 +54,17 @@ export interface ServerEditorProps {
   onReveal(key: string): void;
 }
 
-function SourceHeader({ source, onChange }: { source: Source; onChange(): void }) {
-  const t = source.kind === "template" ? source.template : undefined;
-  const e = source.kind === "registry" ? source.entry : undefined;
-  const title = t?.title ?? e?.title ?? "";
-  const homepage = t?.homepage ?? e?.homepage;
-  const link = linkProps(homepage);
+function TemplateHeader({ template: t, onChange }: { template: McpTemplate; onChange(): void }) {
+  const link = linkProps(t.homepage);
   return (
     <div className="flex items-center gap-3 rounded-lg bg-ink/[0.03] p-3 shadow-hairline">
-      {t ? <LetterMark mark={t.mark} color={t.color} ink={t.ink} /> : <LetterMark mark={title.slice(0, 2)} color="#7c6cf8" />}
+      <LetterMark mark={t.mark} color={t.color} ink={t.ink} />
       <div className="flex min-w-0 flex-1 flex-col gap-0.5">
-        <span className="flex min-w-0 items-center gap-2">
-          <span className="truncate text-sm font-bold text-ink">{title}</span>
-          {e && <span className="truncate font-mono text-2xs text-mute-2">{e.id}</span>}
-        </span>
-        <span className="line-clamp-2 text-2xs text-mute">{t?.description ?? e?.description}</span>
-        {(t?.needs || link) && (
+        <span className="truncate text-sm font-bold text-ink">{t.title}</span>
+        <span className="line-clamp-2 text-2xs text-mute">{t.description}</span>
+        {(t.needs || link) && (
           <span className="flex flex-wrap items-center gap-x-3 text-2xs text-mute-2">
-            {t?.needs && <span>{t.needs}</span>}
+            {t.needs && <span>{t.needs}</span>}
             {link && (
               <a {...link} className="inline-flex items-center gap-1 font-semibold text-accent-hi hover:text-ink">
                 About <ExternalLink className="size-3" />
@@ -99,22 +87,12 @@ function templateInputErrors(t: McpTemplate | undefined, values: Readonly<Record
   return out;
 }
 
-function registryErrors(e: McpRegistryEntry | undefined, values: Readonly<Record<string, string>>): Record<string, string> {
-  const out: Record<string, string> = {};
-  if (!e || e.server.transport !== "stdio") return out;
-  for (const i of e.inputs) {
-    const err = registryInputError(i, values[i.key] ?? "");
-    if (err) out[i.key] = err;
-  }
-  return out;
-}
-
 /**
  * Add / edit an MCP server (dialog on desktop, full-height sheet on phones). Adding starts on a
- * chooser (Popular templates, Smithery registry, Custom) that marks servers the host already has;
- * the form flags a URL / package that one already reaches. Saving closes the sheet on the saved
- * server's row, which shows how it connects (and offers Sign in when it wants one). Imported
- * servers open read-only. Mount per opening.
+ * chooser (Popular templates, Custom) that marks servers the host already has; the form flags a
+ * URL / package that one already reaches. Saving closes the sheet on the saved server's row,
+ * which shows how it connects (and offers Sign in when it wants one). Imported servers open
+ * read-only. Mount per opening.
  */
 export function ServerEditor({ hostId, hostName, home, cwd, list, server, tab: initialTab, open, onOpenChange, mutate, enabled, setEnabled, onReveal }: ServerEditorProps) {
   const mobile = useIsMobile();
@@ -122,25 +100,22 @@ export function ServerEditor({ hostId, hostName, home, cwd, list, server, tab: i
   const imported = server?.origin === "imported";
   const startScope: McpScope = server ? (server.origin === "project" ? "project" : "user") : cwd ? "project" : "user";
   const [tab, setTab] = useState<EditorTab>(initialTab ?? "popular");
-  const [source, setSource] = useState<Source | null>(null);
+  const [template, setTemplate] = useState<McpTemplate>();
   const [form, setForm] = useState<McpForm>(() => (server && !imported ? formFromDraft(server.server, server.name, startScope) : emptyForm(startScope)));
   const [inputs, setInputs] = useState<Record<string, string>>({});
   const [touched, setTouched] = useState(false);
   const [hostError, setHostError] = useState<{ field: FieldKey | null; message: string; hint?: string } | null>(null);
   const [test, setTest] = useState<RowTest | null>(null);
   const [saving, setSaving] = useState(false);
-  const search = useRegistrySearch(hostId);
   const outcomeRef = useRef<HTMLDivElement>(null);
   /** The row the sheet closed on (focus goes there). */
   const revealed = useRef<string | null>(null);
 
-  const template = source?.kind === "template" ? source.template : undefined;
-  const entry = source?.kind === "registry" ? source.entry : undefined;
-  const choosing = adding && !source && tab !== "custom";
+  const choosing = adding && !template && tab !== "custom";
   const servers = list?.servers ?? [];
   const taken = servers.filter((s) => s.origin === form.scope).map((s) => s.name);
   const built = draftFromForm(form);
-  const inputErrors = touched ? { ...templateInputErrors(template, inputs), ...registryErrors(entry, inputs) } : {};
+  const inputErrors = touched ? templateInputErrors(template, inputs) : {};
   const errors: FormErrors = { ...(touched ? built.errors : {}) };
   if (hostError?.field) errors[hostError.field] = fieldMessage(hostError.message);
 
@@ -170,24 +145,13 @@ export function ServerEditor({ hostId, hostName, home, cwd, list, server, tab: i
     for (const input of t.inputs ?? []) f = applyTemplateInput(f, input, "", home);
     setForm(f);
     setInputs({});
-    setSource({ kind: "template", template: t });
-    setTouched(false);
-    setHostError(null);
-    setTest(null);
-  };
-  const pickEntry = (e: McpRegistryEntry) => {
-    const values = registryDefaults(e.inputs);
-    let f = formFromDraft(e.server, uniqueName(e.name, taken), form.scope);
-    if (e.server.transport === "stdio" && e.inputs.length > 0) f = applyRegistryInputs(f, e.inputs, values);
-    setForm(f);
-    setInputs(values);
-    setSource({ kind: "registry", entry: e });
+    setTemplate(t);
     setTouched(false);
     setHostError(null);
     setTest(null);
   };
   const back = () => {
-    setSource(null);
+    setTemplate(undefined);
     setTest(null);
     setHostError(null);
     setTouched(false);
@@ -197,7 +161,7 @@ export function ServerEditor({ hostId, hostName, home, cwd, list, server, tab: i
   /** The draft to send, or null (with the problems shown) while the form isn't one. */
   const ready = (): McpServerDraft | null => {
     setTouched(true);
-    const pending = { ...templateInputErrors(template, inputs), ...registryErrors(entry, inputs) };
+    const pending = templateInputErrors(template, inputs);
     return built.draft && Object.keys(pending).length === 0 ? built.draft : null;
   };
 
@@ -297,7 +261,7 @@ export function ServerEditor({ hostId, hostName, home, cwd, list, server, tab: i
       </div>
     );
   } else {
-    title = server ? `Edit “${server.name}”` : source ? `Add ${template?.title ?? entry?.title ?? "a server"}` : "Add an MCP server";
+    title = server ? `Edit “${server.name}”` : template ? `Add ${template.title}` : "Add an MCP server";
     description = server ? undefined : cwd && form.scope === "project" ? "Tools omp can use in this project's sessions." : `Tools omp can use in every session on ${hostName}.`;
     const sourceInputs =
       template?.inputs && template.inputs.length > 0 ? (
@@ -310,24 +274,10 @@ export function ServerEditor({ hostId, hostName, home, cwd, list, server, tab: i
             edit((f) => applyTemplateInput(f, input, value, home));
           }}
         />
-      ) : entry && entry.inputs.length > 0 ? (
-        <RegistryInputs
-          entry={entry}
-          values={inputs}
-          errors={inputErrors}
-          onChange={(input: McpRegistryInput, value: string) => {
-            const next = { ...inputs, [input.key]: value };
-            setInputs(next);
-            if (entry.server.transport === "stdio") edit((f) => applyRegistryInputs(f, entry.inputs, next));
-          }}
-        />
       ) : undefined;
     const formEl = (
       <div className="flex flex-col gap-5">
-        {source && <SourceHeader source={source} onChange={back} />}
-        {entry?.warnings.map((w) => (
-          <Banner key={w} tone="warn" title={w} />
-        ))}
+        {template && <TemplateHeader template={template} onChange={back} />}
         <EditorForm
           form={form}
           onChange={edit}
@@ -337,7 +287,7 @@ export function ServerEditor({ hostId, hostName, home, cwd, list, server, tab: i
           savedIn={server?.path}
           sourceInputs={sourceInputs}
           sameNote={same && <SameServerNote server={same} what={endpointKind(probe)} onOpen={() => reveal(serverKey(same))} />}
-          autoFocusName={!mobile && !source && !server}
+          autoFocusName={!mobile && !template && !server}
         />
         <div ref={outcomeRef}>
           {test && (
@@ -346,18 +296,8 @@ export function ServerEditor({ hostId, hostName, home, cwd, list, server, tab: i
         </div>
       </div>
     );
-    body = choosing ? (
-      <div className="flex flex-col gap-4">
-        {tab === "popular" ? (
-          <TemplateGrid servers={servers} onPick={pickTemplate} onOpen={(s) => reveal(serverKey(s))} />
-        ) : (
-          <RegistrySearch search={search} servers={servers} onPick={pickEntry} onOpen={(s) => reveal(serverKey(s))} autoFocus={!mobile} />
-        )}
-      </div>
-    ) : (
-      formEl
-    );
-    if (adding && !source) {
+    body = choosing ? <TemplateGrid servers={servers} onPick={pickTemplate} onOpen={(s) => reveal(serverKey(s))} /> : formEl;
+    if (adding && !template) {
       body = (
         <div className="flex flex-col gap-4">
           <SegmentedControl<EditorTab>
@@ -369,7 +309,6 @@ export function ServerEditor({ hostId, hostName, home, cwd, list, server, tab: i
             }}
             options={[
               { value: "popular", label: "Popular", icon: <Sparkles /> },
-              { value: "registry", label: "Registry", icon: mobile ? <Search /> : <Library /> },
               { value: "custom", label: "Custom", icon: <SquarePen /> },
             ]}
             fill
@@ -382,7 +321,7 @@ export function ServerEditor({ hostId, hostName, home, cwd, list, server, tab: i
     footer = choosing ? (
       mobile ? undefined : (
         <div className="flex w-full items-center justify-between gap-2">
-          <span className="text-2xs text-mute-2">{tab === "popular" ? "Checked to work with omp. More in the registry." : "Results from smithery.ai, read through omp on the host."}</span>
+          <span className="text-2xs text-mute-2">Checked to work with omp.</span>
           <Button variant="ghost" onClick={() => onOpenChange(false)}>
             Cancel
           </Button>
@@ -392,7 +331,7 @@ export function ServerEditor({ hostId, hostName, home, cwd, list, server, tab: i
       <div className="flex w-full flex-col gap-2">
         {generalError}
         <div className="flex w-full items-center gap-2">
-          {source && (
+          {template && (
             <Button variant="ghost" icon={<ArrowLeft />} onClick={back} className={cn(mobile && "px-2.5")} aria-label="Back">
               {mobile ? undefined : "Back"}
             </Button>

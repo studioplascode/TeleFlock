@@ -1,7 +1,6 @@
 import { describe, expect, test } from "bun:test";
-import type { McpList, McpRegistryInput, McpServer, McpServerDraft, McpTestResult, Workspace } from "@/core/gen";
+import type { McpList, McpServer, McpServerDraft, McpTestResult, Workspace } from "@/core/gen";
 import {
-  applyRegistryInputs,
   applyTemplateInput,
   definedIn,
   draftFromForm,
@@ -21,7 +20,6 @@ import {
   looksSecret,
   nameError,
   projectFolders,
-  registryConfig,
   reloadNote,
   type RowTest,
   rowState,
@@ -35,7 +33,6 @@ import {
   typeValue,
   summarize,
   uniqueName,
-  withConfigArg,
 } from "./model";
 import { MCP_TEMPLATES } from "./templates";
 
@@ -65,12 +62,9 @@ describe("argument line", () => {
     expect(splitArgs(`  `).args).toEqual([]);
   });
 
-  test("an argument is set in place or appended; --config is replaced or added", () => {
+  test("an argument is set in place or appended", () => {
     expect(setArgAt("-y pkg", 2, "/home/me/x y")).toBe("-y pkg '/home/me/x y'");
     expect(setArgAt("-y pkg /old", 2, "/new")).toBe("-y pkg /new");
-    expect(withConfigArg(["run", "x", "--config", "{}"], '{"a":1}')).toEqual(["run", "x", "--config", '{"a":1}']);
-    expect(withConfigArg(["run", "x"], "{}")).toEqual(["run", "x", "--config", "{}"]);
-    expect(withConfigArg(["run", "--config"], "{}")).toEqual(["run", "--config", "{}"]);
   });
 });
 
@@ -105,27 +99,6 @@ describe("a command line in Command", () => {
     expect(line).not.toContain("“npx @sentry");
     expect(startHint("ENOENT: no such file or directory, posix_spawn '/opt/tools/server'")).toContain("“/opt/tools/server”");
     expect(startHint("MCP error -32000: Connection closed")).toBeUndefined();
-  });
-});
-
-describe("registry inputs", () => {
-  const inputs: McpRegistryInput[] = [
-    { key: "token", label: "Token", kind: "string", required: true, choices: [], secret: true },
-    { key: "readOnly", label: "Read-only", kind: "boolean", required: false, defaultValue: "true", choices: [], secret: false },
-    { key: "topK", label: "Results", kind: "number", required: false, choices: [], secret: false },
-    { key: "note", label: "Note", kind: "string", required: false, choices: [], secret: false },
-  ];
-
-  test("values are typed per kind; blank optional ones are left out", () => {
-    expect(registryConfig(inputs, { token: "t0k", readOnly: "false", topK: "8", note: "  " })).toEqual({ token: "t0k", readOnly: false, topK: 8 });
-  });
-
-  test("a local entry's form carries them as the --config JSON", () => {
-    const form = formFromDraft({ transport: "stdio", command: "bunx", args: ["-y", "@smithery/cli", "run", "@x/y", "--config", "{}"], env: [], headers: [] }, "y", "user");
-    const next = applyRegistryInputs(form, inputs, { token: "a b", readOnly: "true", topK: "3" });
-    const { args } = splitArgs(next.argsText);
-    expect(args.slice(0, 5)).toEqual(["-y", "@smithery/cli", "run", "@x/y", "--config"]);
-    expect(JSON.parse(args[5] ?? "")).toEqual({ token: "a b", readOnly: true, topK: 3 });
   });
 });
 

@@ -10,15 +10,15 @@ strip (`OmpAreaNav`), host card, palette, More, Settings (UxPolish).
 |---|---|
 | `McpView.tsx` | Page: host picker (route host → last shown, `tf.mcp` → first online → first), project selector (All projects / a workspace folder), states (no hosts, offline, older tf-hostd, load error, skeleton, empty, list), check line, banners (`check.error`, `fileErrors`), groups "omp" / "From other tools", live-session footer with "Reload them now", row tests, revealing a row (scroll, expand, highlight) |
 | `ServerRow.tsx` | One server (memoized): transport glyph, name, scope / source tag, summary, status chip, inline Sign in (only when it asks for one), switch, ⋯ menu (Edit/View, Test, Sign in/out, Remove); expands to error, tools, definition, server info, file, checked age, Test outcome |
-| `ServerEditor.tsx` | Add / edit sheet (`ResponsiveDialog`): chooser (Popular / Registry / Custom), form, Test, Save (closes on the saved server's row), read-only view of imported servers |
-| `EditorForm.tsx` | Name, scope, Command / URL (a command line pasted or typed into Command splits into the program and its arguments: a paste that replaces the whole field replaces the arguments, otherwise its words go first; typed text splits once the field is left), arguments line, working folder, env / header rows (secret toggle, "Unchanged" stored secrets, "Add bearer token"), Advanced (timeout, legacy SSE, OAuth app); template and registry inputs; the "same server" note under the URL / arguments |
-| `Chooser.tsx` | Popular grid (`templates.ts`) and Smithery search (`mcp.search`, debounced 450 ms, Enter); cards of servers the host already has carry "✓ Added · Open" |
+| `ServerEditor.tsx` | Add / edit sheet (`ResponsiveDialog`): chooser (Popular / Custom), form, Test, Save (closes on the saved server's row), read-only view of imported servers |
+| `EditorForm.tsx` | Name, scope, Command / URL (a command line pasted or typed into Command splits into the program and its arguments: a paste that replaces the whole field replaces the arguments, otherwise its words go first; typed text splits once the field is left), arguments line, working folder, env / header rows (secret toggle, "Unchanged" stored secrets, "Add bearer token"), Advanced (timeout, legacy SSE, OAuth app); template inputs; the "same server" note under the URL / arguments |
+| `Chooser.tsx` | Popular grid (`templates.ts`); cards of servers the host already has carry "✓ Added · Open" |
 | `SignIn.tsx` | OAuth sign-in through the shared `useRemoteAuth` / `RemoteAuthPanel` (`@/features/auth`), in a sheet |
 | `parts.tsx` | Status chip, transport glyph, banners, "same server" note, outdated-host state, tool list (folds after 8, filter past 12), definition summary, test outcome (full, or its verdict line under a row), error text with the start hint under it (`ErrorText`), letter marks |
 | `useMcp.ts` | `mcp.list` per host + folder with the `waitMs` long-poll while a check runs (stops on unmount / host or folder change; newest request wins), changes (`mutate(run, title, change)`) with one quiet toast, optimistic switch, `mcp.reload` |
 | `answers.ts` | `AnswerOrder`: the newest request's answer is shown; a long-poll step asks again after a dropped answer or while a check runs; a change's answer that lost to a later read is followed by a fresh read (never just dropped) |
 | `store.ts` | Device-local prefs: last host, project folder per host (a folder gone from the host — `not_found` — is forgotten: back to All projects, with a toast; the error state keeps the project picker and "Show all projects") |
-| `model.ts` | Pure helpers (`model.test.ts`): `SECRET_MASK`, secret-looking names, name rules, shell-like argument line (lossless round trip), `--config` / registry inputs, template inputs, form ⇄ draft (masks kept; `splitCommandLine`: a whole line left in Command goes out split, a path stays whole unless quoted), `startHint` (what to do when omp can't start the program: not on PATH, a whole line in Command, a missing file or `#!` interpreter), hostd error → field, reload notes per change (add / change / remove), the last good check, a row's state after its test (`rowState`), the same server twice (`endpointKey`, `findSame`), list sharing for memo |
+| `model.ts` | Pure helpers (`model.test.ts`): `SECRET_MASK`, secret-looking names, name rules, shell-like argument line (lossless round trip), template inputs, form ⇄ draft (masks kept; `splitCommandLine`: a whole line left in Command goes out split, a path stays whole unless quoted), `startHint` (what to do when omp can't start the program: not on PATH, a whole line in Command, a missing file or `#!` interpreter), hostd error → field, reload notes per change (add / change / remove), the last good check, a row's state after its test (`rowState`), the same server twice (`endpointKey`, `findSame`), list sharing for memo |
 | `templates.ts` | Curated servers, each URL / package checked when added (see its header) |
 | `store.ts` | `tf.mcp`: last host, picked folder per host |
 
@@ -50,7 +50,7 @@ strip (`OmpAreaNav`), host card, palette, More, Settings (UxPolish).
 - **The same server twice**: a URL (scheme / host case, default port, trailing slash and credential
   query values aside; http and sse alike), a package however its runner starts it (`npx -y pkg@1` ≈
   `bunx pkg`, `uvx pkg==1` ≈ `pipx run pkg`; a Smithery server by its id) or else the whole command
-  line and folder. Popular / registry cards of servers the host has (omp's, a project's or another
+  line and folder. Popular cards of servers the host has (omp's, a project's or another
   tool's) carry "✓ Added · Open"; the form warns under the URL / arguments, naming the server, and
   saving stays possible as "Add a second copy". Open closes the sheet on that server's row.
 - **Changes** answer `McpChanged`: the list is replaced (unless a newer answer arrived first) and
@@ -73,7 +73,7 @@ forge: context7 (connected), github (OAuth app, sign-in needed), filesystem (14 
 (`spawn uvx ENOENT`), sentry (signed in), sequential-thinking (still starting on the first check),
 a project server for `~/code/teleflock`, and imports from Claude Code (linear, off) and Cursor
 (playwright, skipped; context7, hidden by omp's). Validation, masking, rename, user-level lists,
-checks on the demo clock, reload counts from the live omp agents, a Smithery fixture, scripted
+checks on the demo clock, reload counts from the live omp agents, scripted
 sign-in through `DemoHost.auth`. studio-pc answers `unknown_method`. Knobs: `?demo&mcp=empty`
 (no servers), `mcp=broken` (every check fails and keeps its error until one succeeds, the statuses
 of a good check two hours earlier stay; an unreadable import file), `mcp=error` (`mcp.list` fails).

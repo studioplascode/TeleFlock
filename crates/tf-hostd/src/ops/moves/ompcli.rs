@@ -8,8 +8,8 @@ use std::time::Duration;
 
 use tf_proto::ApiError;
 
-use crate::ops::git::{run_cmd, CmdOut};
-use crate::ops::host::omp_bin;
+use crate::ops::git::CmdOut;
+use crate::ops::host::{omp_bin, run_omp};
 
 /// omp that packs, unpacks and marks sessions moved.
 pub const MIN_OMP: (u32, u32, u32) = (18, 10, 0);
@@ -80,7 +80,7 @@ pub fn error_text(out: &CmdOut) -> String {
 pub async fn run(args: &[String], timeout: Duration) -> Result<CmdOut, ApiError> {
     let bin = omp_bin().ok_or_else(|| ApiError::new("not_found", "omp is not installed on this host").with_hint("Install omp from Host setup."))?;
     let home = crate::paths::home_dir();
-    run_cmd(&bin, args, Some(&home), &[("NO_COLOR", "1"), ("FORCE_COLOR", "0")], None, timeout).await.map_err(|e| match e.kind() {
+    run_omp(&bin, args, Some(&home), &[("NO_COLOR", "1"), ("FORCE_COLOR", "0")], None, timeout).await.map_err(|e| match e.kind() {
         std::io::ErrorKind::TimedOut => ApiError::new("timeout", format!("omp {} timed out", args.get(1).map(String::as_str).unwrap_or("session"))).retryable(),
         _ => ApiError::new("omp_error", format!("failed to run omp: {e}")),
     })

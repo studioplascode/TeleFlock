@@ -780,7 +780,8 @@ async fn btw_history(ctx: &Ctx, agent_id: &str) -> Result<BtwHistory, ApiError> 
 
 async fn slash(ctx: &Ctx, p: SlashParams) -> Result<(), ApiError> {
     let bridge = bridge_sid(ctx, &p.agent_id);
-    if let Err(e) = inject::validate(&p.command) {
+    let omp_version = bridge.as_deref().and_then(|sid| ctx.bridge.by_session(sid)).and_then(|s| s.omp_version);
+    if let Err(e) = inject::validate_for(&p.command, omp_version.as_deref()) {
         // Not a builtin: extension, prompt-template and skill commands are known only to the
         // session itself, so accept a name only when the session lists it.
         let known = match (&bridge, e.code.as_str()) {

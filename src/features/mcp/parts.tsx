@@ -349,11 +349,11 @@ export function TestOutcome({
   );
 }
 
-/** Letter logo of a template or registry entry. */
-export function LetterMark({ mark, color, ink, className }: { mark: string; color: string; ink?: string; className?: string }) {
+/** Letter logo of a template. */
+export function LetterMark({ mark, color, ink }: { mark: string; color: string; ink?: string }) {
   return (
     <span
-      className={cn("grid size-10 shrink-0 place-items-center rounded-md font-display text-sm font-bold tracking-[-0.02em] shadow-[inset_0_1px_0_rgb(255_255_255/0.22),0_6px_16px_-8px_rgb(0_0_0/0.8)]", className)}
+      className="grid size-10 shrink-0 place-items-center rounded-md font-display text-sm font-bold tracking-[-0.02em] shadow-[inset_0_1px_0_rgb(255_255_255/0.22),0_6px_16px_-8px_rgb(0_0_0/0.8)]"
       style={{ background: color, color: ink ?? "#fff" }}
       aria-hidden
     >

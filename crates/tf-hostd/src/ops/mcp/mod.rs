@@ -6,15 +6,16 @@
 //!   and disabling follows omp's `setMcpServerEnabled` exactly (the entry's `enabled` flag, else
 //!   the user-level `disabledServers` / `enabledServers` lists for servers of other tools).
 //! - **Status and tools** come from omp: a "check" runs the helper (`helper.rs`) in a throwaway omp
-//!   that discovers every source and connects the servers like a session (startup window 20 s,
-//!   the whole check bounded at 60 s, the servers it started stopped with it). One check per
-//!   folder at a time; results are kept per server with a fingerprint of its definition (and of
-//!   whether it is on and hidden), so a list answers at once and only changed servers are checked
-//!   again. Other tools' servers are on or off as the user-level lists say at the time of the list.
+//!   that discovers every source and connects the servers like a session, asking each server
+//!   itself (startup window 20 s, the whole check bounded at 60 s, the servers it started stopped
+//!   with it). One check per folder at a time; results are kept per server with a fingerprint of
+//!   its definition (and of whether it is on and hidden), so a list answers at once and only
+//!   changed servers are checked again. Other tools' servers are on or off as the user-level lists
+//!   say at the time of the list.
 //! - **Secrets** never leave the host (`secrets.rs`).
 //! - **Running sessions** get every change through omp's `/mcp reload` (`reload.rs`).
-//! - **Sign-in** (`auth.rs`) and sign-out, test and registry search run omp's own code through
-//!   the helper too, on the row's own definition.
+//! - **Sign-in** (`auth.rs`), sign-out and test run omp's own code through the helper too, on the
+//!   row's own definition.
 
 mod auth;
 pub mod files;
@@ -34,9 +35,8 @@ use std::time::{Duration, Instant};
 use serde::Deserialize;
 use serde_json::{json, Value};
 use tf_proto::{
-    ApiError, HostMethod, McpChanged, McpCheckState, McpEnableParams, McpFileError, McpList, McpOrigin, McpRegistryEntry, McpRegistryInput,
-    McpSaveParams, McpScope, McpSearchParams, McpSearchResult, McpServer, McpServerDraft, McpServerInfo, McpServerRef, McpStatus,
-    McpTestParams, McpTestResult, McpTool, McpTransport, Millis,
+    ApiError, HostMethod, McpChanged, McpCheckState, McpEnableParams, McpFileError, McpList, McpOrigin, McpSaveParams, McpScope, McpServer,
+    McpServerDraft, McpServerInfo, McpServerRef, McpStatus, McpTestParams, McpTestResult, McpTool, McpTransport, Millis,
 };
 use tokio::sync::watch;
 
@@ -59,7 +59,6 @@ const CHECK_TTL_MS: Millis = 10 * 60 * 1000;
 /// `pending` after the window, well before [`TEST_TIMEOUT`].
 const TEST_WINDOW_MS: u64 = 18_000;
 const TEST_TIMEOUT: Duration = Duration::from_secs(26);
-const SEARCH_TIMEOUT: Duration = Duration::from_secs(26);
 /// Longest `mcp.list { waitMs }`.
 const MAX_WAIT_MS: u32 = 25_000;
 
@@ -84,7 +83,6 @@ pub async fn handle(ctx: &Ctx, req: HostMethod, _client: &ClientHandle) -> Resul
             to_value(auth::start(ctx, &mcp.helper, target).await?)
         }
         HostMethod::McpSignOut(p) => to_value(sign_out(ctx, &mcp, p).await?),
-        HostMethod::McpSearch(p) => to_value(search(&mcp, p).await?),
         other => Err(ApiError::new("unknown_method", format!("{} is not an mcp method", other.name()))),
     }
 }
@@ -871,7 +869,7 @@ fn set_in_list(root: &mut Obj, key: &str, name: &str, present: bool) {
     }
 }
 
-// ───────────────────────────── test, sign-in, search ─────────────────────────────
+// ───────────────────────────── test, sign-in ─────────────────────────────
 
 async fn test(mcp: &Mcp, p: McpTestParams) -> Result<McpTestResult, ApiError> {
     let folder = folder(p.cwd.as_deref())?;
@@ -953,62 +951,6 @@ async fn sign_out(ctx: &Ctx, mcp: &Mcp, p: McpServerRef) -> Result<McpChanged, A
     recheck_where_shown(mcp, &target.check_key, scope == McpScope::Project, &p.name);
     tracing::info!(name = %p.name, "mcp server signed out");
     changed(ctx, mcp, folder, scope == McpScope::Project).await
-}
-
-async fn search(mcp: &Mcp, p: McpSearchParams) -> Result<McpSearchResult, ApiError> {
-    let query = p.query.trim();
-    if query.is_empty() {
-        return Ok(McpSearchResult { entries: vec![] });
-    }
-    let cwd = mcp.cwd_for(None)?;
-    let limit = p.limit.unwrap_or(12).clamp(1, 30);
-    let res = helper::call(&mcp.helper, &cwd, json!({ "op": "search", "query": query, "limit": limit }), Instant::now() + SEARCH_TIMEOUT).await?;
-    let entries = res.get("entries").and_then(Value::as_array).map(|a| a.iter().filter_map(registry_entry).collect()).unwrap_or_default();
-    Ok(McpSearchResult { entries })
-}
-
-fn registry_entry(v: &Value) -> Option<McpRegistryEntry> {
-    let s = |k: &str| v.get(k).and_then(Value::as_str).map(str::to_string);
-    let config = match J::from_value(v.get("config")?) {
-        J::Obj(o) => o,
-        _ => return None,
-    };
-    let inputs = v
-        .get("inputs")
-        .and_then(Value::as_array)
-        .map(|a| {
-            a.iter()
-                .filter_map(|i| {
-                    let g = |k: &str| i.get(k).and_then(Value::as_str).map(str::to_string);
-                    Some(McpRegistryInput {
-                        key: g("key")?,
-                        label: g("label").unwrap_or_default(),
-                        kind: g("type").unwrap_or_else(|| "string".into()),
-                        required: i.get("required").and_then(Value::as_bool).unwrap_or(false),
-                        default_value: g("defaultValue"),
-                        description: g("description"),
-                        choices: i.get("enumValues").and_then(Value::as_array).map(|e| e.iter().filter_map(|x| x.as_str().map(str::to_string)).collect()).unwrap_or_default(),
-                        secret: i.get("sensitive").and_then(Value::as_bool).unwrap_or(false),
-                    })
-                })
-                .collect()
-        })
-        .unwrap_or_default();
-    Some(McpRegistryEntry {
-        id: s("id")?,
-        name: s("name")?,
-        title: s("title").unwrap_or_default(),
-        description: s("description"),
-        use_count: v.get("useCount").and_then(Value::as_u64).unwrap_or(0),
-        verified: v.get("verified").and_then(Value::as_bool).unwrap_or(false),
-        remote: v.get("remote").and_then(Value::as_bool).unwrap_or(false),
-        homepage: s("homepage"),
-        icon_url: s("iconUrl"),
-        server: model::to_draft(&config).0,
-        inputs,
-        warnings: v.get("warnings").and_then(Value::as_array).map(|a| a.iter().filter_map(|x| x.as_str().map(str::to_string)).collect()).unwrap_or_default(),
-        tools: v.get("tools").and_then(|t| serde_json::from_value(t.clone()).ok()).unwrap_or_default(),
-    })
 }
 
 #[cfg(test)]

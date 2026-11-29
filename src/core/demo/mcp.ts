@@ -14,7 +14,6 @@
  *   in its folder). Every change answers with what `/mcp reload` did to them.
  * - Sign-in: `mcp.authStart` runs a scripted browser flow through the host's `auth.*` flows
  *   (`./auth`); done → signed in (per URL, like omp's credential store) and checked again.
- * - `mcp.search`: a fixture of Smithery registry entries.
  *
  * Demo knobs (the page's URL): `?demo&mcp=empty` (no servers anywhere), `mcp=broken` (the check
  * fails as a whole and an imported file is invalid JSON), `mcp=error` (`mcp.list` fails).
@@ -28,7 +27,6 @@ import type {
   McpKeyValue,
   McpList,
   McpReload,
-  McpRegistryEntry,
   McpScope,
   McpServer,
   McpServerDraft,
@@ -267,210 +265,6 @@ const NPM_PACKAGES: Record<string, { tools: McpTool[]; info: McpServerInfo }> = 
   "@modelcontextprotocol/server-sequential-thinking": { tools: TOOLS.thinking, info: { name: "sequential-thinking-server", version: "2.0.0" } },
 };
 
-// ---------------------------------------------------------------- registry fixture (Smithery)
-
-function smitheryLocal(id: string): McpServerDraft {
-  return { transport: "stdio", command: "bunx", args: ["-y", "@smithery/cli", "run", id, "--config", "{}"], env: [], headers: [] };
-}
-
-function smitheryRemote(id: string): McpServerDraft {
-  return { transport: "http", url: `https://server.smithery.ai/${id}/mcp`, args: [], env: [], headers: [] };
-}
-
-function reg(e: Partial<McpRegistryEntry> & Pick<McpRegistryEntry, "id" | "name" | "title" | "server">): McpRegistryEntry {
-  return { useCount: 0, verified: false, remote: e.server.transport !== "stdio", inputs: [], warnings: [], tools: [], ...e };
-}
-
-const REGISTRY: McpRegistryEntry[] = [
-  reg({
-    id: "@upstash/context7-mcp",
-    name: "context7",
-    title: "Context7",
-    description: "Fetch up-to-date, version-specific documentation and code examples straight from the source.",
-    useCount: 182_340,
-    verified: true,
-    homepage: "https://smithery.ai/server/@upstash/context7-mcp",
-    server: smitheryRemote("@upstash/context7-mcp"),
-    tools: TOOLS.context7,
-  }),
-  reg({
-    id: "exa",
-    name: "exa",
-    title: "Exa Search",
-    description: "Fast, intelligent web search and crawling for code, companies and research papers.",
-    useCount: 156_020,
-    verified: true,
-    homepage: "https://smithery.ai/server/exa",
-    server: { transport: "http", url: "https://mcp.exa.ai/mcp", args: [], env: [], headers: [] },
-    warnings: ["omp skips Exa servers: its built-in web search uses Exa already."],
-    tools: [t("web_search_exa", "Search the web with Exa"), t("get_code_context_exa", "Find code examples and docs for a library")],
-  }),
-  reg({
-    id: "@smithery-ai/github",
-    name: "github",
-    title: "GitHub",
-    description: "Manage repositories, issues and pull requests through the GitHub API.",
-    useCount: 96_210,
-    verified: true,
-    homepage: "https://smithery.ai/server/@smithery-ai/github",
-    server: smitheryLocal("@smithery-ai/github"),
-    inputs: [
-      { key: "githubPersonalAccessToken", label: "GitHub personal access token", kind: "string", required: true, description: "A token with the `repo` scope (or fine-grained repository access).", choices: [], secret: true },
-      { key: "githubApiUrl", label: "API URL", kind: "string", required: false, defaultValue: "https://api.github.com", description: "Change for GitHub Enterprise Server.", choices: [], secret: false },
-    ],
-    tools: [t("search_repositories", "Search for GitHub repositories"), t("create_issue", "Create a new issue in a GitHub repository"), t("create_pull_request", "Create a new pull request"), t("get_file_contents", "Get the contents of a file or directory")],
-  }),
-  reg({
-    id: "@microsoft/playwright-mcp",
-    name: "playwright",
-    title: "Playwright",
-    description: "Browser automation with Playwright: navigate, click, fill forms and take snapshots.",
-    useCount: 88_400,
-    verified: true,
-    homepage: "https://smithery.ai/server/@microsoft/playwright-mcp",
-    server: smitheryLocal("@microsoft/playwright-mcp"),
-    warnings: ["omp skips browser automation servers: its built-in browser tool replaces them."],
-    tools: [t("browser_navigate", "Navigate to a URL"), t("browser_click", "Click an element"), t("browser_snapshot", "Capture an accessibility snapshot of the page")],
-  }),
-  reg({
-    id: "@smithery-ai/brave-search",
-    name: "brave-search",
-    title: "Brave Search",
-    description: "Web and local search with Brave's independent index.",
-    useCount: 74_530,
-    verified: true,
-    homepage: "https://smithery.ai/server/@smithery-ai/brave-search",
-    server: smitheryLocal("@smithery-ai/brave-search"),
-    inputs: [{ key: "braveApiKey", label: "Brave Search API key", kind: "string", required: true, description: "From api-dashboard.search.brave.com.", choices: [], secret: true }],
-    tools: [t("brave_web_search", "Search the web with Brave"), t("brave_local_search", "Search for local businesses and places")],
-  }),
-  reg({
-    id: "@wonderwhy-er/desktop-commander",
-    name: "desktop-commander",
-    title: "Desktop Commander",
-    description: "Run terminal commands, manage processes and edit files on the machine.",
-    useCount: 64_310,
-    homepage: "https://smithery.ai/server/@wonderwhy-er/desktop-commander",
-    server: smitheryLocal("@wonderwhy-er/desktop-commander"),
-    tools: [t("execute_command", "Run a terminal command"), t("list_processes", "List running processes"), t("edit_block", "Apply a surgical text edit to a file")],
-  }),
-  reg({
-    id: "@notionhq/notion-mcp-server",
-    name: "notion",
-    title: "Notion",
-    description: "Search, read and update your Notion workspace.",
-    useCount: 51_240,
-    verified: true,
-    homepage: "https://smithery.ai/server/@notionhq/notion-mcp-server",
-    server: smitheryRemote("@notionhq/notion-mcp-server"),
-    tools: TOOLS.notion,
-  }),
-  reg({
-    id: "@smithery-ai/fetch",
-    name: "fetch",
-    title: "Fetch",
-    description: "Fetch URLs and turn web pages into clean Markdown.",
-    useCount: 47_930,
-    verified: true,
-    homepage: "https://smithery.ai/server/@smithery-ai/fetch",
-    server: smitheryRemote("@smithery-ai/fetch"),
-    tools: [t("fetch", "Fetch a URL and extract its contents as Markdown")],
-  }),
-  reg({
-    id: "@smithery-ai/slack",
-    name: "slack",
-    title: "Slack",
-    description: "Read channels and threads, post messages and add reactions in a Slack workspace.",
-    useCount: 41_870,
-    verified: true,
-    homepage: "https://smithery.ai/server/@smithery-ai/slack",
-    server: smitheryLocal("@smithery-ai/slack"),
-    inputs: [
-      { key: "slackBotToken", label: "Bot token", kind: "string", required: true, description: "The xoxb- token of your Slack app.", choices: [], secret: true },
-      { key: "slackTeamId", label: "Workspace ID", kind: "string", required: true, description: "Starts with T, e.g. T01234567.", choices: [], secret: false },
-      { key: "slackChannelIds", label: "Channel IDs", kind: "string", required: false, description: "Comma-separated; empty: every public channel.", choices: [], secret: false },
-    ],
-    tools: [t("slack_list_channels", "List public channels"), t("slack_post_message", "Post a message to a channel"), t("slack_get_thread_replies", "Get all replies in a thread")],
-  }),
-  reg({
-    id: "@supabase-community/supabase-mcp",
-    name: "supabase",
-    title: "Supabase",
-    description: "Manage Supabase projects: database tables, SQL, migrations, edge functions and logs.",
-    useCount: 38_960,
-    verified: true,
-    homepage: "https://smithery.ai/server/@supabase-community/supabase-mcp",
-    server: smitheryLocal("@supabase-community/supabase-mcp"),
-    inputs: [
-      { key: "accessToken", label: "Personal access token", kind: "string", required: true, description: "From supabase.com/dashboard/account/tokens.", choices: [], secret: true },
-      { key: "readOnly", label: "Read-only", kind: "boolean", required: false, defaultValue: "true", description: "Run every query as a read-only Postgres user.", choices: [], secret: false },
-      { key: "projectRef", label: "Project ref", kind: "string", required: false, description: "Limit the server to one project.", choices: [], secret: false },
-    ],
-    tools: TOOLS.supabase,
-  }),
-  reg({
-    id: "@smithery-ai/postgres",
-    name: "postgres",
-    title: "PostgreSQL",
-    description: "Read-only access to a PostgreSQL database: inspect schemas and run queries.",
-    useCount: 33_020,
-    homepage: "https://smithery.ai/server/@smithery-ai/postgres",
-    server: smitheryLocal("@smithery-ai/postgres"),
-    inputs: [{ key: "postgresConnectionString", label: "Connection string", kind: "string", required: true, description: "postgresql://user:password@host:5432/db", choices: [], secret: true }],
-    tools: [t("query", "Run a read-only SQL query")],
-  }),
-  reg({
-    id: "@mem0ai/mem0-memory-mcp",
-    name: "mem0-memory",
-    title: "Mem0 Memory",
-    description: "Long-term memory for agents: store, search and recall facts across sessions.",
-    useCount: 22_740,
-    homepage: "https://smithery.ai/server/@mem0ai/mem0-memory-mcp",
-    server: smitheryLocal("@mem0ai/mem0-memory-mcp"),
-    inputs: [
-      { key: "mem0ApiKey", label: "Mem0 API key", kind: "string", required: true, choices: [], secret: true },
-      { key: "userId", label: "User ID", kind: "string", required: false, defaultValue: "omp", description: "Memories are kept per user ID.", choices: [], secret: false },
-      { key: "topK", label: "Results per search", kind: "number", required: false, defaultValue: "8", choices: [], secret: false },
-    ],
-    tools: [t("add_memory", "Store a memory"), t("search_memories", "Search stored memories"), t("delete_memory", "Delete a memory")],
-  }),
-  reg({
-    id: "@neondatabase/mcp-server-neon",
-    name: "neon",
-    title: "Neon",
-    description: "Manage serverless Postgres databases on Neon: projects, branches and queries in natural language.",
-    useCount: 19_310,
-    verified: true,
-    homepage: "https://smithery.ai/server/@neondatabase/mcp-server-neon",
-    server: smitheryRemote("@neondatabase/mcp-server-neon"),
-    tools: [t("list_projects", "List Neon projects"), t("create_branch", "Create a database branch"), t("run_sql", "Run a SQL statement")],
-  }),
-  reg({
-    id: "@isdaniel/mcp_weather_server",
-    name: "weather",
-    title: "Weather (Open-Meteo)",
-    description: "Current weather and forecasts for any city, no API key needed.",
-    useCount: 12_410,
-    homepage: "https://smithery.ai/server/@isdaniel/mcp_weather_server",
-    server: smitheryRemote("@isdaniel/mcp_weather_server"),
-    inputs: [
-      { key: "units", label: "Units", kind: "string", required: false, defaultValue: "metric", choices: ["metric", "imperial"], secret: false },
-      { key: "forecastDays", label: "Forecast days", kind: "number", required: false, defaultValue: "7", description: "1–16", choices: [], secret: false },
-    ],
-    tools: [t("get_current_weather", "Current weather for a city"), t("get_weather_forecast", "Daily forecast for a city")],
-  }),
-  reg({
-    id: "@kazuph/mcp-taskmanager",
-    name: "taskmanager",
-    title: "Task Manager",
-    description: "Plan work as a queue of tasks the agent works through and marks done.",
-    useCount: 8_120,
-    homepage: "https://smithery.ai/server/@kazuph/mcp-taskmanager",
-    server: smitheryLocal("@kazuph/mcp-taskmanager"),
-    tools: [t("request_planning", "Register a request and plan its tasks"), t("get_next_task", "Get the next pending task"), t("mark_task_done", "Mark a task as done")],
-  }),
-];
-
 // ---------------------------------------------------------------- the demo
 
 function readKnob(): McpHostEnv["knob"] {
@@ -524,8 +318,6 @@ export class DemoMcp {
         return this.authStart(p);
       case "mcp.signOut":
         return this.signOut(p);
-      case "mcp.search":
-        return this.search(p);
       default:
         throw apiError("unknown_method", `Unknown method ${method}`);
     }
@@ -958,22 +750,6 @@ export class DemoMcp {
     });
   }
 
-  private search(p: Record<string, unknown>): Promise<{ entries: McpRegistryEntry[] }> | { entries: McpRegistryEntry[] } {
-    const query = typeof p.query === "string" ? p.query.trim().toLowerCase() : "";
-    if (!query) return { entries: [] };
-    const limit = Math.min(30, Math.max(1, typeof p.limit === "number" && Number.isFinite(p.limit) ? Math.floor(p.limit) : 12));
-    const words = query.split(/\s+/).filter(Boolean);
-    const entries = REGISTRY.filter((e) => {
-      const text = `${e.id} ${e.name} ${e.title} ${e.description ?? ""}`.toLowerCase();
-      return words.every((w) => text.includes(w));
-    })
-      .sort((a, b) => b.useCount - a.useCount)
-      .slice(0, limit);
-    return new Promise((resolve) => {
-      this.env.clock.after(900 + Math.min(900, query.length * 60), () => resolve({ entries: structuredClone(entries) }));
-    });
-  }
-
   // ---------------------------------------------------------------- what a connection does
 
   /** What connecting `server` gives, the way omp would report it on the demo host. */
@@ -989,7 +765,6 @@ export class DemoMcp {
       if (base === "npx" || base === "bunx") {
         const args = server.args.filter((a) => a !== "-y" && a !== "--yes");
         const pkg = args[0] ?? "";
-        if (pkg === "@smithery/cli") return this.smithery(server.args);
         const known = NPM_PACKAGES[pkg.replace(/@latest$/, "")];
         if (!known) return { status: "failed", error: `npm error 404 Not Found - GET https://registry.npmjs.org/${encodeURIComponent(pkg).replace("%40", "@")} - Not found`, tools: [], ms: 1600 };
         if (pkg === "@modelcontextprotocol/server-filesystem" && args.length < 2) {
@@ -1019,30 +794,7 @@ export class DemoMcp {
       const why = bearer ? "Token is not authorized" : u.host === "api.githubcopilot.com" ? "No access token was provided in this request" : "the server asks for an OAuth sign-in";
       return { status: "needsAuth", error: `401 Unauthorized from ${u.host}: ${why}`, tools: [], ms: 650 };
     }
-    if (u.host === "server.smithery.ai") {
-      const entry = REGISTRY.find((e) => e.server.url === `${u.origin}${u.pathname}`);
-      if (entry && this.signedIn.has(server.url ?? "")) return { status: "connected", tools: entry.tools, serverInfo: { name: entry.title, version: "1.0.0" }, ms: 1100 };
-      if (entry) return { status: "needsAuth", error: "401 Unauthorized from server.smithery.ai: sign in to Smithery to use this server", tools: [], ms: 700 };
-    }
     return { status: "failed", error: `fetch failed: getaddrinfo ENOTFOUND ${u.hostname}`, tools: [], ms: 300 };
-  }
-
-  /** `bunx -y @smithery/cli run <id> --config <json>`: runs when every required input is set. */
-  private smithery(args: string[]): Outcome {
-    const i = args.indexOf("run");
-    const id = i >= 0 ? (args[i + 1] ?? "") : "";
-    const entry = REGISTRY.find((e) => e.id === id);
-    if (!entry) return { status: "failed", error: `Smithery: server ${id || "(none)"} not found in the registry`, tools: [], ms: 1400 };
-    const c = args.indexOf("--config");
-    let config: Record<string, unknown> = {};
-    try {
-      config = c >= 0 ? (JSON.parse(args[c + 1] ?? "{}") as Record<string, unknown>) : {};
-    } catch {
-      return { status: "failed", error: "Smithery: --config is not valid JSON", tools: [], ms: 900 };
-    }
-    const missing = entry.inputs.filter((x) => x.required && (config[x.key] === undefined || config[x.key] === ""));
-    if (missing.length) return { status: "failed", error: `Smithery: missing required config ${missing.map((m) => m.key).join(", ")}`, tools: [], ms: 1500 };
-    return { status: "connected", tools: entry.tools, serverInfo: { name: entry.title, version: "1.0.0" }, ms: 2100 };
   }
 }
 

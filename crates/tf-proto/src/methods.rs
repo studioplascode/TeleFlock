@@ -31,8 +31,8 @@ use crate::github::{GhAuthStartParams, GhAuthStatus, GitIdentity, GitIdentityPar
 use crate::jobs::{JobCancelParams, JobsListParams, JobsView, Service, ServiceList, ServiceLogs, ServiceLogsParams, ServiceRef, ServicesListParams};
 use crate::hostsync::{SyncApplied, SyncApplyParams, SyncKey, SyncPlan, SyncPlanParams, SyncProfile, SyncSealParams, SyncSealed};
 use crate::mcp::{
-    McpChanged, McpEnableParams, McpList, McpListParams, McpReload, McpReloadParams, McpSaveParams, McpSearchParams, McpSearchResult, McpServerRef,
-    McpTestParams, McpTestResult,
+    McpChanged, McpEnableParams, McpList, McpListParams, McpReload, McpReloadParams, McpSaveParams, McpServerRef, McpTestParams,
+    McpTestResult,
 };
 use crate::plugins::{
     MarketplaceAddParams, MarketplaceRefParams, PluginCatalog, PluginDiscoverParams, PluginEnableParams, PluginInstallParams, PluginList,
@@ -1688,7 +1688,6 @@ methods!(HostMethod, "HostMethods", {
     "mcp.reload" => McpReloadReq(McpReloadParams) -> McpReload;
     "mcp.authStart" => McpAuthStart(McpServerRef) -> AuthFlow;
     "mcp.signOut" => McpSignOut(McpServerRef) -> McpChanged;
-    "mcp.search" => McpSearch(McpSearchParams) -> McpSearchResult;
 
     // omp's skills and plugins (plugins.rs): installed and registry skills, packages and
     // marketplace plugins, catalogs, installs and switches, reload of running sessions.

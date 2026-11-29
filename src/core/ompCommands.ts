@@ -77,15 +77,26 @@ export const OMP_COMMANDS: OmpCommand[] = [
   },
   {
     name: "fast",
-    args: "[on|ultra|off|status]",
+    args: "[on|off|ultra]",
     description: "Toggle fast mode (priority service tier)",
     mode: "direct",
     group: "Modes",
+    // omp ≥ 19.3 has no `status` (/session info shows it).
     subs: [
       { name: "on", description: "Enable fast mode (priority tier)" },
-      { name: "ultra", description: "Enable Ultrafast (OpenAI API, or Codex models that offer it)" },
       { name: "off", description: "Disable fast mode" },
-      { name: "status", description: "Show fast mode status", mode: "report" },
+      { name: "ultra", description: "Enable Ultrafast (same as /ultrafast on)" },
+    ],
+  },
+  {
+    name: "ultrafast",
+    args: "[on|off]",
+    description: "Toggle Ultrafast on OpenAI-family models that offer it",
+    mode: "direct",
+    group: "Modes",
+    subs: [
+      { name: "on", description: "Enable Ultrafast" },
+      { name: "off", description: "Disable Ultrafast" },
     ],
   },
   {
@@ -126,7 +137,17 @@ export const OMP_COMMANDS: OmpCommand[] = [
   { name: "queue", args: "<message>", description: "Queue a message for after the agent yields", mode: "direct", needsArgs: true, notFirst: "turn", group: "Modes" },
   { name: "skillful", args: "[on|off|status]", description: "List available skills in the system prompt", mode: "direct", subs: ON_OFF_STATUS("the skills listing"), group: "Modes" },
   { name: "extended-context", args: "[on|off|status]", description: "Toggle extended context windows", mode: "direct", subs: ON_OFF_STATUS("extended context"), group: "Modes" },
-  { name: "computer", args: "[on|off|status]", description: "Toggle native computer use for this session", mode: "direct", subs: ON_OFF_STATUS("computer use"), group: "Modes" },
+  {
+    name: "computer",
+    args: "[on|off]",
+    description: "Toggle computer use for this session",
+    mode: "direct",
+    group: "Modes",
+    subs: [
+      { name: "on", description: "Enable computer use" },
+      { name: "off", description: "Disable computer use" },
+    ],
+  },
   {
     name: "prewalk",
     args: "[restart|off]",
@@ -189,7 +210,6 @@ export const OMP_COMMANDS: OmpCommand[] = [
   { name: "tree", description: "Navigate the session tree (switch branches)", mode: "terminal", group: "Session" },
   { name: "rename", args: "[title]", description: "Rename the session (no title: generate one)", mode: "direct", notFirst: "history", group: "Session" },
   { name: "pin", args: "[session id]", description: "Pin or unpin a session in the resume list", mode: "direct", notFirst: "host", group: "Session" },
-  { name: "seance", args: "[id|path] [--model <sel>]", description: "Consult a saved session", mode: "direct", bare: "terminal", group: "Session" },
   { name: "btw", args: "[question]", description: "Side question that doesn't touch the session", mode: "direct", bare: "terminal", notFirst: "history", group: "Session" },
   { name: "tan", args: "<work>", description: "Run a background agent on tangential work", mode: "direct", needsArgs: true, task: true, group: "Session" },
   { name: "export", args: "[--themes] [path]", description: "Export the session to HTML on the host", mode: "report", group: "Session" },
@@ -330,8 +350,8 @@ export const OMP_COMMANDS: OmpCommand[] = [
   { name: "tools", description: "Tools visible to the agent", mode: "report", group: "Tools" },
   {
     name: "skills",
-    args: "<search|install|installed|update>",
-    description: "Skill registry (skills.omp.sh)",
+    args: "<search|install|installed|update|learned|forget>",
+    description: "Skill registry (skills.omp.sh) and learned skills",
     mode: "report",
     needsArgs: true,
     group: "Tools",
@@ -340,6 +360,8 @@ export const OMP_COMMANDS: OmpCommand[] = [
       { name: "install", args: "<@scope/name[@range]>… [--global]", description: "Install registry skills" },
       { name: "installed", description: "List installed registry skills" },
       { name: "update", args: "[@scope/name…] [--global]", description: "Update registry skills" },
+      { name: "learned", description: "Learned skills and where they came from" },
+      { name: "forget", args: "<name>", description: "Delete a learned skill" },
     ],
   },
   {
@@ -363,9 +385,6 @@ export const OMP_COMMANDS: OmpCommand[] = [
       { name: "resources", description: "Resources from connected servers" },
       { name: "prompts", description: "Prompts from connected servers" },
       { name: "notifications", description: "Notification capabilities and subscriptions" },
-      { name: "smithery-search", args: "<keyword> [--scope project|user]", description: "Search Smithery and deploy a server" },
-      { name: "smithery-login", description: "Log in to Smithery", mode: "terminal" },
-      { name: "smithery-logout", description: "Remove the cached Smithery key" },
     ],
   },
   {

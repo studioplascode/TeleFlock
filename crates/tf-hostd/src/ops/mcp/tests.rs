@@ -267,23 +267,6 @@ async fn a_failing_helper_is_reported_and_not_hammered() {
 }
 
 #[test]
-fn registry_answers_become_drafts_with_inputs() {
-    let v = json!({
-        "id": "abc", "name": "acme/search", "title": "Acme Search", "useCount": 42, "verified": true, "remote": false,
-        "config": { "type": "stdio", "command": "bunx", "args": ["-y", "@smithery/cli", "run", "@acme/search", "--config", "{}"] },
-        "inputs": [{ "key": "apiKey", "label": "apiKey", "type": "string", "required": true, "sensitive": true },
-                   { "key": "region", "label": "region", "type": "string", "required": false, "enumValues": ["eu", "us"] }],
-        "warnings": ["Runs through Smithery CLI at runtime"], "tools": [{ "name": "search", "description": "Search" }]
-    });
-    let e = registry_entry(&v).unwrap();
-    assert_eq!((e.name.as_str(), e.use_count, e.verified), ("acme/search", 42, true));
-    assert_eq!(e.server.args.last().map(String::as_str), Some("{}"));
-    assert!(e.inputs[0].secret && e.inputs[0].required);
-    assert_eq!(e.inputs[1].choices, ["eu", "us"]);
-    assert_eq!(e.tools[0].name, "search");
-}
-
-#[test]
 fn folders_must_be_absolute_existing_directories() {
     assert_eq!(folder(Some("relative/x")).unwrap_err().code, "invalid_params");
     assert_eq!(folder(Some("/definitely/not/here")).unwrap_err().code, "not_found");
@@ -292,8 +275,23 @@ fn folders_must_be_absolute_existing_directories() {
     assert_eq!(folder(Some(&td.path().display().to_string())).unwrap(), Some(std::fs::canonicalize(td.path()).unwrap()));
 }
 
-/// Against the real omp (isolated agent dir): the helper's checks, test and sign-out, and the
-/// config lock shared with omp's own writer. `cargo test -p tf-hostd mcp_real -- --ignored --nocapture`
+/// Live processes whose command line mentions `needle`, as `pid: command line`.
+#[cfg(target_os = "linux")]
+fn running(needle: &str) -> Vec<String> {
+    std::fs::read_dir("/proc")
+        .unwrap()
+        .filter_map(|e| {
+            let pid: u32 = e.ok()?.file_name().to_str()?.parse().ok()?;
+            let cmd = String::from_utf8_lossy(&std::fs::read(format!("/proc/{pid}/cmdline")).ok()?).replace('\0', " ");
+            cmd.contains(needle).then(|| format!("{pid}: {cmd}"))
+        })
+        .collect()
+}
+
+/// Against the real omp (isolated agent dir): the helper's checks and test, a server that no longer
+/// starts though omp has its tools from an earlier session, no server left running after an
+/// answer, and the config lock shared with omp's own writer.
+/// `cargo test -p tf-hostd mcp_real -- --ignored --nocapture`, inside a lab (`scripts/lab/run`).
 #[cfg(target_os = "linux")]
 #[tokio::test]
 #[ignore]
@@ -303,30 +301,37 @@ async fn mcp_real_omp_helper() {
         return;
     };
     let td = tempfile::tempdir().unwrap();
-    let mut mcp = mcp_at(td.path(), Some(omp));
+    let mut mcp = mcp_at(td.path(), Some(omp.clone()));
     mcp.helper.agent_dir = Some(mcp.agent_dir.clone());
     std::fs::create_dir_all(&mcp.agent_dir).unwrap();
-    let server = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("src/ops/mcp/testdata/stdio_server.py");
-    save_files(&mcp, &save_params(McpScope::User, None, "lab", None, stdio("python3", &[&server.display().to_string()], &[("LAB_TOKEN", "t0p-secret")])))
-        .await
-        .unwrap();
+    // A copy: swapped below for a program that exits at once, under the same command line.
+    let server = td.path().join("lab_server.py");
+    std::fs::copy(std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("src/ops/mcp/testdata/stdio_server.py"), &server).unwrap();
+    let server_arg = server.display().to_string();
+    save_files(&mcp, &save_params(McpScope::User, None, "lab", None, stdio("python3", &[&server_arg], &[("LAB_TOKEN", "t0p-secret")]))).await.unwrap();
+    // `extension source` run in a throwaway omp from `td` with the agent dir; answers what it wrote to `O`.
+    let run_ext = |name: &str, source: &str, env: &[(&str, &Path)]| {
+        let ext = td.path().join(name);
+        let out = td.path().join(format!("{name}.out"));
+        std::fs::write(&ext, source).unwrap();
+        let status = std::process::Command::new(&omp)
+            .args(["--mode", "rpc", "--no-session", "--no-extensions", "-e"])
+            .arg(&ext)
+            .current_dir(td.path())
+            .env("PI_CODING_AGENT_DIR", &mcp.agent_dir)
+            .env("O", &out)
+            .envs(env.iter().copied())
+            .stdin(std::process::Stdio::null())
+            .status()
+            .unwrap();
+        eprintln!("{name} exit: {status}");
+        std::fs::read_to_string(&out).unwrap_or_default()
+    };
     // Held by us, omp's writer must wait: its lock name is ours.
-    let held = files::OmpFileLock::acquire(&mcp.user_file()).unwrap();
+    let user_file = mcp.user_file();
+    let held = files::OmpFileLock::acquire(&user_file).unwrap();
     let probe = r#"import * as u from "@oh-my-pi/pi-utils"; export default async function (pi) { const l = u.tryAcquireFileLock?.(process.env.F); require("fs").writeFileSync(process.env.O, l ? "free" : "held"); l?.release(); setTimeout(() => process.exit(0), 0); }"#;
-    let ext = td.path().join("lockprobe.ts");
-    std::fs::write(&ext, probe).unwrap();
-    let out = td.path().join("lock.out");
-    let status = std::process::Command::new(mcp.helper.omp.as_ref().unwrap())
-        .args(["--mode", "rpc", "--no-session", "--no-extensions", "--no-tools", "-e"])
-        .arg(&ext)
-        .env("PI_CODING_AGENT_DIR", &mcp.agent_dir)
-        .env("F", mcp.user_file())
-        .env("O", &out)
-        .stdin(std::process::Stdio::null())
-        .status()
-        .unwrap();
-    eprintln!("lock probe exit: {status}");
-    assert_eq!(std::fs::read_to_string(&out).unwrap(), "held", "omp sees the lock tf-hostd holds");
+    assert_eq!(run_ext("lockprobe.ts", probe, &[("F", user_file.as_path())]), "held", "omp sees the lock tf-hostd holds");
     drop(held);
 
     let list = list_with(&mcp, None, false, 25_000, 0).await.unwrap();
@@ -334,11 +339,27 @@ async fn mcp_real_omp_helper() {
     let lab = list.servers.iter().find(|s| s.name == "lab").unwrap();
     assert_eq!(lab.status, McpStatus::Connected, "{:?}", lab.error);
     assert!(lab.tools.iter().any(|t| t.name == "echo"));
-    let t = test(&mcp, McpTestParams { cwd: None, name: "lab".into(), scope: None, server: None }).await.unwrap();
+    let lab_ref = || McpTestParams { cwd: None, name: "lab".into(), scope: None, server: None };
+    let t = test(&mcp, lab_ref()).await.unwrap();
     assert_eq!(t.status, McpStatus::Connected);
     eprintln!("test: {} tools in {} ms", t.tools.len(), t.ms);
-    let res = search(&mcp, McpSearchParams { query: "github".into(), limit: Some(3) }).await;
-    eprintln!("search: {:?}", res.as_ref().map(|r| r.entries.iter().map(|e| e.name.clone()).collect::<Vec<_>>()));
+    assert_eq!(running(&server_arg), Vec::<String>::new(), "no server left running after an answer");
+
+    // An omp session connects the server the way sessions do; omp ≥ 19.1 keeps its tools in the
+    // MCP host's store and answers from there next time, without starting it.
+    let session = r#"import { MCPManager } from "@oh-my-pi/pi-coding-agent/mcp/manager"; export default async function () { const m = new MCPManager(process.cwd()); await m.discoverAndConnect({ startupTimeoutMs: 1 }); const s = await m.waitForStartup(15000); require("fs").writeFileSync(process.env.O, s.connected.join(",")); await m.disconnectAll(); setTimeout(() => process.exit(0), 0); }"#;
+    assert_eq!(run_ext("session.ts", session, &[]), "lab", "a session connects it");
+    std::fs::write(&server, "import sys\nsys.exit(3)\n").unwrap();
+    eprintln!("a session now connects: {:?} (omp ≥ 19.1 answers from its store)", run_ext("session.ts", session, &[]));
+
+    // The test and the check still tell that it no longer starts.
+    let t = test(&mcp, lab_ref()).await.unwrap();
+    eprintln!("test of the dead server: {t:?}");
+    assert_eq!((t.status, t.tools.len()), (McpStatus::Failed, 0), "{:?}", t.error);
+    let list = list_with(&mcp, None, true, 25_000, 0).await.unwrap();
+    let lab = list.servers.iter().find(|s| s.name == "lab").unwrap();
+    assert_eq!(lab.status, McpStatus::Failed, "{:?}", lab.error);
+    assert_eq!(running(&server_arg), Vec::<String>::new(), "no server left running after an answer");
 }
 
 #[test]

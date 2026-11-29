@@ -35,8 +35,7 @@ use zeroize::Zeroizing;
 
 use crate::clients::ClientHandle;
 use crate::ops::fs::home_dir;
-use crate::ops::git::run_cmd;
-use crate::ops::host::{omp_agent_dir, omp_bin, parse_version};
+use crate::ops::host::{omp_agent_dir, omp_bin, parse_version, run_omp};
 use crate::ops::{to_value, Ctx};
 
 /// Bound on one schema dump (omp start + extension load ≈ 2 s).
@@ -98,7 +97,7 @@ impl Omp {
     }
 
     async fn run(&self, args: &[&str]) -> Result<crate::ops::git::CmdOut, ApiError> {
-        run_cmd(&self.bin, args, Some(&home_dir()), &self.env(), None, CLI_TIMEOUT).await.map_err(|e| {
+        run_omp(&self.bin, args, Some(&home_dir()), &self.env(), None, CLI_TIMEOUT).await.map_err(|e| {
             let code = if e.kind() == std::io::ErrorKind::TimedOut { "timeout" } else { "omp_error" };
             ApiError::new(code, format!("omp {}: {e}", args.iter().take(2).copied().collect::<Vec<_>>().join(" ")))
         })
@@ -202,9 +201,10 @@ async fn dump_schema(omp: &Omp) -> Result<(Option<String>, Vec<Value>), String> 
 
 /// argv of a throwaway omp running the companion extension in a one-shot mode: headless, no
 /// session, nothing else loaded. Never carries a setting value (those go through a 0600 file).
+/// No `--no-tools`: omp ≥ 19.2 refuses it next to `-e` (the mode exits before any tool could run).
 fn ext_mode_args(ext: &Path) -> Vec<std::ffi::OsString> {
     let mut args: Vec<std::ffi::OsString> =
-        ["--mode", "rpc", "--no-session", "--no-skills", "--no-rules", "--no-lsp", "--no-tools", "--no-extensions", "-e"].iter().map(Into::into).collect();
+        ["--mode", "rpc", "--no-session", "--no-skills", "--no-rules", "--no-lsp", "--no-extensions", "-e"].iter().map(Into::into).collect();
     args.push(ext.as_os_str().to_owned());
     args
 }

@@ -14,18 +14,20 @@ use tf_proto::ApiError;
 
 use crate::ops::{herdr_err, Ctx};
 
-/// Every omp TUI builtin and alias (omp 18.12 `slash-commands/builtin-*.ts`, `omp.md` §1.3).
-/// Anything else would reach the model as a prompt (rule I3). Commands that open a selector,
-/// panel or dashboard are included: the client opens the agent's terminal next to them, and
-/// later injections refuse to run while the overlay is up (`preflight`).
+/// The omp TUI builtins and aliases TeleFlock runs (omp `slash-commands/builtin-*.ts`, checked
+/// against omp 19.3: `seance` left with omp 18.20.3, `ultrafast` came in 19.3 ([`SINCE`]);
+/// `commit`, `unpin`, `local` and the `subagents` alias are not offered yet). Anything else would
+/// reach the model as a prompt (rule I3). Commands that open a selector, panel or dashboard are
+/// included: the client opens the agent's terminal next to them, and later injections refuse to
+/// run while the overlay is up (`preflight`).
 pub const CATALOG: &[&str] = &[
     // modes and model
-    "model", "models", "switch", "effort", "fast", "slow", "plan", "plan-review", "goal", "guided-goal", "vibe",
-    "loop", "queue", "skillful", "extended-context", "computer", "prewalk", "modelpreset", "ratchet", "security",
-    "settings", "setup", "providers",
+    "model", "models", "switch", "effort", "fast", "ultrafast", "slow", "plan", "plan-review", "goal", "guided-goal",
+    "vibe", "loop", "queue", "skillful", "extended-context", "computer", "prewalk", "modelpreset", "ratchet",
+    "security", "settings", "setup", "providers",
     // session
     "new", "resume", "fork", "branch", "rewind", "tree", "rename", "handoff", "compact", "shake", "clear", "fresh",
-    "delete", "btw", "tan", "seance", "pin", "todo", "session", "context", "tools", "jobs", "usage", "changelog",
+    "delete", "btw", "tan", "pin", "todo", "session", "context", "tools", "jobs", "usage", "changelog",
     "hotkeys", "stats", "trace", "export", "dump", "share", "copy", "open", "agents", "hub", "extensions", "status",
     "debug", "git", "move", "wt", "worktree", "add-dir", "remove-dir", "dirs", "login", "logout", "mcp", "memory",
     "skills", "advisor", "collab", "join", "leave", "force", "pause", "live", "record", "forget-approvals",
@@ -62,6 +64,26 @@ pub fn validate(command: &str) -> Result<(), ApiError> {
             .with_hint("Unknown commands would be sent to the model as a prompt"));
     }
     Ok(())
+}
+
+/// Builtins of the catalog older omp lacks, with the omp that brought them: on an older omp the
+/// command would reach the model as a prompt (rule I3).
+const SINCE: &[(&str, (u32, u32, u32))] = &[("ultrafast", (19, 3, 0))];
+
+/// [`validate`] for an agent whose omp reports `omp_version` (its bridge's hello; `None`: not
+/// known, e.g. no bridge): a builtin newer than that omp, or one whose omp is not known, is refused.
+pub fn validate_for(command: &str, omp_version: Option<&str>) -> Result<(), ApiError> {
+    validate(command)?;
+    let name = command_name(command);
+    let Some((_, min)) = SINCE.iter().find(|(n, _)| *n == name) else { return Ok(()) };
+    let version = omp_version.and_then(crate::ops::host::parse_version);
+    if version.is_some_and(|v| v >= *min) {
+        return Ok(());
+    }
+    let (a, b, c) = *min;
+    let theirs = version.map_or("this agent's omp".to_string(), |(x, y, z)| format!("omp {x}.{y}.{z}"));
+    Err(ApiError::new("unsupported", format!("`/{name}` needs omp {a}.{b}.{c} or newer; {theirs} would send it to the model as a prompt"))
+        .with_hint("Restart the agent (Mark done, then Resume) once the host has the newer omp"))
 }
 
 /// What covers omp's composer when injection must not type into it.
@@ -678,6 +700,17 @@ mod tests {
         assert_eq!(validate("switch x").unwrap_err().code, "invalid_params");
         assert_eq!(validate("/queue a\nb").unwrap_err().code, "invalid_params");
         assert_eq!(validate("/plan:on").map(|_| ()), Ok(()));
+    }
+
+    #[test]
+    fn newer_builtins_need_an_omp_that_has_them() {
+        assert!(validate_for("/ultrafast on", Some("19.3.0")).is_ok());
+        assert!(validate_for("/ultrafast", Some("omp/19.4.1")).is_ok());
+        let old = validate_for("/ultrafast on", Some("19.2.1")).unwrap_err();
+        assert_eq!(old.code, "unsupported");
+        assert!(old.message.contains("needs omp 19.3.0") && old.message.contains("omp 19.2.1"), "{}", old.message);
+        assert_eq!(validate_for("/ultrafast", None).unwrap_err().code, "unsupported", "an unknown omp may not have it");
+        assert!(validate_for("/fast on", None).is_ok(), "other builtins don't depend on the version");
     }
 
     #[test]

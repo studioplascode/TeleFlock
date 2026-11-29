@@ -293,9 +293,10 @@ crate::herdr_health::down_error(session) -> Option<ApiError> // `herdr_down` whi
   cross-process lock (`files.rs`: the pi-natives lock name, so a concurrent `/mcp add` never loses an
   edit), key order and unknown fields kept (`json.rs`), secrets masked as `SECRET_MASK` and restored
   from the stored value (`secrets.rs`), enable/disable exactly like omp's `setMcpServerEnabled`.
-  Status, tools, `test`, sign-in (`auth.*` flow driving omp's `/mcp reauth` engine), sign-out and
-  Smithery search run omp's own code in the embedded helper extension `host/teleflock-mcp/teleflock-mcp.ts`
-  (one throwaway omp per request, owner-only request file, JSON-lines answers; `helper.rs`). Checks are
+  Status, tools, `test`, sign-in (`auth.*` flow driving omp's `/mcp reauth` engine) and sign-out run
+  omp's own code in the embedded helper extension `host/teleflock-mcp/teleflock-mcp.ts` (one
+  throwaway omp per request, owner-only request file, JSON-lines answers; `helper.rs`); on omp ≥ 19.1
+  it connects live, past omp's MCP host store, so a server that no longer starts shows. Checks are
   cached per folder with definition fingerprints; only changed servers are checked again. Every
   change runs omp's `/mcp reload` in the concerned interactive sessions (busy ones when their turn ends;
   `reload.rs`).

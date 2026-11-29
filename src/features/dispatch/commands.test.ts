@@ -85,14 +85,14 @@ describe("the Dispatch palette", () => {
   });
 
   test("offers only the argument choices a new agent can take", () => {
-    // A goal is set, never paused or shown; fast mode is switched, its status isn't shown; `/model roles` opens a hub.
+    // A goal is set, never paused or shown; fast mode is switched (omp ≥ 19.3 has no status); `/model roles` opens a hub.
     expect(offered("/goal ")).toEqual(["set"]);
-    expect(offered("/fast ")).toEqual(["on", "ultra", "off"]);
+    expect(offered("/fast ")).toEqual(["on", "off", "ultra"]);
     expect(offered("/model ")).toEqual([]);
   });
 
   test("everything it offers runs in a new agent, bare or with the arguments it asks for", () => {
-    const args: Record<string, string> = { goal: "set ship it", switch: "openai/gpt-5", model: "openai/gpt-5", effort: "high", seance: "0199", modelpreset: "switch fast", session: "pin work" };
+    const args: Record<string, string> = { goal: "set ship it", switch: "openai/gpt-5", model: "openai/gpt-5", effort: "high", modelpreset: "switch fast", session: "pin work" };
     for (const name of offered("/", [review, notes])) {
       const bare = firstCommand(`/${name}`, known);
       const r = bare.ok ? bare : firstCommand(`/${name} ${args[name] ?? "add a settings page"}`, known);

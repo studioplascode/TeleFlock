@@ -109,8 +109,6 @@ import type { McpListParams } from "./McpListParams";
 import type { McpReload } from "./McpReload";
 import type { McpReloadParams } from "./McpReloadParams";
 import type { McpSaveParams } from "./McpSaveParams";
-import type { McpSearchParams } from "./McpSearchParams";
-import type { McpSearchResult } from "./McpSearchResult";
 import type { McpServerRef } from "./McpServerRef";
 import type { McpTestParams } from "./McpTestParams";
 import type { McpTestResult } from "./McpTestResult";
@@ -414,7 +412,6 @@ export interface HostMethods {
   "mcp.reload": { params: McpReloadParams; result: McpReload };
   "mcp.authStart": { params: McpServerRef; result: AuthFlow };
   "mcp.signOut": { params: McpServerRef; result: McpChanged };
-  "mcp.search": { params: McpSearchParams; result: McpSearchResult };
   "skills.list": { params: SkillsListParams; result: SkillList };
   "skills.search": { params: SkillSearchParams; result: SkillSearchResult };
   "skills.install": { params: SkillInstallParams; result: SkillsChanged };

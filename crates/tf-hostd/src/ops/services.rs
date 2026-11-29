@@ -23,8 +23,7 @@ use serde_json::Value;
 use tf_proto::{ApiError, HostMethod, Millis, Service, ServiceList, ServiceLogs, ServiceScope, ServiceScopeKind};
 use tracing::info;
 
-use crate::ops::git::run_cmd;
-use crate::ops::host::omp_bin;
+use crate::ops::host::{omp_bin, run_omp};
 use crate::ops::tools::strip_ansi;
 use crate::ops::{to_value, Ctx};
 use crate::util::{clip, now_ms};
@@ -145,7 +144,7 @@ async fn omp(args: &[String], timeout: Duration) -> Result<String, ApiError> {
     let Some(bin) = omp_bin() else {
         return Err(ApiError::new("unsupported", "omp is not installed on this host").with_hint("Install omp from Host setup"));
     };
-    let out = run_cmd(&bin, args, Some(&std::env::temp_dir()), &[("NO_COLOR", "1")], None, timeout).await.map_err(|e| {
+    let out = run_omp(&bin, args, Some(&std::env::temp_dir()), &[("NO_COLOR", "1")], None, timeout).await.map_err(|e| {
         if e.kind() == std::io::ErrorKind::TimedOut {
             ApiError::new("timeout", format!("omp {} took longer than {} s", args[..2.min(args.len())].join(" "), timeout.as_secs())).retryable()
         } else {

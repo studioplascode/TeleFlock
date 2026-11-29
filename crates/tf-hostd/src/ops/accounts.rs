@@ -39,8 +39,7 @@ use tf_proto::{
 use crate::authflow::{self, FlowCtl, FlowInput, LoopbackRedirect};
 use crate::clients::ClientHandle;
 use crate::ops::fs::home_dir;
-use crate::ops::git::run_cmd;
-use crate::ops::host::{omp_agent_dir, omp_bin, open_ro};
+use crate::ops::host::{omp_agent_dir, omp_bin, open_ro, run_omp};
 use crate::ops::limits::{self, identity_matches, Ident};
 use crate::ops::tools::{strip_ansi, TreeGuard};
 use crate::ops::{omp_config, to_value, Ctx};
@@ -103,7 +102,7 @@ async fn providers(bin: &Path) -> Result<Vec<LoginProvider>, ApiError> {
     {
         return Ok(list.clone());
     }
-    let out = run_cmd(bin, &["auth-broker", "list", "--json"], Some(&std::env::temp_dir()), &[("NO_COLOR", "1")], None, CLI_TIMEOUT)
+    let out = run_omp(bin, &["auth-broker", "list", "--json"], Some(&std::env::temp_dir()), &[("NO_COLOR", "1")], None, CLI_TIMEOUT)
         .await
         .map_err(|e| ApiError::new("omp_error", format!("omp auth-broker list: {e}")))?;
     if !out.ok() {

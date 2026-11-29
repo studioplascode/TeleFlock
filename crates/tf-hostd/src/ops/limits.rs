@@ -24,8 +24,7 @@ use serde_json::Value;
 use tf_proto::{AccountLimits, ApiError, LimitAccount, LimitSample, LimitSession, LimitStatus, LimitWindow, Millis};
 
 use crate::daemon::Daemon;
-use crate::ops::git::run_cmd;
-use crate::ops::host::{omp_agent_dir, omp_bin, open_ro};
+use crate::ops::host::{omp_agent_dir, omp_bin, omp_message, open_ro, run_omp};
 use crate::ops::Ctx;
 use crate::util::now_ms;
 
@@ -226,9 +225,10 @@ async fn refresh_cache(c: &mut Cache) {
         return;
     };
     let want_history = c.history.as_ref().is_none_or(|(t, _)| t.elapsed() >= HISTORY_TTL);
-    let (usage, history) = tokio::join!(omp_json(&bin, &["usage", "--json"]), async {
-        if want_history { Some(omp_json(&bin, &["usage", "--history", "--json", "--days", HISTORY_DAYS]).await) } else { None }
-    });
+    // One after the other: each omp start runs omp's schema migrations, and two starting together
+    // race on them ([`run_omp`]).
+    let usage = omp_json(&bin, &["usage", "--json"]).await;
+    let history = if want_history { Some(omp_json(&bin, &["usage", "--history", "--json", "--days", HISTORY_DAYS]).await) } else { None };
     match usage.and_then(|v| parse_usage(&v)) {
         Ok(accounts) => {
             note_readings(&mut c.ring, &accounts, now);
@@ -248,11 +248,11 @@ async fn refresh_cache(c: &mut Cache) {
 }
 
 async fn omp_json(bin: &Path, args: &[&str]) -> Result<Value, String> {
-    let out = run_cmd(bin, args, Some(&std::env::temp_dir()), &[("NO_COLOR", "1")], None, OMP_USAGE_TIMEOUT)
+    let out = run_omp(bin, args, Some(&std::env::temp_dir()), &[("NO_COLOR", "1")], None, OMP_USAGE_TIMEOUT)
         .await
         .map_err(|e| format!("omp {}: {e}", args.join(" ")))?;
     if !out.ok() {
-        return Err(format!("omp {} failed: {}", args.join(" "), out.message()));
+        return Err(format!("omp {} failed: {}", args.join(" "), omp_message(&out)));
     }
     serde_json::from_slice(&out.stdout).map_err(|e| format!("omp {} output: {e}", args.join(" ")))
 }

@@ -1,11 +1,11 @@
 //! Runs a TeleFlock helper extension in a throwaway headless omp, so answers that need omp's code
 //! come from omp itself: the MCP helper (`host/teleflock-mcp/teleflock-mcp.ts`: status, tools,
-//! sign-in and registry search, architecture §3.15 "Helper") and the skills and plugins helper
+//! test, sign-in and sign-out, architecture §3.15 "Helper") and the skills and plugins helper
 //! (`host/teleflock-plugins/teleflock-plugins.ts`, §3.26), both embedded ([`HelperSpec`]). One
 //! request per process:
 //!
 //! ```text
-//! omp --mode rpc --no-session --no-skills --no-rules --no-lsp --no-tools --no-extensions -e <home>/ext/<helper>.ts
+//! omp --mode rpc --no-session --no-skills --no-rules --no-lsp --no-extensions -e <home>/ext/<helper>.ts
 //!     # cwd = the folder the request is about; env <IN> / <OUT> [/ <INPUT>] (TF_MCP_* or
 //!     # TF_PLUGINS_*), NO_COLOR=1, OMP_MCP_STARTUP_TIMEOUT_MS=1
 //! ```
@@ -23,10 +23,11 @@
 //! one. A helper still running at the deadline is stopped.
 //!
 //! **Stopping.** The helper leads its own process group. On Linux omp starts stdio MCP servers in
-//! sessions of their own (`setsid`), so they would outlive a killed omp: they are found through
-//! `/proc` while the helper still runs and stopped with it — SIGTERM, up to [`STOP_GRACE`], then
-//! SIGKILL. omp's worker daemons (`__omp_worker_*` in their argv: shared with other omp processes,
-//! detached on purpose) are left alone. Windows: `taskkill /T /F` of the helper's tree.
+//! sessions or process groups of their own, so they would outlive a killed omp: they are found
+//! through `/proc` while the helper still runs and stopped with it — SIGTERM, up to
+//! [`STOP_GRACE`], then SIGKILL. omp's worker daemons (`__omp_worker_*` in their argv: shared with
+//! other omp processes, detached on purpose) are left alone. Windows: `taskkill /T /F` of the
+//! helper's tree.
 
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
@@ -72,7 +73,7 @@ pub static MCP: HelperSpec = HelperSpec {
     needs_omp: "Install omp (Host setup) to check MCP servers and sign in.",
 };
 
-/// Checks, tests, sign-outs and searches at once (each starts omp and maybe several MCP servers).
+/// Checks, tests and sign-outs at once (each starts omp and maybe several MCP servers).
 const MAX_RUNNING: usize = 4;
 /// Sign-ins at once (each waits minutes for the user).
 const MAX_SIGN_INS: usize = 2;
@@ -94,7 +95,7 @@ const STDERR_TAIL: usize = 2048;
 /// Serializes writing the helper file (concurrent first runs).
 static WRITE: Mutex<()> = Mutex::new(());
 
-/// Helper slots: checks, tests, sign-outs and searches share one pool, sign-ins have their own.
+/// Helper slots: checks, tests and sign-outs share one pool, sign-ins have their own.
 #[derive(Debug, Clone)]
 pub struct Slots {
     work: Arc<Semaphore>,
@@ -236,7 +237,8 @@ impl Running {
         }
         write_private(&req_path, req.to_string().as_bytes()).map_err(|e| ApiError::new("io_error", format!("helper request: {e}")))?;
         let mut cmd = tokio::process::Command::new(&omp);
-        cmd.args(["--mode", "rpc", "--no-session", "--no-skills", "--no-rules", "--no-lsp", "--no-tools", "--no-extensions", "-e"])
+        // No `--no-tools`: omp ≥ 19.2 refuses it next to `-e` (there it means "no extensions").
+        cmd.args(["--mode", "rpc", "--no-session", "--no-skills", "--no-rules", "--no-lsp", "--no-extensions", "-e"])
             .arg(&ext)
             .current_dir(cwd)
             .env(env.spec.env_in, &req_path)

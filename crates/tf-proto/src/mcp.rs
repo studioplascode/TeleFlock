@@ -301,64 +301,6 @@ wire_struct! {
     }
 }
 
-wire_struct! {
-    pub struct McpSearchParams {
-        pub query: String,
-        /// 1–30 (default 12).
-        pub limit: Option<u32>,
-    }
-}
-
-wire_struct! {
-    /// A setting a registry server asks for (its config schema).
-    pub struct McpRegistryInput {
-        pub key: String,
-        pub label: String,
-        /// `string` | `number` | `boolean`.
-        pub kind: String,
-        pub required: bool,
-        pub default_value: Option<String>,
-        pub description: Option<String>,
-        #[serde(default)]
-        pub choices: Vec<String>,
-        pub secret: bool,
-    }
-}
-
-wire_struct! {
-    /// A server from the Smithery registry, with the definition omp would add for it.
-    pub struct McpRegistryEntry {
-        pub id: String,
-        /// Suggested config name.
-        pub name: String,
-        pub title: String,
-        pub description: Option<String>,
-        #[serde(default)]
-        pub use_count: u64,
-        #[serde(default)]
-        pub verified: bool,
-        /// Hosted by Smithery (`http`), else run locally through the Smithery CLI.
-        #[serde(default)]
-        pub remote: bool,
-        pub homepage: Option<String>,
-        pub icon_url: Option<String>,
-        pub server: McpServerDraft,
-        /// Settings to fill in; for a `stdio` entry they go into the JSON after its `--config` argument.
-        #[serde(default)]
-        pub inputs: Vec<McpRegistryInput>,
-        #[serde(default)]
-        pub warnings: Vec<String>,
-        #[serde(default)]
-        pub tools: Vec<McpTool>,
-    }
-}
-
-wire_struct! {
-    pub struct McpSearchResult {
-        pub entries: Vec<McpRegistryEntry>,
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
