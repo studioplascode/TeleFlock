@@ -119,6 +119,11 @@ describe("demo cleanup", () => {
       code: "worktree_changed",
       message: expect.stringContaining("automation works in it again"),
     });
+    // Its folder is another repository's checkout now: the page listed it under this one.
+    await expect(r.call("forge", "cleanup.remove", { path: w.path, force: false, trust: false, forget: false, expect: { ...shown, repoRoot: "/home/dev/code/elsewhere" } })).rejects.toMatchObject({
+      code: "worktree_changed",
+      message: expect.stringContaining("checkout of"),
+    });
     expect(at(await r.call<CleanupReport>("forge", "cleanup.worktrees", { refresh: false, waitMs: 0, latest: true }), w.path)).toBeDefined();
     await r.call("forge", "cleanup.remove", { path: w.path, force: false, trust: false, forget: false, expect: shown });
     expect(at(await r.call<CleanupReport>("forge", "cleanup.worktrees", { refresh: false, waitMs: 0, latest: true }), w.path)).toBeUndefined();

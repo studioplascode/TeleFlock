@@ -216,6 +216,7 @@ function expectFrom(raw: unknown): CleanupExpect | undefined {
     agents: typeof e.agents === "number" ? e.agents : 0,
     workspaceId: typeof e.workspaceId === "string" ? e.workspaceId : undefined,
     automationInUse: typeof e.automationInUse === "boolean" ? e.automationInUse : undefined,
+    repoRoot: typeof e.repoRoot === "string" ? e.repoRoot : undefined,
   };
 }
 
@@ -352,7 +353,7 @@ export class DemoCleanup {
       const repo = repoForPath(w.path);
       if (!repo || seen.has(w.path)) return;
       seen.add(w.path);
-      byRepo.set(repo.name, [...(byRepo.get(repo.name) ?? []), { ...w, ...made(w.path, x) }]);
+      byRepo.set(repo.name, [...(byRepo.get(repo.name) ?? []), { ...w, ...made(w.path, x), repoRoot: repo.root }]);
     };
     // hostd's `CleanupOwner`: a card on the board, else a session that outlived its card.
     const own = (id: string | undefined, subagents: string[] = []): CleanupOwnerRef | undefined => {
@@ -541,6 +542,7 @@ export class DemoCleanup {
     const w = this.report().repos.flatMap((r) => r.worktrees).find((x) => x.path === path);
     if (!w) return;
     const changed: string[] = [];
+    if (expect.repoRoot !== undefined && w.repoRoot !== undefined && expect.repoRoot !== w.repoRoot) changed.push(`its folder is a checkout of ${w.repoRoot} now, not of ${expect.repoRoot}, where the page listed it`);
     if ((w.branch ?? null) !== (expect.branch ?? null)) changed.push(`it is on ${w.branch ?? "a detached HEAD"} now, not ${expect.branch ?? "a detached HEAD"}`);
     else if ((w.head ?? null) !== (expect.head ?? null)) changed.push(`its HEAD moved from ${expect.head ?? "none"} to ${w.head ?? "none"}`);
     if ((w.unpushed ?? 0) > (expect.unpushed ?? 0)) changed.push(`it has ${w.unpushed} unpushed commits now (${expect.unpushed ?? 0} before)`);

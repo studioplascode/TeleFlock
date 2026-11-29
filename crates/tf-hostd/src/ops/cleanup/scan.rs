@@ -1372,6 +1372,7 @@ async fn git_facts_with(
         automation_kind: None,
         automation_in_use: false,
         path: rec.path,
+        repo_root: Some(root.display().to_string()),
     };
     // A folder gone: its admin dir still tells when its HEAD last moved.
     let git = moved.or_else(|| if missing { admin.and_then(head_moved_at) } else { None });
@@ -1988,6 +1989,7 @@ mod tests {
             automation_id: None,
             automation_kind: None,
             automation_in_use: false,
+            repo_root: None,
         }
     }
 

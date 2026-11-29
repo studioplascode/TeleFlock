@@ -44,8 +44,8 @@ the host's tf-hostd predates the page ("Update TeleFlock on <host>").
   goes after a second, explicit "Force remove"; busy and locked ones have no Delete. hostd checks all of it
   again on the worktree itself right before removing it, never on the report; git refuses dirty ones without
   force, and the branch is always kept. Hosts ≥ 0.9.6 also check that it is still what the page showed
-  (`expect`: HEAD, branch, unpushed commits, agents, herdr workspace; hosts ≥ 0.9.7 also whether it is an
-  automation's own worktree that every run works in): one that changed gets its confirm again
+  (`expect`: HEAD, branch, unpushed commits, agents, herdr workspace; hosts ≥ 0.9.7 also the repository it was
+  listed under and whether it is an automation's own worktree that every run works in): one that changed gets its confirm again
   with its current facts ("<name> changed since the report", the host's words first, "Delete anyway"; at most
   3 times, never while an agent works in it or it is locked); in a bulk action it is listed as not removed
   ("changed since the report: …"). One the host no longer lists is simply gone. A removal chosen for a merged

@@ -31,9 +31,10 @@ describe("hosts that keep their Cleanup report fresh (tf-hostd 0.9.6)", () => {
     expect(followsScan(undefined)).toBe(false);
   });
 
-  test("expectOf: the row's HEAD, branch, unpushed commits, agents, workspace and automation use; why it was chosen (a settled PR, else the stale cutoff)", () => {
+  test("expectOf: the row's HEAD, branch, unpushed commits, agents, workspace, repository and automation use; why it was chosen (a settled PR, else the stale cutoff)", () => {
     const w: CleanupWorktree = {
       path: "/w/feat-a",
+      repoRoot: "/code/app",
       branch: "feat/a",
       head: "abc1234",
       missing: false,
@@ -46,7 +47,8 @@ describe("hosts that keep their Cleanup report fresh (tf-hostd 0.9.6)", () => {
       size: 10_000,
       sizePartial: false,
     };
-    expect(expectOf(w)).toStrictEqual({ head: "abc1234", branch: "feat/a", unpushed: 1, agents: 1, workspaceId: "ws1", automationInUse: false });
+    expect(expectOf(w)).toStrictEqual({ head: "abc1234", branch: "feat/a", unpushed: 1, agents: 1, workspaceId: "ws1", automationInUse: false, repoRoot: "/code/app" });
+    expect(expectOf({ ...w, repoRoot: undefined })).not.toHaveProperty("repoRoot");
     expect(expectOf({ ...w, automationInUse: true }).automationInUse).toBe(true);
     const detached = expectOf({ ...w, branch: undefined, unpushed: undefined, workspaceId: undefined, agents: 0 });
     expect(detached).toMatchObject({ head: "abc1234", agents: 0 });

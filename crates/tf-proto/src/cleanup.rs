@@ -154,6 +154,9 @@ wire_struct! {
     /// One linked worktree.
     pub struct CleanupWorktree {
         pub path: String,
+        /// Main worktree of the repository whose `git worktree list` it is in (`CleanupRepo.root`,
+        /// hosts ≥ 0.9.7): apps send it back in `CleanupExpect.repoRoot`.
+        pub repo_root: Option<String>,
         pub branch: Option<String>,
         /// Short HEAD commit.
         pub head: Option<String>,
@@ -365,6 +368,11 @@ wire_struct! {
         /// as not, the host refuses when an automation works in it again now (switched back to it
         /// since the report); a removal confirmed while it was in use goes.
         pub automation_in_use: Option<bool>,
+        /// The repository the page listed it under (`CleanupWorktree.repoRoot`; apps ≥ 0.9.7 send
+        /// it, older hosts ignore it): the host refuses (`worktree_changed`) when its folder is a
+        /// checkout of another repository now (one repository's stale record of a folder deleted
+        /// by hand lists the checkout another one made at that path since).
+        pub repo_root: Option<String>,
     }
 }
 
@@ -661,6 +669,7 @@ mod tests {
                 pr: Some(CleanupExpectPr { number: 41, state: "CLOSED".into() }),
                 stale_before: Some(1_700_000_000_000),
                 automation_in_use: Some(false),
+                repo_root: Some("/r".into()),
             }),
         };
         let v = serde_json::to_value(&new).unwrap();
@@ -669,7 +678,7 @@ mod tests {
         assert_eq!(serde_json::from_value::<CleanupRemoveParams>(v).unwrap(), new);
         // An `expect` without `pr` (a removal not chosen for its pull request) still parses.
         let local: CleanupExpect = serde_json::from_value(serde_json::json!({ "head": "abc1234", "agents": 0 })).unwrap();
-        assert!(local.pr.is_none() && local.automation_in_use.is_none());
+        assert!(local.pr.is_none() && local.automation_in_use.is_none() && local.repo_root.is_none());
         assert_eq!(serde_json::to_value(CleanupScanKind::Background).unwrap(), "background");
     }
 }

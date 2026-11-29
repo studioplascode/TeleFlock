@@ -8,9 +8,12 @@
 //! * (0.9.6, `expect`) it is still what the page showed: there (not missing, prunable or no
 //!   folder: a disk unplugged since keeps git's registration, only Forget drops one), its HEAD
 //!   and branch, no more unpushed commits, no live agent or herdr workspace in it that the page
-//!   did not show, (0.9.7, `expect.automation_in_use`) no automation that works in it again as its
-//!   own worktree when the page showed it as a former one (`worktree_changed`; its row in the
-//!   report is refreshed, so the page asks again with the worktree as it is now);
+//!   did not show, (0.9.7) a checkout of the repository the page listed it under
+//!   (`expect.repo_root`: one repository's stale record of a folder deleted by hand lists the
+//!   checkout another one made at that path since, and `root` is the one the checkout names) and
+//!   no automation that works in it again as its own worktree when the page showed it as a
+//!   former one (`expect.automation_in_use`) (`worktree_changed`; its row in the report is
+//!   refreshed, so the page asks again with the worktree as it is now);
 //! * (`expect.pr`) chosen for its merged or closed pull request, gh still says so: one `gh pr
 //!   view` right before, at the user's priority, never the report's answer alone. Reopened,
 //!   another pull request on the branch, or none at its HEAD any more → `worktree_changed`; gh
@@ -138,12 +141,14 @@ pub(crate) enum Go {
     Git,
 }
 
-/// A removal with `expect`, in its order: (a) `slow`, the slow checks of why it was chosen, awaited
-/// first; (b) the worktree's fast local facts read last: git's registration of it, `git status` in
-/// it (HEAD, branch, changes, commits ahead: the last await before the removal), then, without
-/// awaiting anything, its folder and the board (`board`). `Ok` only while all of it is what the page
-/// confirmed (and, for a stale pick, still untouched since its cutoff); the caller acts on the
-/// [`Go`] at once (c), [`still_a_checkout`] the last look right before git or herdr runs.
+/// A removal with `expect`, in its order: the repository its folder is a checkout of (`root`) the
+/// one the page listed it under, else nothing more is asked; (a) `slow`, the slow checks of why it
+/// was chosen, awaited first; (b) the worktree's fast local facts read last: git's registration of
+/// it, `git status` in it (HEAD, branch, changes, commits ahead: the last await before the
+/// removal), then, without awaiting anything, its folder and the board (`board`). `Ok` only while
+/// all of it is what the page confirmed (and, for a stale pick, still untouched since its cutoff);
+/// the caller acts on the [`Go`] at once (c), [`still_a_checkout`] the last look right before git
+/// or herdr runs.
 #[allow(clippy::too_many_arguments)]
 pub(crate) async fn in_order(
     slow: impl Future<Output = Result<(), ApiError>>,
@@ -155,6 +160,9 @@ pub(crate) async fn in_order(
     trust: bool,
     board: impl FnOnce() -> BoardNow,
 ) -> Result<Go, ApiError> {
+    if let Some(listed) = expect.repo_root.as_deref().filter(|r| !same_path(Path::new(r), root)) {
+        return Err(changed(path, &format!("its folder is a checkout of {} now, not of {listed}, where the page listed it", root.display())));
+    }
     slow.await?;
     let Some(reg) = registration(root, path, trust).await? else {
         return match still_there(path) {
@@ -658,6 +666,7 @@ mod tests {
             pr: None,
             stale_before: None,
             automation_in_use: Some(w.automation_in_use),
+            repo_root: w.repo_root.clone(),
         }
     }
 

@@ -42,4 +42,11 @@ staleBefore?: number,
  * as not, the host refuses when an automation works in it again now (switched back to it
  * since the report); a removal confirmed while it was in use goes.
  */
-automationInUse?: boolean, };
+automationInUse?: boolean, 
+/**
+ * The repository the page listed it under (`CleanupWorktree.repoRoot`; apps ≥ 0.9.7 send
+ * it, older hosts ignore it): the host refuses (`worktree_changed`) when its folder is a
+ * checkout of another repository now (one repository's stale record of a folder deleted
+ * by hand lists the checkout another one made at that path since).
+ */
+repoRoot?: string, };

@@ -8,7 +8,12 @@ import type { WorktreeUse } from "./WorktreeUse";
 /**
  * One linked worktree.
  */
-export type CleanupWorktree = { path: string, branch?: string, 
+export type CleanupWorktree = { path: string, 
+/**
+ * Main worktree of the repository whose `git worktree list` it is in (`CleanupRepo.root`,
+ * hosts ≥ 0.9.7): apps send it back in `CleanupExpect.repoRoot`.
+ */
+repoRoot?: string, branch?: string, 
 /**
  * Short HEAD commit.
  */

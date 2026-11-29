@@ -263,7 +263,8 @@ pub struct Provenance {
     /// Automation id → its own worktree while every run works in it.
     in_use: HashMap<String, PathBuf>,
     made: Vec<(PathBuf, MadeWorktree)>,
-    /// Runs that worked in a worktree (a branch): the older join.
+    /// Runs of hosts before the ledger (no `worktreeMode`) that worked in a worktree (a branch):
+    /// the older join.
     runs: Vec<(PathBuf, AutomationRun)>,
     /// Folders Cleanup looks for repositories in: the worktree modes' repositories, every run's path.
     probe: Vec<String>,
@@ -287,7 +288,13 @@ impl Provenance {
             automations: automations.into_iter().map(|a| (a.id.clone(), a)).collect(),
             in_use,
             made: made.into_iter().map(|w| (key(Path::new(&w.path)), w)).collect(),
-            runs: runs.into_iter().filter(|r| r.branch.is_some()).filter_map(|r| Some((key(Path::new(r.path.as_deref()?)), r))).collect(),
+            // Only runs from before hosts kept the ledger (0.9.7 records each run's mode): a newer run's
+            // worktree the ledger forgot (gone) names nothing made at its path since.
+            runs: runs
+                .into_iter()
+                .filter(|r| r.branch.is_some() && r.worktree_mode.is_none())
+                .filter_map(|r| Some((key(Path::new(r.path.as_deref()?)), r)))
+                .collect(),
             probe,
         }
     }
@@ -303,9 +310,9 @@ impl Provenance {
     }
 
     /// The automation that made the worktree at `path` of the repository `root` (its main
-    /// worktree): the ledger's entry, else (made before 0.9.7) the newest run in the history that
-    /// worked in it. A ledger entry for that path in another repository (a checkout made where an
-    /// automation's was) names nobody, the history neither.
+    /// worktree): the ledger's entry, else (made before 0.9.7, when hosts kept no ledger) the newest
+    /// run of that time in the history that worked in it. A ledger entry for that path in another
+    /// repository (a checkout made where an automation's was) names nobody, the history neither.
     pub fn of(&self, path: &Path, root: &Path) -> Option<MadeBy> {
         let k = key(path);
         let in_use = |id: &str, kind: AutomationWorktreeKind| kind == AutomationWorktreeKind::Dedicated && self.in_use.get(id) == Some(&k);
@@ -315,10 +322,10 @@ impl Provenance {
             let name = self.automations.get(&w.automation_id).map_or_else(|| w.automation_name.clone(), |a| a.name.clone());
             return Some(MadeBy { id: w.automation_id.clone(), name, kind: w.kind, in_use: in_use(&w.automation_id, w.kind) });
         }
+        // Before the ledger every worktree an automation made was one run's.
         let run = self.runs.iter().filter(|(rk, _)| *rk == k).map(|(_, r)| r).max_by_key(|r| r.at)?;
         let a = self.automations.get(&run.automation_id)?;
-        let kind = if run.worktree_mode == Some(AutomationWorktreeMode::Dedicated) { AutomationWorktreeKind::Dedicated } else { AutomationWorktreeKind::Run };
-        Some(MadeBy { id: a.id.clone(), name: a.name.clone(), kind, in_use: in_use(&a.id, kind) })
+        Some(MadeBy { id: a.id.clone(), name: a.name.clone(), kind: AutomationWorktreeKind::Run, in_use: false })
     }
 }
 
@@ -436,6 +443,7 @@ mod tests {
             pr: None,
             stale_before: None,
             automation_in_use: None,
+            repo_root: shown.repo_root,
         };
         let board = || BoardNow { workspaces: vec![], agents: vec![], autos: None };
         match in_order(async { Ok(()) }, "automation-worktrees-test", root, path, &expect, false, false, board).await? {
@@ -533,6 +541,48 @@ mod tests {
         drop_stale(&root, &wt).await.unwrap();
         assert!(!listed(&root).contains("automation-nightly-audit"), "gone: its record dropped");
         assert_eq!(rev(&root, "automation/nightly-audit"), rev(&root, "main"), "its branch stays");
+    }
+
+    /// One repository's stale record (its automation's worktree deleted by hand, git told nothing)
+    /// lists the checkout another repository made at that path since: git checks only that
+    /// `<path>/.git` exists. Cleanup shows that row under the first repository, named after its
+    /// automation, with the other's facts; its Delete is refused, and the other's checkout stays.
+    #[tokio::test]
+    async fn a_row_listed_under_one_repository_never_deletes_anothers_checkout() {
+        let td = tempfile::tempdir().unwrap();
+        let (a, b) = (repo(td.path(), "a"), repo(td.path(), "b"));
+        let at = td.path().join("worktrees/app/automation-nightly-audit");
+        sh(&a, &["worktree", "add", "-q", "-b", "automation/nightly-audit", at.to_str().unwrap(), "main"]);
+        std::fs::remove_dir_all(&at).unwrap();
+        sh(&b, &["worktree", "add", "-q", "-b", "mine", at.to_str().unwrap(), "main"]);
+
+        let reg = registration(&a, &at, false).await.unwrap().expect("a lists it again: a .git is there");
+        let shown = scan::git_facts_now(&a, &a.join(".git"), reg.record).await;
+        assert!(!shown.missing && shown.branch.as_deref() == Some("mine"), "the row under a shows b's checkout: {shown:?}");
+        let p = Provenance::new(vec![], vec![entry(&at, &a, "au1", AutomationWorktreeKind::Dedicated)], vec![]);
+        assert_eq!(p.of(&at, &a).map(|m| m.id).as_deref(), Some("au1"), "named after a's automation");
+
+        // The page's Delete of that row: `cleanup.remove` takes the repository from the checkout (b).
+        let root = git::repo_top(&at).await.unwrap().unwrap().root;
+        assert!(same_path(&root, &b));
+        let expect = CleanupExpect {
+            head: shown.head.clone(),
+            branch: shown.branch.clone(),
+            unpushed: shown.unpushed,
+            agents: 0,
+            workspace_id: None,
+            pr: None,
+            stale_before: None,
+            automation_in_use: Some(false),
+            repo_root: shown.repo_root.clone(),
+        };
+        let board = || BoardNow { workspaces: vec![], agents: vec![], autos: None };
+        let err = in_order(async { Ok(()) }, "stale-record-test", &root, &at, &expect, false, false, board).await.unwrap_err();
+        assert_eq!(err.code, "worktree_changed", "{}", err.message);
+        assert!(at.join(".git").is_file() && listed(&b).contains("[mine]"), "b's checkout stays");
+        // Every other fact holds: without the repository (older apps) nothing else would stop it.
+        let unchecked = CleanupExpect { repo_root: None, ..expect };
+        assert!(matches!(in_order(async { Ok(()) }, "stale-record-test", &root, &at, &unchecked, false, false, board).await, Ok(Go::Git)));
     }
 
     /// Something else made where its own worktree was is never used, and stays as it is: a run
@@ -681,6 +731,7 @@ mod tests {
                 run("au2", 5, Some("automation/flaky-triage-20261001-1400"), "/wt/legacy"),
                 run("au3", 6, None, "/wt/notes-checkout"),
                 run("au2", 7, Some("automation/flaky-triage-20261002-1400"), "/wt/run-1"),
+                AutomationRun { worktree_mode: Some(M::PerRun), ..run("au2", 8, Some("automation/flaky-triage-20261003-1400"), "/wt/pruned") },
             ],
         );
         let made_by = |path: &str| p.of(Path::new(path), r);
@@ -694,12 +745,13 @@ mod tests {
         assert_eq!(made_by("/wt/legacy"), by("au2", "Flaky triage", K::Run, false), "before the ledger: the history");
         assert_eq!(made_by("/wt/notes-checkout"), None, "an in-place run made no worktree");
         assert_eq!(made_by("/wt/elsewhere"), None);
+        assert_eq!(made_by("/wt/pruned"), None, "a newer run's worktree the ledger forgot: not the history's to name");
         let other = Path::new("/r2");
         assert_eq!(p.of(Path::new("/wt/own"), other), None, "another repository's checkout made where its own was");
         assert_eq!(p.of(Path::new("/wt/run-1"), other), None, "…named neither by the ledger nor by the history");
         assert_eq!(p.of(Path::new("/wt/legacy"), other), by("au2", "Flaky triage", K::Run, false), "no ledger entry: the history");
         let folders: Vec<&str> = p.folders().collect();
-        assert_eq!(folders, ["/r", "/r", "/wt/legacy", "/wt/notes-checkout", "/wt/run-1"]);
+        assert_eq!(folders, ["/r", "/r", "/wt/legacy", "/wt/notes-checkout", "/wt/run-1", "/wt/pruned"]);
         assert!(p.repo_roots().all(|x| x == "/r"));
     }
 
