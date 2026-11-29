@@ -23,3 +23,8 @@ TeleFlock runs omp agents inside herdr panes, and it is usually developed by suc
 - Signal only processes you started, by PID, and check `/proc/<pid>/cmdline` right before signalling: PIDs get reused.
 - Never write the user's `~/.teleflock`, `~/.omp` (config, credentials, sessions) or `~/.config/herdr`.
 - Use your own `CARGO_TARGET_DIR` under `target/` when several agents build at once.
+
+## Keeping up with omp
+
+- `bun scripts/omp-watch.ts` lists what changed in omp since the version TeleFlock was last reviewed against (`docs/research/omp-baseline.json`), ranked by how likely it is worth matching or breaks TeleFlock, with TeleFlock cross-references; `--out <file>`, `--json`, `--since`/`--to <version>`, `--offline`. How to read it: `docs/research/omp-watch.md`.
+- Run it before planning omp-related work or when a new omp is out. Once TeleFlock has matched a release, move the baseline with `bun scripts/omp-watch.ts --mark-reviewed [<version>]`.
