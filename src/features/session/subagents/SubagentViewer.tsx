@@ -30,6 +30,7 @@ import { SessionCtx } from "../context";
 import { IrcSelfCtx } from "../irc/IrcBubble";
 import { useSessionUi } from "../state";
 import { lastMessage, type MessageKind, messageKind } from "../transcript/lastMessage";
+import type { MessageSource } from "../transcript/messageMarkdown";
 import { ircThreadKey, isRailTool, ItemRow } from "../transcript/rows";
 import { type MessageSteps, SESSION_STEPS, type StepNames, TRANSCRIPT_MAX_WIDTH, TranscriptLog } from "../transcript/Transcript";
 import { SubagentMeters } from "./SubagentMeters";
@@ -470,6 +471,7 @@ function SubTranscript({ sub, snap, mobile, followSignal }: { sub: Subagent; sna
   const running = sub.status === "running";
   const { ids, byId } = snap ?? EMPTY_SNAPSHOT;
   const items = useMemo(() => ids.map((id) => byId.get(id)), [ids, byId]);
+  const messages = useMemo<MessageSource>(() => ({ itemOf: (id) => byId.get(id), items: () => items }), [byId, items]);
   const last = byId.get(ids[ids.length - 1] ?? "");
   const lastLive = last != null && ((last.kind === "assistant" && last.streaming) || (last.kind === "thinking" && last.streaming) || (last.kind === "tool" && (last.status === "running" || last.status === "pending")));
   // Its newest message (its text, or the prompt it works on: the parent's task or a later one).
@@ -504,6 +506,7 @@ function SubTranscript({ sub, snap, mobile, followSignal }: { sub: Subagent; sna
             down={rail && isRailTool(next)}
             ircPrev={irc != null && ircThreadKey(prev) === irc}
             ircNext={irc != null && ircThreadKey(next) === irc}
+            messages={messages}
           />
         );
       }}

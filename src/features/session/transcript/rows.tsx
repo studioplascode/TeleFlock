@@ -1,12 +1,14 @@
-import { AlertTriangle, Brain, ChevronDown, CircleAlert, CornerDownRight, Info, Layers, Repeat2, Sparkles } from "lucide-react";
-import { memo, useContext, useState } from "react";
-import { ircOf, useAgent, useCore, useSessionItem, useSettings } from "@/core";
-import type { AssistantItem, CompactionItem, ImageRef, ModeItem, NoticeItem, ThinkingItem, ToolItem, TranscriptItem, UserItem, UserRun } from "@/core/gen";
+import { AlertTriangle, Brain, Check, ChevronDown, CircleAlert, Copy, CornerDownRight, Info, Layers, Repeat2, Sparkles } from "lucide-react";
+import { memo, useContext, useMemo, useState } from "react";
+import { getSessionItem, getTranscript, ircOf, useAgent, useCore, useSessionItem, useSettings } from "@/core";
+import type { CompactionItem, ImageRef, ModeItem, NoticeItem, ThinkingItem, ToolItem, TranscriptItem, UserItem, UserRun } from "@/core/gen";
 import { cn, Elapsed, formatCompact, formatElapsed, formatUsd, Lightbox, LightboxTrigger, LogoMark, Shimmer, Tooltip, useNow } from "@/design";
 import { useHerdrFreeze } from "@/features/hosts/HerdrControls";
 import { SessionCtx } from "../context";
 import { IrcBubble } from "../irc/IrcBubble";
 import { Markdown } from "../markdown/Markdown";
+import { useCopy } from "../markdown/CodeBlock";
+import { type AgentText, type MessageSource, carriesCopy, messageMarkdown } from "./messageMarkdown";
 import { useOpenOnFind } from "../find/reveal";
 import { ImagePlaceholder, useImageSources, useOriginal } from "../lib/images";
 import { ToolCard } from "../tools/ToolCard";
@@ -38,6 +40,8 @@ export interface RowProps {
 /** Row bound to the store: re-renders only when this item (or a neighbour's kind) changes. */
 export const Row = memo(function Row({ agentKey, itemId, prevId, nextId, rail = false }: RowProps) {
   const item = useSessionItem(agentKey, itemId);
+  // Read from the store when a message is copied or its first text row is told: no subscription.
+  const messages = useMemo<MessageSource>(() => ({ itemOf: (id) => getSessionItem(agentKey, id), items: () => getTranscript(agentKey).items }), [agentKey]);
   // Booleans / short keys only, so a neighbour streaming output never re-renders this row.
   const prevTool = useCore((s) => rail && prevId != null && isRailTool(s.sessions[agentKey]?.items[prevId]));
   const nextTool = useCore((s) => rail && nextId != null && isRailTool(s.sessions[agentKey]?.items[nextId]));
@@ -46,7 +50,7 @@ export const Row = memo(function Row({ agentKey, itemId, prevId, nextId, rail = 
   if (!item) return null;
   if (item.kind === "notice" && item.source === "retry") return <RetryNoticeRow agentKey={agentKey} item={item} />;
   const irc = ircThreadKey(item);
-  return <ItemRow item={item} rail={rail} up={prevTool} down={nextTool} ircPrev={irc != null && prevIrc === irc} ircNext={irc != null && nextIrc === irc} />;
+  return <ItemRow item={item} rail={rail} up={prevTool} down={nextTool} ircPrev={irc != null && prevIrc === irc} ircNext={irc != null && nextIrc === irc} messages={messages} />;
 });
 
 /**
@@ -61,6 +65,7 @@ export const ItemRow = memo(function ItemRow({
   down = false,
   ircPrev = false,
   ircNext = false,
+  messages,
 }: {
   item: TranscriptItem;
   rail?: boolean;
@@ -68,11 +73,13 @@ export const ItemRow = memo(function ItemRow({
   down?: boolean;
   ircPrev?: boolean;
   ircNext?: boolean;
+  /** The transcript the item is in, for its "Copy as Markdown" (the agent's messages carry one). */
+  messages?: MessageSource;
 }) {
   const irc = ircOf(item);
   if (irc) return <IrcBubble entry={irc} withPrev={ircPrev} withNext={ircNext} />;
   if (rail && item.kind === "tool" && !item.userRun) return <ToolRow item={item} up={up} down={down} />;
-  return <ItemView item={item} />;
+  return <ItemView item={item} messages={messages} />;
 });
 
 const RAIL_DOT: Record<ToolItem["status"], string> = {
@@ -97,12 +104,12 @@ function ToolRow({ item, up, down }: { item: ToolItem; up: boolean; down: boolea
 }
 
 /** Pure renderer for one transcript item. */
-function ItemView({ item }: { item: TranscriptItem }) {
+function ItemView({ item, messages }: { item: TranscriptItem; messages?: MessageSource }) {
   switch (item.kind) {
     case "user":
       return <UserRow item={item} />;
     case "assistant":
-      return <AssistantRow item={item} />;
+      return <AssistantRow item={item} messages={messages} />;
     case "thinking":
       return <ThinkingRow item={item} />;
     case "tool":
@@ -249,10 +256,27 @@ function SyntheticTurn({ item }: { item: UserItem }) {
   );
 }
 
-function AssistantRow({ item }: { item: AssistantItem }) {
+/** "Copy as Markdown" on the header of a message's first text row: the whole omp message, not just this block. */
+function CopyMarkdown({ item, messages }: { item: AgentText; messages: MessageSource }) {
+  const { copied, copy } = useCopy(() => messageMarkdown(messages.items(), item));
+  return (
+    <Tooltip content={copied ? "Copied" : "Copy as Markdown"}>
+      <button
+        type="button"
+        onClick={copy}
+        aria-label="Copy as Markdown"
+        className="pressable focus-ring ml-auto grid size-5 shrink-0 place-items-center rounded-xs text-mute opacity-0 transition-opacity group-hover/msg:opacity-100 hover:text-ink focus-visible:opacity-100 [@media(pointer:coarse)]:opacity-100 [@media(pointer:coarse)]:-my-1.5 [@media(pointer:coarse)]:size-8"
+      >
+        {copied ? <Check className="size-3 text-done" /> : <Copy className="size-3" />}
+      </button>
+    </Tooltip>
+  );
+}
+
+function AssistantRow({ item, messages }: { item: AgentText; messages?: MessageSource }) {
   const stopped = item.stopReason && !/^(stop|end_turn|endTurn|toolUse|tool_use|length)$/.test(item.stopReason);
   return (
-    <div className="flex gap-2.5 pt-1 max-md:pt-0">
+    <div className="group/msg flex gap-2.5 pt-1 max-md:pt-0">
       <span
         className={cn(
           "grid size-7 shrink-0 place-items-center rounded-[10px] bg-run shadow-[0_4px_14px_-4px_color-mix(in_srgb,color-mix(in_srgb,var(--color-accent-lo)_43%,var(--color-run-2))_70%,transparent)]",
@@ -277,6 +301,7 @@ function AssistantRow({ item }: { item: AssistantItem }) {
               </span>
             </Tooltip>
           )}
+          {messages && carriesCopy(messages.itemOf, item) && <CopyMarkdown item={item} messages={messages} />}
         </div>
         {item.text || item.streaming ? <Markdown text={item.text} streaming={item.streaming} /> : null}
         {item.error && <ErrorCard item={item} />}

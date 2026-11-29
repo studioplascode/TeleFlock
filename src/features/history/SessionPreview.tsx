@@ -8,6 +8,7 @@ import { useTranscriptFind } from "../session/find/hooks";
 import { FindScopeCtx } from "../session/find/reveal";
 import type { FindSource } from "../session/find/source";
 import { dropFind, openFind } from "../session/find/store";
+import type { MessageSource } from "../session/transcript/messageMarkdown";
 import { ircThreadKey, isRailTool, ItemRow } from "../session/transcript/rows";
 import { TranscriptLog } from "../session/transcript/Transcript";
 import { tildify } from "../workspace/shared/paths";
@@ -123,6 +124,7 @@ export function SessionPreview({ hostId, target, home, mobile, now, onBack }: Pr
 
   const source = useMemo<FindSource | null>(() => (win ? { ids: win.ids, items: win.items, hasMore: hasOlder(win) || hasNewer(win) } : null), [win]);
   const items = useMemo(() => (win ? win.ids.map((id) => win.items[id]) : []), [win]);
+  const messages = useMemo<MessageSource>(() => ({ itemOf: (id) => win?.items[id], items: () => items }), [win, items]);
   const find = useTranscriptFind(scope);
 
   const onKeyDown = (e: KeyboardEvent<HTMLDivElement>) => {
@@ -194,6 +196,7 @@ export function SessionPreview({ hostId, target, home, mobile, now, onBack }: Pr
                       down={rail && isRailTool(next)}
                       ircPrev={irc != null && ircThreadKey(prev) === irc}
                       ircNext={irc != null && ircThreadKey(next) === irc}
+                      messages={messages}
                     />
                   );
                 }}

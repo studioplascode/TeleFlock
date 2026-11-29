@@ -1,17 +1,20 @@
 import { Check, ChevronDown, Copy } from "lucide-react";
 import { type ReactNode, useState } from "react";
-import { cn } from "@/design";
+import { cn, toast } from "@/design";
 import { useOpenOnFind } from "../find/reveal";
 import { highlight, languageFor, TOKEN_CLASS } from "../lib/highlight";
 
-/** `copy()` puts `text` on the clipboard; `copied` shows for a moment afterwards. */
-export function useCopy(text: string): { copied: boolean; copy: () => void } {
+/** `copy()` puts `text` on the clipboard (a function: read when copying); `copied` shows for a moment afterwards. */
+export function useCopy(text: string | (() => string)): { copied: boolean; copy: () => void } {
   const [copied, setCopied] = useState(false);
   const copy = () => {
-    void navigator.clipboard?.writeText(text).then(() => {
-      setCopied(true);
-      window.setTimeout(() => setCopied(false), 1400);
-    });
+    void navigator.clipboard?.writeText(typeof text === "function" ? text() : text).then(
+      () => {
+        setCopied(true);
+        window.setTimeout(() => setCopied(false), 1400);
+      },
+      (e: unknown) => toast({ title: "Couldn't copy", description: e instanceof Error ? e.message : String(e), status: "error" }),
+    );
   };
   return { copied, copy };
 }
