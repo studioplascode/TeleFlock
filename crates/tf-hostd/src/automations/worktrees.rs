@@ -82,7 +82,9 @@ pub(crate) struct Opened {
 }
 
 /// An automation's own worktree in the repository of `owner.cwd`:
-/// - `current` of that repository with its folder: kept as it is (nothing runs);
+/// - `current` of that repository with its folder: kept as it is (nothing runs) while that folder
+///   is still a linked checkout of the repository; anything else there now (a folder made by
+///   hand, a repository of its own, a folder inside another checkout) is refused and left alone;
 /// - `current` whose folder is gone: git's record of that folder dropped (only its own; a locked
 ///   one refuses, it may sit on a disk that is not mounted), then made again on its branch at
 ///   herdr's path, or on a new branch of that name from the default base when the branch is gone
@@ -110,7 +112,9 @@ pub(crate) async fn ensure(maker: &impl Maker, owner: &Owner<'_>, current: Optio
         agent: None,
     };
     if let Some(cur) = current.filter(|c| same_path(Path::new(&c.repo_root), &root)) {
-        if Path::new(&cur.path).is_dir() {
+        let at = Path::new(&cur.path);
+        if std::fs::symlink_metadata(at).is_ok() {
+            still_its_checkout(&root, at).await?;
             return Ok(Own { facts: cur.clone(), opened: None, again: false });
         }
         drop_stale(&root, Path::new(&cur.path)).await?;
@@ -161,6 +165,20 @@ pub(crate) async fn make_at_save(maker: &impl Maker, owner: &Owner<'_>, current:
         maker.close_if_idle(&o.workspace).await;
     }
     Ok(own)
+}
+
+/// Whatever is at `path` now is still an automation's own worktree only when it is a linked
+/// checkout of the repository `root` whose top is `path` itself. A run never starts an agent in
+/// anything else made there since (a folder made by hand, a repository of its own, a folder of
+/// another checkout, the main one included), and nothing in it is touched: `worktree_replaced`.
+async fn still_its_checkout(root: &Path, path: &Path) -> Result<(), ApiError> {
+    let top = if path.is_dir() { git::repo_top(path).await? } else { None };
+    if top.is_some_and(|t| same_path(&t.top, path) && same_path(&t.root, root) && !same_path(&t.top, &t.root)) {
+        return Ok(());
+    }
+    Err(ApiError::new("worktree_replaced", format!("its folder {} holds something else now, not a checkout of {}", path.display(), root.display())).with_hint(
+        "Nothing there was touched. Move it away and the next run makes the worktree again on its branch, or choose another place for the runs.",
+    ))
 }
 
 /// Drops git's record of an automation's own worktree whose folder is gone, so its branch can be
@@ -474,6 +492,44 @@ mod tests {
         assert!(maker.calls().is_empty());
     }
 
+    /// Something else made where its own worktree was is never used, and stays as it is: a run
+    /// fails before anything is checked out or opened, whether a folder was made there by hand, a
+    /// repository of its own was, or the recorded folder lies inside the main checkout. Moved away,
+    /// the next run makes the worktree again on its branch.
+    #[tokio::test]
+    async fn something_else_in_its_own_worktrees_folder_is_never_used() {
+        let td = tempfile::tempdir().unwrap();
+        let root = repo(td.path(), "app");
+        let maker = GitMaker::new(td.path().join("worktrees"));
+        let owner = Owner { name: "Nightly audit", cwd: root.to_str().unwrap() };
+        let own = ensure(&maker, &owner, None).await.unwrap().facts;
+        let wt = PathBuf::from(&own.path);
+        let made = maker.calls();
+
+        std::fs::remove_dir_all(&wt).unwrap();
+        std::fs::create_dir_all(&wt).unwrap();
+        std::fs::write(wt.join("notes.txt"), "mine\n").unwrap();
+        let err = ensure(&maker, &owner, Some(&own)).await.unwrap_err();
+        assert_eq!(err.code, "worktree_replaced", "{}", err.message);
+        assert_eq!(maker.calls(), made, "nothing checked out");
+        assert_eq!(std::fs::read_to_string(wt.join("notes.txt")).unwrap(), "mine\n", "the folder stays as it is");
+        assert!(listed(&root).contains("automation-nightly-audit"), "git's record of it stays too");
+
+        sh(&wt, &["init", "-q", "-b", "main"]);
+        assert_eq!(ensure(&maker, &owner, Some(&own)).await.unwrap_err().code, "worktree_replaced", "a repository of its own there");
+        assert!(wt.join(".git").is_dir() && wt.join("notes.txt").is_file());
+
+        let inside = root.join("tools");
+        std::fs::create_dir_all(&inside).unwrap();
+        let there = AutomationWorktree { path: inside.display().to_string(), ..own.clone() };
+        assert_eq!(ensure(&maker, &owner, Some(&there)).await.unwrap_err().code, "worktree_replaced", "a folder of the main checkout");
+        assert_eq!(maker.calls(), made);
+
+        std::fs::remove_dir_all(&wt).unwrap();
+        let again = ensure(&maker, &owner, Some(&own)).await.unwrap();
+        assert!(again.again && again.facts.branch == own.branch && Path::new(&again.facts.path).join(".git").is_file(), "{again:?}");
+    }
+
     fn entry(path: &Path, root: &Path, auto: &str, kind: AutomationWorktreeKind) -> MadeWorktree {
         MadeWorktree {
             path: path.display().to_string(),
@@ -644,7 +700,7 @@ mod tests {
         let made = make_at_save(&maker, &owner, None).await.unwrap();
         let opened = made.opened.as_ref().unwrap();
         assert!(opened.created);
-        assert_eq!(maker.closed(), [opened.workspace.clone()], "the workspace opened for it, closed again");
+        assert_eq!(maker.closed(), std::slice::from_ref(&opened.workspace), "the workspace opened for it, closed again");
 
         // Its first run opens it in a workspace of its own; then its folder is deleted by hand and the
         // automation saved so that it is made again (switched to another mode and back).

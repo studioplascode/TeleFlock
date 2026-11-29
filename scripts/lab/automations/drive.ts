@@ -10,12 +10,15 @@
  *   4. the folder deleted by hand (git's record left): the next run makes it again on the same branch;
  *   5. `cleanup.worktrees` names the automation on both (`automationId`, `automationKind`, `automationInUse`),
  *      and the app's group Delete (`groupByAutomation` → `cleanup.remove` each, with `expect`) keeps the own
- *      worktree while every run still uses it.
+ *      worktree while every run still uses it;
+ *   6. a save that makes it again leaves a workspace it did not open (a run's, its agent in it) alone;
+ *   7. its branch checked out in the main checkout: pausing, resuming and editing still save, a run records why;
+ *   8. a folder made by hand where its own worktree was: a run fails and leaves that folder as it is.
  *
  * Usage (setup.sh prints it): scripts/lab/run <lab> -- nsenter --net=<ns> bun scripts/lab/automations/drive.ts --lab-env /tmp/tf-lab-<lab>/lab.env
  * Log: <LOGS>/drive-<time>.log. Exit 0 when every check held, 2 when one failed, 1 on an error.
  */
-import { appendFileSync, existsSync, readFileSync, rmSync } from "node:fs";
+import { appendFileSync, existsSync, mkdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { sleep } from "bun";
 import { expectOf } from "../../../src/features/cleanup/background";
 import { groupByAutomation } from "../../../src/features/cleanup/groups";
@@ -264,6 +267,16 @@ async function main(): Promise<number> {
 	note("run", `branch free again: ${JSON.stringify(pick(r6))}`);
 	check(r6.status === "started" && r6.branch === own.branch && existsSync(r6.path ?? "/nonexistent"), "with the branch free, the next run makes it again", pick(r6));
 	await settled(r6.agentId);
+
+	// 8. Something else made where its own worktree was (a folder made by hand): no agent starts there, nothing in it changes.
+	const ownLast: string = r6.path;
+	rmSync(ownLast, { recursive: true, force: true });
+	mkdirSync(ownLast, { recursive: true });
+	writeFileSync(`${ownLast}/notes.txt`, "mine\n");
+	const r7 = await call("automation.run", { id: a.id });
+	note("run", `something else in its folder: ${JSON.stringify(pick(r7))}`);
+	check(r7.status === "failed" && /holds something else/.test(r7.error ?? "") && !r7.agentId && !r7.workspaceId, "a folder made where its own worktree was: the run fails", pick(r7));
+	check(readFileSync(`${ownLast}/notes.txt`, "utf8") === "mine\n" && !existsSync(`${ownLast}/.git`), "…and leaves that folder as it is");
 
 	note("done", failures.length ? `${failures.length} check(s) failed: ${failures.join("; ")}` : "every check held");
 	return failures.length ? 2 : 0;
