@@ -1691,3 +1691,89 @@ fn a_prompt_starting_a_run_is_not_a_steer() {
     }
     assert!(noted.is_empty(), "no steer noted (and persisted): {noted:?}");
 }
+
+/// Bridge 2.8.0 bash frames (`shellViz`, docs/bridge-protocol.md "Script view") on top of the join
+/// snapshot: the row's script while the call runs, after it ends, after a reload from the file
+/// (which keeps the trace, not the script), and from tf-hostd's presentation of a file's trace.
+#[test]
+fn s02c_bash_script_view() {
+    use serde_json::json;
+    let mut r = run("00-join");
+    let script = |state: &str, running: bool| {
+        json!({"rows": [{"depth": 0, "state": "ok", "segments": [{"text": "a = 1", "style": "var def"}], "annotations": [{"name": "a", "value": "1"}]},
+                        {"depth": 0, "active": running, "state": state, "segments": [{"text": "sleep", "style": "cmd", "active": running}, {"text": " 3"}], "meta": "3.00s"}],
+               "running": running, "executing": running, "traced": true})
+    };
+    let mut at = 1_900_000_000_000;
+    let mut frame = |r: &mut Run, f: Value| {
+        at += 10;
+        let up = r.replica.apply(&GuestEvent::Frame(HostFrame::from_value(f)), at);
+        for e in &up.events {
+            r.mirror.apply(e);
+        }
+        r.updates.push(up);
+    };
+    let ev = |e: Value| json!({"t": "event", "event": e});
+    let bash = |r: &Run| match r.replica.item("t:c1") {
+        Some(TranscriptItem::Tool(t)) => match &t.view {
+            Some(ToolView::Bash(v)) => v.clone(),
+            other => panic!("{other:?}"),
+        },
+        other => panic!("{other:?}"),
+    };
+    let start_script = json!({"rows": [{"depth": 0, "segments": [{"text": "a = 1"}]}, {"depth": 0, "segments": [{"text": "sleep 3"}]}], "executing": true, "traced": false});
+    frame(&mut r, ev(json!({"type": "tool_execution_start", "toolCallId": "c1", "toolName": "bash", "args": {"command": "a=1; sleep 3", "timeout": 30}, "shellViz": start_script})));
+    let v = bash(&r);
+    assert_eq!(v.script.as_ref().map(|s| (s.traced, s.rows.len())), Some((Some(false), 2)));
+    assert_eq!(v.timeout_s, Some(30), "the `timeout` argument until omp says");
+    // While it runs: the traced script, its active row; a frame without one keeps it.
+    frame(&mut r, ev(json!({"type": "tool_execution_update", "toolCallId": "c1", "toolName": "bash", "args": {}, "partialResult": {"content": [], "details": {"shellViz": script("running", true)}}})));
+    let running = bash(&r).script.unwrap();
+    assert_eq!((running.running, running.rows[1].active, running.rows[1].state), (Some(true), Some(true), Some(ShellState::Running)));
+    assert_eq!(running.rows[0].annotations.as_ref().unwrap()[0].value, "1");
+    assert!(r.events().iter().any(|e| matches!(e, SessionEvent::Upsert { item: TranscriptItem::Tool(t), .. } if matches!(&t.view, Some(ToolView::Bash(v)) if v.script.as_ref().is_some_and(|s| s.running == Some(true))))), "the row changed with its script");
+    frame(&mut r, ev(json!({"type": "tool_execution_update", "toolCallId": "c1", "toolName": "bash", "args": {}, "partialResult": {"content": [{"type": "text", "text": "1\n"}], "details": {}}})));
+    assert_eq!(bash(&r).script.as_ref(), Some(&running));
+    // A malformed script is no script: the row keeps its own.
+    frame(&mut r, ev(json!({"type": "tool_execution_update", "toolCallId": "c1", "toolName": "bash", "args": {}, "partialResult": {"content": [{"type": "text", "text": "1\n"}], "details": {"shellViz": {"rows": "x"}}}})));
+    assert_eq!(bash(&r).script.as_ref(), Some(&running));
+    // An end without a script (omp's engine failed on it): the row's, settled.
+    frame(&mut r, ev(json!({"type": "tool_execution_end", "toolCallId": "c1", "toolName": "bash", "result": {"content": [{"type": "text", "text": "1\n"}], "details": {"timeoutSeconds": 45, "cwd": "/w/sub"}}, "isError": false})));
+    let ended = bash(&r);
+    let settled = ended.script.clone().unwrap();
+    assert_eq!((settled.running, settled.executing, settled.rows[1].active, settled.rows[1].segments[0].active), (None, None, None, None));
+    assert_eq!((ended.timeout_s, ended.cwd.as_deref()), (Some(45), Some("/w/sub")));
+    // The file's entry of the result (the trace, no script) settles the row and keeps its script.
+    let entry = json!({"t": "entry", "entry": {"type": "message", "id": "x2", "parentId": null, "timestamp": "2030-03-17T17:46:40.100Z",
+        "message": {"role": "toolResult", "toolCallId": "c1", "toolName": "bash", "content": [{"type": "text", "text": "1\n"}], "details": {"timeoutSeconds": 45, "cwd": "/w/sub", "trace": {"v": 1, "seq": 9}}, "isError": false, "timestamp": 1_900_000_000_100_i64}}});
+    frame(&mut r, entry.clone());
+    assert_eq!(bash(&r).script.as_ref(), Some(&settled));
+    assert!(!r.replica.wants_script("c1"));
+    // A reload from the file (a resync): the row comes back with the script kept for the call.
+    let (_, mut snap) = snapshot_from(&load("00-join"), true).unwrap();
+    let call = json!({"type": "message", "id": "x1", "parentId": null, "timestamp": "2030-03-17T17:46:40.000Z",
+        "message": {"role": "assistant", "content": [{"type": "toolCall", "id": "c1", "name": "bash", "arguments": {"command": "a=1; sleep 3"}},
+                                                     {"type": "toolCall", "id": "c2", "name": "bash", "arguments": {"command": "ls", "timeout": 5}}],
+                    "stopReason": "toolUse", "timestamp": 1_900_000_000_000_i64}});
+    let other = json!({"type": "message", "id": "x3", "parentId": "x2", "timestamp": "2030-03-17T17:46:40.200Z",
+        "message": {"role": "toolResult", "toolCallId": "c2", "toolName": "bash", "content": [], "details": {"timeoutDisabled": true, "trace": {"v": 1, "seq": 3}}, "isError": false, "timestamp": 1_900_000_000_200_i64}});
+    snap.entries.extend([call, entry["entry"].clone(), other]);
+    r.replica.apply(&GuestEvent::Snapshot(snap), at + 100);
+    assert_eq!(bash(&r).script.as_ref(), Some(&settled), "kept across the reload");
+    // The call omp ran before tf-hostd saw it: no script until tf-hostd presents its trace.
+    let c2 = |r: &Run| match r.replica.item("t:c2") {
+        Some(TranscriptItem::Tool(t)) => match &t.view {
+            Some(ToolView::Bash(v)) => v.clone(),
+            other => panic!("{other:?}"),
+        },
+        other => panic!("{other:?}"),
+    };
+    assert_eq!((c2(&r).script, c2(&r).timeout_s), (None, None), "no deadline: omp ran it without one");
+    assert!(r.replica.wants_script("c2") && !r.replica.wants_script("c1") && !r.replica.wants_script("nope"));
+    let presented: tf_proto::ShellScript = serde_json::from_value(script("ok", false)).unwrap();
+    let up = r.replica.keep_scripts([("c2".to_owned(), presented.clone()), ("c1".to_owned(), presented.clone())]);
+    assert_eq!(up.events.len(), 1, "only the row without one: {:?}", up.events);
+    assert_eq!(c2(&r).script.as_ref(), Some(&presented));
+    assert_eq!(bash(&r).script.as_ref(), Some(&settled), "a row's own script stays");
+    assert!(!r.replica.wants_script("c2"));
+}

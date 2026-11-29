@@ -827,14 +827,21 @@ async fn apply_resync(inner: &Arc<Inner>, session: &Arc<OmpSession>, token: u64,
     let path = resync.session_file.clone().or_else(|| bridged.as_ref().and_then(|b| b.session_file.clone())).map(PathBuf::from);
     let origin = Origin { session_id: session.session_id.clone(), cwd: bridged.as_ref().map(|b| b.cwd.clone()).unwrap_or_default() };
     let caps = bridged.map(|b| b.caps).unwrap_or_default();
-    let read = match path.clone() {
+    // Bash results' traces come out of the entries where the file is read (the replica never reads
+    // them); the rows still without a script get theirs once omp presented them ([`crate::shellviz`]).
+    let (read, traces) = match path.clone() {
         Some(file) => {
             let last = resync.last_entry_id.clone();
             let started = Instant::now();
-            let read = tokio::task::spawn_blocking(move || journal::read_full(&file, last.as_deref()))
-                .await
-                .map_err(|e| format!("session file read failed: {e}"))?
-                .map_err(|e| format!("cannot read the session file: {e}"))?;
+            let (read, traces) = tokio::task::spawn_blocking(move || {
+                journal::read_full(&file, last.as_deref()).map(|mut read| {
+                    let traces = crate::shellviz::take_traces(&mut read.entries);
+                    (read, traces)
+                })
+            })
+            .await
+            .map_err(|e| format!("session file read failed: {e}"))?
+            .map_err(|e| format!("cannot read the session file: {e}"))?;
             // omp wrote this file (the bridge names its last entry, or this feed read it) and it is
             // gone: omp is moving it (`moveTo` renames it before the session points at the new
             // path). The replica stays as it is; a later resync names the new path.
@@ -845,9 +852,9 @@ async fn apply_resync(inner: &Arc<Inner>, session: &Arc<OmpSession>, token: u64,
                 warn!(session = %session.session_id, "resync entry not in the session file; taking all of it");
             }
             debug!(session = %session.session_id, entries = read.entries.len(), ms = started.elapsed().as_millis() as u64, "session file read");
-            read
+            (read, traces)
         }
-        None => FullRead { header: None, title: None, entries: Vec::new(), found: false, tail: JournalTail::new(Path::new("")) },
+        None => (FullRead { header: None, title: None, entries: Vec::new(), found: false, tail: JournalTail::new(Path::new("")) }, Vec::new()),
     };
     let now = now_ms();
     let (update, usage, old_guest) = {
@@ -877,6 +884,7 @@ async fn apply_resync(inner: &Arc<Inner>, session: &Arc<OmpSession>, token: u64,
     }
     omp::publish(inner, session, &update, usage, now, true).await;
     let _ = inner.updates.send(OmpUpdate::Registry);
+    crate::shellviz::enrich(inner, session, traces);
     Ok(())
 }
 
@@ -916,10 +924,10 @@ fn lost(inner: &Inner, session: &Arc<OmpSession>, token: u64, bye: bool) {
 
 // ───────────────────────────── subagent transcripts ─────────────────────────────
 
-/// A subagent's transcript rows, read from disk: the file omp named for it, else
-/// `<id>.jsonl` under the main session's artifacts dir (nested subagents a few levels down).
-/// Blocking I/O.
-pub(crate) fn subagent_transcript(named: Option<&Path>, main: Option<&Path>, agent_id: &str) -> Result<HistoryPage, ApiError> {
+/// A subagent's transcript rows, read from disk, and the file they come from: the file omp named
+/// for it, else `<id>.jsonl` under the main session's artifacts dir (nested subagents a few levels
+/// down). Blocking I/O.
+pub(crate) fn subagent_transcript(named: Option<&Path>, main: Option<&Path>, agent_id: &str) -> Result<(HistoryPage, PathBuf), ApiError> {
     let found = named
         .filter(|p| p.extension().is_some_and(|e| e == "jsonl") && p.is_file())
         .map(Path::to_path_buf)
@@ -928,7 +936,7 @@ pub(crate) fn subagent_transcript(named: Option<&Path>, main: Option<&Path>, age
         return Err(ApiError::new("not_found", format!("no transcript file for subagent {agent_id}")));
     };
     let text = read_tail(&path, TRANSCRIPT_MAX).map_err(|e| crate::ops::fs::io_error(e, &path))?;
-    Ok(tf_collab::replica::transcript_page(&text))
+    Ok((tf_collab::replica::transcript_page(&text), path))
 }
 
 fn find_transcript(dir: &Path, agent_id: &str, depth: usize) -> Option<PathBuf> {
@@ -1286,11 +1294,13 @@ mod tests {
         let main = Path::new(SESSION_FILE);
         // Named by omp's lifecycle frames (or the bridge roster)…
         let named = Path::new(dir).join("ThickMandrill.jsonl");
-        let page = subagent_transcript(Some(&named), None, "ThickMandrill").unwrap();
+        let (page, file) = subagent_transcript(Some(&named), None, "ThickMandrill").unwrap();
         assert!(page.items.iter().any(|i| matches!(i, TranscriptItem::Assistant(a) if !a.text.is_empty())));
+        assert_eq!(file, named, "the file read comes along (the script view presents its bash traces)");
         // …else found next to the main session file, nested ones a level down.
-        let page = subagent_transcript(None, Some(main), "ThickMandrill.PongHelper").unwrap();
+        let (page, file) = subagent_transcript(None, Some(main), "ThickMandrill.PongHelper").unwrap();
         assert!(!page.items.is_empty());
+        assert_eq!(file, Path::new(dir).join("ThickMandrill").join("ThickMandrill.PongHelper.jsonl"));
         let err = subagent_transcript(None, Some(main), "Nobody").unwrap_err();
         assert_eq!(err.code, "not_found");
     }

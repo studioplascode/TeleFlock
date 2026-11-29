@@ -1,9 +1,9 @@
 //! What `session.find` searches in a transcript row: the text its card shows. The app's matcher
-//! for loaded rows (`src/features/session/find/rowText.ts`) lists the same fields, so a row counts
-//! the same before and after the client loads it.
+//! for loaded rows (`src/features/session/find/rowText.ts`) lists the same fields and counts the
+//! same way ([`count`]), so a row counts the same before and after the client loads it.
 
 use serde_json::Value;
-use tf_proto::{SessionFindResult, FindHit, ToolItem, ToolView, TranscriptItem};
+use tf_proto::{SessionFindResult, FindHit, ShellRow, ToolItem, ToolView, TranscriptItem};
 
 use super::text::{strip_ansi, Needle};
 
@@ -100,11 +100,22 @@ fn tool(t: &ToolItem, f: &mut dyn FnMut(&str)) {
             if let Some(cwd) = &b.cwd {
                 f(cwd);
             }
-            // A multi-line command is shown whole under the header too. (A one-line command the
-            // header cuts off shows whole there instead: the header's copy is left out, so it still
-            // counts once.)
-            if b.command.contains('\n') {
-                f(&b.command);
+            match b.script.as_ref().filter(|s| !s.rows.is_empty()) {
+                // omp's script view stands for the command under the header: its note and each
+                // row's text.
+                Some(script) => {
+                    if let Some(m) = &script.message {
+                        f(m);
+                    }
+                    for row in &script.rows {
+                        f(&shell_row_text(row));
+                    }
+                }
+                // A multi-line command is shown whole under the header too. (A one-line command
+                // the header cuts off shows whole there instead: the header's copy is left out, so
+                // it still counts once.)
+                None if b.command.contains('\n') => f(&b.command),
+                None => {}
             }
             // Streaming output arrives on the item; the view carries the final text.
             let out = match &t.output {
@@ -186,6 +197,29 @@ fn tool(t: &ToolItem, f: &mut dyn FnMut(&str)) {
     }
 }
 
+/// A row of omp's script view as its card shows it (the app's `rowText`,
+/// `src/features/session/tools/shellScript.ts`): the spans, `  meta`, `  ‹ name = "value" · … ›`
+/// (`…` after a value omp kept only the start of), line breaks as spaces.
+fn shell_row_text(row: &ShellRow) -> String {
+    let mut text: String = row.segments.iter().map(|s| s.text.as_str()).collect();
+    if let Some(meta) = row.meta.as_deref().filter(|m| !m.is_empty()) {
+        text.push_str("  ");
+        text.push_str(meta);
+    }
+    if let Some(watches) = row.annotations.as_deref().filter(|w| !w.is_empty()) {
+        let shown: Vec<String> = watches
+            .iter()
+            .map(|w| {
+                // serde_json escapes a string exactly like the app's JSON.stringify.
+                let value = serde_json::to_string(&w.value).unwrap_or_default();
+                format!("{} = {value}{}", w.name, if w.truncated == Some(true) { "…" } else { "" })
+            })
+            .collect();
+        text.push_str(&format!("  ‹ {} ›", shown.join(" · ")));
+    }
+    text.replace(['\r', '\n'], " ")
+}
+
 /// The cells of an omp `eval` call, as its card shows them (`src/features/session/tools/evalArgs.ts`):
 /// `(title, code)` from `{code, title}`, or older omp's `{cells: [{code, title}, …]}`. A cell
 /// needs code that isn't blank; other tools have none.
@@ -208,11 +242,24 @@ fn eval_cells(t: &ToolItem) -> Vec<(Option<&str>, &str)> {
         .collect()
 }
 
-/// Occurrences of `needle` in `item`'s searchable text.
+/// Occurrences of `needle` in `item`'s searchable text. A traced bash call's script stands for its
+/// command, which the card shows as written only behind Raw: a match only the command holds still
+/// finds the row, once (Find lands on the card; a Past sessions match in the command opens there).
 pub fn count(item: &TranscriptItem, needle: &Needle) -> u32 {
     let mut n = 0usize;
     visit(item, &mut |text| n += needle.count(text));
+    if n == 0 && scripted_command(item).is_some_and(|command| needle.count_capped(command, 1) > 0) {
+        n = 1;
+    }
     n.min(u32::MAX as usize) as u32
+}
+
+/// The command of a bash row shown as omp's script view (its card counts the script's rows instead).
+fn scripted_command(item: &TranscriptItem) -> Option<&str> {
+    match item {
+        TranscriptItem::Tool(ToolItem { view: Some(ToolView::Bash(b)), .. }) if b.script.as_ref().is_some_and(|s| !s.rows.is_empty()) => Some(&b.command),
+        _ => None,
+    }
 }
 
 /// Most rows a `session.find` answer lists.
@@ -273,6 +320,8 @@ mod tests {
                 exit_code: Some(101),
                 background: false,
                 timed_out: false,
+                script: None,
+                timeout_s: None,
             })),
             Some("panic"),
             json!({ "command": "cargo test" }),
@@ -303,6 +352,83 @@ mod tests {
         assert_eq!(count(&refused, &Needle::new("cyber", true).unwrap()), 2);
         let notice = TranscriptItem::Notice(NoticeItem { id: "n1.1".into(), at: 3, level: NoticeLevel::Warn, text: "Retrying".into(), source: Some("retry".into()) });
         assert_eq!(count(&notice, &Needle::new("retry", false).unwrap()), 2);
+    }
+
+    #[test]
+    fn a_script_view_counts_its_rows_instead_of_the_command() {
+        use tf_proto::{ShellScript, ShellSegment, ShellState, ShellWatch};
+        let seg = |text: &str| ShellSegment { text: text.into(), style: None, state: None, active: None, tip: None };
+        let row = |segments: Vec<ShellSegment>, meta: Option<&str>, annotations: Option<Vec<ShellWatch>>| ShellRow {
+            depth: 0,
+            active: None,
+            state: Some(ShellState::Ok),
+            segments,
+            effects: None,
+            meta: meta.map(str::to_owned),
+            annotations,
+        };
+        let command = "set +e\nd=$(readlink -f /dev/x)\nsleep 30";
+        let script = ShellScript {
+            rows: vec![
+                row(vec![seg("# keep going on errors")], None, None),
+                row(
+                    vec![seg("d = "), seg("(readlink \"-f\" \"/dev/x\")")],
+                    Some("exit 1"),
+                    Some(vec![ShellWatch { name: "d".into(), value: "a\"b\nc".into(), truncated: Some(true) }]),
+                ),
+                row(vec![seg("sleep 30")], Some("30.00s"), None),
+            ],
+            running: None,
+            executing: None,
+            traced: Some(true),
+            message: None,
+        };
+        assert_eq!(shell_row_text(&script.rows[1]), "d = (readlink \"-f\" \"/dev/x\")  exit 1  ‹ d = \"a\\\"b\\nc\"… ›");
+        let bash = tool_item(
+            Some(ToolView::Bash(BashView {
+                command: command.into(),
+                cwd: None,
+                output: String::new(),
+                exit_code: None,
+                background: false,
+                timed_out: false,
+                script: Some(script),
+                timeout_s: None,
+            })),
+            None,
+            json!({ "command": command }),
+        );
+        assert_eq!(count(&bash, &Needle::new("readlink", false).unwrap()), 1, "the row, not the hidden command");
+        assert_eq!(count(&bash, &Needle::new("keep going", false).unwrap()), 1);
+        assert_eq!(count(&bash, &Needle::new("set +e", false).unwrap()), 1, "the header's first line");
+        assert_eq!(count(&bash, &Needle::new("exit 1", false).unwrap()), 1);
+        assert_eq!(count(&bash, &Needle::new("‹ d = ", false).unwrap()), 1);
+        // A match only the command as written holds (the script shows `readlink "-f"`) finds the row once.
+        assert_eq!(count(&bash, &Needle::new("readlink -f", false).unwrap()), 1, "the command behind Raw, once");
+        assert_eq!(count(&bash, &Needle::new("/dev/y", false).unwrap()), 0);
+        // the same row as src/features/session/find/find.test.ts
+        let TranscriptItem::Tool(mut t) = bash else { unreachable!() };
+        if let Some(ToolView::Bash(b)) = &mut t.view {
+            b.command = "n=$(basename \"$d\")\necho \"LV -> $n\"".into();
+            b.cwd = Some("/srv".into());
+            b.output = "LV ->".into();
+            b.script = Some(ShellScript {
+                rows: vec![
+                    row(vec![seg("n = ⟨basename d⟩")], Some("exit 1"), Some(vec![ShellWatch { name: "n".into(), value: String::new(), truncated: None }])),
+                    row(vec![seg("print("), seg("f\"LV -> {n}\""), seg(")")], None, None),
+                ],
+                running: None,
+                executing: None,
+                traced: Some(true),
+                message: Some("Replayed from the trace".into()),
+            });
+        }
+        let traced = TranscriptItem::Tool(t);
+        let mut texts = Vec::new();
+        visit(&traced, &mut |s| texts.push(s.to_owned()));
+        assert_eq!(texts, ["Running the tests", "n=$(basename \"$d\")", "/srv", "Replayed from the trace", "n = ⟨basename d⟩  exit 1  ‹ n = \"\" ›", "print(f\"LV -> {n}\")", "LV ->"]);
+        assert_eq!(count(&traced, &Needle::new("echo", false).unwrap()), 1, "only the command behind Raw holds it");
+        assert_eq!(count(&traced, &Needle::new("LV ->", false).unwrap()), 2, "the row and the output; the command's copy is not added");
     }
 
     #[test]

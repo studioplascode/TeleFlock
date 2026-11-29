@@ -449,6 +449,12 @@ pub struct Replica {
     /// it took that value (`Subagent.completion_at`). Kept across snapshot reloads of the session, so
     /// a resync replaying the same estimate keeps its time.
     completion: HashMap<String, (f32, Millis)>,
+    /// The scripts of finished `bash` rows (call id → omp's script view, bridge ≥ 2.8.0), seen live
+    /// or presented by tf-hostd from the session file's traces ([`Self::keep_scripts`]). Kept
+    /// across snapshot reloads of the session: its file keeps each call's trace, not its script.
+    scripts: HashMap<String, tf_proto::ShellScript>,
+    /// The call ids in `scripts`, oldest first (at most [`MAX_SCRIPTS`]).
+    script_order: VecDeque<String>,
 }
 
 impl Replica {
@@ -510,6 +516,8 @@ impl Replica {
             expected_originals: VecDeque::new(),
             journal: Journal::default(),
             completion: HashMap::new(),
+            scripts: HashMap::new(),
+            script_order: VecDeque::new(),
         }
     }
 
@@ -570,6 +578,44 @@ impl Replica {
     /// The rows only seen live kept so far, oldest first.
     pub fn live_rows(&self) -> &[LiveRow] {
         &self.live_rows
+    }
+
+    /// The finished `bash` row of `call_id` has no script: its trace in the session file is still
+    /// to be presented (tf-hostd, through a bridge's `shellPresent`).
+    pub fn wants_script(&self, call_id: &str) -> bool {
+        let finished = |s: ToolStatus| matches!(s, ToolStatus::Ok | ToolStatus::Error | ToolStatus::Aborted | ToolStatus::Denied);
+        matches!(self.items.get(&tool_id(call_id)), Some(TranscriptItem::Tool(t)) if finished(t.status) && matches!(&t.view, Some(tf_proto::ToolView::Bash(v)) if v.script.is_none()))
+    }
+
+    /// Scripts tf-hostd presented from the session file's traces: kept for the session's reloads
+    /// and put on their rows now (each one that has none yet).
+    pub fn keep_scripts(&mut self, scripts: impl IntoIterator<Item = (String, tf_proto::ShellScript)>) -> Update {
+        let mut out = Update::default();
+        for (call_id, script) in scripts {
+            self.remember_script(&call_id, &script);
+            if let Some(TranscriptItem::Tool(t)) = self.items.get(&tool_id(&call_id))
+                && let Some(tf_proto::ToolView::Bash(v)) = &t.view
+                && v.script.is_none()
+            {
+                let mut t = t.clone();
+                if let Some(tf_proto::ToolView::Bash(v)) = &mut t.view {
+                    v.script = Some(script);
+                }
+                self.upsert(TranscriptItem::Tool(t), &mut out);
+            }
+        }
+        out
+    }
+
+    fn remember_script(&mut self, call_id: &str, script: &tf_proto::ShellScript) {
+        if self.scripts.insert(call_id.to_owned(), script.clone()).is_none() {
+            self.script_order.push_back(call_id.to_owned());
+            while self.script_order.len() > MAX_SCRIPTS {
+                if let Some(old) = self.script_order.pop_front() {
+                    self.scripts.remove(&old);
+                }
+            }
+        }
     }
 
     /// Keeps `item` (a row in the transcript, as it is to come back) as a [`LiveRow`] after the row
@@ -1018,6 +1064,7 @@ impl Replica {
         let queued_sent = if same_session { std::mem::take(&mut self.queued_sent) } else { VecDeque::new() };
         // Subagent ids are the session's own: when their estimates changed goes with it.
         let completion = if same_session { std::mem::take(&mut self.completion) } else { HashMap::new() };
+        let (scripts, script_order) = if keep_artifacts { (std::mem::take(&mut self.scripts), std::mem::take(&mut self.script_order)) } else { Default::default() };
         // Rows only seen live go back into this session's transcript (also the ones tf-hostd handed
         // back before the first snapshot).
         let live_rows = if keep_artifacts { std::mem::take(&mut self.live_rows) } else { Vec::new() };
@@ -1037,6 +1084,8 @@ impl Replica {
         self.artifacts = artifacts;
         self.playback = playback;
         self.completion = completion;
+        self.scripts = scripts;
+        self.script_order = script_order;
         self.meta.goal = self.journal.goal.clone();
         self.meta.mode = self.journal.mode;
         self.now = out_now(self.now, snap);
@@ -1849,7 +1898,13 @@ impl Replica {
             }
         }
         t.status = ToolStatus::Running;
+        // Bridge ≥ 2.8.0: the command as omp parses it, until the run's own script comes.
+        let before = t.view.take();
         t.view = tools::view(&name, &t.args, None, None);
+        if let Some(tf_proto::ToolView::Bash(v)) = &mut t.view {
+            v.script = ev.get("shellViz").and_then(tools::shell_script);
+        }
+        keep_script(&mut t.view, before.as_ref());
         let label = tools::label(&name, &t.args, &t.title);
         let now = self.now;
         let state = self.tools.entry(call_id.clone()).or_insert_with(|| ToolState::new(&name));
@@ -1878,8 +1933,10 @@ impl Replica {
         };
         let text = content_text(partial.get("content"));
         let shown = current.output.clone().unwrap_or_default();
-        let new_view = self.tool_view(&name, &current.args, Some(partial), None);
-        let view_changed = new_view.is_some() && new_view != current.view && !tools::streams_output(&name);
+        let mut new_view = self.tool_view(&name, &current.args, Some(partial), None);
+        keep_script(&mut new_view, current.view.as_ref());
+        // A bash view changes with its script; its output streams as appends.
+        let view_changed = new_view.is_some() && new_view != current.view && (name == "bash" || !tools::streams_output(&name));
         if !view_changed && text.len() > shown.len() && text.starts_with(&shown) && text.len() <= OUTPUT_CAP {
             let delta = text[shown.len()..].to_owned();
             if let Some(TranscriptItem::Tool(t)) = self.items.get_mut(&id) {
@@ -1918,7 +1975,22 @@ impl Replica {
         t.status = tools::status(&name, &text, details, is_error);
         t.output = (!o.is_empty()).then_some(o);
         t.truncated = trunc;
+        let before = t.view.take();
         t.view = self.tool_view(&name, &t.args, Some(result), Some(is_error));
+        // A result without a script (omp's session file keeps the trace, not the script) keeps the
+        // row's, settled, else the one kept for the call across reloads.
+        if let Some(tf_proto::ToolView::Bash(v)) = &mut t.view {
+            if v.script.is_none() {
+                v.script = match before {
+                    Some(tf_proto::ToolView::Bash(b)) => b.script.map(settled),
+                    _ => None,
+                }
+                .or_else(|| self.scripts.get(call_id).cloned());
+            }
+            if let Some(script) = v.script.clone() {
+                self.remember_script(call_id, &script);
+            }
+        }
         t.error = is_error.then(|| clip(first_line(&text), 300)).filter(|e| !e.is_empty());
         t.artifact = if is_error { None } else { tools::presented(&name, details) };
         // From omp's own records, so a rebuild finds the same: the tool's wall time (bash), else
@@ -2706,6 +2778,32 @@ fn empty_meta() -> SessionMeta {
         started_at: None,
         agent_chat: None,
     }
+}
+
+/// The scripts the replica keeps for finished `bash` rows ([`Replica::keep_scripts`]).
+const MAX_SCRIPTS: usize = 512;
+
+/// `view`'s script when it has none: `before`'s (a frame, or the file's entry, without one never
+/// takes away the script a row has).
+fn keep_script(view: &mut Option<tf_proto::ToolView>, before: Option<&tf_proto::ToolView>) {
+    if let (Some(tf_proto::ToolView::Bash(v)), Some(tf_proto::ToolView::Bash(b))) = (view.as_mut(), before)
+        && v.script.is_none()
+    {
+        v.script.clone_from(&b.script);
+    }
+}
+
+/// A script seen while its call ran, on the finished row: nothing runs any more.
+fn settled(mut script: tf_proto::ShellScript) -> tf_proto::ShellScript {
+    script.running = None;
+    script.executing = None;
+    for row in &mut script.rows {
+        row.active = None;
+        for seg in &mut row.segments {
+            seg.active = None;
+        }
+    }
+    script
 }
 
 /// Render a subagent transcript (JSONL session file slice from `fetch-transcript`) with the same

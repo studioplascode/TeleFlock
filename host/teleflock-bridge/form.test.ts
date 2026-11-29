@@ -2,7 +2,7 @@
 // (`formDialog`): the guest flow that offers the form to hostd field by field (docs/bridge-protocol.md
 // "Bridge 2.5.0"), the form text each field carries (`about`), and the race against omp's dialog.
 // omp's parser and data functions are stood in for by the parsed form and the same rules as omp's
-// `@oh-my-pi/pi-tui/html-form/data` (fieldQuestions, choiceValue, textValue, fieldError).
+// `@oh-my-pi/pi-coding-agent/tools/html-form/data` (fieldQuestions, choiceValue, textValue, fieldError).
 import { describe, expect, test } from "bun:test";
 import {
 	DialogHub,

@@ -93,6 +93,21 @@ describe("estimateRowHeight", () => {
     expect(estimateRowHeight(bash(long), false)).toBe(estimateRowHeight(bash("ls"), false));
     expect(estimateRowHeight(bash(`cd x\n${long}`), false)).toBeGreaterThan(estimateRowHeight(bash("ls"), false) + 50);
   });
+
+  test("a traced bash call: its script rows, folded like code, and only the output's last 10 lines", () => {
+    const rows = (n: number) => Array.from({ length: n }, (_, i) => ({ depth: 0, segments: [{ text: `step ${i}` }] }));
+    const traced = (id: string, rowCount: number, output: string) =>
+      estimateRowHeight(tool({ id, tool: "bash", durationMs: 1200, view: { type: "bash", command: "x", output, background: false, timedOut: false, timeoutS: 90, script: { rows: rows(rowCount), traced: true } } }), false);
+    expect(traced("s1", 9, "ok")).toBeGreaterThan(traced("s2", 3, "ok"));
+    // past the fold and its slack, a script shows its first 16 rows
+    expect(traced("s3", 30, "ok")).toBe(traced("s4", 300, "ok"));
+    // the output's tail stops growing at 10 lines (its marker counts the rest)
+    expect(traced("s5", 3, lines(5))).toBeLessThan(traced("s6", 3, lines(12)));
+    expect(traced("s7", 3, lines(12))).toBe(traced("s8", 3, lines(1000)));
+    // the untraced card of the same call is estimated as before: header, output pane at its cap
+    const plain = tool({ id: "s9", tool: "bash", view: { type: "bash", command: "x", output: lines(1000), background: false, timedOut: false } });
+    expect(estimateRowHeight(plain, false)).toBe(38 + 35 + 280);
+  });
 });
 
 describe("initialScrollOffset", () => {

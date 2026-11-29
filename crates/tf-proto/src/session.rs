@@ -291,6 +291,95 @@ wire_struct! {
         pub exit_code: Option<i32>,
         pub background: bool,
         pub timed_out: bool,
+        /// omp's script view of `command` (hosts ≥ 0.9.7 with bridge ≥ 2.8.0, omp ≥ 18.17 with
+        /// `display.shellVisualization` on): absent, the app shows `command` as text.
+        pub script: Option<ShellScript>,
+        /// The call's deadline in seconds as omp ran it (`details.timeoutSeconds`, else the
+        /// `timeout` argument); absent when unknown or disabled.
+        pub timeout_s: Option<u32>,
+    }
+}
+
+wire_enum! {
+    /// A statement's outcome in omp's shell trace (`ShellTraceState`).
+    pub enum ShellState { Pending, Running, Ok, Fail, Skipped }
+}
+
+wire_struct! {
+    /// One run of styled text in a [`ShellRow`] (omp `ShellVizSegment`).
+    pub struct ShellSegment {
+        pub text: String,
+        /// Space-separated semantic tokens as omp's engine emits them: `comment`, `kw`, `var`,
+        /// `secret`, `str`, `path`, `num`, `op`, `cmd`, `fn`, `chip`, `badge`
+        /// (`badge-discard-out|err|all`); any other token is plain text.
+        pub style: Option<String>,
+        /// The governing statement's outcome, when it differs from the row's.
+        pub state: Option<ShellState>,
+        /// This span is the statement executing now (bold while the script runs); absent: the
+        /// row's `active` decides.
+        pub active: Option<bool>,
+        /// omp's hover text for the span.
+        pub tip: Option<String>,
+    }
+}
+
+wire_struct! {
+    /// The latest value a row's statement set (omp `ShellVizWatch`), shown `‹ name = "value" ›`.
+    pub struct ShellWatch {
+        pub name: String,
+        pub value: String,
+        /// omp kept only the start of the value: show an ellipsis after it.
+        pub truncated: Option<bool>,
+    }
+}
+
+wire_struct! {
+    /// A side effect omp's engine reads into a row (heuristic, never a guarantee).
+    pub struct ShellEffect {
+        /// `network`, `write`, `destructive`, `secret`, `privilege` or `background`.
+        pub kind: String,
+        /// What omp draws inline (an emoji or symbol).
+        pub glyph: String,
+        /// Short explanation, e.g. "writes files".
+        pub label: String,
+    }
+}
+
+wire_struct! {
+    /// One physical row of omp's script view (omp `ShellVizRow`); structural line breaks are
+    /// separate rows.
+    pub struct ShellRow {
+        /// Nesting level (two characters of indent each).
+        pub depth: u32,
+        /// Holds the statement executing now, or text it runs (its inline script or heredoc).
+        pub active: Option<bool>,
+        pub state: Option<ShellState>,
+        pub segments: Vec<ShellSegment>,
+        pub effects: Option<Vec<ShellEffect>>,
+        /// Runtime facts exactly as omp words them, e.g. `30.00s` or `exit 1`; drawn dim after
+        /// the row, in the error colour on a failed row.
+        pub meta: Option<String>,
+        /// Values the row's statement set, newest setter only.
+        pub annotations: Option<Vec<ShellWatch>>,
+    }
+}
+
+wire_struct! {
+    /// omp's script view of a `bash` call, as omp's own shell engine presents it (default
+    /// preferences: the Python-like pseudo view with every layer on), computed in the bridge from
+    /// the call's trace or, before the run, from its command.
+    pub struct ShellScript {
+        pub rows: Vec<ShellRow>,
+        /// A statement executes now: rows without an active span dim, the active span is bold and
+        /// its row is marked `▶`.
+        pub running: Option<bool>,
+        /// The script has not ended (it may be between statements).
+        pub executing: Option<bool>,
+        /// Read from the run's trace (outcomes, values, timings); otherwise only the parsed
+        /// command, every row pending.
+        pub traced: Option<bool>,
+        /// What omp's engine says about the presentation, if anything.
+        pub message: Option<String>,
     }
 }
 

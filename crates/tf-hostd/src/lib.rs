@@ -38,6 +38,7 @@ pub mod refusal;
 pub mod restart;
 pub mod secure;
 pub mod settle;
+pub mod shellviz;
 pub mod state;
 pub mod sync;
 /// Scripts written for tests that run them right away (`ETXTBSY`-proof); not part of the daemon.

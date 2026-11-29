@@ -51,8 +51,8 @@ pub fn rows(path: &Path) -> std::io::Result<Arc<Vec<TranscriptItem>>> {
     Ok(rows)
 }
 
-/// The file, or its last `max` bytes from a line start.
-fn read_tail(path: &Path, max: u64) -> std::io::Result<String> {
+/// The file, or its last `max` bytes from a line start (also `crate::shellviz`'s trace scan).
+pub(crate) fn read_tail(path: &Path, max: u64) -> std::io::Result<String> {
     let mut f = std::fs::File::open(path)?;
     let len = f.metadata()?.len();
     let mut buf = Vec::new();

@@ -572,9 +572,9 @@ impl OmpSession {
         }
     }
 
-    /// A subagent's transcript as rows: read from its file for bridge-backed sessions, fetched
-    /// from omp for collab ones.
-    pub async fn transcript(&self, agent_id: &str) -> Result<HistoryPage, ApiError> {
+    /// A subagent's transcript as rows: read from its file for bridge-backed sessions (the file
+    /// comes along: `crate::shellviz` presents its bash traces), fetched from omp for collab ones.
+    pub async fn transcript(&self, agent_id: &str) -> Result<(HistoryPage, Option<std::path::PathBuf>), ApiError> {
         match self.route()? {
             Route::Bridge(_) => {
                 let (named, main) = {
@@ -582,9 +582,10 @@ impl OmpSession {
                     (st.replica.agent_session_file(agent_id).map(std::path::PathBuf::from), st.session_file.clone())
                 };
                 let id = agent_id.to_owned();
-                tokio::task::spawn_blocking(move || crate::feed::subagent_transcript(named.as_deref(), main.as_deref(), &id))
+                let (page, file) = tokio::task::spawn_blocking(move || crate::feed::subagent_transcript(named.as_deref(), main.as_deref(), &id))
                     .await
-                    .map_err(|e| ApiError::new("internal", e.to_string()))?
+                    .map_err(|e| ApiError::new("internal", e.to_string()))??;
+                Ok((page, Some(file)))
             }
             Route::Collab(guest) => {
                 let mut text = String::new();
@@ -602,7 +603,7 @@ impl OmpSession {
                         break;
                     }
                 }
-                Ok(tf_collab::replica::transcript_page(&text))
+                Ok((tf_collab::replica::transcript_page(&text), None))
             }
         }
     }

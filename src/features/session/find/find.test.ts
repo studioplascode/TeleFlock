@@ -46,6 +46,39 @@ describe("rowText", () => {
     expect(rowCount(tool({ status: "running", view: { type: "bash" } as never }), n("x"))).toBe(0);
   });
 
+  test("a traced bash call is searched in its script rows, the values they show included; a match only the command as written holds counts once", () => {
+    const command = 'n=$(basename "$d")\necho "LV -> $n"';
+    const script = {
+      rows: [
+        { depth: 0, state: "fail" as const, segments: [{ text: "n = ⟨basename d⟩", style: "var def", state: "fail" as const }], meta: "exit 1", annotations: [{ name: "n", value: "" }] },
+        { depth: 0, segments: [{ text: "print(", style: "fn" }, { text: 'f"LV -> {n}"', style: "str" }, { text: ")", style: "op" }] },
+      ],
+      traced: true,
+      message: "Replayed from the trace",
+    };
+    const traced = tool({ title: "n", view: { type: "bash", command, cwd: "/srv", output: "LV ->", background: false, timedOut: false, script } });
+    expect(rowTexts(traced)).toEqual(['n=$(basename "$d")', "/srv", "Replayed from the trace", 'n = ⟨basename d⟩  exit 1  ‹ n = "" ›', 'print(f"LV -> {n}")', "LV ->"]);
+    expect(rowCount(traced, n("exit 1"))).toBe(1);
+    // The command as written shows behind Raw only: a match nothing else holds still finds the card,
+    // once (the same rows as crates/tf-hostd/src/find/rows.rs) …
+    expect(rowCount(traced, n("echo"))).toBe(1);
+    // … and adds nothing where the card shows a match.
+    expect(rowCount(traced, n("LV ->"))).toBe(2);
+    expect(rowCount(traced, n("printf"))).toBe(0);
+    // without rows, the command shows whole as before
+    expect(rowCount(tool({ view: { type: "bash", command, output: "", background: false, timedOut: false, script: { rows: [], traced: false } } }), n("echo"))).toBe(1);
+  });
+
+  test("a Past sessions match in a traced call's command opens on its card", () => {
+    // search.* indexes the call's arguments: `echo` is in the command, the card shows the script.
+    const command = 'n=$(basename "$d")\necho "LV -> $n"';
+    const script = { rows: [{ depth: 0, segments: [{ text: 'print(f"LV -> {n}")' }] }], traced: true };
+    const row = tool({ id: "t:7", callId: "7", at: 70, view: { type: "bash", command, output: "", background: false, timedOut: false, script } });
+    const later = user("u9", "echo again", 90);
+    const rows = matchRows(["t:7", "u9"], { "t:7": row, u9: later }, n("echo"), null);
+    expect(resolveTarget(rows, { rowId: "t:7", at: 70 })).toEqual({ id: "t:7", n: 0 });
+  });
+
   test("an eval call is searched in its code as written, not in its arguments' JSON", () => {
     const code = 'name = "panic"\nprint(f"{name}!")';
     const single = tool({ tool: "eval", title: "Say it", args: { language: "py", code, title: "Say it" }, output: "\x1b[1mpanic!\x1b[0m" });

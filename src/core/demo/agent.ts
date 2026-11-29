@@ -58,7 +58,7 @@ export interface SimHost {
 type Active =
   | { k: "think"; itemId: string; start: number; ms: number; text: string; shown: number }
   | { k: "say"; itemId: string; text: string; shown: number; rate: number }
-  | { k: "tool"; itemId: string; start: number; spec: ToolSpec; outShown: number; output: string; subs: TaskSub[]; irc: Map<string, string> }
+  | { k: "tool"; itemId: string; start: number; spec: ToolSpec; outShown: number; output: string; subs: TaskSub[]; irc: Map<string, string>; frame: number }
   | { k: "retry"; until: number }
   | { k: "wait"; until: number };
 
@@ -1113,10 +1113,10 @@ export class AgentSim {
           args: spec.args,
           status: "running",
           truncated: false,
-          view: spec.view?.type === "bash" ? { ...spec.view, output: "" } : spec.subagents ? { type: "task", agents: [] } : undefined,
+          view: spec.view?.type === "bash" ? { ...spec.view, output: "", script: spec.frames?.[0]?.script ?? spec.view.script } : spec.subagents ? { type: "task", agents: [] } : undefined,
         });
         const subs = spec.subagents ? taskSubs(spec.subagents, () => `${this.agent.id}-sub-${(++this.seq).toString(36)}`) : [];
-        this.cur = { k: "tool", itemId, start: now, spec, outShown: 0, output: "", subs, irc: new Map() };
+        this.cur = { k: "tool", itemId, start: now, spec, outShown: 0, output: "", subs, irc: new Map(), frame: 0 };
         this.agent.live = { ...this.agent.live, line: spec.title };
         this.termLine(`\r\n\x1b[36m⏺ ${spec.tool}\x1b[0m ${spec.title}\r\n`);
         if (spec.silent) this.silentSince = now;
@@ -1236,8 +1236,16 @@ export class AgentSim {
     const spec = c.spec;
     const elapsed = now - c.start;
     const lines = spec.output ?? [];
+    // A traced bash call: its script view moves on frame by frame, with what it printed by then.
+    const frame = spec.frames?.findLastIndex((f) => f.at <= elapsed) ?? -1;
+    const shown = spec.frames?.[frame];
+    if (shown && frame !== c.frame) {
+      c.frame = frame;
+      const item = this.byId.get(c.itemId);
+      if (item?.kind === "tool" && item.view?.type === "bash") this.put({ ...item, view: { ...item.view, script: shown.script } });
+    }
     if (!spec.silent && lines.length) {
-      const target = Math.min(lines.length, Math.floor((lines.length * elapsed) / Math.max(1, spec.ms)) + 1);
+      const target = Math.min(lines.length, shown ? shown.printed : Math.floor((lines.length * elapsed) / Math.max(1, spec.ms)) + 1);
       while (c.outShown < target) {
         const line = `${lines[c.outShown] ?? ""}\n`;
         c.outShown++;

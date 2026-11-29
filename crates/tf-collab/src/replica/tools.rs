@@ -8,8 +8,8 @@ use serde::Deserialize as _;
 use serde_json::Value;
 use tf_proto::{
     AskQuestion, AskView, BashView, ContextUsage, DiffView, FileDiff, FileStatus, ImageView, PresentKind, PresentedArtifact, ReadView,
-    SearchHit, SearchView, Subagent, SubagentStatus, TaskView, TodoPhase, TodoStatus, TodoTask, TodoView, ToolStatus, ToolView,
-    WebSource, WebView,
+    SearchHit, SearchView, ShellScript, Subagent, SubagentStatus, TaskView, TodoPhase, TodoStatus, TodoTask, TodoView, ToolStatus,
+    ToolView, WebSource, WebView,
 };
 
 use super::util::{arr, b, clip, content_images, content_text, f, first_line, lang_of, non_empty, s, u};
@@ -239,6 +239,22 @@ fn presented_name(name: &str) -> Option<(&str, u32, &str)> {
     (slug_ok && ext_ok).then_some((slug, version, ext))
 }
 
+/// omp's script view of a `bash` call (the TeleFlock bridge ≥ 2.8.0 sends it as `shellViz`); a
+/// malformed one is no script.
+pub(crate) fn shell_script(v: &Value) -> Option<ShellScript> {
+    ShellScript::deserialize(v).ok()
+}
+
+/// A `bash` call's deadline in seconds as omp ran it: `details.timeoutSeconds`, else the `timeout`
+/// argument; none when omp ran it without one (`details.timeoutDisabled`).
+fn bash_timeout(args: &Value, details: Option<&Value>) -> Option<u32> {
+    if details.is_some_and(|d| b(d, "timeoutDisabled")) {
+        return None;
+    }
+    let secs = details.and_then(|d| d.get("timeoutSeconds")).or_else(|| args.get("timeout")).and_then(Value::as_f64)?;
+    (secs.is_finite() && secs > 0.0).then(|| secs.round().min(f64::from(u32::MAX)) as u32)
+}
+
 /// Rich view for a tool. `result` is `{content, details}` (final or partial); `is_error` is
 /// `Some` for final results.
 pub(crate) fn view(name: &str, args: &Value, result: Option<&Value>, is_error: Option<bool>) -> Option<ToolView> {
@@ -251,12 +267,16 @@ pub(crate) fn view(name: &str, args: &Value, result: Option<&Value>, is_error: O
     match name {
         "bash" => Some(ToolView::Bash(BashView {
             command: s(args, "command").unwrap_or("").to_owned(),
-            cwd: non_empty(args, "cwd").map(str::to_owned),
+            // omp ≥ 19.3 takes no `cwd` argument: it hoists a leading `cd <dir> &&` (or `;`) out of
+            // the command into `details.cwd` (the traced script is what follows it).
+            cwd: non_empty(args, "cwd").or_else(|| details.and_then(|d| non_empty(d, "cwd"))).map(str::to_owned),
             // Live output streams into ToolItem.output; the final view carries it too.
             output: if finished { text } else { String::new() },
             exit_code: details.and_then(|d| d.get("exitCode")).and_then(Value::as_i64).map(|c| c as i32),
             background: b(args, "async") || details.is_some_and(|d| d.get("async").is_some()),
             timed_out: details.is_some_and(|d| b(d, "timedOut")),
+            script: details.and_then(|d| d.get("shellViz")).and_then(shell_script),
+            timeout_s: bash_timeout(args, details),
         })),
         "edit" | "ast_edit" => {
             let d = details?;

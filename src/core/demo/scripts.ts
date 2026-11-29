@@ -1,6 +1,7 @@
-import type { Answer, ChangedFile, NeedsOption, PlanReview, PresentedArtifact, Subagent, ToolView, UiKind } from "@/core/gen";
+import type { Answer, ChangedFile, NeedsOption, PlanReview, PresentedArtifact, ShellScript, Subagent, ToolView, UiKind } from "@/core/gen";
 import { fileBody } from "./codegen";
 import type { Rng } from "./rng";
+import { lvWritesStep } from "./shellTrace";
 
 /** A tool call the simulated agent makes. */
 export interface ToolSpec {
@@ -24,6 +25,15 @@ export interface ToolSpec {
   silent?: boolean;
   /** `present` (bridge ≥ 2.3.0): the document it showed the user, on the finished row (`ToolItem.artifact`). */
   artifact?: PresentedArtifact;
+  /** A traced bash call while it runs: its script view frame by frame (the view's own `script` is the finished one). */
+  frames?: ScriptFrame[];
+}
+
+/** From `at` ms into a traced bash call's run: omp's script view then, with the first `printed` output lines out. */
+export interface ScriptFrame {
+  at: number;
+  script: ShellScript;
+  printed: number;
 }
 
 export interface SubagentSpec {
@@ -487,8 +497,11 @@ export function poolTurn(): Step[] {
   ];
 }
 
+/** ci opens mid-run on a traced bash call (`LV_BACKDATE_MS` in), then waits for the warm CI run. */
 export function ciTurn(): Step[] {
   return [
+    lvWritesStep(),
+    say("That window measured nothing: VM 102 has no LV on this host (`readlink` found no device), and `dmsetup` lists disks for VMs 101, 103, 104, 112 and 113. The runners are VMs 112 and 113; I'll measure those during the warm run."),
     {
       t: "tool",
       spec: {

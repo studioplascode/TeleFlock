@@ -1,15 +1,16 @@
 import type { ToolItem, TranscriptItem } from "@/core/gen";
 import { stripAnsi } from "../lib/ansi";
 import { shownEvalCells } from "../tools/evalArgs";
+import { rowText } from "../tools/shellScript";
 import { countIn, type Needle } from "./match";
 
 /**
  * What Find in a session searches in a transcript row: the text its card shows (prompt and reply
  * text, thinking, tool titles, arguments, an eval call's code, outputs without ANSI escapes, errors,
  * the fields of a tool's rich view). tf-hostd's `find/rows.rs` lists the same fields for the rows
- * the client has not loaded. Matches never span two texts. The tool's name and the cards' chrome
- * (author, time, model, status) are not searched. Views still arriving may lack fields: every field
- * is optional here.
+ * the client has not loaded, and counts them the same way (`rowCount`). Matches never span two
+ * texts. The tool's name and the cards' chrome (author, time, model, status) are not searched.
+ * Views still arriving may lack fields: every field is optional here.
  */
 export function rowTexts(item: TranscriptItem): string[] {
   const cached = textCache.get(item);
@@ -89,9 +90,17 @@ function toolTexts(t: ToolItem, add: (s: string | null | undefined) => void): vo
         const command = v.command ?? "";
         add(command.split("\n")[0]);
         add(v.cwd);
-        // A multi-line command is shown whole under the header too. (A one-line command the header
-        // cuts off shows whole there instead: the header's copy is left out, so it still counts once.)
-        if (command.includes("\n")) add(command);
+        const rows = v.script?.rows ?? [];
+        if (rows.length > 0) {
+          // omp's script view stands for the command under the header: its note and each row's text
+          // (rows.rs `shell_row_text` mirrors rowText; a match only the command holds counts once, `rowCount`).
+          add(v.script?.message);
+          for (const r of rows) add(rowText(r));
+        } else if (command.includes("\n")) {
+          // A multi-line command is shown whole under the header too. (A one-line command the header
+          // cuts off shows whole there instead: the header's copy is left out, so it still counts once.)
+          add(command);
+        }
         // Streaming output arrives on the item; the view carries the final text.
         const view = v.output ?? "";
         const out = (t.output?.length ?? 0) > view.length ? (t.output ?? "") : view;
@@ -159,15 +168,30 @@ function toolTexts(t: ToolItem, add: (s: string | null | undefined) => void): vo
 
 const countCache = new WeakMap<TranscriptItem, { key: string; count: number }>();
 
-/** Occurrences of `n` in the row's searchable text (memoised per row object and needle). */
+/**
+ * Occurrences of `n` in the row's searchable text (memoised per row object and needle). A traced
+ * bash call's script stands for its command, which the card shows as written only behind Raw: a
+ * match only the command holds still finds the row, once (Find lands on the card; a Past sessions
+ * match in the command opens there). tf-hostd's `find/rows.rs` `count` does the same.
+ */
 export function rowCount(item: TranscriptItem, n: Needle): number {
   const key = `${n.caseSensitive ? "1" : "0"}${n.text}`;
   const hit = countCache.get(item);
   if (hit && hit.key === key) return hit.count;
   let count = 0;
   for (const t of rowTexts(item)) count += countIn(t, n);
+  if (count === 0) {
+    const command = scriptedCommand(item);
+    if (command && countIn(command, n, 1) > 0) count = 1;
+  }
   countCache.set(item, { key, count });
   return count;
+}
+
+/** The command of a bash row shown as omp's script view (its card counts the script's rows instead). */
+function scriptedCommand(item: TranscriptItem): string | undefined {
+  if (item.kind !== "tool" || item.view?.type !== "bash") return undefined;
+  return (item.view.script?.rows?.length ?? 0) > 0 ? item.view.command : undefined;
 }
 
 /** Whether `text` holds the needle (for nested parts of a row that open on their own). */

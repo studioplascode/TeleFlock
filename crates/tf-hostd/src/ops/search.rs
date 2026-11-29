@@ -8,7 +8,7 @@ use std::sync::{Arc, LazyLock};
 use std::time::{Duration, UNIX_EPOCH};
 
 use serde_json::Value;
-use tf_proto::{ApiError, Empty, HistoryPage, HostMethod, PastSession, SearchPage, SearchPollParams, SearchStartParams, SessionFindParams, SessionFindResult, SessionHistoryParams, SessionReadParams, SessionRows, TranscriptItem};
+use tf_proto::{ApiError, Empty, HistoryPage, HostMethod, PastSession, SearchPage, SearchPollParams, SearchStartParams, SessionFindParams, SessionFindResult, SessionHistoryParams, SessionReadParams, SessionRows, ShellScript, TranscriptItem};
 
 use crate::clients::ClientHandle;
 use crate::find::files;
@@ -34,7 +34,7 @@ pub async fn handle(ctx: &Ctx, req: HostMethod, client: &ClientHandle) -> Result
             SEARCHES.cancel(&p.search_id);
             to_value(Empty {})
         }
-        HostMethod::SearchRead(p) => to_value(read(p).await?),
+        HostMethod::SearchRead(p) => to_value(read(ctx, p).await?),
         other => Err(ApiError::new("unknown_method", format!("`{}` is not a search method", other.name()))),
     }
 }
@@ -129,15 +129,18 @@ pub(crate) fn candidates(dir: &Path, cwd: Option<&Path>, live: &HashMap<String, 
     out
 }
 
-async fn read(p: SessionReadParams) -> Result<SessionRows, ApiError> {
+async fn read(ctx: &Ctx, p: SessionReadParams) -> Result<SessionRows, ApiError> {
     let root = omp_agent_dir().join("sessions");
-    tokio::task::spawn_blocking(move || {
+    let (path, mut rows) = tokio::task::spawn_blocking(move || {
         let path = files::session_file(&root, &p.file)?;
         let rows = files::rows(&path).map_err(|e| io_error(e, &path))?;
-        files::window(&rows, &p)
+        files::window(&rows, &p).map(|rows| (path, rows))
     })
     .await
-    .map_err(join_err)?
+    .map_err(join_err)??;
+    // Bash rows get omp's script view of their saved traces (bridge 2.8.0, `crate::shellviz`).
+    crate::shellviz::fill_from_file(&ctx.bridge, None, &ctx.paths.home, &path, &mut rows.items).await;
+    Ok(rows)
 }
 
 // ───────────────────────────── session.find ─────────────────────────────
@@ -185,13 +188,24 @@ pub async fn find_in_session(s: Arc<OmpSession>, p: SessionFindParams) -> Result
     .map_err(join_err)?
 }
 
-/// `session.find` on a parked agent: the rows of its session file.
-pub async fn find_in_file(file: String, p: SessionFindParams) -> Result<SessionFindResult, ApiError> {
+/// `session.find` on a parked agent: the rows of its session file, its bash rows with the scripts
+/// the app gets on them when it loads them (`crate::shellviz`, the same bounded fill), so a row
+/// counts the same before and after it is loaded.
+pub async fn find_in_file(ctx: &Ctx, file: String, p: SessionFindParams) -> Result<SessionFindResult, ApiError> {
     let needle = needle(&p.query, p.case_sensitive)?;
     let limit = find_limit(&p);
-    let all = file_rows(file).await?;
+    let all = file_rows(file.clone()).await?;
     let end = p.before.as_deref().and_then(|b| all.iter().position(|r| r.id() == b)).unwrap_or(all.len());
-    Ok(rows::collect(all[..end].iter().enumerate(), all.len(), &needle, limit))
+    let searched = &all[..end];
+    let scripts = crate::shellviz::file_scripts(&ctx.bridge, None, &ctx.paths.home, Path::new(&file), crate::shellviz::bare(searched).collect()).await;
+    Ok(collect_with_scripts(searched, all.len(), &scripts, &needle, limit))
+}
+
+/// [`rows::collect`] over a session file's rows (of `total`), each bash row counted with the script
+/// `scripts` holds for it, as the app counts the row once it loads it.
+fn collect_with_scripts(searched: &[TranscriptItem], total: usize, scripts: &HashMap<String, ShellScript>, needle: &Needle, limit: usize) -> SessionFindResult {
+    let scripted: HashMap<usize, TranscriptItem> = searched.iter().enumerate().filter_map(|(i, row)| Some((i, crate::shellviz::with_script(row, scripts)?))).collect();
+    rows::collect(searched.iter().enumerate().map(|(i, row)| (i, scripted.get(&i).unwrap_or(row))), total, needle, limit)
 }
 
 /// The newest `limit` rows of a parked agent's session file, the cursor naming the oldest.
@@ -248,5 +262,34 @@ mod tests {
         assert_eq!((z.live, z.agent_id.as_deref(), z.title.as_deref(), z.cwd.as_deref()), (true, Some("agent9"), Some("About w"), Some("/a")));
         let scoped = candidates(&root, Some(Path::new("/a")), &live);
         assert_eq!(scoped.len(), 2);
+    }
+
+    #[test]
+    fn a_parked_find_counts_bash_rows_with_the_scripts_the_app_gets() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("s.jsonl");
+        let command = "set +e\nd=$(readlink -f /dev/x)";
+        let lines = [
+            serde_json::json!({"type": "session", "version": 3, "id": "S", "timestamp": "2026-11-29T10:00:00.000Z", "cwd": "/w"}),
+            serde_json::json!({"type": "message", "id": "a1", "message": {"role": "assistant", "timestamp": 1, "content": [{"type": "toolCall", "id": "c1", "name": "bash", "arguments": {"command": command}}]}}),
+            serde_json::json!({"type": "message", "id": "r1", "message": {"role": "toolResult", "toolCallId": "c1", "toolName": "bash", "timestamp": 2, "content": [{"type": "text", "text": "done"}], "details": {"timeoutSeconds": 5}}}),
+        ];
+        std::fs::write(&path, lines.iter().map(Value::to_string).collect::<Vec<_>>().join("\n") + "\n").unwrap();
+        let rows = files::rows(&path).unwrap();
+        let script: ShellScript = serde_json::from_value(serde_json::json!({"rows": [
+            {"depth": 0, "segments": [{"text": "# keep going on errors"}]},
+            {"depth": 0, "segments": [{"text": "d = (readlink \"-f\" \"/dev/x\")"}]},
+        ], "traced": true}))
+        .unwrap();
+        let with = HashMap::from([("c1".to_owned(), script)]);
+        let none = HashMap::new();
+        let count = |scripts: &HashMap<String, ShellScript>, query: &str| -> u32 {
+            collect_with_scripts(&rows, rows.len(), scripts, &Needle::new(query, false).unwrap(), 100).hits.iter().map(|h| h.count).sum()
+        };
+        // Without its script the row shows the multi-line command whole under the header…
+        assert_eq!((count(&none, "set +e"), count(&none, "\"-f\"")), (2, 0));
+        // …with it (as the app gets the row it loads), the script's rows instead.
+        assert_eq!((count(&with, "set +e"), count(&with, "\"-f\"")), (1, 1));
+        assert_eq!(count(&with, "readlink -f"), 1, "a match only the command holds: once");
     }
 }

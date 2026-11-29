@@ -94,6 +94,7 @@ import {
 } from "./scripts";
 import { boardReportSteps } from "./presented";
 import { historyFor, longHistory } from "./seeds";
+import { LV_BACKDATE_MS } from "./shellTrace";
 import { demoProgram, seedDemoShells, withPaneProcesses } from "./shells";
 import { DemoParking } from "./parking";
 import { DemoResume } from "./resume";
@@ -575,7 +576,8 @@ export class DemoHost implements SimHost {
       // kanban ends its turn presenting the board's test report (a `presented` notification); the director asks for a new version now and then
       this.sims.get("kanban")?.resume([...kanbanTurn(), ...boardReportSteps(1)], 2500);
       this.sims.get("pool")?.resume(poolTurn(), 4000);
-      this.sims.get("ci")?.resume(ciTurn(), 75_000);
+      // ci opens in a traced bash call's `sleep 30`, then watches the warm CI run
+      this.sims.get("ci")?.resume(ciTurn(), LV_BACKDATE_MS);
       // quota waits out a 429: it is already in omp's retry wait when the demo opens, and has been quiet for 3 minutes
       const quota = this.sims.get("quota");
       quota?.resume(quotaTurn());
@@ -1128,11 +1130,14 @@ export class DemoHost implements SimHost {
     const p = (params ?? {}) as Record<string, unknown>;
     if (method === "ai.complete") return this.aiComplete(p);
     if (method === "ai.prewarm") return { ready: true };
-    const out = this.dispatch(method, p);
+    // session.open takes its snapshot (and subscribes) as it answers: an event in between would
+    // reach the app before the session it belongs to, and be dropped there.
+    const open = method === "session.open";
+    const out = open ? undefined : this.dispatch(method, p);
     // Small, realistic latency so spinners show briefly (creating a worktree takes a moment).
     const latency = method === "worktree.create" ? 350 : method.startsWith("git.") || method.startsWith("gh.") ? 180 : 40;
     await new Promise<void>((resolve) => this.env.clock.after(latency, resolve));
-    return out;
+    return open ? this.dispatch(method, p) : out;
   }
 
   /** `ai.complete`: deterministic answers after 600–1400 ms (`./ai`; a `ramble` by its role's speed). */

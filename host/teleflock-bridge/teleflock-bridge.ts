@@ -106,8 +106,28 @@ import type {
  *           credential. hostd moves a session off an account the provider refuses its model on.
  *         - (no flag) `turn_error` carries the failed request's `credentialId` (omp's stored
  *           credential), so hostd knows which account a refusal came from.
+ *  2.8.0: - `shellViz`: omp's script view of bash calls (omp ≥ 18.17, `display.shellVisualization`):
+ *           bash frames carry `details.shellViz`, omp's presentation of the call's trace compacted
+ *           to tf-proto's `ShellScript`, in the trace's place; `tool_execution_start` carries the
+ *           command as omp parses it (`shellViz`, `traced: false`). `shellPresent {traces}`
+ *           presents traces read from session files; the present mode (`TF_OMP_SHELLVIZ_IN` /
+ *           `TF_OMP_SHELLVIZ_OUT`) does it in a throwaway omp while no such bridge is connected.
+ *         - (no flag) bash traces never go on the wire (they went verbatim, MBs per frame).
+ *         - (no flag) loads in omp 19.3, whose extension loader refuses an extension that names a
+ *           pi-tui subpath omp lacks: the ask form's functions come from omp's
+ *           `tools/html-form/{parse,data}` (forms of omp 18.18–19.1, which kept them in pi-tui,
+ *           stay in the TUI), the context overview's attribution from omp 19's context viewer, else
+ *           the bridge's own copy, its labels from the categories' `overviewLabel`.
+ *         - (no flag) the TUI operations work on omp ≥ 19.2, whose reactive UI extensions never
+ *           reach (`ctx.ui.custom` hands a `{requestRender, size, suspend}` host, no TUI): the
+ *           bridge drives the interactive mode behind omp's ExtensionUiController (`ompMode`):
+ *           its `composer` (`onSubmit`, the draft and attachments kept, `handleDequeue`), the
+ *           queue band's model, the BTW history sheet's model, `handleBtwEscape`, the shell's
+ *           overlays and dock for `state.userWait` text (read from their nodes), `interceptInput`
+ *           for typing; /btw answers stream from omp's ephemeral turn (`runEphemeralTurn`,
+ *           `purpose: "btw"`, omp ≥ 19.0). omp ≤ 19.1 keeps the pi-tui walk.
  */
-const BRIDGE_VERSION = "2.7.0";
+const BRIDGE_VERSION = "2.8.0";
 const PROTOCOL = 1;
 const RETRY_MS = 5_000;
 const TICK_MS = 1_000;
@@ -339,6 +359,7 @@ interface BridgeSlot {
 			ompDialog?(name: OmpDialogMethod, original: AnyFn, self: unknown, args: unknown[]): unknown;
 			irc?(leg: IrcLeg): void;
 			userRun?(message: Json, session: unknown): void;
+			btwTurn?(event: BtwTurnEvent): void;
 		}
 	>;
 	/** The session command context, stored by whichever copy's /teleflock-control handler omp ran. */
@@ -402,6 +423,13 @@ function compareVersions(a: string, b: string): number {
 // Selector-only and TUI-only commands (/plan, /goal, /fork, /handoff, /export, /fast, /queue) and the
 // one-time command-context capture run through the composer's own submit handler, exactly as if the
 // operator had pressed Enter, without touching the operator's draft.
+//
+// omp ≤ 19.1 draws pi-tui components: the bridge borrows `ctx.ui.custom()` once to reach the TUI and
+// walks its component tree for the composer, the queue band and the /btw panels. omp ≥ 19.2 draws a
+// reactive node tree extensions never get (`ctx.ui.custom` hands its factory a `{requestRender, size,
+// suspend}` host): there the bridge drives the interactive mode behind omp's ExtensionUiController
+// (ompMode): its `composer` (modeComposer), `handleDequeue`, `handleBtwEscape`, the queue band's
+// model (`hud.queue`) and the shell's overlays and dock, whose nodes it reads (uiText).
 
 type Component = { children?: unknown; render?: (width: number) => string[] } & Record<string, unknown>;
 type MainEditor = Component & {
@@ -471,6 +499,349 @@ function walkAll(node: unknown, pred: (c: unknown) => boolean, out: Component[],
 
 const hasMethods = (c: unknown, names: readonly string[]): boolean =>
 	!!c && typeof c === "object" && names.every(n => typeof (c as Record<string, unknown>)[n] === "function");
+
+/** omp ≥ 19.2's prompt composer (`InteractiveModeContext.composer`, `ui/composer/composer.tsx`): its
+ *  draft is an accessor (`text()`), its attachments are arrays omp owns (changed in place, never
+ *  replaced), and omp's input loop sets `onSubmit`, Enter's handler (a promise of the dispatch). */
+type OmpComposer = {
+	onSubmit?: unknown;
+	text(): unknown;
+	setText(text: string): void;
+	/** Replaces the draft (text with `[Image #N]` markers, and its images): the chips are rebuilt. */
+	setDraft?: (text: string, images?: readonly unknown[]) => void;
+	/** The draft with every chip replaced by what it stands for. */
+	expandedText?: () => unknown;
+	/** The attachments the draft's chips stand for. */
+	chips?: () => readonly unknown[];
+	relinkImages?: () => void;
+	pendingImages: unknown[];
+	pendingImageLinks: unknown[];
+};
+
+const isOmpComposer = (c: unknown): c is OmpComposer =>
+	hasMethods(c, ["text", "setText"]) &&
+	Array.isArray((c as Record<string, unknown>).pendingImages) &&
+	Array.isArray((c as Record<string, unknown>).pendingImageLinks);
+
+/** omp ≥ 19.2's interactive mode behind its ExtensionUiController `controller` (the controller's
+ *  TS-private `ctx`, a plain field at runtime), when it has that composer; omp ≤ 19.1's has none. */
+export function ompMode(controller: unknown): Json | undefined {
+	const mode = isObj(controller) ? controller.ctx : undefined;
+	return isObj(mode) && isOmpComposer(mode.composer) ? mode : undefined;
+}
+
+/** The operator's draft over one submission (ComposerPort.hold). */
+export interface DraftHold {
+	/** Right after omp's handler returned: the attachments it was not to see go back. */
+	release(): void;
+	/** Once the command ran (or settled waiting on a dialog): what it took of the draft goes back. */
+	restore(): void;
+}
+
+/** What the bridge does with omp's main composer: legacyComposer on omp ≤ 19.1, modeComposer on omp ≥ 19.2. */
+export interface ComposerPort {
+	/** omp's Enter handler run on `text`, the draft left as it is: omp's result (a promise of the
+	 *  command where the handler returns one). */
+	enter(text: string): unknown;
+	/** Holds the draft's attachments back from a submission and gives back what the command took. */
+	hold(): DraftHold;
+	/** Alt+Up's dequeue with the draft kept: the text omp took off its queue (`undefined`: none). */
+	dequeue?: () => string | undefined;
+}
+
+/** omp ≤ 19.1: pi-tui's main editor, found in the TUI. */
+export function legacyComposer(ed: MainEditor): ComposerPort {
+	return {
+		enter: text => ed.onSubmit(text),
+		hold() {
+			const draft = ed.getText();
+			const images = ed.pendingImages;
+			const links = ed.pendingImageLinks;
+			ed.pendingImages = [];
+			if (Array.isArray(links)) ed.pendingImageLinks = [];
+			return {
+				release() {
+					// onSubmit reads the attachments synchronously; give them straight back.
+					if (ed.pendingImages.length === 0) ed.pendingImages = images;
+					if (Array.isArray(links) && (ed.pendingImageLinks?.length ?? 0) === 0) ed.pendingImageLinks = links;
+				},
+				restore() {
+					const lostText = draft !== "" && ed.getText() === "";
+					const lostImages = images.length > 0 && ed.pendingImages.length === 0;
+					if (!lostText && !lostImages) return;
+					if (ed.setDraft) ed.setDraft(lostText ? draft : ed.getText(), images);
+					else if (lostText) ed.setText(draft);
+				},
+			};
+		},
+		// omp merges the popped text ahead of the draft: the draft (text + images) goes back as it was.
+		dequeue:
+			typeof ed.onDequeue === "function"
+				? () => {
+						const draft = ed.getText();
+						const images = [...ed.pendingImages];
+						const links = Array.isArray(ed.pendingImageLinks) ? [...ed.pendingImageLinks] : undefined;
+						ed.onDequeue!();
+						const merged = ed.getText();
+						let text = merged;
+						if (draft.trim() && merged.endsWith(draft)) text = merged.slice(0, merged.length - draft.length).replace(/\n\n$/, "");
+						ed.pendingImages = images;
+						if (links) {
+							ed.pendingImageLinks = links;
+							if ("imageLinks" in ed) ed.imageLinks = links;
+						}
+						if (ed.setDraft) ed.setDraft(draft, images);
+						else ed.setText(draft);
+						return text;
+					}
+				: undefined,
+	};
+}
+
+/** Texts omp ≥ 19.2's dequeue pops from (the input controller's `#popLastQueuedMessage`): the viewed
+ *  session's queue, the compaction queue and a queued `/compact`. */
+function dequeueable(mode: Json): string[] {
+	const out: string[] = [];
+	const session = isObj(mode.viewSession) ? mode.viewSession : mode.session;
+	if (isObj(session) && typeof session.getQueuedMessages === "function") {
+		const q: unknown = (session.getQueuedMessages as () => unknown).call(session);
+		if (isObj(q)) for (const list of [q.steering, q.followUp]) if (Array.isArray(list)) for (const t of list) if (typeof t === "string") out.push(t);
+	}
+	if (Array.isArray(mode.compactionQueuedMessages)) for (const e of mode.compactionQueuedMessages) if (isObj(e) && typeof e.text === "string") out.push(e.text);
+	if (isObj(mode.yieldCompaction) && typeof mode.yieldCompaction.text === "string") out.push(mode.yieldCompaction.text);
+	return out;
+}
+
+/** omp ≥ 19.2's draft as modeComposer saves it: its text, expansion and chip count, its attachments. */
+interface SavedDraft {
+	text: string;
+	expanded?: string;
+	chips: number;
+	images: unknown[];
+	links: unknown[];
+}
+
+/** omp ≥ 19.2: the interactive mode's composer (OmpComposer) and its dequeue (`handleDequeue`). */
+export function modeComposer(mode: Json): ComposerPort {
+	const composer = mode.composer as OmpComposer;
+	const replace = (list: unknown[], items: readonly unknown[]): void => {
+		list.splice(0, list.length, ...items);
+	};
+	const relink = (): void => {
+		try {
+			composer.relinkImages?.();
+		} catch {
+			// the chips' links only
+		}
+	};
+	const save = (): SavedDraft => ({
+		text: String(composer.text()),
+		expanded: typeof composer.expandedText === "function" ? String(composer.expandedText()) : undefined,
+		chips: typeof composer.chips === "function" ? composer.chips().length : 0,
+		images: [...composer.pendingImages],
+		links: [...composer.pendingImageLinks],
+	});
+	/** `d` back: its text (setText keeps what its chips stand for), its attachments in place. */
+	const put = (d: SavedDraft, text: boolean, attachments: boolean): void => {
+		if (text) {
+			composer.setText(d.text);
+			const chips = typeof composer.chips === "function" ? composer.chips().length : d.chips;
+			if (chips < d.chips && d.expanded !== undefined && typeof composer.setDraft === "function") {
+				// A command cleared the draft wholesale (`clearDraft`), and with it what the chips stood
+				// for: the draft comes back from its expansion, its images as chips again.
+				composer.setDraft(d.expanded, d.images);
+				replace(composer.pendingImageLinks, d.links);
+				relink();
+				return;
+			}
+		}
+		if (attachments) {
+			replace(composer.pendingImages, d.images);
+			replace(composer.pendingImageLinks, d.links);
+			relink();
+		}
+	};
+	const handleDequeue = mode.handleDequeue;
+	return {
+		enter(text) {
+			const submit = composer.onSubmit;
+			if (typeof submit !== "function") return fail("unsupported", "omp's composer takes no input yet");
+			return (submit as AnyFn).call(composer, text);
+		},
+		hold() {
+			const draft = save();
+			replace(composer.pendingImages, []);
+			replace(composer.pendingImageLinks, []);
+			return {
+				release() {
+					// omp's handler takes the attachments synchronously, before its first await.
+					if (draft.images.length > 0 && composer.pendingImages.length === 0) put(draft, false, true);
+				},
+				restore() {
+					const now = String(composer.text());
+					const lostText = draft.text !== "" && now === "";
+					const lostImages = draft.images.length > 0 && composer.pendingImages.length === 0;
+					if (lostText || lostImages) put(draft, lostText, lostImages);
+				},
+			};
+		},
+		dequeue:
+			typeof handleDequeue === "function"
+				? () => {
+						const before = dequeueable(mode);
+						const draft = save();
+						(handleDequeue as AnyFn).call(mode);
+						const merged = String(composer.text());
+						const after = dequeueable(mode);
+						// What left omp's queues; else what came ahead of the draft (a `=>` queue line as its body).
+						const left = (t: string): boolean => before.filter(x => x === t).length > after.filter(x => x === t).length;
+						let text = before.find(left);
+						if (text === undefined && merged !== draft.text) {
+							text = draft.text.trim() && merged.endsWith(draft.text) ? merged.slice(0, merged.length - draft.text.length).replace(/\n\n$/, "") : merged;
+							text = text.replace(/^[-=]>\s*/, "");
+						}
+						put(draft, true, true);
+						return text;
+					}
+				: undefined,
+	};
+}
+
+/** A node of omp ≥ 19.2's reactive UI (pi-tui's `UiNode`): its kind, resolved props and children. */
+type UiNodeLike = { kind: string; props(): unknown; children(): unknown };
+const isUiNode = (n: unknown): n is UiNodeLike =>
+	isObj(n) && typeof n.kind === "string" && typeof n.props === "function" && typeof n.children === "function";
+
+const uiProps = (n: UiNodeLike): Json => {
+	try {
+		const p = n.props();
+		return isObj(p) ? p : {};
+	} catch {
+		return {};
+	}
+};
+
+const uiKids = (n: UiNodeLike): unknown[] => {
+	try {
+		const kids = n.children();
+		return Array.isArray(kids) ? kids : [];
+	} catch {
+		return [];
+	}
+};
+
+/** Nodes that show nothing to read. */
+const UI_SILENT: Record<string, true> = { icon: true, spacer: true, rule: true, spinner: true, image: true, media: true, web: true, chart: true, meter: true, toast: true };
+/** Kinds whose `title` is their heading (elsewhere it is a hover tip). */
+const UI_TITLED: Record<string, true> = { card: true, section: true, picker: true, tool: true };
+/** Kinds whose children lie side by side. */
+const UI_ROWS: Record<string, true> = { row: true, buttons: true, seg: true };
+
+/**
+ * What a node of omp ≥ 19.2's UI says, as text rows: its text in tree order, a `row`'s parts on one
+ * line, everything else below each other; a canvas (an extension's rows object) painted at `width`.
+ * omp's painters are no part of the extension API: this is what the rows say, not their look.
+ */
+export function uiText(node: unknown, width: number, depth = 0): string[] {
+	if (!isUiNode(node) || depth > 48 || UI_SILENT[node.kind]) return [];
+	const p = uiProps(node);
+	const own: string[] = [];
+	/** A pi-wire `TspText`: a string or styled spans (`{t}`). */
+	const add = (v: unknown): void => {
+		const s = typeof v === "string" ? v : Array.isArray(v) ? v.map(span => (isObj(span) && typeof span.t === "string" ? span.t : "")).join("") : "";
+		if (s) own.push(...s.split("\n"));
+	};
+	if (node.kind === "canvas") {
+		try {
+			const rows: unknown = typeof p.paint === "function" ? (p.paint as (w: number) => unknown)(width) : undefined;
+			if (Array.isArray(rows)) for (const r of rows) if (typeof r === "string") own.push(r);
+		} catch {
+			// a canvas that cannot paint says nothing
+		}
+	}
+	if (UI_TITLED[node.kind]) {
+		add(p.title);
+		add(p.subtitle);
+	}
+	add(p.head);
+	if (typeof p.text === "string") add(p.text);
+	else add(p.spans);
+	add(p.label);
+	add(p.detail);
+	if (node.kind === "kbd" && Array.isArray(p.keys)) own.push(p.keys.filter(k => typeof k === "string").join("+"));
+	if (node.kind === "picker" && Array.isArray(p.items)) for (const item of p.items) if (isObj(item)) add(item.label);
+	const parts = uiKids(node)
+		.map(k => uiText(k, width, depth + 1))
+		.filter(rows => rows.length > 0);
+	if (!UI_ROWS[node.kind] || parts.length < 2) return [...own, ...parts.flat()];
+	// Side by side: the first rows on one line, the rest below.
+	return [...own, parts.map(rows => rows[0]!.trim()).filter(Boolean).join(" "), ...parts.flatMap(rows => rows.slice(1))];
+}
+
+/** omp ≥ 19.2's queue band (the dock's `pendingMessages`): its model's groups (`hud.queue.groups()`). */
+export function queueBand(mode: Json): { steering: string[]; followUp: string[] } | undefined {
+	const queue = isObj(mode.hud) ? mode.hud.queue : undefined;
+	const groups: unknown = isObj(queue) && typeof queue.groups === "function" ? (queue.groups as () => unknown)() : undefined;
+	if (!Array.isArray(groups)) return undefined;
+	const out = { steering: [] as string[], followUp: [] as string[] };
+	for (const g of groups) {
+		if (!isObj(g) || !Array.isArray(g.messages)) continue;
+		const list = g.label === "Steering" ? out.steering : g.label === "After yield" ? out.followUp : undefined;
+		if (list) for (const m of g.messages) if (typeof m === "string") list.push(m);
+	}
+	return out;
+}
+
+/** omp ≥ 19.2's open overlays (`shell.overlays.nodes()`), topmost first. */
+function overlayNodes(mode: Json): UiNodeLike[] {
+	const overlays = isObj(mode.shell) ? mode.shell.overlays : undefined;
+	try {
+		const nodes: unknown = isObj(overlays) && typeof overlays.nodes === "function" ? (overlays.nodes as () => unknown)() : undefined;
+		return Array.isArray(nodes) ? nodes.filter(isUiNode).reverse() : [];
+	} catch {
+		return [];
+	}
+}
+
+/** omp ≥ 19.2's BTW history sheet's model (`BtwHistoryModel`), held in its view's `term` prop. */
+export type BtwHistoryModelLike = {
+	records: Array<{ id?: unknown }>;
+	openFollowUp(recordId: string): boolean;
+	showRecord(recordId: string): void;
+	setDraft(draft: { text: string; cursor: number }): void;
+	submitFollowUp(): unknown;
+	options?: { onCancel?: (record: unknown) => void };
+};
+
+/** The model of omp ≥ 19.2's open BTW history sheet (an overlay), if one is open. */
+export function btwHistoryModel(mode: Json): BtwHistoryModelLike | undefined {
+	const find = (node: UiNodeLike, depth: number): BtwHistoryModelLike | undefined => {
+		const term = uiProps(node).term;
+		const model = isObj(term) ? term.model : undefined;
+		if (hasMethods(model, ["openFollowUp", "showRecord", "setDraft", "submitFollowUp"]) && Array.isArray((model as Json).records)) return model as BtwHistoryModelLike;
+		if (depth >= 4) return undefined;
+		for (const kid of uiKids(node)) {
+			const hit = isUiNode(kid) ? find(kid, depth + 1) : undefined;
+			if (hit) return hit;
+		}
+		return undefined;
+	};
+	for (const node of overlayNodes(mode)) {
+		const hit = find(node, 0);
+		if (hit) return hit;
+	}
+	return undefined;
+}
+
+/** Whether omp ≥ 19.2 draws natively (Tern): its /btw has no inline panel there. */
+const nativeUi = (mode: Json): boolean => {
+	const shell = mode.shell;
+	try {
+		return isObj(shell) && typeof shell.native === "function" && (shell.native as () => unknown)() === true;
+	} catch {
+		return false;
+	}
+};
 
 // ─── /btw records ──────────────────────────────────────────────────────────────────────────────
 // omp keeps every /btw conversation ("topic") as `<artifacts>/btw-history/entry-<id>.json`:
@@ -812,11 +1183,257 @@ export function withoutFallbackCredit(message: unknown): unknown {
 	return rest;
 }
 
+// ─── 2.8.0: omp's script view of bash calls (`caps.shellViz`) ─────────────────────────────────────
+// omp ≥ 18.17 traces each bash call its embedded shell runs (`display.shellVisualization`, on by
+// default) and puts the trace in the call's `details.trace`: up to 20k history records, 2 MiB of
+// output, 8 MiB in all, in every throttled update and again in the result. The bridge presents it
+// the way omp's transcript does (its shell engine's pseudo view with every layer on, read from the
+// run's native RunTrace, else from the trace restored once), compacts that to the rows TeleFlock
+// draws (tf-proto `ShellScript`) and sends it as `details.shellViz` in the trace's place; a call
+// that has not run yet gets its parsed command (docs/bridge-protocol.md "Script view").
+
+/** Largest script (as JSON) a frame carries; a bigger one is left out (the card shows the command). */
+const MAX_SCRIPT_BYTES = 256 * 1024;
+/** Traces one `shellPresent` request may carry. */
+export const MAX_PRESENT_TRACES = 64;
+/** Calls whose end script the presenter keeps for the result message that repeats the end's trace. */
+const RECENT_SCRIPTS = 64;
+const SHELL_STATES: Record<string, true> = { pending: true, running: true, ok: true, fail: true, skipped: true };
+const SHELL_EFFECTS: Record<string, true> = { network: true, write: true, destructive: true, secret: true, privilege: true, background: true };
+/** Rows whose compound statement's outcome omp draws on the statements inside it, never in their own gutter. */
+const STRUCTURAL_ROLES: Record<string, true> = { head: true, mid: true, tail: true };
+
+/** omp's two presentations (what its `ui/tools/shell-viz` `presentShellTrace` / `presentShellScript`
+ *  do), from the modules omp serves extensions: `ShellVizPresentation`s, `undefined` when the engine
+ *  refuses the input. */
+export interface ShellVizKit {
+	/** A traced run: the live run omp bound the trace to, else the trace restored (omp keeps it on the object). */
+	trace(trace: object): unknown;
+	/** A command before it runs; absent without omp's native `RunTrace`. */
+	script?(command: string): unknown;
+}
+
+/** The kit from omp's `tools/shell-viz` (`shellVisualization`, `readShellPresentation`,
+ *  `defaultShellVizPreferences`: pseudo view, every layer, live) and the native `RunTrace`;
+ *  `undefined` without the former (omp < 18.17). */
+export function shellVizKit(core: Json | undefined, natives: Json | undefined): ShellVizKit | undefined {
+	const visualization = core?.shellVisualization;
+	const read = core?.readShellPresentation;
+	const preferences = core?.defaultShellVizPreferences;
+	if (typeof visualization !== "function" || typeof read !== "function" || typeof preferences !== "function") return undefined;
+	const RunTrace = natives?.RunTrace;
+	return {
+		trace: trace => {
+			const source: unknown = visualization(trace);
+			return source === undefined || source === null ? undefined : read(source, preferences(), trace);
+		},
+		script: typeof RunTrace === "function" ? command => read(new (RunTrace as new (script: string) => object)(command), preferences()) : undefined,
+	};
+}
+
+/** omp's shell visualization: root exports of those names, else the literal subpath imports (omp's
+ *  UI module `ui/tools/shell-viz` is not among the modules it serves extensions). */
+async function probeShellViz(ns: Record<string, unknown>, load: (mod: Promise<unknown>) => Promise<Json | undefined>): Promise<ShellVizKit | undefined> {
+	const root = shellVizKit(ns, ns);
+	if (root) return root;
+	const [core, natives] = await Promise.all([load(import("@oh-my-pi/pi-coding-agent/tools/shell-viz")), load(import("@oh-my-pi/pi-natives"))]);
+	return shellVizKit(core, natives);
+}
+
+/** omp's `display.shellVisualization` handle (`modes/settings`), read against the AgentSession. */
+interface ShellVizSetting {
+	get(scope: object): unknown;
+}
+
+async function probeShellVizSetting(ns: Record<string, unknown>, load: (mod: Promise<unknown>) => Promise<Json | undefined>): Promise<ShellVizSetting | undefined> {
+	const isSetting = (v: unknown): v is ShellVizSetting => isObj(v) && typeof v.get === "function";
+	if (isSetting(ns.cfgDisplayShellVisualization)) return ns.cfgDisplayShellVisualization;
+	const handle: unknown = (await load(import("@oh-my-pi/pi-coding-agent/modes/settings")))?.cfgDisplayShellVisualization;
+	return isSetting(handle) ? handle : undefined;
+}
+
+const someText = (v: unknown): string | undefined => (typeof v === "string" && v ? v : undefined);
+
+/**
+ * omp's `ShellVizPresentation` as tf-proto's `ShellScript`: per row its depth, state, segments
+ * (text, style, state, active, tip), effects (kind, glyph, label), meta and annotations (name,
+ * value, `truncated` when omp kept only the start of the value), plus `running`, `executing`,
+ * `traced` and omp's `message`. Node ids, ranges, details, the output, the original pane, the
+ * watch list, preferences and the timeline stay behind. omp's two failure marks need a row's role
+ * and each segment's execution node, which stay behind too, so they are resolved here: a failed
+ * row keeps `fail` only where omp draws its gutter × (never on a compound statement's head, mid or
+ * tail row) or alongside its inline marks, and a segment keeps `fail` only where omp draws an
+ * inline × (the first failed segment of each command). Other segment states are sent where they
+ * differ from the row's, `active: false` only inside an active row. `undefined` for something
+ * that is no presentation, or a script over {@link MAX_SCRIPT_BYTES}.
+ */
+export function compactShellScript(presentation: unknown, traced: boolean): Json | undefined {
+	if (!isObj(presentation) || !Array.isArray(presentation.rows)) return undefined;
+	const rows: Json[] = [];
+	for (const row of presentation.rows) {
+		if (!isObj(row) || !Array.isArray(row.segments)) return undefined;
+		const rowActive = row.active === true;
+		const failedInSegments = row.segments.some(s => isObj(s) && s.state === "fail");
+		const marked = new Set<string>();
+		const segments: Json[] = [];
+		for (const seg of row.segments) {
+			if (!isObj(seg) || typeof seg.text !== "string") return undefined;
+			const out: Json = { text: seg.text };
+			const style = someText(seg.style);
+			if (style) out.style = style;
+			let state = typeof seg.state === "string" && SHELL_STATES[seg.state] ? seg.state : undefined;
+			if (state === "fail") {
+				const execution = someText(seg.executionNode) ?? someText(seg.node) ?? someText(row.node);
+				if (execution !== undefined && !marked.has(execution)) marked.add(execution);
+				else state = undefined;
+			}
+			if (state) out.state = state;
+			if (seg.active === true || (seg.active === false && rowActive)) out.active = seg.active;
+			const tip = someText(seg.tip);
+			if (tip) out.tip = tip;
+			segments.push(out);
+		}
+		let rowState = typeof row.state === "string" && SHELL_STATES[row.state] ? row.state : undefined;
+		if (rowState === "fail" && (STRUCTURAL_ROLES[String(row.role)] || (failedInSegments && marked.size === 0))) rowState = undefined;
+		for (const seg of segments) if (seg.state !== undefined && seg.state !== "fail" && seg.state === rowState) delete seg.state;
+		const out: Json = { depth: typeof row.depth === "number" && Number.isFinite(row.depth) && row.depth > 0 ? Math.floor(row.depth) : 0 };
+		if (rowActive) out.active = true;
+		if (rowState) out.state = rowState;
+		out.segments = segments;
+		// omp's `label` is the kind's word ("network"); its `why` says what the row does ("curl → example.com …").
+		const effects = (Array.isArray(row.effects) ? row.effects : [])
+			.filter((e): e is Json => isObj(e) && typeof e.kind === "string" && SHELL_EFFECTS[e.kind] === true && typeof e.glyph === "string" && typeof e.label === "string")
+			.map(e => ({ kind: e.kind, glyph: e.glyph, label: someText(e.why) ?? e.label }));
+		if (effects.length) out.effects = effects;
+		const meta = someText(row.meta);
+		if (meta) out.meta = meta;
+		const annotations = (Array.isArray(row.annotations) ? row.annotations : [])
+			.filter((w): w is Json => isObj(w) && typeof w.name === "string" && typeof w.value === "string")
+			.map(w => {
+				const value = w.value as string;
+				const truncated = typeof w.fullLength === "number" && w.fullLength > Buffer.byteLength(value, "utf8");
+				return truncated ? { name: w.name, value, truncated } : { name: w.name, value };
+			});
+		if (annotations.length) out.annotations = annotations;
+		rows.push(out);
+	}
+	const script: Json = { rows };
+	if (presentation.running === true) script.running = true;
+	if (presentation.executing === true) script.executing = true;
+	script.traced = traced;
+	const message = someText(presentation.message);
+	if (message) script.message = message;
+	return JSON.stringify(script).length > MAX_SCRIPT_BYTES ? undefined : script;
+}
+
+/** The bridge's presenter over omp's kit: compacts, never throws (an error is a frame without a
+ *  script), and keeps each call's end script for its result message, whose trace omp hands over
+ *  as a copy that only a restore could present (tens of ms for a big one). */
+export class ShellPresenter {
+	readonly #ends = new Map<string, { seq: unknown; script: Json | undefined }>();
+
+	constructor(
+		readonly kit: () => ShellVizKit | undefined,
+		/** omp's `display.shellVisualization` now: off, a call that has not run gets no script (omp shows the command). */
+		readonly enabled: () => boolean = () => true,
+		readonly log: (msg: string) => void = () => {},
+	) {}
+
+	/** The script of a traced run (a `ShellTrace`). `end`: the call's end (kept for `settled`);
+	 *  `settled`: its result message or session entry, which reuses the end's when the trace is the
+	 *  same (`seq`). */
+	trace(trace: unknown, callId: string | undefined, phase: "live" | "end" | "settled" = "live"): Json | undefined {
+		const kit = this.kit();
+		if (!kit || !isObj(trace)) return undefined;
+		const ended = phase === "settled" && callId ? this.#ends.get(callId) : undefined;
+		if (ended && ended.seq !== undefined && ended.seq === trace.seq) return ended.script;
+		let script: Json | undefined;
+		try {
+			script = compactShellScript(kit.trace(trace), true);
+		} catch (err) {
+			this.log(`shell trace: ${String(err)}`);
+		}
+		if (phase === "end" && callId) {
+			this.#ends.delete(callId);
+			this.#ends.set(callId, { seq: trace.seq, script });
+			for (const id of this.#ends.keys()) {
+				if (this.#ends.size <= RECENT_SCRIPTS) break;
+				this.#ends.delete(id);
+			}
+		}
+		return script;
+	}
+
+	/** The script of a call that has not run: its command as omp's engine reads it (`traced: false`). */
+	command(command: unknown): Json | undefined {
+		const kit = this.kit();
+		if (!kit?.script || typeof command !== "string" || !command.trim()) return undefined;
+		try {
+			if (!this.enabled()) return undefined;
+			return compactShellScript(kit.script(command), false);
+		} catch (err) {
+			this.log(`shell script: ${String(err)}`);
+			return undefined;
+		}
+	}
+}
+
+/** A bash result's `details` as the feed sends it: never the trace; its script in `shellViz` when
+ *  `script` makes one. Unchanged without a trace. */
+function wireBashDetails(details: unknown, script: (trace: unknown) => Json | undefined): unknown {
+	if (!isObj(details) || !("trace" in details)) return details;
+	const { trace, ...rest } = details;
+	const shellViz = script(trace);
+	return shellViz ? { ...rest, shellViz } : rest;
+}
+
+/** A bash `toolResult` message (an event's, or a session entry's) with its trace presented:
+ *  `shell` absent, only without the trace. */
+function wireBashMessage(message: Json, shell: ShellPresenter | undefined): Json {
+	const callId = strField(message, "toolCallId");
+	const details = wireBashDetails(message.details, trace => shell?.trace(trace, callId, "settled"));
+	return details === message.details ? message : { ...message, details };
+}
+
+const isBashResult = (message: unknown): message is Json => isObj(message) && message.role === "toolResult" && message.toolName === "bash";
+
+/** A session entry as the feed sends it (a `resync` of a session omp has not written yet). */
+export function wireEntry(entry: unknown, shell?: ShellPresenter): unknown {
+	if (!isObj(entry) || entry.type !== "message" || !isBashResult(entry.message)) return entry;
+	const message = wireBashMessage(entry.message, shell);
+	return message === entry.message ? entry : { ...entry, message };
+}
+
+/**
+ * Saved traces (a session file's `details.trace`) as scripts, `null` where omp presents none: the
+ * `shellPresent` op and the present mode. One trace per macrotask, so omp's event loop runs in
+ * between (restoring a big trace takes omp tens of ms).
+ */
+export async function presentTraces(kit: ShellVizKit, traces: readonly unknown[]): Promise<Array<Json | null>> {
+	const scripts: Array<Json | null> = [];
+	for (const [i, trace] of traces.entries()) {
+		if (i > 0) {
+			const { promise, resolve } = Promise.withResolvers<void>();
+			setTimeout(resolve, 0);
+			await promise;
+		}
+		let script: Json | undefined;
+		try {
+			script = isObj(trace) ? compactShellScript(kit.trace(trace), true) : undefined;
+		} catch {
+			script = undefined;
+		}
+		scripts.push(script ?? null);
+	}
+	return scripts;
+}
+
 /** The event as the live feed sends it: collab's shape minus payloads hostd gets elsewhere
  *  (`assistantMessageEvent.partial`/`.message` repeat `message`; `agent_end.messages` and
- *  `turn_end.message`/`.toolResults` repeat the turn's `message_end` frames) and minus a refusal's
- *  fallback credit (see withoutFallbackCredit). */
-export function wireEvent(ev: Json): Json {
+ *  `turn_end.message`/`.toolResults` repeat the turn's `message_end` frames), minus a refusal's
+ *  fallback credit (see withoutFallbackCredit), and (2.8.0) with bash traces replaced by their
+ *  scripts (`shell`; without one, only dropped). */
+export function wireEvent(ev: Json, shell?: ShellPresenter): Json {
 	switch (ev.type) {
 		case "message_update": {
 			const ame = ev.assistantMessageEvent;
@@ -827,8 +1444,25 @@ export function wireEvent(ev: Json): Json {
 		}
 		case "message_start":
 		case "message_end": {
-			const message = withoutFallbackCredit(ev.message);
+			let message = withoutFallbackCredit(ev.message);
+			// The result's start repeats its end: only the end is presented (hostd reads that one).
+			if (isBashResult(message)) message = wireBashMessage(message, ev.type === "message_end" ? shell : undefined);
 			return message === ev.message ? ev : { ...ev, message };
+		}
+		case "tool_execution_start": {
+			const shellViz = ev.toolName === "bash" ? shell?.command(isObj(ev.args) ? ev.args.command : undefined) : undefined;
+			return shellViz ? { ...ev, shellViz } : ev;
+		}
+		case "tool_execution_update":
+		case "tool_execution_end": {
+			if (ev.toolName !== "bash") return ev;
+			const field = ev.type === "tool_execution_end" ? "result" : "partialResult";
+			const result = ev[field];
+			if (!isObj(result)) return ev;
+			const callId = strField(ev, "toolCallId");
+			const phase = ev.type === "tool_execution_end" ? "end" : "live";
+			const details = wireBashDetails(result.details, trace => shell?.trace(trace, callId, phase));
+			return details === result.details ? ev : { ...ev, [field]: { ...result, details } };
 		}
 		case "agent_end": {
 			const { messages: _messages, ...rest } = ev;
@@ -1224,11 +1858,12 @@ export class LiveTracker {
 	/**
 	 * The in-flight frames in replay order: compaction / retry in progress, the streaming message
 	 * (omp's live `streamMessage` when known, it can be ahead of the last throttled update), running
-	 * tools (start, then the latest update), then each subagent's latest lifecycle and progress.
+	 * tools (start, then the latest update; bash ones presented by `shell`), then each subagent's
+	 * latest lifecycle and progress.
 	 */
-	frames(live?: { streamMessage?: unknown; toolUpdates?: ReadonlyMap<string, Json> }): Json[] {
+	frames(live?: { streamMessage?: unknown; toolUpdates?: ReadonlyMap<string, Json>; shell?: ShellPresenter }): Json[] {
 		const out: Json[] = [];
-		const event = (e: Json) => out.push({ t: "event", event: wireEvent(e) });
+		const event = (e: Json) => out.push({ t: "event", event: wireEvent(e, live?.shell) });
 		if (this.compaction) event(this.compaction);
 		if (this.retry) event(this.retry);
 		const stream = live?.streamMessage;
@@ -1669,7 +2304,7 @@ export function raceAsk<T>(
 // model to preselect it) and carries omp's ` (Recommended)` mark. The result is omp's `{data}`
 // (hidden fields included); a cancel ends the ask as omp's Esc does (`undefined`).
 
-/** A run of text in omp's parsed form (`@oh-my-pi/pi-tui/html-form/parse`). */
+/** A run of text in omp's parsed form (`@oh-my-pi/pi-coding-agent/tools/html-form/parse`). */
 export interface FormSpan {
 	text: string;
 	style?: string;
@@ -1716,7 +2351,7 @@ export interface FormSpec {
 	fields: FormField[];
 	hidden: Array<[string, string]>;
 }
-/** omp's html-form functions (`@oh-my-pi/pi-tui/html-form/{parse,data}`), which define the form's answers. */
+/** omp's html-form functions (`@oh-my-pi/pi-coding-agent/tools/html-form/{parse,data}`), which define the form's answers. */
 export interface FormKit {
 	parse(html: string): FormSpec;
 	/** `fieldQuestions`: each field's question as omp shows it. */
@@ -2464,22 +3099,47 @@ export function typedInput(data: string): boolean {
 	return data.replace(TERMINAL_REPORT, "").length > 0;
 }
 
+/** Whether an input event of omp ≥ 19.2's shell (`InputEvent`, decoded: terminal reports never come
+ *  as one) is a person's: a key press or repeat, a paste, a click. */
+export function typedEvent(event: unknown): boolean {
+	if (!isObj(event)) return false;
+	if (event.type === "paste") return true;
+	if (event.type === "key") return isObj(event.key) && event.key.kind !== "release";
+	return event.type === "mouse" && isObj(event.mouse) && event.mouse.action === "press";
+}
+
 /** Notes every keystroke on omp's TUI in the process slot (`typedAt`): one listener per TUI, through
- *  its public `addInputListener` (it never consumes input). Returns whether this TUI has it. */
+ *  its public `addInputListener` (it never consumes input); on omp ≥ 19.2, whose interactive mode
+ *  (`tui`) has no TUI, one input interceptor (`interceptInput`, passing every event on). Returns
+ *  whether this TUI has it. */
 export function watchTyping(tui: unknown): boolean {
-	if (!isObj(tui) || typeof tui.addInputListener !== "function") return false;
+	if (!isObj(tui)) return false;
+	const listen = tui.addInputListener;
+	const intercept = tui.interceptInput;
+	if (typeof listen !== "function" && typeof intercept !== "function") return false;
 	const slot = bridgeSlot();
 	slot.typingTuis ??= new WeakSet();
 	if (slot.typingTuis.has(tui)) return true;
 	try {
-		(tui.addInputListener as (listener: (data: string) => undefined) => unknown).call(tui, (data: string) => {
-			try {
-				if (typeof data === "string" && typedInput(data)) slot.typedAt = Date.now();
-			} catch {
-				// never in omp's way
-			}
-			return undefined;
-		});
+		if (typeof listen === "function") {
+			(listen as (listener: (data: string) => undefined) => unknown).call(tui, (data: string) => {
+				try {
+					if (typeof data === "string" && typedInput(data)) slot.typedAt = Date.now();
+				} catch {
+					// never in omp's way
+				}
+				return undefined;
+			});
+		} else {
+			(intercept as (handler: (event: unknown) => boolean) => unknown).call(tui, (event: unknown) => {
+				try {
+					if (typedEvent(event)) slot.typedAt = Date.now();
+				} catch {
+					// never in omp's way
+				}
+				return false;
+			});
+		}
 	} catch {
 		return false;
 	}
@@ -2490,6 +3150,25 @@ export function watchTyping(tui: unknown): boolean {
 /** Box-drawing borders of omp's dialogs (rounded, square, heavy, double, ascii). */
 const BOX_ROW = /^[\s─━═╭╮╰╯┌┐└┘┏┓┗┛╔╗╚╝├┤┣┫╠╣┬┴│┃║+\-|]*$/;
 const BOX_SIDES = /^\s*[│┃║|]\s?|\s?[│┃║|]\s*$/g;
+
+/** `rows` as what the TUI shows: ANSI and box borders stripped, at most 40 rows / 4 000 characters:
+ *  the first ones, or for an `overlay` (omp's console, whose program asks at the bottom) its first
+ *  row and its last ones. `undefined` for nothing. */
+function shownRows(rows: readonly string[], overlay: boolean): string | undefined {
+	const plain: string[] = [];
+	for (const line of rows) {
+		const row = line.replace(ANSI, "");
+		if (!BOX_ROW.test(row)) plain.push(row.replace(BOX_SIDES, "").trimEnd());
+	}
+	const kept = overlay && plain.length > 40 ? [plain[0]!, ...plain.slice(-39)] : plain.slice(0, 40);
+	const text = kept.join("\n").replace(/\n{3,}/g, "\n\n").trim();
+	if (!text) return undefined;
+	if (text.length <= 4_000) return text;
+	if (!overlay) return `${text.slice(0, 3_999)}…`;
+	const head = text.slice(0, Math.min(text.indexOf("\n") >>> 0, 400));
+	const tail = text.slice(-(3_998 - head.length));
+	return `${head}\n…${tail.slice(tail.indexOf("\n") + 1)}`;
+}
 
 /**
  * What omp's TUI shows in the composer's place (`container`, its `editorContainer`; the composer
@@ -2503,21 +3182,46 @@ export function dialogText(container: unknown, editor: unknown, width: number, o
 	for (const kid of kids) {
 		if (kid === editor || !isObj(kid) || typeof kid.render !== "function") continue;
 		const lines: unknown = (kid.render as (w: number) => unknown).call(kid, width);
-		if (!Array.isArray(lines)) continue;
-		for (const line of lines) {
-			if (typeof line !== "string") continue;
-			const plain = line.replace(ANSI, "");
-			if (!BOX_ROW.test(plain)) rows.push(plain.replace(BOX_SIDES, "").trimEnd());
-		}
+		if (Array.isArray(lines)) for (const line of lines) if (typeof line === "string") rows.push(line);
 	}
-	const kept = overlay && rows.length > 40 ? [rows[0]!, ...rows.slice(-39)] : rows.slice(0, 40);
-	const text = kept.join("\n").replace(/\n{3,}/g, "\n\n").trim();
-	if (!text) return undefined;
-	if (text.length <= 4_000) return text;
-	if (!overlay) return `${text.slice(0, 3_999)}…`;
-	const head = text.slice(0, Math.min(text.indexOf("\n") >>> 0, 400));
-	const tail = text.slice(-(3_998 - head.length));
-	return `${head}\n…${tail.slice(tail.indexOf("\n") + 1)}`;
+	return shownRows(rows, overlay);
+}
+
+/**
+ * omp ≥ 19.2's shownText (`mode.shell`): the topmost open overlay that says something (the
+ * interactive console, an extension's custom view shown as an overlay, a sheet), read at the
+ * terminal's width (uiText); else what replaced the composer in the dock's composer column (omp's
+ * editor-area dialog: an extension's custom view, a login or MCP prompt), the composer and the tool
+ * approval above it left out.
+ */
+function shownTextReactive(mode: Json, shell: Json): string | undefined {
+	let columns = 100;
+	try {
+		const size: unknown = typeof shell.size === "function" ? (shell.size as () => unknown)() : undefined;
+		if (isObj(size) && typeof size.columns === "number" && size.columns > 0) columns = size.columns;
+	} catch {
+		// the default width
+	}
+	for (const node of overlayNodes(mode)) {
+		const text = shownRows(uiText(node, columns), true);
+		if (text) return text;
+	}
+	const view = (name: string): unknown => {
+		try {
+			const dock = shell.dock;
+			const slot: unknown = isObj(dock) && typeof dock.slot === "function" ? (dock.slot as (n: string) => unknown).call(dock, name) : undefined;
+			return isObj(slot) && typeof slot.view === "function" ? (slot.view as () => unknown)() : undefined;
+		} catch {
+			return undefined;
+		}
+	};
+	const column = view("composer");
+	if (!isUiNode(column)) return undefined;
+	const kids = uiKids(column);
+	if (isObj(mode.composer) && kids.includes(mode.composer.node)) return undefined;
+	const approval = view("approval");
+	const dialog = kids.find(kid => kid !== approval && isUiNode(kid));
+	return dialog ? shownRows(uiText(dialog, Math.max(40, Math.min(columns, 160))), false) : undefined;
 }
 
 /**
@@ -2527,10 +3231,12 @@ export function dialogText(container: unknown, editor: unknown, width: number, o
  * the composer in `editorContainer`, read as dialogText does. An overlay is rendered only at the
  * width omp renders it at (pi-tui `#resolveOverlayLayout`: `options.width` in columns or a
  * percentage of the terminal, else 80 columns, at least `minWidth`, within the side margins): the
- * console resizes its PTY to the width it is rendered at. `undefined` when only the composer is there.
+ * console resizes its PTY to the width it is rendered at. omp ≥ 19.2: shownTextReactive.
+ * `undefined` when only the composer is there.
  */
 export function shownText(mode: unknown): string | undefined {
 	if (!isObj(mode)) return undefined;
+	if (isObj(mode.shell)) return shownTextReactive(mode, mode.shell);
 	const tui = mode.ui;
 	const terminal = isObj(tui) ? tui.terminal : undefined;
 	const columns = isObj(terminal) && typeof terminal.columns === "number" ? terminal.columns : undefined;
@@ -2790,6 +3496,89 @@ export function installUserRunTap(proto: object, notify: (message: Json, session
 		}
 	}
 	return tapped;
+}
+
+/** One step of a /btw turn omp runs (installBtwTurnTap): `delta` while it streams, `end` once it ended. */
+export interface BtwTurnEvent {
+	/** The AgentSession that ran it. */
+	session: unknown;
+	/** omp's history topic id. */
+	id: string;
+	/** The turn's place in its topic (0: the question that opened it). */
+	turn: number;
+	delta?: string;
+	end?: { status: "complete" | "cancelled" | "error"; answer?: string; error?: string };
+}
+
+const BTW_TURN_WRAP = Symbol.for("teleflock.bridge.btwTurn");
+
+/** Hands a /btw turn's step to the bridge copy of every hostd endpoint (`owners[…].btwTurn`). */
+function btwTurnToOwners(event: BtwTurnEvent): void {
+	for (const owner of Object.values(bridgeSlot().owners)) {
+		try {
+			owner.btwTurn?.(event);
+		} catch {
+			// a copy's handler
+		}
+	}
+}
+
+/**
+ * Reports every /btw turn omp runs to `notify` as it streams: omp's /btw (the TUI's controller and
+ * its history sheet's follow-ups, omp 18.16–19.3) runs each turn as an ephemeral side turn on `proto`,
+ * omp's AgentSession prototype (`runEphemeralTurn`, `purpose: "btw"`, `conversationKey`
+ * `btw:<topic id>:<epoch>`, the topic's earlier turns replayed as `history`), so the tap needs no part
+ * of omp's UI. Each text delta after omp's own `onTextDelta`, then the end with omp's reply or
+ * failure. One wrapper per process, whichever copy comes first; other side turns pass through, the
+ * same arguments otherwise, the same promise. Returns whether the tap runs.
+ */
+export function installBtwTurnTap(proto: object, notify: (event: BtwTurnEvent) => void = btwTurnToOwners): boolean {
+	const desc = Object.getOwnPropertyDescriptor(proto, "runEphemeralTurn");
+	const original: unknown = desc?.value;
+	if (typeof original !== "function") return false;
+	if (BTW_TURN_WRAP in original) return true;
+	const wrapper = function (this: unknown, ...args: unknown[]): unknown {
+		const options = args[0];
+		const key = isObj(options) && options.purpose === "btw" && typeof options.conversationKey === "string" ? /^btw:(.+):\d+$/.exec(options.conversationKey) : null;
+		if (!key || !isObj(options)) return (original as AnyFn).apply(this, args);
+		const history = Array.isArray(options.history) ? options.history : [];
+		const step = { session: this, id: key[1]!, turn: history.filter(m => isObj(m) && m.role === "user").length };
+		const report = (event: Pick<BtwTurnEvent, "delta" | "end">): void => {
+			try {
+				notify({ ...step, ...event });
+			} catch {
+				// never in omp's way
+			}
+		};
+		const own = options.onTextDelta;
+		const patched = {
+			...options,
+			onTextDelta(delta: unknown): unknown {
+				try {
+					return typeof own === "function" ? (own as AnyFn).call(options, delta) : undefined;
+				} finally {
+					if (typeof delta === "string" && delta) report({ delta });
+				}
+			},
+		};
+		const result: unknown = (original as AnyFn).apply(this, [patched, ...args.slice(1)]);
+		if (result instanceof Promise) {
+			const signal = options.signal;
+			result.then(
+				(reply: unknown) => report({ end: { status: "complete", answer: isObj(reply) && typeof reply.replyText === "string" ? reply.replyText : undefined } }),
+				(err: unknown) =>
+					report({ end: { status: isObj(signal) && signal.aborted === true ? "cancelled" : "error", error: err instanceof Error ? err.message : String(err) } }),
+			);
+		}
+		return result;
+	};
+	Object.defineProperty(wrapper, BTW_TURN_WRAP, { value: original });
+	try {
+		Object.defineProperty(proto, "runEphemeralTurn", { value: wrapper, writable: true, configurable: true, enumerable: desc?.enumerable ?? false });
+	} catch {
+		return false;
+	}
+	return true;
 }
 
 // ─── 2.6.0: the main agent's progress (`welcome.caps.progress`) ────────────────────────────────
@@ -3251,6 +4040,10 @@ interface Internals {
 	form?: FormKit;
 	/** 2.6.0: omp's `task.completionProbe` handle (off: the main agent is not asked its progress either). */
 	completionProbe?: CompletionProbeSetting;
+	/** 2.8.0 `shellViz`: omp's shell visualization (omp ≥ 18.17): bash calls go out as scripts. */
+	shellViz?: ShellVizKit;
+	/** 2.8.0: omp's `display.shellVisualization` handle (off: a call that has not run gets no script). */
+	shellVizSetting?: ShellVizSetting;
 }
 
 const isSession = (s: unknown): s is AgentSessionLike => !!s && typeof s === "object" && "subscribe" in s && typeof s.subscribe === "function";
@@ -3535,11 +4328,13 @@ async function probeSteeringSetting(ns: Record<string, unknown>, load: (mod: Pro
 	return isSteeringSetting(handle) ? handle : undefined;
 }
 
-/** omp's html-form functions (`@oh-my-pi/pi-tui/html-form/{parse,data}`, omp ≥ 18.18), the ones its
- *  ask tool reads and answers forms with; `undefined` on an older omp (its ask has no form) or when
- *  they can't be imported (its forms stay in the TUI). */
+/** omp's html-form functions (`@oh-my-pi/pi-coding-agent/tools/html-form/{parse,data}`, there since
+ *  omp 19.2.0), the ones its ask tool reads and answers forms with; `undefined` on an older
+ *  omp or when they can't be imported (its forms stay in the TUI). omp 18.18–19.1 kept them in
+ *  pi-tui (`html-form/*`), and omp 19.3's extension loader refuses an extension that names a pi-tui
+ *  subpath it lacks, so the bridge no longer names them (2.8.0): forms of those omp stay in the TUI. */
 async function probeFormKit(load: (mod: Promise<unknown>) => Promise<Json | undefined>): Promise<FormKit | undefined> {
-	const [parseMod, dataMod] = await Promise.all([load(import("@oh-my-pi/pi-tui/html-form/parse")), load(import("@oh-my-pi/pi-tui/html-form/data"))]);
+	const [parseMod, dataMod] = await Promise.all([load(import("@oh-my-pi/pi-coding-agent/tools/html-form/parse")), load(import("@oh-my-pi/pi-coding-agent/tools/html-form/data"))]);
 	const { parseHtmlForm: parse } = parseMod ?? {};
 	const { fieldQuestions: questions, choiceValue, textValue, fieldError } = dataMod ?? {};
 	if (typeof parse !== "function" || typeof questions !== "function" || typeof choiceValue !== "function" || typeof textValue !== "function" || typeof fieldError !== "function") {
@@ -3564,7 +4359,7 @@ async function probeFormKit(load: (mod: Promise<unknown>) => Promise<Json | unde
 // without the viewer gets an estimate from the session's own parts; without omp's AgentSession, the
 // totals of `ctx.getContextUsage()` alone.
 
-/** omp's `ContextViewEntry` (pi-tui `chrome/context-view-model`). */
+/** omp's `ContextViewEntry` (`session/context-view-model`; pi-tui `chrome/context-view-model` before omp 19). */
 export interface ContextEntryLike {
 	readonly id: string;
 	readonly label: string;
@@ -3584,8 +4379,10 @@ export interface ContextCategoryLike {
 	readonly tokens: number;
 	readonly entries: readonly ContextEntryLike[];
 	readonly children?: readonly ContextCategoryLike[];
+	/** omp 19's own Overview row label, where it differs from `label`. */
+	readonly overviewLabel?: string;
 }
-/** omp's `ContextViewData` (`breakdown`: pi-tui `status-line/context-usage` `ContextBreakdown`). */
+/** omp's `ContextViewData` (`breakdown`: omp's `ContextBreakdown`, `session/context-usage` since omp 19). */
 export interface ContextViewLike {
 	readonly breakdown: {
 		readonly model?: { readonly name?: string; readonly id?: string } | null;
@@ -3602,8 +4399,10 @@ export interface ContextViewLike {
 export interface ContextModules {
 	/** `session/context-view` `buildSessionContextView` (omp ≥ 18.13.2). */
 	buildView?: (session: unknown) => ContextViewLike;
-	/** pi-tui `overlays/context-viewer-overview`: the overview's own attribution and labels. */
+	/** The overview's own attribution: omp 19's `ui/overlays/panels/context-viewer` `allocateUsage`
+	 *  (pi-tui `overlays/context-viewer-overview` before omp 19.2, a subpath omp 19.3 refuses to load). */
 	allocate?: (categories: readonly ContextCategoryLike[], usage: number) => ReadonlyMap<ContextCategoryLike, number> | undefined;
+	/** A root `overviewLabel` function, where an omp exports one (omp 19 labels categories with `overviewLabel`). */
 	overviewLabel?: (category: ContextCategoryLike) => string;
 }
 /** The slice of omp's AgentSession the estimate reads. */
@@ -3619,7 +4418,7 @@ export interface ContextSessionLike {
 	dropImages?(): unknown;
 }
 
-/** omp's categories in viewer order, with the Overview label where it differs (pi-tui `CONTEXT_CATEGORIES`). */
+/** omp's categories in viewer order, with the Overview label omp before 19 showed where it differs (its `CONTEXT_CATEGORIES`). */
 const CONTEXT_CATEGORIES: readonly { id: string; label: string; overview?: string }[] = [
 	{ id: "system-prompt", label: "System Prompt", overview: "System Prompt (excluding Skills)" },
 	{ id: "skills", label: "Skills" },
@@ -3636,7 +4435,7 @@ const CONTEXT_PREVIEW = 240;
 const CONTEXT_TOP = 5;
 const CONTEXT_TOP_TOOL_OUTPUT = 10;
 
-/** omp's `allocateTokens` (pi-tui `overlays/context-viewer-overview`): largest-remainder split of `total` by `weights`. */
+/** omp's `allocateTokens` (its context viewer's overview): largest-remainder split of `total` by `weights`. */
 export function allocateTokens(weights: readonly number[], total: number): number[] | undefined {
 	const sum = weights.reduce((value, weight) => value + weight, 0);
 	if (!(sum > 0) || !Number.isFinite(sum)) return undefined;
@@ -3708,7 +4507,9 @@ export function summarizeContextView(
 ): Json {
 	const b = view.breakdown;
 	const allocation = (opts.modules?.allocate ?? allocateUsage)(view.categories, b.usedTokens);
+	// omp 19's own label on the category, else an exported labelling function, else the table.
 	const label = (category: ContextCategoryLike): string => {
+		if (typeof category.overviewLabel === "string" && category.overviewLabel) return category.overviewLabel;
 		try {
 			if (opts.modules?.overviewLabel) return opts.modules.overviewLabel(category);
 		} catch {
@@ -3850,18 +4651,19 @@ export function estimateContextView(session: ContextSessionLike, usage: { tokens
 }
 
 /** omp's context modules: a root export when omp has one, else the literal subpath imports omp's
- *  extension loader maps to its own modules. Loaded on the first `context` request. */
+ *  extension loader maps to its own modules (the overview's `allocateUsage` is not among them in a
+ *  compiled omp 19.3: the bridge's own copy attributes then). Loaded on the first `context` request. */
 async function probeContextModules(ns: Record<string, unknown>): Promise<ContextModules> {
 	const load = (mod: Promise<unknown>): Promise<Json | undefined> => settleWithin(mod, 3_000).then(m => (isObj(m) ? m : undefined));
 	const fn = <T>(v: unknown): T | undefined => (typeof v === "function" ? (v as T) : undefined);
-	const [viewMod, overviewMod] = await Promise.all([
+	const [viewMod, viewerMod] = await Promise.all([
 		fn(ns.buildSessionContextView) ? undefined : load(import("@oh-my-pi/pi-coding-agent/session/context-view")),
-		fn(ns.allocateUsage) ? undefined : load(import("@oh-my-pi/pi-tui/overlays/context-viewer-overview")),
+		fn(ns.allocateUsage) ? undefined : load(import("@oh-my-pi/pi-coding-agent/ui/overlays/panels/context-viewer")),
 	]);
 	return {
 		buildView: fn(ns.buildSessionContextView) ?? fn(viewMod?.buildSessionContextView),
-		allocate: fn(ns.allocateUsage) ?? fn(overviewMod?.allocateUsage),
-		overviewLabel: fn(ns.overviewLabel) ?? fn(overviewMod?.overviewLabel),
+		allocate: fn(ns.allocateUsage) ?? fn(viewerMod?.allocateUsage),
+		overviewLabel: fn(ns.overviewLabel),
 	};
 }
 
@@ -3978,6 +4780,48 @@ async function writeSettings(input: string, out: string): Promise<void> {
 	let code = 0;
 	try {
 		const json = JSON.stringify({ bridgeVersion: BRIDGE_VERSION, results, error });
+		const tmp = `${out}.${process.pid}.tmp`;
+		fs.writeFileSync(tmp, json, { mode: 0o600 });
+		fs.renameSync(tmp, out);
+	} catch {
+		code = 1;
+	}
+	setTimeout(() => process.exit(code), 0);
+}
+
+/**
+ * Present mode (2.8.0; `TF_OMP_SHELLVIZ_IN=<file>` + `TF_OMP_SHELLVIZ_OUT=<file>`;
+ * docs/bridge-protocol.md "Present mode"): tf-hostd starts a throwaway headless omp with this
+ * extension to present the bash traces of session files while no bridge with `caps.shellViz` is
+ * connected. Reads `{traces: unknown[]}` from the input file and deletes it at once, presents each
+ * trace as `shellPresent` does, writes `{bridgeVersion, ompVersion, scripts: (ShellScript | null)[],
+ * error?}` atomically to the output file and exits.
+ */
+async function presentMode(pi: ExtensionAPI, input: string, out: string): Promise<void> {
+	let scripts: Array<Json | null> = [];
+	let error: string | undefined;
+	let traces: unknown[] | undefined;
+	try {
+		const req = JSON.parse(fs.readFileSync(input, "utf8")) as { traces?: unknown };
+		if (!Array.isArray(req.traces)) throw new Error("no `traces` array");
+		traces = req.traces;
+	} catch (e) {
+		error = `present input: ${e instanceof Error ? e.message : String(e)}`;
+	} finally {
+		try {
+			fs.rmSync(input, { force: true });
+		} catch {
+			// tf-hostd removes it as well
+		}
+	}
+	if (traces) {
+		const kit = await probeShellViz(pi.pi ?? {}, mod => settleWithin(mod, 10_000).then(m => (isObj(m) ? m : undefined)));
+		if (kit) scripts = await presentTraces(kit, traces);
+		else error = "this omp has no shell visualization (omp ≥ 18.17)";
+	}
+	let code = 0;
+	try {
+		const json = JSON.stringify({ bridgeVersion: BRIDGE_VERSION, ompVersion: ompVersion(pi), scripts, error });
 		const tmp = `${out}.${process.pid}.tmp`;
 		fs.writeFileSync(tmp, json, { mode: 0o600 });
 		fs.renameSync(tmp, out);
@@ -5907,6 +6751,12 @@ export default async function teleflockBridge(pi: ExtensionAPI) {
 		await writeSettings(settingsIn, settingsOut);
 		return;
 	}
+	const vizIn = process.env.TF_OMP_SHELLVIZ_IN;
+	const vizOut = process.env.TF_OMP_SHELLVIZ_OUT;
+	if (vizIn && vizOut) {
+		await presentMode(pi, vizIn, vizOut);
+		return;
+	}
 	bridge(pi);
 }
 
@@ -5936,6 +6786,7 @@ function bridge(pi: ExtensionAPI) {
 		ompDialog: (name, original, self, args) => ompDialog(name, original, self, args),
 		irc: leg => onIrcLeg(leg),
 		userRun: (message, session) => onUserRun(message, session),
+		btwTurn: event => onBtwTurn(event),
 	};
 	let active = false; // between session_start and session_shutdown
 	let sock: net.Socket | undefined;
@@ -5964,8 +6815,12 @@ function bridge(pi: ExtensionAPI) {
 		done: boolean;
 		final?: { status: BtwStatus; error?: string };
 		panel?: object;
+		/** omp's ephemeral turn streams it (installBtwTurnTap): the panels' hooks leave it alone. */
+		tapped?: boolean;
 	}
 	const btwLive = new Map<string, BtwLive>();
+	/** What omp's /btw turns streamed (installBtwTurnTap), by `<btwId>:<turn>`, until their live entry takes it. */
+	const btwTapped = new Map<string, { text: string; end?: BtwTurnEvent["end"] }>();
 	const btwRecords = new Map<string, BtwRec>(); // omp history of `btwSid`, by topic id
 	const btwFileSigs = new Map<string, string>(); // history file → `mtime:size` last parsed
 	const btwHooked = new WeakSet<object>();
@@ -5991,6 +6846,15 @@ function bridge(pi: ExtensionAPI) {
 	let writer: LiveWriter | undefined; // the connection's ordered writer, from hostd's auth on
 	const throttle = new Throttle();
 	const tracker = new LiveTracker();
+	// 2.8.0 `caps.shellViz`: bash calls as omp's script view (see "omp's script view of bash calls").
+	const shell = new ShellPresenter(
+		() => internals.shellViz,
+		() => {
+			const setting = internals.shellVizSetting;
+			return !setting || !agentSession || setting.get(agentSession) !== false;
+		},
+		msg => bridgeLog(msg),
+	);
 	let msgSeq = 0; // bumped on every message_start: keys one message's cumulative updates
 	let endedMsg = -1; // msgSeq of the last message_end (no update may follow it)
 	const endedTools = new Set<string>();
@@ -6012,6 +6876,8 @@ function bridge(pi: ExtensionAPI) {
 	let userWaitsReady = false;
 	/** 2.5.0: omp's runs of the user's `!` / `$` commands are tapped (installUserRunTap). */
 	let userRunsReady = false;
+	/** omp's /btw turns are tapped (installBtwTurnTap). */
+	let btwTapReady = false;
 	/** Commands this copy submitted through the composer that still run (`submit`). */
 	let commandRuns = 0;
 	/** When something offered to hostd last stopped covering an open wait: a dialog's request ended,
@@ -6089,6 +6955,7 @@ function bridge(pi: ExtensionAPI) {
 		internals.steering = await probeSteeringSetting(ns, load);
 		internals.form = await probeFormKit(load);
 		internals.completionProbe = await probeCompletionSetting(ns, load);
+		[internals.shellViz, internals.shellVizSetting] = await Promise.all([probeShellViz(ns, load), probeShellVizSetting(ns, load)]);
 		await uiControllerReady;
 	})().catch((err: unknown) => bridgeLog(`omp internals: ${String(err)}`));
 
@@ -6217,9 +7084,12 @@ function bridge(pi: ExtensionAPI) {
 		return Object.values(tiers).some(t => t === "priority" || t === "ultrafast");
 	};
 
-	/** pi-tui's queue band: what the TUI shows queued ("Steering" / "After yield"). */
+	/** What the TUI's queue band shows queued ("Steering" / "After yield"): omp ≥ 19.2's band model
+	 *  (queueBand), else pi-tui's band rendered. */
 	const readBand = (): CtlState["queue"] => {
 		const queue = { steering: [] as string[], followUp: [] as string[] };
+		const mode = ompMode(bridgeSlot().ompController);
+		if (mode) return queueBand(mode) ?? queue;
 		const band = tuiRef ? walk(tuiRef, isQueueBand) : undefined;
 		if (!band?.render) return queue;
 		let group: string[] | undefined;
@@ -6321,7 +7191,8 @@ function bridge(pi: ExtensionAPI) {
 			// settings can point it at the TeleFlock Browser (`browserOverride`, `use_user_browser`);
 			// `agentChat` omp's IRC bus is tapped (`irc` events).
 			// 2.5.0: `shell` omp's quick commands (`!`, `!!`, `$`, `$$`) go through its TUI composer (`shell`).
-			caps: { live: 1, dialogs: dialogsReady, subagentCtl: internals.lifecycle !== undefined, prompt: true, roleModels: internals.roles !== undefined, ...resumeCaps(ctx), notices: true, context: true, jobs: jobsReady(ctx), restore: restoreReady(ctx), restoreSelect: restoreSelectReady(ctx), ompDialogs: ompUiProto !== undefined && bridgeSlot().ompController !== undefined, userWaits: userWaitsReady, browser: internals.browser !== undefined, agentChat: internals.ircTap === true, shell: ctx.mode === "tui" },
+			// 2.8.0: `shellViz` bash frames carry omp's script view instead of the trace; `shellPresent`.
+			caps: { live: 1, dialogs: dialogsReady, subagentCtl: internals.lifecycle !== undefined, prompt: true, roleModels: internals.roles !== undefined, ...resumeCaps(ctx), notices: true, context: true, jobs: jobsReady(ctx), restore: restoreReady(ctx), restoreSelect: restoreSelectReady(ctx), ompDialogs: ompUiProto !== undefined && bridgeSlot().ompController !== undefined, userWaits: userWaitsReady, browser: internals.browser !== undefined, agentChat: internals.ircTap === true, shell: ctx.mode === "tui", shellViz: internals.shellViz !== undefined },
 			state: readState(ctx),
 		};
 	};
@@ -6672,7 +7543,7 @@ function bridge(pi: ExtensionAPI) {
 				return;
 			case "tool_execution_update":
 				if (!endedTools.has(toolKey) && writer?.subscribed)
-					throttle.run(toolKey, TOOL_UPDATE_MS, () => feedLive(() => ({ t: "event", event: wireEvent(ev) }), toolKey));
+					throttle.run(toolKey, TOOL_UPDATE_MS, () => feedLive(() => ({ t: "event", event: wireEvent(ev, shell) }), toolKey));
 				return;
 			case "message_end":
 				endedMsg = msgSeq;
@@ -6694,7 +7565,7 @@ function bridge(pi: ExtensionAPI) {
 			safeSync();
 			return;
 		}
-		feedLive({ t: "event", event: wireEvent(ev) });
+		feedLive({ t: "event", event: wireEvent(ev, shell) });
 	};
 
 	/** A task-bus frame (direct subagents on the main bus, nested ones relayed): tracked, then sent.
@@ -6751,7 +7622,7 @@ function bridge(pi: ExtensionAPI) {
 				}
 			} else {
 				// Never written (omp writes the file with the first assistant message): the entries come along.
-				for (const entry of entries) if (WIRE_ENTRIES[entry.type]) frames.push({ t: "entry", entry });
+				for (const entry of entries) if (WIRE_ENTRIES[entry.type]) frames.push({ t: "entry", entry: wireEntry(entry, shell) });
 			}
 		} catch (err) {
 			bridgeLog(`resync entries: ${String(err)}`);
@@ -6778,7 +7649,7 @@ function bridge(pi: ExtensionAPI) {
 			for (const update of s?.activeToolExecutionUpdates?.() ?? []) {
 				if (typeof update.toolCallId === "string") toolUpdates.set(update.toolCallId, update);
 			}
-			frames.push(...tracker.frames({ streamMessage: s?.agent?.state?.streamMessage, toolUpdates }));
+			frames.push(...tracker.frames({ streamMessage: s?.agent?.state?.streamMessage, toolUpdates, shell }));
 		} catch (err) {
 			bridgeLog(`resync live: ${String(err)}`);
 		}
@@ -6838,7 +7709,8 @@ function bridge(pi: ExtensionAPI) {
 
 	/** omp's own dialogs (2.3.0): the process's wrappers on its ExtensionUiController, the controller
 	 *  probe (one status write per UI context, under a key nothing shows, until a write named the
-	 *  controller), the keystroke listener on its TUI and the count of its waits for the user. */
+	 *  controller), the keystroke listener on its TUI (on omp ≥ 19.2 on its interactive mode), the
+	 *  count of its waits for the user and the taps on the user's runs and on /btw turns. */
 	const ensureOmpDialogs = (ui: object): void => {
 		if (ompUiProto) {
 			installOmpDialogWrappers(ompUiProto);
@@ -6848,10 +7720,11 @@ function bridge(pi: ExtensionAPI) {
 				setStatus.call(ui, PROBE_STATUS_KEY, undefined);
 			}
 			const controller = bridgeSlot().ompController;
-			if (isObj(controller) && isObj(controller.ctx)) watchTyping(controller.ctx.ui);
+			if (isObj(controller) && isObj(controller.ctx)) watchTyping(isObj(controller.ctx.ui) ? controller.ctx.ui : controller.ctx);
 		}
 		if (agentSession && !userWaitsReady) userWaitsReady = installUserWaitCounter(Object.getPrototypeOf(agentSession) as object);
 		if (agentSession && !userRunsReady) userRunsReady = installUserRunTap(Object.getPrototypeOf(agentSession) as object);
+		if (agentSession && !btwTapReady) btwTapReady = installBtwTurnTap(Object.getPrototypeOf(agentSession) as object);
 	};
 
 	/** When omp's hook dialogs are TeleFlock's to answer too (raceOmpDialog). */
@@ -7397,7 +8270,8 @@ function bridge(pi: ExtensionAPI) {
 		if (ctx.mode !== "tui") fail("unsupported", `needs the interactive TUI (mode is ${ctx.mode})`);
 	};
 
-	/** Locate the TUI and its main composer. The first call borrows `ui.custom()` for one tick to get the TUI. */
+	/** Locate the TUI and its main composer (omp ≤ 19.1). The first call borrows `ui.custom()` for one
+	 *  tick to get the TUI; omp ≥ 19.2 hands the factory a host that is none (findComposer). */
 	const findEditor = async (ctx: ExtensionContext): Promise<MainEditor> => {
 		requireTui(ctx);
 		if (!tuiRef) {
@@ -7405,7 +8279,7 @@ function bridge(pi: ExtensionAPI) {
 			await ui.custom<undefined>((tui, _theme, _keys, done) => {
 				// Structural view of pi-tui's TUI: only getFocused/setFocus/children are used.
 				const t = tui as unknown as TuiLike;
-				tuiRef = t;
+				if (Array.isArray(t.children)) tuiRef = t;
 				const before = t.getFocused?.();
 				done(undefined); // closes immediately: cleanup focuses the main editor
 				const after = t.getFocused?.();
@@ -7419,18 +8293,34 @@ function bridge(pi: ExtensionAPI) {
 		return editorRef ?? fail("unsupported", "could not locate the TUI composer");
 	};
 
+	/** omp ≥ 19.2's interactive mode (ompMode) once the controller probe named omp's controller,
+	 *  which runs here when no tick ran it yet. */
+	const ompModeNow = (ctx: ExtensionContext): Json | undefined => {
+		const found = ompMode(bridgeSlot().ompController);
+		if (found || !ompUiProto || !ctx.hasUI) return found;
+		try {
+			ensureOmpDialogs(baseContext(ctx).ui);
+		} catch (err) {
+			bridgeLog(`controller probe: ${String(err)}`);
+		}
+		return ompMode(bridgeSlot().ompController);
+	};
+
+	/** omp's main composer: the interactive mode's on omp ≥ 19.2, else pi-tui's editor in the TUI. */
+	const findComposer = async (ctx: ExtensionContext): Promise<ComposerPort> => {
+		requireTui(ctx);
+		const mode = ompModeNow(ctx);
+		return mode ? modeComposer(mode) : legacyComposer(await findEditor(ctx));
+	};
+
 	/**
 	 * Submit `text` through the composer's Enter handler. The operator's draft (text + pasted images) is
 	 * kept out of the submission and restored if the command cleared it. Resolves once the command
 	 * finished, or after SUBMIT_SETTLE_MS when it is waiting on a TUI dialog (`settled: false`).
 	 */
 	const submit = async (ctx: ExtensionContext, text: string): Promise<{ settled: boolean }> => {
-		const ed = await findEditor(ctx);
-		const draft = ed.getText();
-		const images = ed.pendingImages;
-		const links = ed.pendingImageLinks;
-		ed.pendingImages = [];
-		if (Array.isArray(links)) ed.pendingImageLinks = [];
+		const composer = await findComposer(ctx);
+		const draft = composer.hold();
 		let run: Promise<unknown>;
 		// omp's dialogs opened while the command runs are TeleFlock's to answer (raceOmpDialog).
 		commandRuns++;
@@ -7438,23 +8328,17 @@ function bridge(pi: ExtensionAPI) {
 			commandRuns--;
 		};
 		try {
-			run = Promise.resolve(ed.onSubmit(text));
+			run = Promise.resolve(composer.enter(text));
 		} catch (err) {
 			ran();
 			throw err;
 		} finally {
-			// onSubmit reads the attachments synchronously; give them straight back.
-			if (ed.pendingImages.length === 0) ed.pendingImages = images;
-			if (Array.isArray(links) && (ed.pendingImageLinks?.length ?? 0) === 0) ed.pendingImageLinks = links;
+			draft.release();
 		}
 		run.then(ran, ran);
 		const restore = () => {
 			try {
-				const lostText = draft !== "" && ed.getText() === "";
-				const lostImages = images.length > 0 && ed.pendingImages.length === 0;
-				if (!lostText && !lostImages) return;
-				if (ed.setDraft) ed.setDraft(lostText ? draft : ed.getText(), images);
-				else if (lostText) ed.setText(draft);
+				draft.restore();
 			} catch {
 				/* best effort */
 			}
@@ -7487,27 +8371,14 @@ function bridge(pi: ExtensionAPI) {
 	 * text ahead of the draft, so the draft (text + images) is put back exactly as it was.
 	 */
 	const dequeueLast = async (ctx: ExtensionContext): Promise<{ text?: string }> => {
-		const ed = await findEditor(ctx);
-		if (typeof ed.onDequeue !== "function") fail("unsupported", "this omp has no dequeue action");
+		const composer = await findComposer(ctx);
+		const dequeue = composer.dequeue ?? fail("unsupported", "this omp has no dequeue action");
 		// Nothing in omp's queue nor pending: a pop would find nothing. One that finds nothing leaves
 		// the draft as is and is reported as empty.
 		const queued = readQueue();
 		if (queued.steering.length + queued.followUp.length === 0 && !ctx.hasPendingMessages()) return {};
-		const draft = ed.getText();
-		const images = [...ed.pendingImages];
-		const links = Array.isArray(ed.pendingImageLinks) ? [...ed.pendingImageLinks] : undefined;
-		ed.onDequeue!();
-		const merged = ed.getText();
-		let text = merged;
-		if (draft.trim() && merged.endsWith(draft)) text = merged.slice(0, merged.length - draft.length).replace(/\n\n$/, "");
-		ed.pendingImages = images;
-		if (links) {
-			ed.pendingImageLinks = links;
-			if ("imageLinks" in ed) ed.imageLinks = links;
-		}
-		if (ed.setDraft) ed.setDraft(draft, images);
-		else ed.setText(draft);
-		return text.trim() ? { text } : {};
+		const text = dequeue();
+		return text?.trim() ? { text } : {};
 	};
 
 	/**
@@ -7616,10 +8487,10 @@ function bridge(pi: ExtensionAPI) {
 	// A TeleFlock side question is omp's own /btw: `/btw <question>` goes through the composer and a
 	// follow-up through the BTW history panel's composer, exactly as the operator would, so it shows in
 	// the TUI, lands in the session's BTW history and continues the same lineage. The btw id is omp's
-	// history topic id. Answers reach hostd from three sources, whichever is first: the history files
-	// (turn start and end, also for /btw asked in the TUI), the inline answer panel (streaming) and the
-	// history panel (streaming while it is open). Without the TUI (or an on-disk session) a private
-	// ephemeral side turn answers instead (not in omp's history).
+	// history topic id. Answers reach hostd from the history files (turn start and end, also for /btw
+	// asked in the TUI) and, streaming, from omp's ephemeral turn (installBtwTurnTap, omp ≥ 19.0),
+	// else (older omp) the inline answer panel and the history panel while it is open. Without the
+	// TUI (or an on-disk session) a private ephemeral side turn answers instead (not in omp's history).
 
 	const btwDir = (ctx: ExtensionContext): string | undefined => {
 		try {
@@ -7653,6 +8524,34 @@ function bridge(pi: ExtensionAPI) {
 		send({ t: "event", event: "btw_delta", sessionId: t.sid, data });
 	};
 
+	/** What omp's ephemeral turn streamed of `t` (btwTapped, the authority while it runs); true when
+	 *  that turn ended, and with it `t`. */
+	const takeTap = (t: BtwLive, key: string): boolean => {
+		const tap = btwTapped.get(key);
+		if (!tap) return false;
+		t.tapped = true;
+		if (tap.text.length >= t.text.length) t.text = tap.text;
+		if (!tap.end) return false;
+		btwTapped.delete(key);
+		if (tap.end.answer) t.text = tap.end.answer;
+		pushBtw(t, true, { status: tap.end.status, error: tap.end.error });
+		return true;
+	};
+
+	/** A step of one of omp's /btw turns in the main session (installBtwTurnTap): its live entry
+	 *  streams it, or it waits in btwTapped until the history file names the turn (absorbBtw). */
+	const onBtwTurn = (event: BtwTurnEvent): void => {
+		if (!ownsSlot() || event.session !== agentSession) return;
+		const key = `${event.id}:${event.turn}`;
+		const tap = btwTapped.get(key) ?? { text: "" };
+		btwTapped.set(key, tap);
+		if (event.delta) tap.text += event.delta;
+		if (event.end) tap.end = event.end;
+		const t = btwLive.get(key);
+		if (t?.done) btwTapped.delete(key);
+		else if (t && !takeTap(t, key)) pushBtw(t, false);
+	};
+
 	/** Fold a history record into the live turns; `announce: false` (first scan) only learns them. */
 	const absorbBtw = (sid: string, rec: BtwRec, announce: boolean): void => {
 		[rec, ...rec.followUps].forEach((turn, i) => {
@@ -7666,10 +8565,11 @@ function bridge(pi: ExtensionAPI) {
 					t.done = t.announced = true;
 					t.sent = turn.answer;
 					t.final = { status: turn.status === "running" ? "interrupted" : turn.status, error: turn.error };
+					btwTapped.delete(key);
 					return;
 				}
 			}
-			if (t.done) return;
+			if (t.done || takeTap(t, key)) return;
 			if (turn.answer.length > t.text.length && turn.answer.startsWith(t.text)) t.text = turn.answer;
 			if (turn.status === "running") {
 				pushBtw(t, false);
@@ -7677,6 +8577,7 @@ function bridge(pi: ExtensionAPI) {
 			}
 			if (turn.answer) t.text = turn.answer;
 			pushBtw(t, true, { status: turn.status, error: turn.error });
+			btwTapped.delete(key);
 		});
 	};
 
@@ -7686,6 +8587,7 @@ function bridge(pi: ExtensionAPI) {
 			const sid = ctx.sessionManager.getSessionId();
 			if (sid !== btwSid) {
 				for (const t of btwLive.values()) t.done = true; // the old session's panels stop streaming
+				btwTapped.clear();
 				btwLive.clear();
 				btwRecords.clear();
 				btwFileSigs.clear();
@@ -7752,7 +8654,7 @@ function bridge(pi: ExtensionAPI) {
 			methods[name] = function (this: unknown, ...args: unknown[]) {
 				const result = orig.apply(this, args);
 				try {
-					if (!closed) fn(args[0]);
+					if (!closed && !t.tapped) fn(args[0]);
 				} catch (err) {
 					bridgeLog(`btw panel: ${String(err)}`);
 				}
@@ -7781,14 +8683,14 @@ function bridge(pi: ExtensionAPI) {
 	/** Attach unhooked inline panels to the running turn that asks their question. */
 	const hookBtwPanels = (): void => {
 		const tui = tuiRef;
-		if (!tui || ![...btwLive.values()].some(t => !t.done && !t.panel)) return;
+		if (!tui || ![...btwLive.values()].some(t => !t.done && !t.panel && !t.tapped)) return;
 		const panels: Component[] = [];
 		walkAll(tui, isBtwPanel, panels);
 		for (const panel of panels as BtwPanel[]) {
 			if (btwHooked.has(panel)) continue;
 			const q = btwPanelQuestion(panel);
 			let match: BtwLive | undefined;
-			for (const t of btwLive.values()) if (!t.done && !t.panel && oneLine(t.question) === q) match = t; // newest wins
+			for (const t of btwLive.values()) if (!t.done && !t.panel && !t.tapped && oneLine(t.question) === q) match = t; // newest wins
 			if (match) hookBtwPanel(panel, match);
 		}
 	};
@@ -7834,8 +8736,8 @@ function bridge(pi: ExtensionAPI) {
 		if (!ctx || btwScan) return;
 		void scanBtw(ctx).then(() => {
 			try {
-				// A /btw typed in the TUI before any TeleFlock TUI op: locate the TUI to stream it.
-				if (!tuiRef && ctx.mode === "tui" && runningBtw()) void findEditor(ctx).catch(() => {});
+				// A /btw typed in the TUI before any TeleFlock TUI op: locate the TUI to stream it (omp ≤ 19.1).
+				if (!tuiRef && ctx.mode === "tui" && runningBtw() && !ompMode(bridgeSlot().ompController)) void findEditor(ctx).catch(() => {});
 				hookBtwPanels();
 				btwHistoryPanel();
 			} catch (err) {
@@ -7866,18 +8768,32 @@ function bridge(pi: ExtensionAPI) {
 		const rec = btwRecords.get(btwId) ?? fail("not_found", `no side conversation ${btwId}`);
 		if (runningBtw()) fail("busy", "a /btw question is still running; wait for it or cancel it");
 		const turn = rec.followUps.length + 1;
-		await findEditor(ctx);
-		// omp follows up from its BTW history panel (`f` on an answer opens the same composer).
-		let panel = btwHistoryPanel();
-		if (!panel) {
-			await submit(ctx, "/btw");
-			panel = btwHistoryPanel() ?? fail("unsupported", "could not open omp's /btw history");
-		}
-		if (!panel.openFollowUp(btwId)) fail("busy", "omp cannot follow up on this side conversation right now");
+		requireTui(ctx);
+		const mode = ompModeNow(ctx);
 		const text = oneLine(question);
-		if (typeof panel.pasteText === "function") panel.pasteText(text);
-		else for (const ch of text) panel.handleInput(ch);
-		panel.handleInput("\n");
+		if (mode) {
+			// omp ≥ 19.2 follows up from its BTW history sheet too: the sheet's model (btwHistoryModel).
+			let model = btwHistoryModel(mode);
+			if (!model) {
+				await submit(ctx, "/btw");
+				model = btwHistoryModel(mode) ?? fail("unsupported", "could not open omp's /btw history");
+			}
+			if (!model.openFollowUp(btwId)) fail("busy", "omp cannot follow up on this side conversation right now");
+			model.setDraft({ text, cursor: text.length });
+			Promise.resolve(model.submitFollowUp()).catch((err: unknown) => bridgeLog(`btw follow-up: ${String(err)}`));
+		} else {
+			await findEditor(ctx);
+			// omp follows up from its BTW history panel (`f` on an answer opens the same composer).
+			let panel = btwHistoryPanel();
+			if (!panel) {
+				await submit(ctx, "/btw");
+				panel = btwHistoryPanel() ?? fail("unsupported", "could not open omp's /btw history");
+			}
+			if (!panel.openFollowUp(btwId)) fail("busy", "omp cannot follow up on this side conversation right now");
+			if (typeof panel.pasteText === "function") panel.pasteText(text);
+			else for (const ch of text) panel.handleInput(ch);
+			panel.handleInput("\n");
+		}
 		const started = await untilBtw(ctx, () => btwLive.get(`${btwId}:${turn}`), 5_000);
 		if (!started) fail("omp_error", "omp did not start the follow-up");
 		return { btwId, turn };
@@ -7894,17 +8810,34 @@ function bridge(pi: ExtensionAPI) {
 		for (const x of btwLive.values()) if (x.id === btwId && !x.done) t = x;
 		if (!t) return fail("not_found", `no running btw ${btwId}`);
 		// The operator's Esc, delivered where omp listens for it: the history panel when open, else
-		// the composer, whose Esc handler gives a visible /btw panel first say (cancel).
-		await findEditor(ctx);
-		const history = btwHistoryPanel();
-		const inline = t.panel;
-		if (history) {
-			history.showRecord(btwId);
-			history.handleInput(tuiRef?.nativeRendering ? "x" : "\x1b");
-		} else if (inline && tuiRef && walk(tuiRef, c => c === inline) && typeof editorRef?.onEscape === "function") {
-			editorRef.onEscape();
+		// the composer, whose Esc handler gives a visible /btw panel first say (cancel). omp ≥ 19.2:
+		// its history sheet's cancel (`x` / Esc on a running answer), else its /btw Esc handler.
+		requireTui(ctx);
+		const mode = ompModeNow(ctx);
+		if (mode) {
+			const model = btwHistoryModel(mode);
+			const record = model?.records.find(r => isObj(r) && r.id === btwId);
+			const options = model?.options;
+			if (model && record && typeof options?.onCancel === "function") {
+				model.showRecord(btwId);
+				options.onCancel(record);
+			} else if (!nativeUi(mode) && typeof mode.hasActiveBtw === "function" && mode.hasActiveBtw() === true && typeof mode.handleBtwEscape === "function") {
+				mode.handleBtwEscape();
+			} else {
+				fail("unsupported", "this side question can only be cancelled in omp's TUI (/btw, then Esc)");
+			}
 		} else {
-			fail("unsupported", "this side question can only be cancelled in omp's TUI (Esc)");
+			await findEditor(ctx);
+			const history = btwHistoryPanel();
+			const inline = t.panel;
+			if (history) {
+				history.showRecord(btwId);
+				history.handleInput(tuiRef?.nativeRendering ? "x" : "\x1b");
+			} else if (inline && tuiRef && walk(tuiRef, c => c === inline) && typeof editorRef?.onEscape === "function") {
+				editorRef.onEscape();
+			} else {
+				fail("unsupported", "this side question can only be cancelled in omp's TUI (Esc)");
+			}
 		}
 		const live = t;
 		if (!(await untilBtw(ctx, () => (live.done ? live : undefined), 3_000))) fail("omp_error", "omp did not cancel the side question");
@@ -9043,6 +9976,13 @@ function bridge(pi: ExtensionAPI) {
 				slot.autoResume = on;
 				if (on) for (const arm of [...(slot.armGuards ?? [])]) arm();
 				return {};
+			}
+			case "shellPresent": {
+				// 2.8.0 `caps.shellViz`: the bash traces of session files (hostd's rows built from them).
+				const traces = Array.isArray(p.traces) ? p.traces : fail("invalid_params", '"traces" must be an array');
+				if (traces.length > MAX_PRESENT_TRACES) fail("invalid_params", `at most ${MAX_PRESENT_TRACES} traces per request`);
+				const kit = internals.shellViz ?? fail("unsupported", "this omp has no shell visualization (omp ≥ 18.17)");
+				return { scripts: await presentTraces(kit, traces) };
 			}
 			default:
 				return fail("unknown_op", `unknown op ${op}`);

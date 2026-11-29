@@ -1,5 +1,6 @@
-import type { ImageView, ToolItem, TranscriptItem } from "@/core/gen";
+import type { ImageView, ShellRow, ToolItem, TranscriptItem } from "@/core/gen";
 import { shownEvalCells } from "../tools/evalArgs";
+import { OUTPUT_TAIL_ROWS, rowText } from "../tools/shellScript";
 
 /*
  * Row heights before a row is measured (px, without the gap between rows). The virtualiser sizes
@@ -117,6 +118,21 @@ function imageHeight(v: ImageView): number {
   return 38 + Math.min(IMAGE_MAX_H, h * Math.min(1, IMAGE_MAX_W / w));
 }
 
+/**
+ * A traced bash call (ShellScriptView): its rows wrapped beside the gutter and folded like a call's
+ * code, the output's last lines under its label (and the marker counting the rest), the footer.
+ */
+function scriptHeight(item: ToolItem, rows: ShellRow[], message: string | undefined, out: string, timeoutS: number | undefined, m: Metrics): number {
+  const fold = rows.length > CODE_FOLD + FOLD_SLACK;
+  let lines = 0;
+  for (const r of fold ? rows.slice(0, CODE_FOLD) : rows) lines += Math.max(1, Math.ceil((rowText(r).length + 2 * (r.depth ?? 0)) / (m.codeChars - 2)));
+  const card = m.codeChrome + lines * m.codeLine + (fold ? 18 : 0) + (message ? 24 : 0);
+  const outLines = out ? wrappedLines(out, m.codeChars) : 0;
+  const output = item.status === "pending" ? 0 : 22 + (out ? Math.min(OUTPUT_TAIL_ROWS, outLines) * 18.4 + 20 + (outLines > OUTPUT_TAIL_ROWS ? 22 : 0) : 26);
+  const footer = item.durationMs != null || item.status === "running" || timeoutS ? 24 : 0;
+  return card + output + footer;
+}
+
 function toolHeight(item: ToolItem, m: Metrics): number {
   const v = item.view;
   const head = m.toolHead;
@@ -133,8 +149,10 @@ function toolHeight(item: ToolItem, m: Metrics): number {
       const a = v.output ?? "";
       const b = item.output ?? "";
       const out = b.length > a.length ? b : a;
-      // the command shows whole in a code card when the header shows only its first line or cuts it off
       const command = v.command ?? "";
+      const rows = v.script?.rows ?? [];
+      if (rows.length > 0) return head + 1 + scriptHeight(item, rows, v.script?.message, out, v.timeoutS, m);
+      // the command shows whole in a code card when the header shows only its first line or cuts it off
       const card = command.includes("\n") || command.length > m.headChars ? codeCardHeight(command, m) : 0;
       return head + 35 + card + (out ? Math.min(OUTPUT_MAX, lineCount(out) * m.codeLine + 16) : 20);
     }

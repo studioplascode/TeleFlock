@@ -462,9 +462,10 @@ async fn controls_take_the_path_that_serves_the_session() {
     s.agent_cmd(AgentCmdKind::Kill, "Sub", None).await.unwrap();
     let c = room.next_frame("agent-cmd").await;
     assert_eq!((&c["cmd"], &c["agentId"]), (&json!("kill"), &json!("Sub")));
-    let page = s.transcript("Sub").await.unwrap();
+    let (page, file) = s.transcript("Sub").await.unwrap();
     assert_eq!(room.next_frame("fetch-transcript").await["agentId"], "Sub");
     assert!(page.items.iter().any(|i| matches!(i, TranscriptItem::User(u) if u.text == "shown through the room")), "{page:?}");
+    assert_eq!(file, None, "omp's room sends the text, hostd reads no file");
     assert!(tokio::time::timeout(Duration::from_millis(200), ext.recv_req()).await.is_err(), "the bridge got a control");
     room.take();
 
@@ -507,8 +508,9 @@ async fn controls_take_the_path_that_serves_the_session() {
     .await;
     r.unwrap();
     assert_eq!((&req["op"], &req["params"]), (&json!("agentCmd"), &json!({ "cmd": "chat", "agentId": "Sub", "text": "go on" })));
-    let page = s.transcript("Sub").await.unwrap();
+    let (page, file) = s.transcript("Sub").await.unwrap();
     assert!(page.items.iter().any(|i| matches!(i, TranscriptItem::Assistant(a) if a.text == "from the file")), "{page:?}");
+    assert_eq!(file, Some(subagents.join("Sub.jsonl")), "the file read comes along");
     tokio::time::sleep(Duration::from_millis(200)).await;
     assert!(!room.take().iter().any(|x| matches!(x, HostSaw::Frame(..))), "the room got a control: {:?}", room.log);
 

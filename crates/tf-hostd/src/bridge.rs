@@ -296,6 +296,11 @@ pub struct BridgeCaps {
     /// an account the provider refuses its model on (`crate::limit_resume`, §3.22 "Model access").
     #[serde(default)]
     pub pin_account: bool,
+    /// omp's script view of bash calls (2.8.0, omp ≥ 18.17): bash frames carry `details.shellViz`
+    /// instead of the trace, and `shellPresent` presents the traces of session files
+    /// ([`BridgeHandle::shell_present`], `crate::shellviz`).
+    #[serde(default)]
+    pub shell_viz: bool,
 }
 
 impl BridgeCaps {
@@ -772,6 +777,18 @@ impl BridgeHandle {
         params: Value,
         timeout: Duration,
     ) -> Result<Value, BridgeError> {
+        self.call_raw(conn_id, session_id, op, &params.to_string(), timeout).await
+    }
+
+    /// [`Self::call_on`] with `params` already serialized (big payloads are not built twice).
+    async fn call_raw(
+        &self,
+        conn_id: u64,
+        session_id: &str,
+        op: &str,
+        params: &str,
+        timeout: Duration,
+    ) -> Result<Value, BridgeError> {
         let id = self.inner.shared.next_req.fetch_add(1, Ordering::Relaxed);
         let (tx, rx) = oneshot::channel();
         {
@@ -781,7 +798,7 @@ impl BridgeHandle {
                     session_id: session_id.to_owned(),
                 });
             };
-            let line = json!({ "t": "req", "id": id, "op": op, "params": params }).to_string();
+            let line = format!(r#"{{"t":"req","id":{id},"op":{},"params":{params}}}"#, Value::from(op));
             if conn.tx.send(line).is_err() {
                 return Err(BridgeError::Disconnected { op: op.to_owned() });
             }
@@ -1181,6 +1198,20 @@ impl BridgeHandle {
         let mut params = serde_json::to_value(answer).unwrap_or_else(|_| json!({}));
         params["id"] = json!(id);
         self.unit(session_id, "browserAnswer", params, QUICK).await
+    }
+}
+
+impl BridgeHandle {
+    /// `shellPresent` (2.8.0, `caps.shellViz`): omp's script views of `traces` (each one a
+    /// session file's `details.trace`, serialized), one per trace, `None` where omp has none.
+    pub async fn shell_present(&self, session_id: &str, traces: &[&str]) -> Result<Vec<Option<tf_proto::ShellScript>>, BridgeError> {
+        let Some(&conn_id) = self.reg().by_session.get(session_id) else {
+            return Err(BridgeError::NotConnected { session_id: session_id.to_owned() });
+        };
+        let params = format!(r#"{{"traces":[{}]}}"#, traces.join(","));
+        let v = self.call_raw(conn_id, session_id, "shellPresent", &params, Duration::from_secs(60)).await?;
+        let scripts = v.get("scripts").and_then(Value::as_array).ok_or_else(|| BridgeError::BadResponse { op: "shellPresent".into(), message: "no scripts".into() })?;
+        Ok(scripts.iter().map(|s| serde_json::from_value(s.clone()).ok()).collect())
     }
 }
 

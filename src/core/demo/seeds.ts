@@ -4,6 +4,7 @@ import type { AgentDef } from "./data";
 import { docsMediaSteps, migrationNotesSteps, q3ReportSteps } from "./presented";
 import { richContentSteps } from "./richContent";
 import { bash, codeCardSteps, edit, grep, QUOTA_ERROR, read, say, type Step, think, todo } from "./scripts";
+import { hostWritesStep } from "./shellTrace";
 
 const G = "\x1b[32m";
 const D = "\x1b[2m";
@@ -223,7 +224,12 @@ export function historyFor(def: AgentDef): Step[] {
       steps.push(say("Baseline: p99 41 ms at 4k req/s with a fresh connection per request. Spawning scouts to map the hot paths."));
       break;
     case "ci":
-      steps.push(bash("git push", [`To github.com:demo/infra.git`, `   8c1d2e0..4be91a7  ci/bun-cache -> ci/bun-cache`], 2500), say("Pushed. Waiting for the warm CI run to confirm the cache hits."));
+      steps.push(
+        hostWritesStep(),
+        say("A cold run writes about **2 GB in 30 s** across the host, nearly all of it the six runners filling `~/.bun/install/cache`. Caching that path should take most of it away."),
+        bash("git push", [`To github.com:demo/infra.git`, `   8c1d2e0..4be91a7  ci/bun-cache -> ci/bun-cache`], 2500),
+        say("Pushed. Waiting for the warm CI run to confirm the cache hits."),
+      );
       break;
     case "quota":
       // Each background delivery started a turn of its own, and each of those ran into the same limit.

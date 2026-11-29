@@ -212,8 +212,14 @@ fn ext_mode_args(ext: &Path) -> Vec<std::ffi::OsString> {
 /// Runs the companion extension in a one-shot mode (`env`: the mode's file variables), waits
 /// for it to write `out`, kills the child and returns `out`'s bytes (the file is removed).
 async fn run_ext_mode(omp: &Omp, env: &[(&str, &Path)], out: &Path, what: &str) -> Result<Vec<u8>, String> {
-    let mut cmd = tokio::process::Command::new(&omp.bin);
-    cmd.args(ext_mode_args(&omp.ext))
+    run_bridge_mode(&omp.bin, &omp.ext, env, &omp.env(), out, what, SCHEMA_TIMEOUT).await
+}
+
+/// [`run_ext_mode`] for any omp binary `bin` and companion extension `ext` (also the script view's
+/// present mode, `crate::shellviz`): a throwaway headless omp, `extra` added to its environment.
+pub(crate) async fn run_bridge_mode(bin: &Path, ext: &Path, env: &[(&str, &Path)], extra: &[(&str, &str)], out: &Path, what: &str, timeout: Duration) -> Result<Vec<u8>, String> {
+    let mut cmd = tokio::process::Command::new(bin);
+    cmd.args(ext_mode_args(ext))
         .current_dir(home_dir())
         .stdin(std::process::Stdio::null())
         .stdout(std::process::Stdio::null())
@@ -222,13 +228,13 @@ async fn run_ext_mode(omp: &Omp, env: &[(&str, &Path)], out: &Path, what: &str) 
     for (k, v) in env {
         cmd.env(k, v);
     }
-    for (k, v) in omp.env() {
+    for (k, v) in extra {
         cmd.env(k, v);
     }
     #[cfg(windows)]
     cmd.creation_flags(0x0800_0000); // CREATE_NO_WINDOW
     let mut child = cmd.spawn().map_err(|e| format!("spawn omp: {e}"))?;
-    let deadline = Instant::now() + SCHEMA_TIMEOUT;
+    let deadline = Instant::now() + timeout;
     let mut exited = None;
     while !out.exists() {
         if let Some(status) = exited {
@@ -238,7 +244,7 @@ async fn run_ext_mode(omp: &Omp, env: &[(&str, &Path)], out: &Path, what: &str) 
         if Instant::now() >= deadline {
             let _ = child.kill().await;
             let _ = std::fs::remove_file(out);
-            return Err(format!("omp did not write {what} within {}s", SCHEMA_TIMEOUT.as_secs()));
+            return Err(format!("omp did not write {what} within {}s", timeout.as_secs()));
         }
         tokio::time::sleep(Duration::from_millis(100)).await;
         // One more look at the file after the child is gone (it writes, then exits).

@@ -48,11 +48,15 @@ pub async fn handle(ctx: &Ctx, req: HostMethod, client: &ClientHandle) -> Result
             to_value(Empty {})
         }
         M::SessionHistory(p) => match parked_record(ctx, &p.agent_id) {
-            Some(rec) => to_value(super::search::parked_history(rec.session_file, p, DEFAULT_LIMIT).await?),
+            Some(rec) => {
+                let mut page = super::search::parked_history(rec.session_file.clone(), p, DEFAULT_LIMIT).await?;
+                crate::shellviz::fill_from_file(&ctx.bridge, None, &ctx.paths.home, std::path::Path::new(&rec.session_file), &mut page.items).await;
+                to_value(page)
+            }
             None => to_value(session_history(ctx, p)?),
         },
         M::SessionFind(p) => match parked_record(ctx, &p.agent_id) {
-            Some(rec) => to_value(super::search::find_in_file(rec.session_file, p).await?),
+            Some(rec) => to_value(super::search::find_in_file(ctx, rec.session_file, p).await?),
             None => {
                 let sid = session_id(ctx, &p.agent_id)?;
                 let s = ctx.omp.session(&sid).ok_or_else(not_shared)?;
@@ -285,7 +289,14 @@ fn session_history(ctx: &Ctx, p: SessionHistoryParams) -> Result<HistoryPage, Ap
 }
 
 async fn subagent_transcript(ctx: &Ctx, p: SubagentRef) -> Result<HistoryPage, ApiError> {
-    guest(ctx, &p.agent_id)?.transcript(&p.subagent_id).await
+    let session = guest(ctx, &p.agent_id)?;
+    let (mut page, file) = session.transcript(&p.subagent_id).await?;
+    // Its finished bash calls get omp's script view of their saved traces (bridge 2.8.0,
+    // `crate::shellviz`), the bridge of the session it runs in asked first.
+    if let Some(file) = file {
+        crate::shellviz::fill_from_file(&ctx.bridge, Some(&session.session_id), &ctx.paths.home, &file, &mut page.items).await;
+    }
+    Ok(page)
 }
 
 /// Largest image `session.image` sends (its base64 must fit a client line, 64 MiB).
@@ -1147,7 +1158,7 @@ async fn linked_worktree(rec: &ParkedRecord, cwd: &Path) -> Option<(String, Stri
 /// subscription.
 async fn parked_snapshot(ctx: &Ctx, rec: ParkedRecord, limit: Option<u32>) -> Result<SessionSnapshot, ApiError> {
     let limit = limit.map(|l| l.clamp(1, 2000) as usize).unwrap_or(DEFAULT_LIMIT);
-    let (items, has_more, cursor) = match super::search::parked_rows(rec.session_file.clone(), limit).await {
+    let (mut items, has_more, cursor) = match super::search::parked_rows(rec.session_file.clone(), limit).await {
         Ok(rows) => rows,
         Err(e) if e.code == "not_found" => {
             if rec.ended.is_some() {
@@ -1166,6 +1177,8 @@ async fn parked_snapshot(ctx: &Ctx, rec: ParkedRecord, limit: Option<u32>) -> Re
         }
         Err(e) => return Err(e),
     };
+    // Bash rows get omp's script view of their saved traces (bridge 2.8.0, `crate::shellviz`).
+    crate::shellviz::fill_from_file(&ctx.bridge, None, &ctx.paths.home, Path::new(&rec.session_file), &mut items).await;
     let mut meta = parked::parked_meta(&rec);
     // The message board reads a parked agent's chat from its files (`session.agentChat`).
     meta.agent_chat = Some(crate::agent_chat::parked_info(rec.session_id.as_deref(), &rec.session_file));

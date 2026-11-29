@@ -42,6 +42,7 @@ import { useOpenOnFind } from "../find/reveal";
 import { DiffStatText, FileDiffView } from "./DiffBody";
 import { TodoPhases, todoCounts } from "./TodoList";
 import { PresentedCard } from "../artifacts/PresentedCard";
+import { ShellScriptBody } from "./ShellScriptView";
 
 type ViewType = ToolView["type"] | "generic";
 
@@ -283,10 +284,12 @@ function ToolCallCard({ item }: { item: ToolItem }) {
   // An eval call opens on its code (`EvalBody`), as a bash call opens on its output.
   const evalCall = item.tool === "eval" && (type === "generic" || type === "image");
   const open = openState ?? (OPEN_BY_DEFAULT[type] || failed || evalCall);
-  // A one-line command the header cuts off shows whole in the body, where Find then counts it.
+  // A one-line command the header cuts off shows whole in the body, where Find then counts it; a
+  // traced call's body shows its script instead, so its header keeps counting.
   const head = useRef<HTMLSpanElement>(null);
   const command = item.view?.type === "bash" ? item.view.command : "";
-  const clipped = useClipped(head, command !== "" && !command.includes("\n"), command);
+  const scripted = item.view?.type === "bash" && (item.view.script?.rows?.length ?? 0) > 0;
+  const clipped = useClipped(head, command !== "" && !command.includes("\n") && !scripted, command);
   const Icon = ICON[kind];
   const hasBody = item.view != null || item.output != null || item.args != null || item.error != null;
   // While the pinned ask card under the transcript is open, its tool call is one line pointing there.
@@ -384,6 +387,7 @@ function ToolBody({ item, clipped }: { item: ToolItem; clipped: boolean }) {
       );
     case "bash": {
       const out = bashOutput(item, v);
+      if (v.script?.rows?.length) return <ShellScriptBody item={item} view={v} script={v.script} output={out} />;
       // The command shows whole when the header shows only its first line or cuts it off.
       const whole = v.command.includes("\n") || clipped;
       const cwd = v.cwd ? (
