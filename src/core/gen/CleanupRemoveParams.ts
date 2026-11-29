@@ -28,7 +28,8 @@ forget: boolean,
 /**
  * What the page showed when the removal was confirmed (hosts ≥ 0.9.6): checked against the
  * worktree right before, refused with `worktree_changed` when its HEAD or branch moved, it
- * has more unpushed commits, or a live agent or a herdr workspace is in it now (its row in
- * the report is refreshed then). Uncommitted changes need `force` either way.
+ * has more unpushed commits, a live agent or a herdr workspace is in it now, or (hosts ≥
+ * 0.9.7) an automation works in it again as its own worktree (its row in the report is
+ * refreshed then). Uncommitted changes need `force` either way.
  */
 expect?: CleanupExpect, };

@@ -215,6 +215,7 @@ function expectFrom(raw: unknown): CleanupExpect | undefined {
     unpushed: typeof e.unpushed === "number" ? e.unpushed : undefined,
     agents: typeof e.agents === "number" ? e.agents : 0,
     workspaceId: typeof e.workspaceId === "string" ? e.workspaceId : undefined,
+    automationInUse: typeof e.automationInUse === "boolean" ? e.automationInUse : undefined,
   };
 }
 
@@ -545,6 +546,7 @@ export class DemoCleanup {
     if ((w.unpushed ?? 0) > (expect.unpushed ?? 0)) changed.push(`it has ${w.unpushed} unpushed commits now (${expect.unpushed ?? 0} before)`);
     if (w.agents > expect.agents) changed.push("an agent has a pane in it now");
     if (w.workspaceId !== undefined && w.workspaceId !== expect.workspaceId) changed.push("a herdr workspace shows it now");
+    if (expect.automationInUse === false && w.automationInUse) changed.push("an automation works in it again (its own worktree, which every run starts in)");
     if (changed.length > 0) throw apiError("worktree_changed", changed.join("; "), { hint: "Look at it again before removing it." });
   }
 

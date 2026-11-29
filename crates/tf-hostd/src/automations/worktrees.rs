@@ -183,7 +183,9 @@ async fn still_its_checkout(root: &Path, path: &Path) -> Result<(), ApiError> {
 
 /// Drops git's record of an automation's own worktree whose folder is gone, so its branch can be
 /// checked out again: that record only (never `git worktree prune`, which drops every missing
-/// worktree of the repository), and never a locked one.
+/// worktree of the repository), never a locked one, and only as Cleanup's Forget drops one
+/// (`forget_at`: its admin dir, the path checked once more right before). Never `git worktree
+/// remove`, which deletes a checkout whose disk was mounted again in between.
 async fn drop_stale(root: &Path, path: &Path) -> Result<(), ApiError> {
     let listed = git::git(root, &["worktree", "list", "--porcelain"], QUICK).await?;
     if !listed.ok() {
@@ -197,7 +199,10 @@ async fn drop_stale(root: &Path, path: &Path) -> Result<(), ApiError> {
             "It may sit on a disk that is not mounted: mount it, or unlock it (git worktree unlock) so the automation makes it again.",
         ));
     }
-    crate::ops::worktree::remove_checkout(path, Some(root), false, false).await
+    crate::ops::cleanup::remove::forget_at(root, path, false).await.map_err(|e| match e.code.as_str() {
+        "not_missing" => e.with_hint("Nothing was touched: its folder is there again, and the next run looks at it again."),
+        _ => e,
+    })
 }
 
 /// The main worktree of the repository `path` is in (`fallback` when git can't tell).
@@ -297,12 +302,16 @@ impl Provenance {
         self.made.iter().map(|(_, w)| w.repo_root.as_str())
     }
 
-    /// The automation that made the worktree at `path`: the ledger's entry, else (made before
-    /// 0.9.7) the newest run in the history that worked in it.
-    pub fn of(&self, path: &Path) -> Option<MadeBy> {
+    /// The automation that made the worktree at `path` of the repository `root` (its main
+    /// worktree): the ledger's entry, else (made before 0.9.7) the newest run in the history that
+    /// worked in it. A ledger entry for that path in another repository (a checkout made where an
+    /// automation's was) names nobody, the history neither.
+    pub fn of(&self, path: &Path, root: &Path) -> Option<MadeBy> {
         let k = key(path);
         let in_use = |id: &str, kind: AutomationWorktreeKind| kind == AutomationWorktreeKind::Dedicated && self.in_use.get(id) == Some(&k);
-        if let Some((_, w)) = self.made.iter().find(|(mk, _)| *mk == k) {
+        let mut ledger = self.made.iter().filter(|(mk, _)| *mk == k).peekable();
+        if ledger.peek().is_some() {
+            let (_, w) = ledger.find(|(_, w)| same_path(Path::new(&w.repo_root), root))?;
             let name = self.automations.get(&w.automation_id).map_or_else(|| w.automation_name.clone(), |a| a.name.clone());
             return Some(MadeBy { id: w.automation_id.clone(), name, kind: w.kind, in_use: in_use(&w.automation_id, w.kind) });
         }
@@ -418,7 +427,16 @@ mod tests {
         let reg = registration(root, path, false).await?.expect("listed");
         precheck(&reg, false)?;
         let shown = scan::git_facts_now(root, &root.join(".git"), reg.record).await;
-        let expect = CleanupExpect { head: shown.head, branch: shown.branch, unpushed: shown.unpushed, agents: 0, workspace_id: None, pr: None, stale_before: None };
+        let expect = CleanupExpect {
+            head: shown.head,
+            branch: shown.branch,
+            unpushed: shown.unpushed,
+            agents: 0,
+            workspace_id: None,
+            pr: None,
+            stale_before: None,
+            automation_in_use: None,
+        };
         let board = || BoardNow { workspaces: vec![], agents: vec![], autos: None };
         match in_order(async { Ok(()) }, "automation-worktrees-test", root, path, &expect, false, false, board).await? {
             Go::Git => remove_registered(path, root, false, false, || Ok(())).await,
@@ -490,6 +508,31 @@ mod tests {
         let err = ensure(&maker, &Owner { name: "n", cwd: td.path().to_str().unwrap() }, None).await.unwrap_err();
         assert_eq!(err.code, "not_git_repo");
         assert!(maker.calls().is_empty());
+    }
+
+    /// git's record of its own worktree is dropped only while its folder is gone: one that is there
+    /// again by then (a disk mounted again between the run seeing it gone and the record going) is
+    /// not removed, ignored files included. Gone, only its record goes; its branch stays.
+    #[tokio::test]
+    async fn its_record_goes_only_while_its_folder_is_gone() {
+        let td = tempfile::tempdir().unwrap();
+        let root = repo(td.path(), "app");
+        let maker = GitMaker::new(td.path().join("worktrees"));
+        let own = ensure(&maker, &Owner { name: "Nightly audit", cwd: root.to_str().unwrap() }, None).await.unwrap().facts;
+        let wt = PathBuf::from(&own.path);
+        std::fs::create_dir_all(root.join(".git/info")).unwrap();
+        std::fs::write(root.join(".git/info/exclude"), "*.log\n").unwrap();
+        std::fs::write(wt.join("build.log"), "kept\n").unwrap();
+
+        let err = drop_stale(&root, &wt).await.unwrap_err();
+        assert_eq!(err.code, "not_missing", "{}", err.message);
+        assert_eq!(std::fs::read_to_string(wt.join("build.log")).unwrap(), "kept\n", "the checkout is there, ignored files too");
+        assert!(wt.join(".git").is_file() && listed(&root).contains("automation-nightly-audit"));
+
+        std::fs::remove_dir_all(&wt).unwrap();
+        drop_stale(&root, &wt).await.unwrap();
+        assert!(!listed(&root).contains("automation-nightly-audit"), "gone: its record dropped");
+        assert_eq!(rev(&root, "automation/nightly-audit"), rev(&root, "main"), "its branch stays");
     }
 
     /// Something else made where its own worktree was is never used, and stays as it is: a run
@@ -634,9 +677,13 @@ mod tests {
                 entry(Path::new("/wt/run-1"), r, "au2", K::Run),
                 entry(Path::new("/wt/deleted-run"), r, "au9", K::Run),
             ],
-            vec![run("au2", 5, Some("automation/flaky-triage-20261001-1400"), "/wt/legacy"), run("au3", 6, None, "/wt/notes-checkout")],
+            vec![
+                run("au2", 5, Some("automation/flaky-triage-20261001-1400"), "/wt/legacy"),
+                run("au3", 6, None, "/wt/notes-checkout"),
+                run("au2", 7, Some("automation/flaky-triage-20261002-1400"), "/wt/run-1"),
+            ],
         );
-        let made_by = |path: &str| p.of(Path::new(path));
+        let made_by = |path: &str| p.of(Path::new(path), r);
         let by = |id: &str, name: &str, kind: K, in_use: bool| Some(MadeBy { id: id.into(), name: name.into(), kind, in_use });
         assert_eq!(made_by("/wt/own"), by("au1", "Nightly audit v2", K::Dedicated, true), "its name now; every run works in it");
         assert_eq!(made_by("/wt/own/"), made_by("/wt/own"), "paths match as same_path matches them");
@@ -647,8 +694,12 @@ mod tests {
         assert_eq!(made_by("/wt/legacy"), by("au2", "Flaky triage", K::Run, false), "before the ledger: the history");
         assert_eq!(made_by("/wt/notes-checkout"), None, "an in-place run made no worktree");
         assert_eq!(made_by("/wt/elsewhere"), None);
+        let other = Path::new("/r2");
+        assert_eq!(p.of(Path::new("/wt/own"), other), None, "another repository's checkout made where its own was");
+        assert_eq!(p.of(Path::new("/wt/run-1"), other), None, "…named neither by the ledger nor by the history");
+        assert_eq!(p.of(Path::new("/wt/legacy"), other), by("au2", "Flaky triage", K::Run, false), "no ledger entry: the history");
         let folders: Vec<&str> = p.folders().collect();
-        assert_eq!(folders, ["/r", "/r", "/wt/legacy", "/wt/notes-checkout"]);
+        assert_eq!(folders, ["/r", "/r", "/wt/legacy", "/wt/notes-checkout", "/wt/run-1"]);
         assert!(p.repo_roots().all(|x| x == "/r"));
     }
 

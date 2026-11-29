@@ -8,8 +8,9 @@
 //! * (0.9.6, `expect`) it is still what the page showed: there (not missing, prunable or no
 //!   folder: a disk unplugged since keeps git's registration, only Forget drops one), its HEAD
 //!   and branch, no more unpushed commits, no live agent or herdr workspace in it that the page
-//!   did not show (`worktree_changed`; its row in the report is refreshed, so the page asks again
-//!   with the worktree as it is now);
+//!   did not show, (0.9.7, `expect.automation_in_use`) no automation that works in it again as its
+//!   own worktree when the page showed it as a former one (`worktree_changed`; its row in the
+//!   report is refreshed, so the page asks again with the worktree as it is now);
 //! * (`expect.pr`) chosen for its merged or closed pull request, gh still says so: one `gh pr
 //!   view` right before, at the user's priority, never the report's answer alone. Reopened,
 //!   another pull request on the branch, or none at its HEAD any more → `worktree_changed`; gh
@@ -168,7 +169,7 @@ pub(crate) async fn in_order(
     if let Some(name) = busy_agent(&b.workspaces, &b.agents, path) {
         return Err(busy(&name, path));
     }
-    b.place(&mut now);
+    b.place(root, &mut now);
     let checked = verdict(path, expect, &now).and_then(|()| match expect.stale_before {
         Some(cut) => stale_verdict(path, cut, &now),
         None => Ok(()),
@@ -236,6 +237,9 @@ pub(crate) fn changes(expect: &CleanupExpect, now: &CleanupWorktree) -> Vec<Stri
     }
     if now.workspace_id.is_some() && expect.workspace_id.is_none() {
         out.push("a herdr workspace shows it now (deleting it closes that workspace)".to_string());
+    }
+    if expect.automation_in_use == Some(false) && now.automation_in_use {
+        out.push("an automation works in it again (its own worktree, which every run starts in)".to_string());
     }
     out
 }
@@ -645,7 +649,16 @@ mod tests {
     }
 
     fn expect_of(w: &CleanupWorktree) -> CleanupExpect {
-        CleanupExpect { head: w.head.clone(), branch: w.branch.clone(), unpushed: w.unpushed, agents: w.agents, workspace_id: w.workspace_id.clone(), pr: None, stale_before: None }
+        CleanupExpect {
+            head: w.head.clone(),
+            branch: w.branch.clone(),
+            unpushed: w.unpushed,
+            agents: w.agents,
+            workspace_id: w.workspace_id.clone(),
+            pr: None,
+            stale_before: None,
+            automation_in_use: Some(w.automation_in_use),
+        }
     }
 
     /// A removal confirmed on facts that still hold goes at once; one whose worktree changed since
@@ -693,6 +706,14 @@ mod tests {
         let pushed_less = CleanupWorktree { unpushed: Some(3), ..committed.clone() };
         assert_eq!(changes(&CleanupExpect { unpushed: Some(1), ..expect_of(&committed) }, &pushed_less).len(), 1, "more commits not pushed");
         assert!(changes(&CleanupExpect { unpushed: Some(5), ..expect_of(&committed) }, &pushed_less).is_empty(), "fewer is no reason to ask again");
+
+        // Switched back to it as its own worktree since the page showed it as a former one; one
+        // confirmed while in use (its own row's Delete) goes, and older apps don't say.
+        let reused = CleanupWorktree { automation_in_use: true, ..committed.clone() };
+        let what = changes(&expect_of(&committed), &reused);
+        assert!(what.len() == 1 && what[0].contains("automation works in it again"), "{what:?}");
+        assert!(changes(&expect_of(&reused), &reused).is_empty(), "confirmed while in use: goes");
+        assert!(changes(&CleanupExpect { automation_in_use: None, ..expect_of(&committed) }, &reused).is_empty(), "older apps");
     }
 
     /// Delete never forgets: a worktree the report showed there whose folder is gone now (a disk

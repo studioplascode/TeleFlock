@@ -113,6 +113,12 @@ describe("demo cleanup", () => {
     await expect(r.call("forge", "cleanup.remove", { path: open.path, force: false, trust: false, forget: false, expect: { ...expectOf(open), workspaceId: undefined } })).rejects.toMatchObject({
       code: "worktree_changed",
     });
+    // An automation works in this one again as its own worktree: the page showed a former one.
+    const own = all(report).find((x) => x.automationInUse) as CleanupWorktree;
+    await expect(r.call("forge", "cleanup.remove", { path: own.path, force: false, trust: false, forget: false, expect: { ...expectOf(own), automationInUse: false } })).rejects.toMatchObject({
+      code: "worktree_changed",
+      message: expect.stringContaining("automation works in it again"),
+    });
     expect(at(await r.call<CleanupReport>("forge", "cleanup.worktrees", { refresh: false, waitMs: 0, latest: true }), w.path)).toBeDefined();
     await r.call("forge", "cleanup.remove", { path: w.path, force: false, trust: false, forget: false, expect: shown });
     expect(at(await r.call<CleanupReport>("forge", "cleanup.worktrees", { refresh: false, waitMs: 0, latest: true }), w.path)).toBeUndefined();

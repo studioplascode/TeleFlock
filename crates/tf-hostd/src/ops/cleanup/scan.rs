@@ -433,7 +433,7 @@ pub(crate) async fn recheck(ctx: &Ctx, root: &Path, rec: &git::WorktreeRecord) -
     let (mut w, clues, memo) = git_facts_of(root, rec).await;
     let board = ctx.state.snapshot();
     let autos = crate::automations::get().map(|a| a.provenance(&ctx.herdr_session));
-    add_board(&mut w, &board.workspaces, &board.agents, autos.as_ref());
+    add_board(&mut w, root, &board.workspaces, &board.agents, autos.as_ref());
     let agent = agent_use(&board.workspaces, &board.agents, &w).await;
     settle(&mut w, &clues, agent);
     if let Some(m) = memo {
@@ -492,9 +492,9 @@ impl BoardNow {
         BoardNow { workspaces: board.workspaces, agents: board.agents, autos: crate::automations::get().map(|a| a.provenance(&ctx.herdr_session)) }
     }
 
-    /// `w` on it: its workspace, agents, busy, automation.
-    pub(crate) fn place(&self, w: &mut CleanupWorktree) {
-        add_board(w, &self.workspaces, &self.agents, self.autos.as_ref());
+    /// `w`, a worktree of the repository `root`, on it: its workspace, agents, busy, automation.
+    pub(crate) fn place(&self, root: &Path, w: &mut CleanupWorktree) {
+        add_board(w, root, &self.workspaces, &self.agents, self.autos.as_ref());
     }
 }
 
@@ -679,7 +679,7 @@ async fn scan(ctx: Arc<Ctx>, sc: Arc<Scanner>, run: Run) {
             }
         }
         for w in &mut worktrees {
-            let board_ids = add_board(w, &board.workspaces, &board.agents, autos.as_ref());
+            let board_ids = add_board(w, &root, &board.workspaces, &board.agents, autos.as_ref());
             clues.entry(w.path.clone()).or_default().board = board_ids;
         }
         worktrees.sort_by(|a, b| a.path.cmp(&b.path));
@@ -1605,12 +1605,13 @@ fn agent_at(a: &Agent) -> Millis {
     }
 }
 
-/// The board's facts about a worktree: the workspace showing it, its live agents, whether one is
-/// busy, the newest agent in it (`lastAgent`) and the automation that made it (the automations'
-/// ledger, else their run history: [`Provenance::of`]). Returns the ids of the board's agents in
-/// it.
+/// The board's facts about a worktree of the repository `root`: the workspace showing it, its live
+/// agents, whether one is busy, the newest agent in it (`lastAgent`) and the automation that made
+/// it (the automations' ledger, else their run history: [`Provenance::of`]). Returns the ids of
+/// the board's agents in it.
 fn add_board(
     w: &mut CleanupWorktree,
+    root: &Path,
     workspaces: &[Workspace],
     agents: &[Agent],
     autos: Option<&Provenance>,
@@ -1631,7 +1632,7 @@ fn add_board(
         });
     }
     if let Some(p) = autos {
-        let made = p.of(&path);
+        let made = p.of(&path, root);
         w.automation = made.as_ref().map(|m| m.name.clone());
         w.automation_id = made.as_ref().map(|m| m.id.clone());
         w.automation_kind = made.as_ref().map(|m| m.kind);
@@ -2016,7 +2017,7 @@ mod tests {
             ),
         ];
         let mut w = blank("/wt/feat");
-        let ids = add_board(&mut w, &wss, &agents, None);
+        let ids = add_board(&mut w, Path::new("/r"), &wss, &agents, None);
         assert_eq!(w.workspace_id.as_deref(), Some("w4"));
         assert_eq!(
             (w.agents, w.busy),
@@ -2033,7 +2034,7 @@ mod tests {
         assert_eq!(w.active_at, None, "closing a card is no use of the worktree");
 
         let mut idle = blank("/wt/feat-2");
-        add_board(&mut idle, &wss, &agents[..1], None);
+        add_board(&mut idle, Path::new("/r"), &wss, &agents[..1], None);
         assert_eq!(
             (
                 idle.workspace_id.as_deref(),
@@ -2062,18 +2063,22 @@ mod tests {
             .unwrap()
         };
         let p = Provenance::new(vec![def], vec![made("/wt/own", "dedicated"), made("/wt/run-3", "run")], vec![]);
+        let r = Path::new("/r");
         let mut own = blank("/wt/own");
-        add_board(&mut own, &[], &[], Some(&p));
+        add_board(&mut own, r, &[], &[], Some(&p));
         assert_eq!(
             (own.automation.as_deref(), own.automation_id.as_deref(), own.automation_kind, own.automation_in_use),
             (Some("Weekly triage"), Some("au1"), Some(tf_proto::AutomationWorktreeKind::Dedicated), true)
         );
         let mut run = blank("/wt/run-3");
-        add_board(&mut run, &[], &[], Some(&p));
+        add_board(&mut run, r, &[], &[], Some(&p));
         assert_eq!((run.automation_kind, run.automation_in_use), (Some(tf_proto::AutomationWorktreeKind::Run), false));
         let mut other = blank("/wt/other");
-        add_board(&mut other, &[], &[], Some(&p));
+        add_board(&mut other, r, &[], &[], Some(&p));
         assert!(other.automation.is_none() && other.automation_id.is_none() && !other.automation_in_use);
+        let mut elsewhere = blank("/wt/own");
+        add_board(&mut elsewhere, Path::new("/r2"), &[], &[], Some(&p));
+        assert!(elsewhere.automation_id.is_none() && !elsewhere.automation_in_use, "another repository's checkout made where its own was");
     }
 
     #[test]
@@ -2101,7 +2106,7 @@ mod tests {
             agent("parked", "", "/elsewhere", "idle", "done", Some(json!({ "at": 5, "sessionFile": "/s.jsonl", "worktree": { "path": by(&via_link), "repoRoot": "/r" } }))),
         ];
         let mut w = blank(&by(&via_real));
-        add_board(&mut w, &wss, &agents, None);
+        add_board(&mut w, Path::new("/r"), &wss, &agents, None);
         assert_eq!(w.workspace_id.as_deref(), Some("w1"));
         assert_eq!((w.agents, w.busy), (2 - 1, true), "the working agent counts; the parked one is no live agent");
         assert!(agents_in(&wss, &agents, &via_real).1.len() == 2);

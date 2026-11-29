@@ -329,8 +329,9 @@ wire_struct! {
         pub forget: bool,
         /// What the page showed when the removal was confirmed (hosts ≥ 0.9.6): checked against the
         /// worktree right before, refused with `worktree_changed` when its HEAD or branch moved, it
-        /// has more unpushed commits, or a live agent or a herdr workspace is in it now (its row in
-        /// the report is refreshed then). Uncommitted changes need `force` either way.
+        /// has more unpushed commits, a live agent or a herdr workspace is in it now, or (hosts ≥
+        /// 0.9.7) an automation works in it again as its own worktree (its row in the report is
+        /// refreshed then). Uncommitted changes need `force` either way.
         pub expect: Option<CleanupExpect>,
     }
 }
@@ -359,6 +360,11 @@ wire_struct! {
         /// host refuses (`worktree_changed`) when its last use, asked again from all its sources
         /// (sessions, live agents, reflog, changed files), is newer.
         pub stale_before: Option<Millis>,
+        /// Shown as its automation's own worktree that every run works in
+        /// (`CleanupWorktree.automationInUse`; apps ≥ 0.9.7 send it, older hosts ignore it). Shown
+        /// as not, the host refuses when an automation works in it again now (switched back to it
+        /// since the report); a removal confirmed while it was in use goes.
+        pub automation_in_use: Option<bool>,
     }
 }
 
@@ -646,7 +652,16 @@ mod tests {
             force: false,
             trust: false,
             forget: true,
-            expect: Some(CleanupExpect { head: Some("abc1234".into()), branch: None, unpushed: Some(2), agents: 0, workspace_id: None, pr: Some(CleanupExpectPr { number: 41, state: "CLOSED".into() }), stale_before: Some(1_700_000_000_000) }),
+            expect: Some(CleanupExpect {
+                head: Some("abc1234".into()),
+                branch: None,
+                unpushed: Some(2),
+                agents: 0,
+                workspace_id: None,
+                pr: Some(CleanupExpectPr { number: 41, state: "CLOSED".into() }),
+                stale_before: Some(1_700_000_000_000),
+                automation_in_use: Some(false),
+            }),
         };
         let v = serde_json::to_value(&new).unwrap();
         assert_eq!((v["forget"].as_bool(), v["expect"]["head"].as_str(), v["expect"]["unpushed"].as_u64()), (Some(true), Some("abc1234"), Some(2)));
@@ -654,7 +669,7 @@ mod tests {
         assert_eq!(serde_json::from_value::<CleanupRemoveParams>(v).unwrap(), new);
         // An `expect` without `pr` (a removal not chosen for its pull request) still parses.
         let local: CleanupExpect = serde_json::from_value(serde_json::json!({ "head": "abc1234", "agents": 0 })).unwrap();
-        assert!(local.pr.is_none());
+        assert!(local.pr.is_none() && local.automation_in_use.is_none());
         assert_eq!(serde_json::to_value(CleanupScanKind::Background).unwrap(), "background");
     }
 }

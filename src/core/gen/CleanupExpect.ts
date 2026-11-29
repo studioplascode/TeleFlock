@@ -35,4 +35,11 @@ pr?: CleanupExpectPr,
  * host refuses (`worktree_changed`) when its last use, asked again from all its sources
  * (sessions, live agents, reflog, changed files), is newer.
  */
-staleBefore?: number, };
+staleBefore?: number, 
+/**
+ * Shown as its automation's own worktree that every run works in
+ * (`CleanupWorktree.automationInUse`; apps ≥ 0.9.7 send it, older hosts ignore it). Shown
+ * as not, the host refuses when an automation works in it again now (switched back to it
+ * since the report); a removal confirmed while it was in use goes.
+ */
+automationInUse?: boolean, };
