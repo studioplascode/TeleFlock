@@ -44,7 +44,9 @@
 //! refuses with `not_missing` and refreshes the row. Otherwise only the worktree's admin dir goes
 //! (`<git dir>/worktrees/<id>`, what `git worktree prune` deletes for it), the path checked once
 //! more right before; never `git worktree remove`, which would delete a folder that came back in
-//! between.
+//! between. (0.9.7) It is the record of the repository the page listed the row under
+//! (`expect.repo_root`): two repositories can each keep a record of the same path, both gone, and
+//! only that repository's record and row go.
 
 use std::path::{Path, PathBuf};
 use std::time::Duration;
@@ -64,7 +66,7 @@ const QUICK: Duration = Duration::from_secs(10);
 pub async fn remove(ctx: &Ctx, p: &CleanupRemoveParams) -> Result<Empty, ApiError> {
     let path = resolve_path(&p.path)?;
     if p.forget {
-        return forget(ctx, &path, p.trust).await;
+        return forget(ctx, &path, p.trust, p.expect.as_ref().and_then(|e| e.repo_root.as_deref()).map(Path::new)).await;
     }
     let board = ctx.state.snapshot();
     if let Some(name) = busy_agent(&board.workspaces, &board.agents, &path) {
@@ -303,13 +305,19 @@ pub(crate) fn pr_verdict(path: &Path, want: &CleanupExpectPr, found: &Lookup) ->
     }
 }
 
-/// Forget: drops git's record of a worktree whose folder is gone, never a checkout (module doc).
-async fn forget(ctx: &Ctx, path: &Path, trust: bool) -> Result<Empty, ApiError> {
-    let root = repo_root(ctx, path).await?;
+/// Forget: drops git's record of a worktree whose folder is gone, never a checkout (module doc), in
+/// the repository the page listed it under (`listed`, apps ≥ 0.9.7: two repositories can each keep
+/// a record of the same path, both gone), else the one the last report lists it under. Only that
+/// repository's row leaves the report.
+async fn forget(ctx: &Ctx, path: &Path, trust: bool, listed: Option<&Path>) -> Result<Empty, ApiError> {
+    let root = match listed {
+        Some(r) => r.to_path_buf(),
+        None => repo_root(ctx, path).await?,
+    };
     match forget_at(&root, path, trust).await {
         Ok(()) => {
             ctx.state.drop_parked_where(|r| crate::state::parked::ran_in(r, path, |other| same_path(Path::new(other), path)));
-            scan::forget(&ctx.herdr_session, path);
+            scan::forget_in(&ctx.herdr_session, &root, path);
             ctx.state.refresh();
             Ok(Empty {})
         }

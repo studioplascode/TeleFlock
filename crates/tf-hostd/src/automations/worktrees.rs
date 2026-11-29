@@ -547,6 +547,7 @@ mod tests {
     /// lists the checkout another repository made at that path since: git checks only that
     /// `<path>/.git` exists. Cleanup shows that row under the first repository, named after its
     /// automation, with the other's facts; its Delete is refused, and the other's checkout stays.
+    /// With that checkout gone too, both keep a record of the path: Forget of one drops its own only.
     #[tokio::test]
     async fn a_row_listed_under_one_repository_never_deletes_anothers_checkout() {
         let td = tempfile::tempdir().unwrap();
@@ -583,6 +584,15 @@ mod tests {
         // Every other fact holds: without the repository (older apps) nothing else would stop it.
         let unchecked = CleanupExpect { repo_root: None, ..expect };
         assert!(matches!(in_order(async { Ok(()) }, "stale-record-test", &root, &at, &unchecked, false, false, board).await, Ok(Go::Git)));
+
+        std::fs::remove_dir_all(&at).unwrap();
+        let gone = |repo: &Path| {
+            let (repo, at) = (repo.to_path_buf(), at.clone());
+            async move { registration(&repo, &at, false).await.unwrap().map(|r| r.record.prunable) }
+        };
+        assert_eq!((gone(&a).await, gone(&b).await), (Some(true), Some(true)), "both keep a record of it, its folder gone");
+        crate::ops::cleanup::remove::forget_at(&b, &at, false).await.unwrap();
+        assert_eq!((gone(&a).await, gone(&b).await), (Some(true), None), "Forget of b's row drops b's record only");
     }
 
     /// Something else made where its own worktree was is never used, and stays as it is: a run

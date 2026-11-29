@@ -374,6 +374,17 @@ pub(crate) fn root_of(session: &str, path: &Path) -> Option<PathBuf> {
 
 /// Drops a removed worktree from the last report, so the page doesn't show it until the next scan.
 pub(crate) fn forget(session: &str, path: &Path) {
+    evict(session, |_, w| same_path(Path::new(&w.path), path));
+}
+
+/// [`forget`] of the row of the repository at `root` only: Forget drops one repository's record, and
+/// another repository's record of the same path keeps its row.
+pub(crate) fn forget_in(session: &str, root: &Path, path: &Path) {
+    evict(session, |r, w| same_path(Path::new(r), root) && same_path(Path::new(&w.path), path));
+}
+
+/// Drops the rows `gone(repository root, row)` picks from the last report.
+fn evict(session: &str, gone: impl Fn(&str, &CleanupWorktree) -> bool) {
     let sc = scanner(session);
     {
         let mut g = sc.inner.lock().unwrap();
@@ -381,8 +392,8 @@ pub(crate) fn forget(session: &str, path: &Path) {
             return;
         };
         for repo in &mut report.repos {
-            repo.worktrees
-                .retain(|w| !same_path(Path::new(&w.path), path));
+            let root = repo.root.clone();
+            repo.worktrees.retain(|w| !gone(&root, w));
         }
         report
             .repos
@@ -2046,6 +2057,26 @@ mod tests {
             ),
             (Some("w5"), 0, false, None)
         );
+    }
+
+    /// Forget drops one repository's row of a path; another repository listing the same path (its
+    /// own record, untouched) keeps its row.
+    #[test]
+    fn forget_in_leaves_another_repositorys_row_of_the_same_path() {
+        let session = "forget-in-test";
+        let sc = scanner(session);
+        let repo = |root: &str| CleanupRepo {
+            root: root.into(),
+            name: root.into(),
+            error: None,
+            pr_error: None,
+            worktrees: vec![blank("/wt/shared"), blank(&format!("{root}-other"))],
+        };
+        sc.inner.lock().unwrap().report = Some(CleanupReport { repos: vec![repo("/a"), repo("/b")], ..empty_report() });
+        forget_in(session, Path::new("/b"), Path::new("/wt/shared"));
+        let g = sc.inner.lock().unwrap();
+        let rows: Vec<(&str, &str)> = g.report.as_ref().unwrap().repos.iter().flat_map(|r| r.worktrees.iter().map(|w| (r.root.as_str(), w.path.as_str()))).collect();
+        assert_eq!(rows, [("/a", "/wt/shared"), ("/a", "/a-other"), ("/b", "/b-other")]);
     }
 
     /// A worktree is named by the automation that made it, from the automations' ledger (its name
