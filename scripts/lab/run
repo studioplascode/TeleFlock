@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # Runs a command inside an isolated TeleFlock lab.
 #
-# A lab gets its own HOME, XDG dirs, tf-hostd home and omp agent dir under /tmp/tf-lab-<name>, and
+# A lab gets its own HOME, XDG dirs, tf-hostd home, omp agent dir and omp natives under /tmp/tf-lab-<name>, and
 # a clean environment: nothing inherited from the caller's herdr pane (HERDR_SOCKET_PATH,
 # HERDR_SESSION, HERDR_PANE_ID, …) or omp session (PI_SESSION_FILE, …) survives. herdr, tf-hostd,
 # tf-devserver and omp started here can therefore only reach this lab's own servers and state,
@@ -26,7 +26,7 @@ repo="$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)"
 root="/tmp/tf-lab-$name"
 home="$root/home"
 xdg="$root/xdg"
-mkdir -p "$home" "$xdg/config" "$xdg/data" "$xdg/state" "$xdg/cache" "$root/run" "$root/teleflock" "$root/omp-agent"
+mkdir -p "$home" "$xdg/config" "$xdg/data" "$xdg/state" "$xdg/cache" "$root/run" "$root/teleflock" "$root/omp-agent" "$root/omp-natives"
 chmod 700 "$root/run"
 
 # Tools live in the caller's HOME (omp, herdr, bun, cargo); the lab sees them through PATH only.
@@ -58,8 +58,10 @@ env_vars=(
   "RUSTUP_HOME=${RUSTUP_HOME:-$caller_home/.rustup}"
   "BUN_INSTALL=${BUN_INSTALL:-$caller_home/.bun}"
 )
-# omp unpacks its native modules per HOME; share the caller's copy instead of unpacking again.
-[ -d "$caller_home/.omp/natives" ] && env_vars+=("PI_NATIVES_DIR=$caller_home/.omp/natives")
+# omp unpacks its native addon under PI_NATIVES_DIR, touches it and prunes older versions there:
+# a lab's omp gets its own, so it never writes the caller's ~/.omp/natives (the first start in a
+# lab unpacks the addon, ~160 MB).
+env_vars+=("PI_NATIVES_DIR=$root/omp-natives")
 
 # The lab's default herdr socket must not be the caller's (it is not: XDG_CONFIG_HOME moved).
 lab_socket="$xdg/config/herdr/herdr.sock"
