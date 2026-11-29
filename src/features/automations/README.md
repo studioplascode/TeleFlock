@@ -1,8 +1,9 @@
 # features/automations (owner: Automations)
 
 Scheduled omp agents per host: at every cron tick tf-hostd starts an omp agent with the
-automation's prompt, in a fresh worktree of a repository or in a folder as is, whether or not an
-app is connected. Route `#/automations[/:hostId]` (`{ name: "automations", hostId? }`); sidebar
+automation's prompt, in a fresh worktree of a repository each run, in the automation's own worktree
+(made when it is saved, reused by every run), or in a folder as is, whether or not an app is
+connected. Route `#/automations[/:hostId]` (`{ name: "automations", hostId? }`); sidebar
 item, phone More, palette view "Automations", `Ctrl 7`.
 
 ## Files
@@ -70,16 +71,33 @@ export function describeCron(expr: string): string | null;
   is the host's `automation.preview` (debounced 300 ms; the host's time zone): description and the
   next 5 runs in this device's time (plus host time when the zones differ), or the error.
   Save → `automation.save`; `invalid_params` messages (hostd's `store::validate`) show inline, under the field they are about.
+- Where it runs (`AutomationWorktreeMode`, `format.ts` `MODES` / `modeOf`): three cards with a one-line explanation
+  each: "New worktree each run" (`perRun`), "Its own worktree" (`dedicated`), "In place" (`inPlace`). Below them
+  what the pick does: each run's `automation/<slug>-<yyyymmdd-hhmm>` branch; its own worktree's branch and path
+  (or that Save makes it on `automation/<slug>`, or a new one when the folder moved to another repository); and,
+  switching away, that its own worktree stays (Cleanup lists it) and switching back uses it again. Save sends
+  `worktreeMode` only to hosts that list it in `AutomationList.worktreeModes` (tf-hostd ≥ 0.9.7); on older hosts
+  "Its own worktree" is disabled with "Update TeleFlock on <host> …" and drafts carry `worktree` alone. A save
+  that leaves the automation on with no own worktree for its mode, folder and repository yet (new, switched to this
+  mode, moved) makes it first: a failure shows in the editor and nothing is saved. A paused save, or one that keeps
+  them (Pause, Resume, edits), leaves it to the next run, which records a failed run when it can't make it; the note
+  says which ("Saving makes it" / "Its next run (Run now, or turning it on) makes it"). The card's chip says
+  the mode (Fresh worktree / Own worktree / In place) and an own worktree's branch · path; Delete says that its
+  worktrees, its own included, stay. The runs list says where each run ran: "new worktree <branch>", "own
+  worktree <branch>" or "in <folder>" (`runPlace`; hosts before 0.9.7: a branch means a fresh worktree).
 - Runs: newest first (≤ 100 from the host), filter by automation (a card's "Last run" / phone
   history button selects it); status, trigger (Scheduled / Run now / Catch-up), age, branch or
   folder, error, "Open agent" while the agent is live.
 
 ## Demo (`src/core/demo/automations.ts`)
 
-forge seeds three automations ("Nightly dependency audit" `0 3 * * *` worktree mode, catch-up on;
-"Weekday standup summary" `30 8 * * 1-5` in place; "Weekly flaky test triage" disabled) with runs:
-started ones linking to the demo agents `deps` / `docs` (older ones to closed agents), a failed
-`git fetch` and a skipped missed run. Save / delete / preview validate like hostd (`cron.ts`);
-Run now and due schedules (checked on every `automation.*` call) really start an agent through
-the host's `worktree.create` / `agent.start`. Scheduler: systemd, persistent, the browser's time
-zone. studio-pc plays a host whose tf-hostd predates automations (`unknown_method`).
+forge seeds three automations, one per mode ("Nightly dependency audit" `0 3 * * *` a fresh worktree per run,
+catch-up on; "Weekday standup summary" `30 8 * * 1-5` in place; "Weekly flaky test triage" disabled, in its own
+worktree `automation/weekly-flaky-test-triage` for the last 16 days, fresh worktrees before) with runs: started ones
+linking to the demo agents `deps` / `docs` (older ones to closed agents), a failed `git fetch` and a skipped missed
+run. Save / delete / preview validate like hostd (`cron.ts`, modes and an older app's draft without a mode
+included); saving in "Its own worktree" makes it through the host's `worktree.create` (`automation/<slug>`, its
+workspace stays open in the demo). Run now and due schedules (checked on every `automation.*` call) really start an
+agent through the host's `worktree.create` / `agent.start` (in its own worktree: a new tab where a workspace shows it,
+else opened again on its branch). Scheduler: systemd, persistent, the browser's time zone; `worktreeModes` all three.
+studio-pc plays a host whose tf-hostd predates automations (`unknown_method`).

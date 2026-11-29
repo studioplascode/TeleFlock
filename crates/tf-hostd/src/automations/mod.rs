@@ -3,7 +3,10 @@
 //! `automation.*` handlers (`ops/automation.rs`) reach it through [`get`].
 //!
 //! - [`cron`]: 5-field schedules in local time (DST-safe next/latest fire times, descriptions).
-//! - [`store`]: definitions, run history (≤ 100), per-automation schedule cursors.
+//! - [`store`]: definitions, run history (≤ 100), per-automation schedule cursors, the worktrees
+//!   automations made.
+//! - [`worktrees`]: an automation's own worktree (`dedicated` mode) and what Cleanup names a
+//!   worktree's automation by ([`Provenance`]).
 //! - [`boot`]: the boot service so the daemon (and thus the scheduler) survives reboots and
 //!   crashes: a [`systemd`] timer on Linux, a [`launchd`] agent on macOS, a [`schtasks`] Task
 //!   Scheduler task on Windows.
@@ -14,8 +17,11 @@ pub mod launchd;
 pub mod schtasks;
 pub mod store;
 pub mod systemd;
+pub mod worktrees;
 
-use std::collections::HashSet;
+pub use worktrees::{MadeBy, Provenance};
+
+use std::collections::{HashMap, HashSet};
 use std::sync::{Arc, Mutex, OnceLock, Weak};
 use std::time::Duration;
 
@@ -23,7 +29,8 @@ use tracing::{info, warn};
 
 use tf_proto::{
     ActivityKind, Agent, AgentSpec, ApiError, Automation, AutomationDraft, AutomationList, AutomationRun, AutomationRunStatus,
-    AutomationScheduler, AutomationTrigger, HerdrState, Millis, Notification, NotifyKind, SchedulePreview, WorktreeCreateParams,
+    AutomationScheduler, AutomationTrigger, AutomationWorktree, AutomationWorktreeKind, AutomationWorktreeMode, HerdrState, Millis,
+    Notification, NotifyKind, SchedulePreview, WorktreeCreateParams,
 };
 
 use crate::daemon::Daemon;
@@ -31,14 +38,14 @@ use crate::ops::Ctx;
 use crate::paths::Paths;
 use crate::util::{clip, new_id, now_ms};
 use cron::Cron;
-use store::StoreData;
+use store::{MadeWorktree, StoreData};
 
 /// A scheduled time up to this late still runs as `schedule`; later (the daemon was down, the
 /// machine slept) it is a missed run: `catchUp` runs it once, else it is passed over.
 pub const LATE_MS: Millis = 2 * 60_000;
 /// The scheduler re-reads the wall clock at least this often (sleep/suspend, clock changes).
 const MAX_SLEEP: Duration = Duration::from_secs(60);
-/// Attempts at a free branch name when a run's branch already exists.
+/// Attempts at a free branch name when a run's branch (or an automation's own) already exists.
 const BRANCH_ATTEMPTS: u32 = 5;
 /// Attempts at a free agent name when herdr says it is taken (a concurrent launch won it).
 const NAME_ATTEMPTS: usize = 4;
@@ -65,6 +72,9 @@ pub struct Automations {
     /// `(herdr session, agent name)` claimed by launches in flight: runs that fire together
     /// never pick the same name from the same board snapshot.
     names: Arc<Mutex<HashSet<(String, String)>>>,
+    /// Automation id → the lock that makes its own worktree one at a time (saves, and runs that
+    /// find its folder gone).
+    own: Mutex<HashMap<String, Arc<tokio::sync::Mutex<()>>>>,
 }
 
 /// A claimed agent name; released on drop.
@@ -109,6 +119,7 @@ pub fn start(daemon: &Arc<Daemon>) -> Arc<Automations> {
         keepalive: tokio::sync::Mutex::new(()),
         inflight: Mutex::new(HashSet::new()),
         names: Arc::new(Mutex::new(HashSet::new())),
+        own: Mutex::new(HashMap::new()),
     });
     if GLOBAL.set(a.clone()).is_err() {
         warn!("automations already started");
@@ -120,6 +131,10 @@ pub fn start(daemon: &Arc<Daemon>) -> Arc<Automations> {
     tokio::spawn({
         let a = a.clone();
         async move { a.sync_keepalive().await }
+    });
+    tokio::spawn({
+        let a = a.clone();
+        async move { a.prune_worktrees().await }
     });
     a
 }
@@ -164,6 +179,18 @@ pub fn skip_reason(previous: Option<&str>, agent: Option<&Agent>) -> Option<Stri
         HerdrState::Blocked => Some(format!("{} from the previous run needs you", agent.name)),
         _ => None,
     }
+}
+
+/// The pile-up guard: why a run must not start now. A scheduled or catch-up run waits while the
+/// agent the automation's last started run launched (`previous`, on the board as `agent`) is still
+/// working or needs you; so does every run, Run now included, of an automation whose runs share
+/// its own worktree, which also waits while another agent works there (`in_own`: its name).
+pub fn guard(trigger: AutomationTrigger, mode: AutomationWorktreeMode, previous: Option<&str>, agent: Option<&Agent>, in_own: Option<&str>) -> Option<String> {
+    let shared = mode == AutomationWorktreeMode::Dedicated;
+    if trigger == AutomationTrigger::Manual && !shared {
+        return None;
+    }
+    skip_reason(previous, agent).or_else(|| in_own.filter(|_| shared).map(|name| format!("{name} is working in its worktree")))
 }
 
 /// `automation.preview`.
@@ -213,73 +240,157 @@ impl Automations {
             data.automations.iter().filter(|a| a.herdr_session == session).map(|a| Self::decorate(&data, a, now, &tz)).collect();
         let ids: HashSet<&str> = automations.iter().map(|a| a.id.as_str()).collect();
         let runs = data.runs.iter().filter(|r| ids.contains(r.automation_id.as_str())).cloned().collect();
-        AutomationList { automations, runs, scheduler: self.scheduler.lock().unwrap().clone() }
+        use AutomationWorktreeMode as M;
+        AutomationList { automations, runs, scheduler: self.scheduler.lock().unwrap().clone(), worktree_modes: Some(vec![M::PerRun, M::Dedicated, M::InPlace]) }
     }
 
-    /// `automation.save`: creates (no id) or replaces an automation of `session`.
-    pub fn save(&self, session: &str, draft: AutomationDraft) -> Result<Automation, ApiError> {
+    /// What Cleanup names this herdr session's worktrees' automations by: its automations, the
+    /// worktrees they made (deleted ones' too) and their runs in the history.
+    pub fn provenance(&self, session: &str) -> Provenance {
+        let (automations, made, runs) = {
+            let data = self.data.lock().unwrap();
+            let automations: Vec<Automation> = data.automations.iter().filter(|a| a.herdr_session == session).cloned().collect();
+            let ids: HashSet<&str> = automations.iter().map(|a| a.id.as_str()).collect();
+            let runs: Vec<AutomationRun> = data.runs.iter().filter(|r| ids.contains(r.automation_id.as_str())).cloned().collect();
+            let made = data.worktrees.iter().filter(|w| w.herdr_session == session).cloned().collect();
+            (automations, made, runs)
+        };
+        Provenance::new(automations, made, runs)
+    }
+
+    /// The lock that makes an automation's own worktree one at a time.
+    fn own_lock(&self, id: &str) -> Arc<tokio::sync::Mutex<()>> {
+        self.own.lock().unwrap().entry(id.to_string()).or_default().clone()
+    }
+
+    /// `automation.save`: creates (no id) or replaces an automation of the client's herdr session.
+    /// In `dedicated` mode a save that leaves it on with no own worktree recorded for its mode,
+    /// folder and repository makes one first ([`worktrees::makes_at_save`], [`worktrees::ensure`])
+    /// and closes the workspace herdr opened for it (runs open their own); when it can't be made,
+    /// nothing is saved. Other saves (pausing, resuming, edits) leave it to the next run.
+    pub async fn save(&self, ctx: &Ctx, draft: AutomationDraft) -> Result<Automation, ApiError> {
+        let session = ctx.herdr_session.as_str();
         let d = store::validate(draft).map_err(invalid)?;
+        let (id, mode) = {
+            let data = self.data.lock().unwrap();
+            let current = match &d.id {
+                Some(id) => Some(data.automations.iter().find(|a| &a.id == id && a.herdr_session == session).ok_or_else(|| not_found(id))?),
+                None => None,
+            };
+            (d.id.clone().unwrap_or_else(|| new_id("au")), store::mode_of(&d, current))
+        };
+        let lock = self.own_lock(&id);
+        let _one = lock.lock().await;
+        let own = if mode == AutomationWorktreeMode::Dedicated {
+            // As saved now: a run may have made it again meanwhile.
+            let current = self.data.lock().unwrap().get(&id).cloned();
+            let repo = if d.enabled { crate::ops::git::repo_top(std::path::Path::new(&d.cwd)).await.ok().flatten().map(|t| t.root) } else { None };
+            if worktrees::makes_at_save(&d, current.as_ref(), repo.as_deref()) {
+                let owner = worktrees::Owner { name: &d.name, cwd: &d.cwd };
+                let made = worktrees::make_at_save(&worktrees::Herdr(ctx), &owner, current.as_ref().and_then(|a| a.dedicated.as_ref())).await;
+                Some(made.map_err(|mut e| {
+                    e.message = format!("Couldn't make the automation's own worktree: {}", e.message);
+                    e
+                })?)
+            } else {
+                None
+            }
+        } else {
+            None
+        };
         let now = now_ms();
         let mut data = self.data.lock().unwrap();
-        let id = match &d.id {
-            Some(id) => {
-                let Some(cur) = data.automations.iter_mut().find(|a| &a.id == id && a.herdr_session == session) else {
-                    return Err(not_found(id));
-                };
-                cur.name = d.name;
-                cur.enabled = d.enabled;
-                cur.schedule = d.schedule;
-                cur.cwd = d.cwd;
-                cur.worktree = d.worktree;
-                cur.prompt = d.prompt;
-                cur.model = d.model;
-                cur.thinking = d.thinking;
-                cur.plan = d.plan;
-                cur.role_models = d.role_models;
-                cur.fallback_chains = d.fallback_chains;
-                cur.catch_up = d.catch_up;
-                cur.auto_answer = d.auto_answer;
-                cur.updated_at = now;
-                id.clone()
+        if let Some(o) = own.as_ref().filter(|o| o.opened.is_some()) {
+            info!(id = %id, path = %o.facts.path, branch = %o.facts.branch, "automation: made its own worktree");
+            data.made(own_entry(&id, &d.name, session, &o.facts, None));
+        }
+        let dedicated = own.map(|o| o.facts);
+        let worktree = mode != AutomationWorktreeMode::InPlace;
+        if let Some(given) = &d.id {
+            let Some(cur) = data.automations.iter_mut().find(|a| &a.id == given && a.herdr_session == session) else {
+                // Deleted meanwhile: the worktree it made stays in the ledger.
+                self.persist(&data);
+                return Err(not_found(given));
+            };
+            cur.name = d.name;
+            cur.enabled = d.enabled;
+            cur.schedule = d.schedule;
+            cur.cwd = d.cwd;
+            cur.worktree = worktree;
+            cur.worktree_mode = Some(mode);
+            if dedicated.is_some() {
+                cur.dedicated = dedicated;
             }
-            None => {
-                let id = new_id("au");
-                data.automations.push(Automation {
-                    id: id.clone(),
-                    name: d.name,
-                    enabled: d.enabled,
-                    schedule: d.schedule,
-                    cwd: d.cwd,
-                    worktree: d.worktree,
-                    prompt: d.prompt,
-                    model: d.model,
-                    thinking: d.thinking,
-                    plan: d.plan,
-                    role_models: d.role_models,
-                    fallback_chains: d.fallback_chains,
-                    catch_up: d.catch_up,
-                    auto_answer: d.auto_answer,
-                    herdr_session: session.to_string(),
-                    created_at: now,
-                    updated_at: now,
-                    next_run_at: None,
-                    last_run: None,
-                });
-                id
-            }
-        };
+            cur.prompt = d.prompt;
+            cur.model = d.model;
+            cur.thinking = d.thinking;
+            cur.plan = d.plan;
+            cur.role_models = d.role_models;
+            cur.fallback_chains = d.fallback_chains;
+            cur.catch_up = d.catch_up;
+            cur.auto_answer = d.auto_answer;
+            cur.updated_at = now;
+        } else {
+            data.automations.push(Automation {
+                id: id.clone(),
+                name: d.name,
+                enabled: d.enabled,
+                schedule: d.schedule,
+                cwd: d.cwd,
+                worktree,
+                worktree_mode: Some(mode),
+                dedicated,
+                prompt: d.prompt,
+                model: d.model,
+                thinking: d.thinking,
+                plan: d.plan,
+                role_models: d.role_models,
+                fallback_chains: d.fallback_chains,
+                catch_up: d.catch_up,
+                auto_answer: d.auto_answer,
+                herdr_session: session.to_string(),
+                created_at: now,
+                updated_at: now,
+                next_run_at: None,
+                last_run: None,
+            });
+        }
         // Times before an edit never fire (nor count as missed).
         data.scheduled_through.insert(id.clone(), now);
         self.persist(&data);
         let a = data.get(&id).expect("just saved");
-        info!(id = %a.id, name = %a.name, schedule = %a.schedule, enabled = a.enabled, "automation saved");
+        info!(id = %a.id, name = %a.name, schedule = %a.schedule, enabled = a.enabled, mode = ?mode, "automation saved");
         let out = Self::decorate(&data, a, now, &cron::local_tz());
         drop(data);
         self.kick.notify_one();
         Ok(out)
     }
 
-    /// `automation.delete`.
+    /// Records a worktree an automation made now.
+    fn remember(&self, w: MadeWorktree) {
+        let mut data = self.data.lock().unwrap();
+        data.made(w);
+        self.persist(&data);
+    }
+
+    /// Drops the ledger entries of worktrees that are gone ([`worktrees::gone`]; a folder made again
+    /// at the same path meanwhile keeps its entry).
+    pub async fn prune_worktrees(&self) {
+        let made = self.data.lock().unwrap().worktrees.clone();
+        let gone = worktrees::gone(&made).await;
+        if gone.is_empty() {
+            return;
+        }
+        let mut data = self.data.lock().unwrap();
+        let before = data.worktrees.len();
+        data.worktrees.retain(|w| !gone.contains(&w.path) || std::path::Path::new(&w.path).exists());
+        if data.worktrees.len() != before {
+            self.persist(&data);
+            info!(forgot = before - data.worktrees.len(), "automations: worktrees that are gone left the ledger");
+        }
+    }
+
+    /// `automation.delete`. The worktrees it made stay, its own included (Cleanup names them by it).
     pub fn delete(&self, session: &str, id: &str) -> Result<(), ApiError> {
         let mut data = self.data.lock().unwrap();
         if !data.get(id).is_some_and(|a| a.herdr_session == session) {
@@ -399,19 +510,29 @@ impl Automations {
             workspace_id: None,
             branch: None,
             path: None,
+            worktree_mode: Some(store::mode(def)),
             error: None,
         }
     }
 
-    /// Runs one automation in `ctx`, records the run and tells the session's clients.
+    /// Runs one automation in `ctx`, records the run and tells the session's clients. The pile-up
+    /// guard ([`guard`]) may skip it: for an automation whose runs share its own worktree it looks
+    /// at that worktree as saved now.
     async fn execute(&self, ctx: &Ctx, def: &Automation, trigger: AutomationTrigger) -> AutomationRun {
-        if trigger != AutomationTrigger::Manual {
-            let previous = self.data.lock().unwrap().last_started(&def.id).map(|s| s.agent_id.clone());
-            let agent = previous.as_deref().and_then(|id| ctx.state.agent(id));
-            if let Some(why) = skip_reason(previous.as_deref(), agent.as_ref()) {
-                let run = AutomationRun { error: Some(why), agent_id: agent.map(|a| a.id), ..self.new_run(def, trigger, AutomationRunStatus::Skipped) };
-                return self.record(Some(ctx), def, run);
-            }
+        let mode = store::mode(def);
+        let (previous, own) = {
+            let data = self.data.lock().unwrap();
+            let own = data.get(&def.id).and_then(|a| a.dedicated.clone()).filter(|_| mode == AutomationWorktreeMode::Dedicated);
+            (data.last_started(&def.id).map(|s| s.agent_id.clone()), own)
+        };
+        let agent = previous.as_deref().and_then(|id| ctx.state.agent(id));
+        let in_own = own.and_then(|o| {
+            let board = ctx.state.snapshot();
+            crate::ops::cleanup::remove::busy_agent(&board.workspaces, &board.agents, std::path::Path::new(&o.path))
+        });
+        if let Some(why) = guard(trigger, mode, previous.as_deref(), agent.as_ref(), in_own.as_deref()) {
+            let run = AutomationRun { error: Some(why), agent_id: agent.map(|a| a.id), ..self.new_run(def, trigger, AutomationRunStatus::Skipped) };
+            return self.record(Some(ctx), def, run);
         }
         if !self.inflight.lock().unwrap().insert(def.id.clone()) {
             let run = AutomationRun { error: Some("the previous run is still starting".into()), ..self.new_run(def, trigger, AutomationRunStatus::Skipped) };
@@ -419,6 +540,12 @@ impl Automations {
         }
         let run = self.launch(ctx, def, trigger).await;
         self.inflight.lock().unwrap().remove(&def.id);
+        // Worktrees come and go with runs and Cleanup: the ledger forgets the gone ones meanwhile.
+        if run.branch.is_some()
+            && let Some(a) = get()
+        {
+            tokio::spawn(async move { a.prune_worktrees().await });
+        }
         self.record(Some(ctx), def, run)
     }
 
@@ -448,9 +575,11 @@ impl Automations {
         }
     }
 
-    /// The run recipe: a fresh worktree (`automation/<slug>-<yyyymmdd-hhmm>` from the default
-    /// base) with the agent in it, or the agent in a new workspace at `cwd`. A worktree whose
-    /// agent fails to start is kept (the run names it); an empty workspace is closed again.
+    /// The run recipe, by `worktreeMode`: a fresh worktree (`automation/<slug>-<yyyymmdd-hhmm>` from
+    /// the default base) with the agent in it; the automation's own worktree ([`Self::run_in_own`]);
+    /// or the agent in a new workspace at `cwd`. A fresh worktree whose agent fails to start is kept
+    /// (the run names it); an empty workspace is closed again. Every worktree a run makes goes into
+    /// the ledger at once.
     async fn launch(&self, ctx: &Ctx, def: &Automation, trigger: AutomationTrigger) -> AutomationRun {
         let mut run = self.new_run(def, trigger, AutomationRunStatus::Started);
         let slug = store::slug(&def.name);
@@ -468,49 +597,64 @@ impl Automations {
             fallback_chains: def.fallback_chains.clone(),
             auto_answer: def.auto_answer.clone(),
         };
-        let result = if def.worktree {
-            let base = format!("automation/{slug}-{}", cron::stamp(run.at, &cron::local_tz()));
-            let mut attempt = 1;
-            let checkout = loop {
-                let branch = if attempt == 1 { base.clone() } else { format!("{base}-{attempt}") };
-                let params = WorktreeCreateParams {
-                    cwd: def.cwd.clone(),
-                    branch,
-                    base: None,
-                    path: None,
-                    label: Some(def.name.clone()),
-                    existing: false,
-                    trust: false,
-                    agent: None,
+        let result = match store::mode(def) {
+            AutomationWorktreeMode::PerRun => {
+                let base = format!("automation/{slug}-{}", cron::stamp(run.at, &cron::local_tz()));
+                let mut attempt = 1;
+                let checkout = loop {
+                    let branch = if attempt == 1 { base.clone() } else { format!("{base}-{attempt}") };
+                    let params = WorktreeCreateParams {
+                        cwd: def.cwd.clone(),
+                        branch,
+                        base: None,
+                        path: None,
+                        label: Some(def.name.clone()),
+                        existing: false,
+                        trust: false,
+                        agent: None,
+                    };
+                    match crate::ops::worktree::checkout(ctx, &params).await {
+                        Err(e) if e.code == "branch_exists" && attempt < BRANCH_ATTEMPTS => attempt += 1,
+                        other => break other,
+                    }
                 };
-                match crate::ops::worktree::checkout(ctx, &params).await {
-                    Err(e) if e.code == "branch_exists" && attempt < BRANCH_ATTEMPTS => attempt += 1,
-                    other => break other,
-                }
-            };
-            match checkout {
-                Err(e) => Err(e),
-                Ok((w, root_pane)) => {
-                    run.branch = Some(w.branch.clone());
-                    run.path = Some(w.path.clone());
-                    run.workspace_id = Some(w.workspace_id.clone());
-                    self.start_named(ctx, &root_pane, &spec, &name_base).await.map_err(|mut e| {
-                        e.message = format!("{} — the worktree {} (branch {}) was kept: start an agent there or remove it", e.message, w.path, w.branch);
-                        e
-                    })
+                match checkout {
+                    Err(e) => Err(e),
+                    Ok((w, root_pane)) => {
+                        run.branch = Some(w.branch.clone());
+                        run.path = Some(w.path.clone());
+                        run.workspace_id = Some(w.workspace_id.clone());
+                        self.remember(MadeWorktree {
+                            path: w.path.clone(),
+                            repo_root: worktrees::repo_root(&w.path, &def.cwd).await,
+                            branch: w.branch.clone(),
+                            automation_id: def.id.clone(),
+                            automation_name: def.name.clone(),
+                            herdr_session: def.herdr_session.clone(),
+                            run_id: Some(run.id.clone()),
+                            kind: AutomationWorktreeKind::Run,
+                            created_at: now_ms(),
+                        });
+                        self.start_named(ctx, &root_pane, &spec, &name_base).await.map_err(|mut e| {
+                            e.message = format!("{} — the worktree {} (branch {}) was kept: start an agent there or remove it", e.message, w.path, w.branch);
+                            e
+                        })
+                    }
                 }
             }
-        } else {
-            run.path = Some(def.cwd.clone());
-            match crate::ops::agent::open_workspace(ctx, &def.cwd, Some(def.name.clone())).await {
-                Err(e) => Err(e),
-                Ok((pane_id, workspace_id, _)) => {
-                    run.workspace_id = Some(workspace_id.clone());
-                    let started = self.start_named(ctx, &pane_id, &spec, &name_base).await;
-                    if started.is_err() && close_if_empty(ctx, &workspace_id).await {
-                        run.workspace_id = None;
+            AutomationWorktreeMode::Dedicated => self.run_in_own(ctx, def, &mut run, &spec, &name_base).await,
+            AutomationWorktreeMode::InPlace => {
+                run.path = Some(def.cwd.clone());
+                match crate::ops::agent::open_workspace(ctx, &def.cwd, Some(def.name.clone())).await {
+                    Err(e) => Err(e),
+                    Ok((pane_id, workspace_id, _)) => {
+                        run.workspace_id = Some(workspace_id.clone());
+                        let started = self.start_named(ctx, &pane_id, &spec, &name_base).await;
+                        if started.is_err() && close_if_idle(ctx, &workspace_id).await {
+                            run.workspace_id = None;
+                        }
+                        started
                     }
-                    started
                 }
             }
         };
@@ -532,6 +676,46 @@ impl Automations {
         run
     }
 
+    /// A run in the automation's own worktree: made again first when its folder is gone (one at a
+    /// time per automation, saves included; the new path is saved on the definition and in the
+    /// ledger), then opened as an in-place run opens its folder ([`open_own`]) and the agent
+    /// started there. A workspace opened for this run alone is closed again when the agent does not
+    /// start; the worktree stays.
+    async fn run_in_own(&self, ctx: &Ctx, def: &Automation, run: &mut AutomationRun, spec: &AgentSpec, name_base: &str) -> Result<tf_proto::Started, ApiError> {
+        let own = {
+            let lock = self.own_lock(&def.id);
+            let _one = lock.lock().await;
+            // As saved now: a save may have made it meanwhile.
+            let current = self.data.lock().unwrap().get(&def.id).and_then(|a| a.dedicated.clone()).or_else(|| def.dedicated.clone());
+            let own = worktrees::ensure(&worktrees::Herdr(ctx), &worktrees::Owner { name: &def.name, cwd: &def.cwd }, current.as_ref()).await?;
+            if own.opened.is_some() {
+                info!(id = %def.id, path = %own.facts.path, branch = %own.facts.branch, again = own.again, "automation: made its own worktree");
+                let mut data = self.data.lock().unwrap();
+                if let Some(a) = data.automations.iter_mut().find(|a| a.id == def.id) {
+                    a.dedicated = Some(own.facts.clone());
+                }
+                data.made(own_entry(&def.id, &def.name, &def.herdr_session, &own.facts, Some(&run.id)));
+                self.persist(&data);
+            }
+            own
+        };
+        run.branch = Some(own.facts.branch.clone());
+        run.path = Some(own.facts.path.clone());
+        let (pane, workspace, opened) = match own.opened {
+            // A workspace herdr opened for it now: its root pane is an idle shell. One that showed the
+            // folder already (a run's, whose folder was deleted by hand) is handed back with a pane that
+            // may run that run's agent: the run gets a new tab there instead.
+            Some(o) if o.created => (o.pane, o.workspace, true),
+            _ => open_own(ctx, &own.facts, &def.name).await?,
+        };
+        run.workspace_id = Some(workspace.clone());
+        let started = self.start_named(ctx, &pane, spec, name_base).await;
+        if started.is_err() && opened && close_if_idle(ctx, &workspace).await {
+            run.workspace_id = None;
+        }
+        started
+    }
+
     /// Stores the run, logs it to the activity feed and notifies the session's clients. A skip
     /// folded into the previous one (same reason, see [`StoreData::push_run`]) is not logged again.
     fn record(&self, ctx: Option<&Ctx>, def: &Automation, run: AutomationRun) -> AutomationRun {
@@ -549,7 +733,10 @@ impl Automations {
         let agent_name = ctx.state.agent(&agent_id).map(|a| a.name).or_else(|| run.agent_id.clone()).unwrap_or_default();
         let (title, body) = match run.status {
             AutomationRunStatus::Started => {
-                let where_ = run.branch.as_deref().or(run.path.as_deref()).unwrap_or_default();
+                let where_ = match (run.worktree_mode, run.branch.as_deref()) {
+                    (Some(AutomationWorktreeMode::Dedicated), Some(b)) => format!("its own worktree {b}"),
+                    (_, b) => b.or(run.path.as_deref()).unwrap_or_default().to_string(),
+                };
                 (format!("Automation {} started {agent_name}", def.name), format!("{where_} · {}", clip(&def.prompt, 120)))
             }
             AutomationRunStatus::Failed => (format!("Automation {} failed", def.name), run.error.clone().unwrap_or_default()),
@@ -579,11 +766,57 @@ impl Automations {
     }
 }
 
-/// Closes a workspace this run created for its agent when it holds nothing else (the agent did
-/// not start). True when closed.
-async fn close_if_empty(ctx: &Ctx, workspace_id: &str) -> bool {
-    let empty = ctx.herdr.workspace_get(workspace_id).await.is_ok_and(|w| w.pane_count <= 1 && w.tab_count <= 1);
-    if !empty {
+/// The ledger entry of an automation's own worktree made now (`run`: by a run that found its
+/// folder gone).
+fn own_entry(id: &str, name: &str, session: &str, facts: &AutomationWorktree, run: Option<&str>) -> MadeWorktree {
+    MadeWorktree {
+        path: facts.path.clone(),
+        repo_root: facts.repo_root.clone(),
+        branch: facts.branch.clone(),
+        automation_id: id.to_string(),
+        automation_name: name.to_string(),
+        herdr_session: session.to_string(),
+        run_id: run.map(str::to_string),
+        kind: AutomationWorktreeKind::Dedicated,
+        created_at: facts.created_at,
+    }
+}
+
+/// Opens an automation's own worktree for a run, as an in-place run opens its folder: through
+/// herdr's `worktree.open` (grouped under its repository), in a new tab when a workspace shows it
+/// already; else a new workspace at its folder. `(pane, workspace, opened)`: `opened` when that
+/// workspace is new.
+async fn open_own(ctx: &Ctx, own: &AutomationWorktree, label: &str) -> Result<(String, String, bool), ApiError> {
+    let open = tf_herdr::WorktreeOpen {
+        scope: tf_herdr::WorktreeScope::Cwd(own.repo_root.clone()),
+        target: tf_herdr::WorktreeTarget::Path(own.path.clone()),
+        label: Some(label.to_string()),
+        focus: false,
+        trust_repository: false,
+    };
+    match ctx.herdr.worktree_open(&open).await {
+        Ok(o) => {
+            ctx.state.refresh();
+            if let Some(p) = o.root_pane.filter(|_| !o.already_open) {
+                return Ok((p.pane_id, o.workspace.workspace_id, true));
+            }
+            let tab = tf_herdr::TabCreate { workspace_id: Some(o.workspace.workspace_id.clone()), cwd: Some(own.path.clone()), focus: false, ..Default::default() };
+            let t = ctx.herdr.tab_create(&tab).await.map_err(crate::ops::workspace::map_herdr)?;
+            return Ok((t.root_pane.pane_id, o.workspace.workspace_id, false));
+        }
+        Err(e) => warn!(path = %own.path, "automation: opening its own worktree through herdr failed ({e}); a plain workspace instead"),
+    }
+    let (pane, workspace, _) = crate::ops::agent::open_workspace(ctx, &own.path, Some(label.to_string())).await?;
+    Ok((pane, workspace, true))
+}
+
+/// Closes a workspace an automation opened (callers pass only one this call opened) while it holds
+/// nothing but an idle shell: one tab, one pane, no agent in it. A run's whose agent did not start,
+/// or the one herdr opened for an automation's own worktree made at save; never one an agent came
+/// up in after all. True when closed.
+async fn close_if_idle(ctx: &Ctx, workspace_id: &str) -> bool {
+    let lone = ctx.herdr.workspace_get(workspace_id).await.is_ok_and(|w| w.pane_count <= 1 && w.tab_count <= 1);
+    if !lone || !ctx.herdr.pane_list(Some(workspace_id)).await.is_ok_and(|panes| panes.iter().all(|p| p.agent.is_none())) {
         return false;
     }
     match ctx.herdr.workspace_close(workspace_id, false).await {
@@ -675,6 +908,26 @@ mod tests {
         assert_eq!(skip_reason(prev, Some(&agent("ag1", HerdrState::Done))), None);
         // Another agent (pane reused): not ours.
         assert_eq!(skip_reason(prev, Some(&agent("ag2", HerdrState::Working))), None);
+    }
+
+    /// Two runs never work in one automation's own worktree at once: Run now waits for the previous
+    /// run's agent there too (it doesn't for a fresh worktree per run, nor in place), and every run
+    /// waits while another agent works in that worktree.
+    #[test]
+    fn runs_sharing_its_own_worktree_never_pile_up() {
+        use AutomationTrigger as T;
+        use AutomationWorktreeMode as M;
+        let (prev, working, idle) = (Some("ag1"), agent("ag1", HerdrState::Working), agent("ag1", HerdrState::Idle));
+        for trigger in [T::Schedule, T::CatchUp, T::Manual] {
+            let why = guard(trigger, M::Dedicated, prev, Some(&working), None);
+            assert!(why.is_some_and(|w| w.contains("still working")), "{trigger:?}");
+        }
+        assert_eq!(guard(T::Manual, M::PerRun, prev, Some(&working), None), None, "a fresh worktree: Run now starts anyway");
+        assert_eq!(guard(T::Manual, M::InPlace, prev, Some(&working), None), None);
+        assert!(guard(T::Schedule, M::PerRun, prev, Some(&working), None).is_some(), "scheduled runs wait in every mode");
+        assert_eq!(guard(T::Manual, M::Dedicated, prev, Some(&idle), None), None, "the previous agent is done: run");
+        assert_eq!(guard(T::Manual, M::Dedicated, prev, Some(&idle), Some("fixer")).as_deref(), Some("fixer is working in its worktree"));
+        assert_eq!(guard(T::Schedule, M::PerRun, prev, Some(&idle), Some("fixer")), None, "another agent elsewhere is no reason");
     }
 
     #[test]

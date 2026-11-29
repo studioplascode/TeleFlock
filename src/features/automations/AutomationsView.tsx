@@ -145,6 +145,8 @@ export function AutomationsView({ hostId: routeHost }: { hostId?: string }) {
       hostId={hostId}
       automation={editor.automation}
       timezone={data?.scheduler.timezone}
+      worktreeModes={data?.worktreeModes}
+      hostName={hostName}
       open={editor.open}
       onOpenChange={(open) => setEditor((e) => e && { ...e, open })}
       onSaved={() => {
@@ -184,7 +186,7 @@ export function AutomationsView({ hostId: routeHost }: { hostId?: string }) {
         kicker="Schedules"
         title="Automations"
         meta={hostPicker}
-        description={`omp agents ${hostName || "a host"} starts on a schedule, in a fresh worktree or in place, whether or not an app is connected.`}
+        description={`omp agents ${hostName || "a host"} starts on a schedule, in a fresh worktree each run, in a worktree of their own or in place, whether or not an app is connected.`}
         actions={
           canCreate && !q.outdated ? (
             <Button variant="primary" icon={<Plus />} onClick={() => openEditor()}>

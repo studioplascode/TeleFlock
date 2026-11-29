@@ -2,6 +2,7 @@
 import type { Automation } from "./Automation";
 import type { AutomationRun } from "./AutomationRun";
 import type { AutomationScheduler } from "./AutomationScheduler";
+import type { AutomationWorktreeMode } from "./AutomationWorktreeMode";
 
 export type AutomationList = { 
 /**
@@ -11,4 +12,10 @@ automations: Array<Automation>,
 /**
  * Their recent runs, newest first (≤ 100).
  */
-runs: Array<AutomationRun>, scheduler: AutomationScheduler, };
+runs: Array<AutomationRun>, scheduler: AutomationScheduler, 
+/**
+ * The worktree modes this host runs automations in (hosts ≥ 0.9.7: all three). Older
+ * hosts know only `worktree` (a fresh worktree per run, or in place): apps offer
+ * `dedicated` only where it is listed.
+ */
+worktreeModes?: Array<AutomationWorktreeMode>, };

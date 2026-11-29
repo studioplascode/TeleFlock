@@ -24,9 +24,11 @@ export type WorktreeKind = "busy" | "missing" | "merged" | "closed" | "open" | "
 
 /**
  * Why the bulk actions leave a worktree alone. On its own it can still go, except while busy or locked:
- * uncommitted changes and a detached HEAD's unsaved commits are discarded only after an explicit force.
+ * uncommitted changes and a detached HEAD's unsaved commits are discarded only after an explicit force, and an
+ * automation's own worktree that every run still works in (`reused`) goes only by its own Delete (the next run
+ * makes it again).
  */
-export type Hold = "busy" | "locked" | "orphan" | "dirty";
+export type Hold = "busy" | "locked" | "orphan" | "dirty" | "reused";
 
 export interface Verdict {
   kind: WorktreeKind;
@@ -44,6 +46,7 @@ export function holdOf(w: CleanupWorktree): Hold | undefined {
   if (w.locked !== undefined) return "locked";
   if (w.orphanCommits) return "orphan";
   if ((w.dirty ?? 0) > 0) return "dirty";
+  if (w.automationInUse) return "reused";
   return undefined;
 }
 
@@ -72,31 +75,39 @@ export function classify(w: CleanupWorktree, now: number, staleDays: number): Ve
   return idle ? verdict("stale", { stale: true }) : verdict("active");
 }
 
-/** "Delete merged/closed", "Prune stale", and an agent group's "Delete merged, closed and stale". */
-export type BulkKind = "shipped" | "stale" | "cleanable";
+/**
+ * "Delete merged/closed", "Prune stale", an agent group's "Delete merged, closed and stale", and an automation
+ * group's Delete, which takes every worktree of that automation.
+ */
+export type BulkKind = "shipped" | "stale" | "cleanable" | "automation";
+
+/** Why a bulk action keeps a worktree it would take: a hold, or (an automation's Delete) its folder is already gone. */
+export type Kept = Hold | "missing";
 
 export interface BulkSet {
   /** What the action removes, in report order. */
   items: CleanupWorktree[];
   /** What it would take but leaves alone, and why. */
-  held: { worktree: CleanupWorktree; hold: Hold }[];
+  held: { worktree: CleanupWorktree; hold: Kept }[];
   /** Bytes the items take (known sizes only). */
   bytes: number;
 }
 
 function takes(which: BulkKind, kind: WorktreeKind): boolean {
+  if (which === "automation") return true;
   if (which === "shipped") return kind === "merged" || kind === "closed";
   if (which === "stale") return kind === "stale";
   return kind === "merged" || kind === "closed" || kind === "stale";
 }
 
-/** The worktrees among `worktrees` one bulk action takes. */
+/** The worktrees among `worktrees` one bulk action takes. A folder already gone is never taken (only its row's Forget drops it). */
 export function bulkSetIn(worktrees: Iterable<CleanupWorktree>, which: BulkKind, now: number, staleDays: number): BulkSet {
   const out: BulkSet = { items: [], held: [], bytes: 0 };
   for (const w of worktrees) {
     const v = classify(w, now, staleDays);
     if (!takes(which, v.kind)) continue;
-    if (v.hold) out.held.push({ worktree: w, hold: v.hold });
+    const hold: Kept | undefined = v.hold ?? (v.kind === "missing" ? "missing" : undefined);
+    if (hold) out.held.push({ worktree: w, hold });
     else {
       out.items.push(w);
       out.bytes += w.size ?? 0;

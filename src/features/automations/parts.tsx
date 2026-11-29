@@ -1,9 +1,13 @@
-import { ArrowUpCircle, CircleAlert, CircleCheck, Globe2, Server } from "lucide-react";
+import { ArrowUpCircle, CircleAlert, CircleCheck, FolderOpen, GitBranch, GitBranchPlus, Globe2, Server } from "lucide-react";
+import type { ReactNode } from "react";
 import { navigate, useHostState } from "@/core";
-import type { AutomationRun, AutomationScheduler } from "@/core/gen";
+import type { AutomationRun, AutomationScheduler, AutomationWorktreeMode } from "@/core/gen";
 import { Button, Chip, EmptyState, Tile, cn } from "@/design";
 import { CopyCommand } from "@/features/hosts/CopyCommand";
 import { RUN_STATUS, TRIGGER_LABEL, formatWhen } from "./format";
+
+/** Each worktree mode's icon: a fresh branch, its own branch, the folder. */
+export const MODE_ICON: Record<AutomationWorktreeMode, ReactNode> = { perRun: <GitBranchPlus />, dedicated: <GitBranch />, inPlace: <FolderOpen /> };
 
 /**
  * The OS mechanism behind `AutomationScheduler.kind` (`daemon` has none): what it is called and what it does. A login item cannot

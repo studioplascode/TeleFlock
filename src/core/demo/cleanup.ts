@@ -1,6 +1,8 @@
 import { apiError } from "../errors";
 import type {
   Agent,
+  AutomationList,
+  AutomationWorktreeKind,
   CleanupAgent,
   CleanupExpect,
   CleanupOwner,
@@ -71,7 +73,8 @@ interface Extra {
   locked?: string;
   orphan?: boolean;
   session?: string;
-  automation?: string;
+  /** The automation that made it (its id, its name then, why). */
+  automation?: { id: string; name: string; kind: AutomationWorktreeKind };
   /** The main agent it belongs to: a card's id, or a `GONE` session. */
   owner?: string;
   /** That agent's subagents that worked in it. */
@@ -115,10 +118,46 @@ function seedExtras(): Extra[] {
       activeDaysAgo: 27,
       bytes: 228 * MB,
       pr: { number: 212, title: "Bump lockfile: 14 patched advisories", state: "MERGED", closedDaysAgo: 24 },
-      automation: "Nightly dependency audit",
+      automation: { id: "auto-1", name: "Nightly dependency audit", kind: "run" },
       session: "Nightly dependency audit",
       owner: "nightly",
     },
+    // More of the nightly audit's run worktrees, its own worktree of the weekly triage (and a run worktree from before
+    // it had one), and a run worktree of a deleted automation the ledger still names.
+    sub("infra", "automation-nightly-dependency-audit-20261118-0300", {
+      branch: "automation/nightly-dependency-audit-20261118-0300",
+      createdDaysAgo: 11,
+      activeDaysAgo: 10,
+      pr: { number: 219, title: "Bump tokio to 1.48", state: "OPEN" },
+      automation: { id: "auto-1", name: "Nightly dependency audit", kind: "run" },
+    }),
+    sub("infra", "automation-nightly-dependency-audit-20261121-0300", {
+      branch: "automation/nightly-dependency-audit-20261121-0300",
+      createdDaysAgo: 8,
+      activeDaysAgo: 8,
+      dirty: 2,
+      automation: { id: "auto-1", name: "Nightly dependency audit", kind: "run" },
+    }),
+    sub("api-gateway", "automation-weekly-flaky-test-triage", {
+      branch: "automation/weekly-flaky-test-triage",
+      createdDaysAgo: 16,
+      activeDaysAgo: 2,
+      pr: { number: 97, title: "Stabilise the retry tests", state: "MERGED", closedDaysAgo: 3 },
+      automation: { id: "auto-3", name: "Weekly flaky test triage", kind: "dedicated" },
+    }),
+    sub("api-gateway", "automation-weekly-flaky-test-triage-20261030-1400", {
+      branch: "automation/weekly-flaky-test-triage-20261030-1400",
+      createdDaysAgo: 30,
+      activeDaysAgo: 29,
+      automation: { id: "auto-3", name: "Weekly flaky test triage", kind: "run" },
+    }),
+    sub("teleflock", "automation-lockfile-refresh-20261021-0600", {
+      branch: "automation/lockfile-refresh-20261021-0600",
+      createdDaysAgo: 39,
+      activeDaysAgo: 38,
+      pr: { number: 1504, title: "Refresh bun.lock", state: "MERGED", closedDaysAgo: 36 },
+      automation: { id: "auto-9", name: "Lockfile refresh", kind: "run" },
+    }),
     {
       path: `${WORKTREES}/herdr-web/docs-typos`,
       branch: "docs/typos",
@@ -304,14 +343,15 @@ export class DemoCleanup {
     // A page's or a Rescan's scan fills sizes and pull requests in as it ends; a background pass keeps them.
     const filled = !scan || scan.kind === "background";
     const state = this.env.state();
+    const made = this.madeBy();
     const byRepo = new Map<string, CleanupWorktree[]>();
     const seen = new Set<string>();
     const owners = new Map<string, CleanupOwner>();
-    const add = (w: CleanupWorktree) => {
+    const add = (w: CleanupWorktree, x?: Extra) => {
       const repo = repoForPath(w.path);
       if (!repo || seen.has(w.path)) return;
       seen.add(w.path);
-      byRepo.set(repo.name, [...(byRepo.get(repo.name) ?? []), w]);
+      byRepo.set(repo.name, [...(byRepo.get(repo.name) ?? []), { ...w, ...made(w.path, x) }]);
     };
     // hostd's `CleanupOwner`: a card on the board, else a session that outlived its card.
     const own = (id: string | undefined, subagents: string[] = []): CleanupOwnerRef | undefined => {
@@ -341,7 +381,7 @@ export class DemoCleanup {
       const wt = a.parked?.worktree;
       if (wt) add(this.fromBoard(wt.path, a.branch, undefined, undefined, 0, state, filled, own));
     }
-    for (const x of this.extras) add({ ...this.fromExtra(x, filled), owner: own(x.owner, x.subagents) });
+    for (const x of this.extras) add({ ...this.fromExtra(x, filled), owner: own(x.owner, x.subagents) }, x);
     const repos: CleanupRepo[] = [...byRepo.entries()]
       .map(([name, worktrees]) => ({ root: REPOS.find((r) => r.name === name)?.root ?? `${HOME}/code/${name}`, name, worktrees: worktrees.sort((a, b) => a.path.localeCompare(b.path)) }))
       .sort((a, b) => a.name.localeCompare(b.name));
@@ -352,6 +392,32 @@ export class DemoCleanup {
       owners: [...owners.values()],
       background: { everyMs: EVERY_MS, running: scan?.kind === "background", nextAt: scan ? undefined : this.nextAt },
       stats: this.stats(repos),
+    };
+  }
+
+  /**
+   * hostd's provenance join: the automation that made a worktree, by the host's automations (`automation.list`: a
+   * run's worktree, its own worktree, used by every run while it is in that mode), else the seeded record of one
+   * (the ledger, which outlives the run history and the automation).
+   */
+  private madeBy(): (path: string, x?: Extra) => Pick<CleanupWorktree, "automation" | "automationId" | "automationKind" | "automationInUse"> {
+    let list: AutomationList | undefined;
+    try {
+      list = this.env.call("automation.list", {}) as AutomationList;
+    } catch {
+      list = undefined;
+    }
+    const automations = list?.automations ?? [];
+    const byId = new Map(automations.map((a) => [a.id, a]));
+    return (path, x) => {
+      const run = list?.runs?.find((r) => r.branch && r.path === path);
+      const ownOf = automations.find((a) => a.dedicated?.path === path);
+      const id = x?.automation?.id ?? ownOf?.id ?? run?.automationId;
+      if (!id) return {};
+      const a = byId.get(id);
+      const kind: AutomationWorktreeKind = x?.automation?.kind ?? (ownOf || run?.worktreeMode === "dedicated" ? "dedicated" : "run");
+      const inUse = kind === "dedicated" && a?.worktreeMode === "dedicated" && a.dedicated?.path === path;
+      return { automation: a?.name ?? x?.automation?.name, automationId: id, automationKind: kind, automationInUse: inUse || undefined };
     };
   }
 
@@ -463,7 +529,6 @@ export class DemoCleanup {
       pr: filled ? pr : undefined,
       prCheckedAt: filled && x.branch ? this.now : undefined,
       lastAgent: x.session ? { title: x.session, parked: false, at: this.now - x.activeDaysAgo * DAY } : undefined,
-      automation: x.automation,
     };
   }
 

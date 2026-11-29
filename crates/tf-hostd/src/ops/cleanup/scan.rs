@@ -2,9 +2,9 @@
 //! with what deciding whether to delete it takes.
 //!
 //! **Repositories** are those of the herdr session's workspaces, of its parked agents (their
-//! worktree's repository, else their folder's), and of its automations (worktree mode, and the
-//! worktrees their runs made). Their linked worktrees come from `git worktree list --porcelain`
-//! (main checkouts and bare entries are never listed).
+//! worktree's repository, else their folder's), and of its automations (worktree modes, the
+//! worktrees they made, and the paths their runs worked in). Their linked worktrees come from
+//! `git worktree list --porcelain` (main checkouts and bare entries are never listed).
 //!
 //! **Scans** run one at a time per herdr session, all of them through its worker
 //! (`schedule.rs`): the host's own in the background (below the agents' work), and the page's. A
@@ -57,7 +57,7 @@ use std::sync::{Arc, LazyLock, Mutex};
 use std::time::{Duration, Instant, UNIX_EPOCH};
 
 use tf_proto::{
-    Agent, AutomationList, CleanupAgent, CleanupBackground, CleanupOwner, CleanupOwnerRef, CleanupOwnerState, CleanupPr, CleanupRepo,
+    Agent, CleanupAgent, CleanupBackground, CleanupOwner, CleanupOwnerRef, CleanupOwnerState, CleanupPr, CleanupRepo,
     CleanupReport, CleanupScanKind, CleanupScanParams, CleanupScanStats, CleanupWorktree, Column, HerdrState, Millis, Workspace, WorktreeUse,
 };
 use tokio::sync::{Notify, Semaphore, watch};
@@ -70,6 +70,7 @@ use super::sessions::{self, MainFacts, WorkedIn};
 use super::signals::{self, FileStamp, RepoMemo, RepoStamp, STATUS_MAX_AGE, Signals, StatusDue, StatusMemo, age, file_stamp};
 use super::size::{self, Budget, DirSize, Fingerprint, Touched};
 use super::tree::{self, Blob, DirTree, MAX_DIRS};
+use crate::automations::Provenance;
 use crate::ops::host::{id_from_file_name, omp_agent_dir, read_head, session_titles};
 use crate::ops::worktree::same_path;
 use crate::ops::{Ctx, git};
@@ -407,7 +408,8 @@ fn refresh_row(sc: &Scanner, root: &Path, mut w: CleanupWorktree) {
                 if (old.branch.as_deref(), old.head.as_deref()) == (w.branch.as_deref(), w.head.as_deref()) {
                     (w.pr, w.pr_checked_at, w.pr_error) = (old.pr.clone(), old.pr_checked_at, old.pr_error.clone());
                 }
-                (w.owner, w.automation) = (old.owner.clone(), old.automation.clone());
+                (w.owner, w.automation, w.automation_id, w.automation_kind, w.automation_in_use) =
+                    (old.owner.clone(), old.automation.clone(), old.automation_id.clone(), old.automation_kind, old.automation_in_use);
                 w.last_agent = w.last_agent.take().or_else(|| old.last_agent.clone());
                 if old.active_at > w.active_at {
                     (w.active_at, w.active_by) = (old.active_at, old.active_by);
@@ -430,7 +432,7 @@ pub(crate) async fn recheck(ctx: &Ctx, root: &Path, rec: &git::WorktreeRecord) -
     let sc = scanner(&ctx.herdr_session);
     let (mut w, clues, memo) = git_facts_of(root, rec).await;
     let board = ctx.state.snapshot();
-    let autos = crate::automations::get().map(|a| a.list(&ctx.herdr_session));
+    let autos = crate::automations::get().map(|a| a.provenance(&ctx.herdr_session));
     add_board(&mut w, &board.workspaces, &board.agents, autos.as_ref());
     let agent = agent_use(&board.workspaces, &board.agents, &w).await;
     settle(&mut w, &clues, agent);
@@ -481,13 +483,13 @@ pub(crate) async fn final_facts(root: &Path, rec: &git::WorktreeRecord) -> Clean
 pub(crate) struct BoardNow {
     pub workspaces: Vec<Workspace>,
     pub agents: Vec<Agent>,
-    pub autos: Option<AutomationList>,
+    pub autos: Option<Provenance>,
 }
 
 impl BoardNow {
     pub(crate) fn of(ctx: &Ctx) -> Self {
         let board = ctx.state.snapshot();
-        BoardNow { workspaces: board.workspaces, agents: board.agents, autos: crate::automations::get().map(|a| a.list(&ctx.herdr_session)) }
+        BoardNow { workspaces: board.workspaces, agents: board.agents, autos: crate::automations::get().map(|a| a.provenance(&ctx.herdr_session)) }
     }
 
     /// `w` on it: its workspace, agents, busy, automation.
@@ -605,7 +607,7 @@ async fn scan(ctx: Arc<Ctx>, sc: Arc<Scanner>, run: Run) {
     let board = ctx.state.snapshot();
     // Chats (§3.31) are never repositories: git is not asked about their folders.
     let parked: Vec<ParkedRecord> = ctx.state.parked_all().into_iter().filter(|r| r.cwd.as_deref().is_none_or(|c| !ctx.chats.holds(Path::new(c)))).collect();
-    let autos = crate::automations::get().map(|a| a.list(&ctx.herdr_session));
+    let autos = crate::automations::get().map(|a| a.provenance(&ctx.herdr_session));
     let roots = discover(&sc, &n, &board.workspaces, &parked, autos.as_ref(), refresh).await;
     let mut listed = Vec::new();
     for root in roots {
@@ -1156,7 +1158,7 @@ async fn discover(
     n: &Counters,
     workspaces: &[Workspace],
     parked: &[ParkedRecord],
-    autos: Option<&AutomationList>,
+    autos: Option<&Provenance>,
     refresh: bool,
 ) -> Vec<PathBuf> {
     let mut roots: Vec<PathBuf> = Vec::new();
@@ -1173,19 +1175,9 @@ async fn discover(
             _ => {}
         }
     }
-    if let Some(list) = autos {
-        probe.extend(
-            list.automations
-                .iter()
-                .filter(|a| a.worktree)
-                .map(|a| PathBuf::from(&a.cwd)),
-        );
-        probe.extend(
-            list.runs
-                .iter()
-                .filter_map(|r| r.path.as_deref())
-                .map(PathBuf::from),
-        );
+    if let Some(p) = autos {
+        probe.extend(p.folders().map(PathBuf::from));
+        roots.extend(p.repo_roots().map(PathBuf::from));
     }
     let mut asked: HashSet<PathBuf> = HashSet::new();
     for dir in probe {
@@ -1376,6 +1368,9 @@ async fn git_facts_with(
         last_agent: None,
         owner: None,
         automation: None,
+        automation_id: None,
+        automation_kind: None,
+        automation_in_use: false,
         path: rec.path,
     };
     // A folder gone: its admin dir still tells when its HEAD last moved.
@@ -1611,13 +1606,14 @@ fn agent_at(a: &Agent) -> Millis {
 }
 
 /// The board's facts about a worktree: the workspace showing it, its live agents, whether one is
-/// busy, the newest agent in it (`lastAgent`) and the automation that made it. Returns the ids of
-/// the board's agents in it.
+/// busy, the newest agent in it (`lastAgent`) and the automation that made it (the automations'
+/// ledger, else their run history: [`Provenance::of`]). Returns the ids of the board's agents in
+/// it.
 fn add_board(
     w: &mut CleanupWorktree,
     workspaces: &[Workspace],
     agents: &[Agent],
-    autos: Option<&AutomationList>,
+    autos: Option<&Provenance>,
 ) -> Vec<String> {
     let path = PathBuf::from(&w.path);
     let (ws, found) = agents_in(workspaces, agents, &path);
@@ -1634,19 +1630,12 @@ fn add_board(
             at: agent_at(a),
         });
     }
-    if let Some(list) = autos {
-        let run = list
-            .runs
-            .iter()
-            .filter(|r| {
-                r.path
-                    .as_deref()
-                    .is_some_and(|p| same_path(Path::new(p), &path))
-            })
-            .max_by_key(|r| r.at);
-        w.automation = run
-            .and_then(|r| list.automations.iter().find(|a| a.id == r.automation_id))
-            .map(|a| a.name.clone());
+    if let Some(p) = autos {
+        let made = p.of(&path);
+        w.automation = made.as_ref().map(|m| m.name.clone());
+        w.automation_id = made.as_ref().map(|m| m.id.clone());
+        w.automation_kind = made.as_ref().map(|m| m.kind);
+        w.automation_in_use = made.is_some_and(|m| m.in_use);
     }
     found.iter().map(|a| a.id.clone()).collect()
 }
@@ -1995,6 +1984,9 @@ mod tests {
             last_agent: None,
             owner: None,
             automation: None,
+            automation_id: None,
+            automation_kind: None,
+            automation_in_use: false,
         }
     }
 
@@ -2051,6 +2043,37 @@ mod tests {
             ),
             (Some("w5"), 0, false, None)
         );
+    }
+
+    /// A worktree is named by the automation that made it, from the automations' ledger (its name
+    /// now, why it made it, whether every run still works in it), not from the capped run history.
+    #[test]
+    fn a_worktree_names_the_automation_that_made_it() {
+        let def: tf_proto::Automation = serde_json::from_value(json!({
+            "id": "au1", "name": "Weekly triage", "enabled": true, "schedule": "0 14 * * 5", "cwd": "/r", "worktree": true,
+            "worktreeMode": "dedicated", "dedicated": { "path": "/wt/own", "branch": "automation/weekly-triage", "repoRoot": "/r", "createdAt": 1 },
+            "prompt": "p", "plan": false, "catchUp": false, "herdrSession": "s", "createdAt": 1, "updatedAt": 2
+        }))
+        .unwrap();
+        let made = |path: &str, kind: &str| -> crate::automations::store::MadeWorktree {
+            serde_json::from_value(json!({
+                "path": path, "repoRoot": "/r", "branch": "b", "automationId": "au1", "automationName": "Triage", "herdrSession": "s", "kind": kind, "createdAt": 1
+            }))
+            .unwrap()
+        };
+        let p = Provenance::new(vec![def], vec![made("/wt/own", "dedicated"), made("/wt/run-3", "run")], vec![]);
+        let mut own = blank("/wt/own");
+        add_board(&mut own, &[], &[], Some(&p));
+        assert_eq!(
+            (own.automation.as_deref(), own.automation_id.as_deref(), own.automation_kind, own.automation_in_use),
+            (Some("Weekly triage"), Some("au1"), Some(tf_proto::AutomationWorktreeKind::Dedicated), true)
+        );
+        let mut run = blank("/wt/run-3");
+        add_board(&mut run, &[], &[], Some(&p));
+        assert_eq!((run.automation_kind, run.automation_in_use), (Some(tf_proto::AutomationWorktreeKind::Run), false));
+        let mut other = blank("/wt/other");
+        add_board(&mut other, &[], &[], Some(&p));
+        assert!(other.automation.is_none() && other.automation_id.is_none() && !other.automation_in_use);
     }
 
     #[test]

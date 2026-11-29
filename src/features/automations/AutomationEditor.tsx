@@ -1,9 +1,9 @@
-import { ArrowLeft, ClipboardList, Clock3, FolderGit2, FolderOpen, FolderSearch, GitBranchPlus, History, Power, Sparkles } from "lucide-react";
+import { ArrowLeft, ClipboardList, Clock3, FolderGit2, FolderOpen, FolderSearch, History, Power, Sparkles } from "lucide-react";
 import { type ReactNode, useMemo, useState } from "react";
 import { core, toApiError, useHostState } from "@/core";
-import type { Automation, AutomationDraft, AutoAnswer, ThinkingLevel } from "@/core/gen";
+import type { Automation, AutomationDraft, AutomationWorktreeMode, AutoAnswer, ThinkingLevel } from "@/core/gen";
 import { mainSelector, thinkingChoices } from "@/features/agentRoles/mainModel";
-import { Button, Field, Input, SegmentedControl, Select, type SelectOption, Switch, Textarea, toast, useIsMobile } from "@/design";
+import { Button, Field, Input, Select, type SelectOption, Switch, Textarea, cn, toast, useIsMobile } from "@/design";
 import { AgentRolesSection, rolesSummaryChip, useHostTakesRoles } from "@/features/agentRoles/AgentRolesSection";
 import { ModelPresetsSection } from "@/features/agentRoles/ModelPresets";
 import { launchMainText, launchOverrides } from "@/features/agentRoles/roles";
@@ -15,6 +15,8 @@ import { useModelCatalog } from "@/features/workspace/shared/AgentFields";
 import { basename, tildify } from "@/features/workspace/shared/paths";
 import { ResponsiveDialog } from "@/features/workspace/shared/ResponsiveDialog";
 import { FolderBrowser, type FolderPick } from "@/features/worktree/FolderBrowser";
+import { MODES, automationSlug, modeOf } from "./format";
+import { MODE_ICON } from "./parts";
 import { DEFAULT_SCHEDULE, type ScheduleDraft, cronToSchedule, scheduleToCron } from "./schedule";
 import { ScheduleField } from "./ScheduleField";
 import { useSchedulePreview } from "./useAutomations";
@@ -24,7 +26,8 @@ const DEFAULT = "default";
 interface Form {
   name: string;
   cwd: string;
-  worktree: boolean;
+  /** Where runs work: a fresh worktree each run, its own worktree, or the folder itself. */
+  mode: AutomationWorktreeMode;
   prompt: string;
   model: string;
   thinking: ThinkingLevel | typeof DEFAULT;
@@ -41,11 +44,11 @@ interface Form {
 
 /** The form of a new automation, or of the saved one being edited. */
 export function initialForm(a: Automation | undefined): Form {
-  if (!a) return { name: "", cwd: "", worktree: true, prompt: "", model: DEFAULT, thinking: DEFAULT, plan: false, roleModels: {}, fallbackChains: {}, catchUp: true, enabled: true, schedule: DEFAULT_SCHEDULE };
+  if (!a) return { name: "", cwd: "", mode: "perRun", prompt: "", model: DEFAULT, thinking: DEFAULT, plan: false, roleModels: {}, fallbackChains: {}, catchUp: true, enabled: true, schedule: DEFAULT_SCHEDULE };
   return {
     name: a.name,
     cwd: a.cwd,
-    worktree: a.worktree,
+    mode: modeOf(a),
     prompt: a.prompt,
     model: a.model ?? DEFAULT,
     thinking: a.thinking ?? DEFAULT,
@@ -62,16 +65,18 @@ export function initialForm(a: Automation | undefined): Form {
 /**
  * What Save sends (`automation.save`): the form with the thinking level it shows. `decides` = the
  * host has decide for me; only such a host gets the runs' own policy. `takesRoles` = its tf-hostd
- * takes the runs' own roles.
+ * takes the runs' own roles. `modes` = it knows worktree modes (`AutomationList.worktreeModes`, hosts
+ * ≥ 0.9.7): it gets `worktreeMode`; older hosts get `worktree` alone, as they always did.
  */
-export function automationDraft(form: Form, id: string | undefined, decides: boolean, takesRoles = true): AutomationDraft {
+export function automationDraft(form: Form, id: string | undefined, decides: boolean, takesRoles = true, modes = true): AutomationDraft {
   return {
     id,
     name: form.name.trim(),
     enabled: form.enabled,
     schedule: scheduleToCron(form.schedule),
     cwd: form.cwd.trim(),
-    worktree: form.worktree,
+    worktree: form.mode !== "inPlace",
+    ...(modes ? { worktreeMode: form.mode } : {}),
     prompt: form.prompt.trim(),
     model: form.model === DEFAULT ? undefined : form.model,
     thinking: form.thinking === DEFAULT ? undefined : form.thinking,
@@ -119,19 +124,111 @@ function ToggleRow({ icon, title, description, checked, onChange }: { icon: Reac
   );
 }
 
+const MODE_ORDER: AutomationWorktreeMode[] = ["perRun", "dedicated", "inPlace"];
+
+/** Where it runs: the three modes as cards with their one-line explanation; `off` says why one can't be picked on this host. */
+function ModePicker({ value, onChange, off }: { value: AutomationWorktreeMode; onChange(m: AutomationWorktreeMode): void; off: Partial<Record<AutomationWorktreeMode, string>> }) {
+  return (
+    <div role="radiogroup" aria-label="Where it runs" className="grid grid-cols-1 gap-2 md:grid-cols-3">
+      {MODE_ORDER.map((m) => {
+        const on = m === value;
+        return (
+          <button
+            key={m}
+            type="button"
+            role="radio"
+            aria-checked={on}
+            disabled={off[m] !== undefined}
+            onClick={() => onChange(m)}
+            className={cn(
+              "flex min-w-0 items-start gap-2.5 rounded-md px-3 py-2.5 text-left transition-colors pressable focus-ring disabled:cursor-not-allowed disabled:opacity-60",
+              on ? "bg-accent/16 shadow-[inset_0_0_0_1px_color-mix(in_srgb,var(--color-accent)_55%,transparent)]" : "well hover:bg-ink/6",
+            )}
+          >
+            <span className={cn("mt-0.5 shrink-0 [&_svg]:size-4", on ? "text-accent-hi" : "text-mute")}>{MODE_ICON[m]}</span>
+            <span className="flex min-w-0 flex-col gap-0.5">
+              <span className="text-sm font-bold text-ink">{MODES[m].label}</span>
+              <span className={cn("text-2xs leading-snug", off[m] !== undefined ? "font-semibold text-warn" : "text-mute")}>{off[m] ?? MODES[m].about}</span>
+            </span>
+          </button>
+        );
+      })}
+    </div>
+  );
+}
+
+/** The repository root `cwd` is in, as far as the saved worktree tells: its own worktree belongs to that repository. */
+function inRepo(cwd: string, repoRoot: string): boolean {
+  const c = cwd.replace(/[\\/]+$/, "");
+  const r = repoRoot.replace(/[\\/]+$/, "");
+  return c === r || c.startsWith(`${r}/`) || c.startsWith(`${r}\\`);
+}
+
+/**
+ * What the picked mode does with this automation's worktrees: each run's branch, its own worktree (as saved, made
+ * when saving, by its next run when saved paused, or anew in another repository), or that its own worktree stays
+ * when it switches away.
+ */
+function WhereNote({ form, automation, home }: { form: Form; automation?: Automation; home?: string }) {
+  const own = automation?.dedicated;
+  const slug = form.name.trim() ? automationSlug(form.name) : "<name>";
+  // hostd keeps the folder with `~` expanded; the field may still show it typed.
+  const cwd = home ? form.cwd.trim().replace(/^~(?=$|[\\/])/, home) : form.cwd.trim();
+  const code = (text: string, title?: string) => (
+    <span className="font-mono text-ink-2" title={title}>
+      {text}
+    </span>
+  );
+  let note: ReactNode = null;
+  if (form.mode === "dedicated") {
+    if (own && inRepo(cwd, own.repoRoot)) {
+      note = (
+        <>
+          Its worktree: branch {code(own.branch)} at {code(tildify(own.path, home), own.path)}. Deleted (in Cleanup or by hand), the next run makes it again on its branch.
+        </>
+      );
+    } else {
+      // hostd makes it when the save leaves the automation on; a paused one's next run makes it.
+      const when = form.enabled ? "Saving makes it" : "Its next run (Run now, or turning it on) makes it";
+      note = own ? (
+        <>
+          {when} a worktree in this repository; the one in {code(tildify(own.repoRoot, home), own.repoRoot)} stays, and Cleanup lists it with this automation.
+        </>
+      ) : (
+        <>
+          {when}
+          {form.enabled ? " now" : ""}, on branch {code(`automation/${slug}`)} from the default branch (with a number added when that branch exists).
+        </>
+      );
+    }
+  } else {
+    note = (
+      <>
+        {form.mode === "perRun" && <>Each run gets branch {code(`automation/${slug}-<yyyymmdd-hhmm>`)}, kept after the run: Cleanup lists them with this automation. </>}
+        {own && <>Its own worktree {code(own.branch, own.path)} stays (Cleanup lists it with this automation); switching back uses it again.</>}
+      </>
+    );
+  }
+  return form.mode === "inPlace" && !own ? null : <p className="text-xs text-mute">{note}</p>;
+}
+
 export interface AutomationEditorProps {
   hostId: string;
   /** The automation to edit; absent: a new one. */
   automation?: Automation;
   /** Host time zone, for the preview. */
   timezone?: string;
+  /** The worktree modes the host runs automations in (`AutomationList.worktreeModes`; absent before 0.9.7). */
+  worktreeModes?: readonly AutomationWorktreeMode[];
+  /** The host's name, for what an older one can't do. */
+  hostName?: string;
   open: boolean;
   onOpenChange(open: boolean): void;
   onSaved(a: Automation): void;
 }
 
 /** Create / edit an automation (dialog on desktop, full-height sheet on phones). Mount per opening. */
-export function AutomationEditor({ hostId, automation, timezone, open, onOpenChange, onSaved }: AutomationEditorProps) {
+export function AutomationEditor({ hostId, automation, timezone, worktreeModes, hostName, open, onOpenChange, onSaved }: AutomationEditorProps) {
   const mobile = useIsMobile();
   const home = useHostState(hostId)?.info.home;
   const decides = !!useHostAutoAnswer(hostId);
@@ -165,9 +262,14 @@ export function AutomationEditor({ hostId, automation, timezone, open, onOpenCha
   // A level the picked model lacks reads (and saves) as Default.
   const thinking = form.thinking === DEFAULT || thinkingLevels.includes(form.thinking) ? form.thinking : DEFAULT;
 
+  // Its own worktree needs a host that knows worktree modes (tf-hostd ≥ 0.9.7); older ones run every automation fresh or in place.
+  const modes = worktreeModes !== undefined;
+  const off: Partial<Record<AutomationWorktreeMode, string>> = worktreeModes?.includes("dedicated") ? {} : { dedicated: `Update TeleFlock on ${hostName || "this host"} to give an automation its own worktree.` };
+  const repo = form.mode !== "inPlace";
+
   const missing = {
     name: touched && !form.name.trim() ? "Name the automation" : null,
-    cwd: touched && !form.cwd.trim() ? (form.worktree ? "Pick a repository" : "Pick a folder") : null,
+    cwd: touched && !form.cwd.trim() ? (repo ? "Pick a repository" : "Pick a folder") : null,
     prompt: touched && !form.prompt.trim() && !form.plan ? "Tell the agent what to do (or turn on plan mode)" : null,
   };
   const fieldError = (k: FieldKey) => (error?.field === k ? error.message : null) ?? (k === "schedule" || k === "roles" ? null : missing[k]);
@@ -175,7 +277,7 @@ export function AutomationEditor({ hostId, automation, timezone, open, onOpenCha
   const save = async () => {
     setTouched(true);
     if (!form.name.trim() || !form.cwd.trim() || (!form.prompt.trim() && !form.plan) || scheduleProblem) return;
-    const draft = automationDraft({ ...form, thinking }, automation?.id, decides, takesRoles);
+    const draft = automationDraft({ ...form, thinking }, automation?.id, decides, takesRoles, modes);
     setSaving(true);
     try {
       const saved = await core.host(hostId).call("automation.save", draft);
@@ -201,7 +303,7 @@ export function AutomationEditor({ hostId, automation, timezone, open, onOpenCha
         Back
       </Button>
       <Button variant="primary" disabled={!pick} onClick={() => confirmPick(pick)} className={mobile ? "flex-1" : undefined}>
-        {pick ? `Use ${basename(pick.path) || pick.path}` : form.worktree ? "Select a repository" : "Select a folder"}
+        {pick ? `Use ${basename(pick.path) || pick.path}` : repo ? "Select a repository" : "Select a folder"}
       </Button>
     </div>
   ) : (
@@ -225,7 +327,7 @@ export function AutomationEditor({ hostId, automation, timezone, open, onOpenCha
       open={open}
       // Esc / close while picking a folder goes back to the form instead of dropping it
       onOpenChange={(o) => (!o && browsing ? setBrowsing(false) : onOpenChange(o))}
-      title={browsing ? (form.worktree ? "Pick a repository" : "Pick a folder") : automation ? "Edit automation" : "New automation"}
+      title={browsing ? (repo ? "Pick a repository" : "Pick a folder") : automation ? "Edit automation" : "New automation"}
       description={browsing ? undefined : "An omp agent this host starts on a schedule, whether or not an app is connected."}
       icon={<Clock3 />}
       width={720}
@@ -237,7 +339,7 @@ export function AutomationEditor({ hostId, automation, timezone, open, onOpenCha
           <FolderBrowser
             className="flex-1"
             hostId={hostId}
-            mode={form.worktree ? "repo" : "folder"}
+            mode={repo ? "repo" : "folder"}
             value={pick?.path}
             initialPath={form.cwd || undefined}
             autoFocus={!mobile}
@@ -252,35 +354,17 @@ export function AutomationEditor({ hostId, automation, timezone, open, onOpenCha
           </Field>
 
           <Section title="Where it runs">
-            <SegmentedControl<"worktree" | "inPlace">
-              value={form.worktree ? "worktree" : "inPlace"}
-              onValueChange={(v) => patch({ worktree: v === "worktree" })}
-              options={[
-                { value: "worktree", label: "New worktree each run", icon: <GitBranchPlus /> },
-                { value: "inPlace", label: "In place", icon: <FolderOpen /> },
-              ]}
-              fill
-              aria-label="Where it runs"
-            />
-            <p className="text-xs text-mute">
-              {form.worktree ? (
-                <>
-                  Every run forks a fresh branch <span className="font-mono text-ink-2">automation/&lt;name&gt;-&lt;date&gt;</span> from the remote's default branch, so runs never
-                  touch your checkout or each other.
-                </>
-              ) : (
-                <>The agent works directly in the folder, on whatever is checked out there. Good for read-only reports and notes.</>
-              )}
-            </p>
-            <Field label={form.worktree ? "Repository" : "Folder"} error={fieldError("cwd")}>
+            <ModePicker value={form.mode} onChange={(mode) => patch({ mode })} off={off} />
+            <WhereNote form={form} automation={automation} home={home} />
+            <Field label={repo ? "Repository" : "Folder"} error={fieldError("cwd")}>
               {(id) => (
                 <div className="flex gap-2">
                   <Input
                     id={id}
                     value={form.cwd}
                     onChange={(e) => patch({ cwd: e.target.value })}
-                    placeholder={form.worktree ? "~/code/my-repo" : "~/notes"}
-                    leading={form.worktree ? <FolderGit2 className="size-4 text-mute" /> : <FolderOpen className="size-4 text-mute" />}
+                    placeholder={repo ? "~/code/my-repo" : "~/notes"}
+                    leading={repo ? <FolderGit2 className="size-4 text-mute" /> : <FolderOpen className="size-4 text-mute" />}
                     invalid={!!fieldError("cwd")}
                     spellCheck={false}
                     autoCapitalize="off"

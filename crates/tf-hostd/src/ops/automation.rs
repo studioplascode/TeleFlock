@@ -16,7 +16,7 @@ pub async fn handle(ctx: &Ctx, req: HostMethod, _client: &ClientHandle) -> Resul
     match req {
         M::AutomationListReq(_) => to_value(a.list(&ctx.herdr_session)),
         M::AutomationSave(d) => {
-            let saved = a.save(&ctx.herdr_session, d)?;
+            let saved = a.save(ctx, d).await?;
             a.sync_keepalive().await;
             to_value(saved)
         }

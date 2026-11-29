@@ -1302,8 +1302,9 @@ wire_struct! { pub struct ToolsConfigParams { pub auto: bool } }
 
 wire_struct! {
     /// A scheduled task on the host: at every `schedule` tick tf-hostd starts an omp agent with
-    /// `prompt`, in a fresh worktree of `cwd` (forked from `origin/<default>`) or in `cwd`
-    /// itself. Stored in `~/.teleflock/automations.json`; runs whether or not an app is connected.
+    /// `prompt`, in a fresh worktree of `cwd` (forked from `origin/<default>`), in the automation's
+    /// own worktree of it, or in `cwd` itself (`worktreeMode`). Stored in
+    /// `~/.teleflock/automations.json`; runs whether or not an app is connected.
     pub struct Automation {
         pub id: String,
         pub name: String,
@@ -1311,10 +1312,18 @@ wire_struct! {
         /// 5-field cron expression (minute hour day-of-month month day-of-week) in the host's
         /// local time, e.g. `0 9 * * 1-5`.
         pub schedule: String,
-        /// Repository (worktree mode) or folder the agent starts in.
+        /// Repository (worktree modes) or folder the agent starts in.
         pub cwd: String,
-        /// A fresh worktree per run (`automation/<slug>-<yyyymmdd-hhmm>`); false = in `cwd`.
+        /// Runs work in a worktree: a fresh one each run (`automation/<slug>-<yyyymmdd-hhmm>`), or
+        /// the automation's own (`worktreeMode`); false = in `cwd`.
         pub worktree: bool,
+        /// Where runs work (hosts ≥ 0.9.7 always send it; older ones: `worktree` says a fresh
+        /// worktree per run or in place).
+        pub worktree_mode: Option<AutomationWorktreeMode>,
+        /// Its own worktree (hosts ≥ 0.9.7): made when it was saved in `dedicated` mode (made
+        /// again by a run that found its folder gone), kept when it switches to another mode or is
+        /// deleted, and used again when it switches back.
+        pub dedicated: Option<AutomationWorktree>,
         pub prompt: String,
         pub model: Option<String>,
         pub thinking: Option<ThinkingLevel>,
@@ -1344,6 +1353,42 @@ wire_enum! { pub enum AutomationTrigger { Schedule, Manual, CatchUp } }
 
 wire_enum! { pub enum AutomationRunStatus { Started, Failed, Skipped } }
 
+wire_enum! {
+    /// Where an automation's runs work (`Automation.worktreeMode`, hosts ≥ 0.9.7).
+    pub enum AutomationWorktreeMode {
+        /// A fresh worktree per run (`automation/<slug>-<yyyymmdd-hhmm>` from the default base),
+        /// kept after the run.
+        PerRun,
+        /// Its own worktree (`automation/<slug>` from the default base), made when the automation
+        /// is saved in this mode: every run works in it.
+        Dedicated,
+        /// In `cwd` itself.
+        InPlace,
+    }
+}
+
+wire_enum! {
+    /// Why an automation made a worktree (`CleanupWorktree.automationKind`, hosts ≥ 0.9.7).
+    pub enum AutomationWorktreeKind {
+        /// One run's fresh worktree.
+        Run,
+        /// The automation's own worktree, which every run works in.
+        Dedicated,
+    }
+}
+
+wire_struct! {
+    /// An automation's own worktree (`Automation.dedicated`).
+    pub struct AutomationWorktree {
+        pub path: String,
+        pub branch: String,
+        /// Main worktree of its repository.
+        pub repo_root: String,
+        /// When tf-hostd made it (a run that found its folder gone made it again then).
+        pub created_at: Millis,
+    }
+}
+
 wire_struct! {
     pub struct AutomationRun {
         pub id: String,
@@ -1355,6 +1400,9 @@ wire_struct! {
         pub workspace_id: Option<String>,
         pub branch: Option<String>,
         pub path: Option<String>,
+        /// Where it worked: a fresh worktree, the automation's own or its folder (hosts ≥ 0.9.7;
+        /// older ones: a fresh worktree when `branch` is set).
+        pub worktree_mode: Option<AutomationWorktreeMode>,
         /// Why it failed or was skipped.
         pub error: Option<String>,
     }
@@ -1384,6 +1432,10 @@ wire_struct! {
         /// Their recent runs, newest first (≤ 100).
         pub runs: Vec<AutomationRun>,
         pub scheduler: AutomationScheduler,
+        /// The worktree modes this host runs automations in (hosts ≥ 0.9.7: all three). Older
+        /// hosts know only `worktree` (a fresh worktree per run, or in place): apps offer
+        /// `dedicated` only where it is listed.
+        pub worktree_modes: Option<Vec<AutomationWorktreeMode>>,
     }
 }
 
@@ -1395,7 +1447,12 @@ wire_struct! {
         pub enabled: bool,
         pub schedule: String,
         pub cwd: String,
+        /// Without `worktreeMode` (apps before 0.9.7): true keeps an automation that works in its
+        /// own worktree there, else means a fresh worktree per run; false = in place.
         pub worktree: bool,
+        /// Where runs work (apps ≥ 0.9.7, to hosts whose `AutomationList.worktreeModes` lists it);
+        /// it decides over `worktree`.
+        pub worktree_mode: Option<AutomationWorktreeMode>,
         pub prompt: String,
         pub model: Option<String>,
         pub thinking: Option<ThinkingLevel>,
@@ -1883,5 +1940,34 @@ mod tests {
             HostMethod::parse("agent.abort", serde_json::json!({})).unwrap_err().code,
             "invalid_params"
         );
+    }
+
+    /// What apps and hosts before 0.9.7 send still parses, as what they meant: a draft without
+    /// `worktreeMode` (hostd keeps a `dedicated` automation there), an automation and its runs
+    /// without the new fields, a list without `worktreeModes` (no `dedicated` offered).
+    #[test]
+    fn automations_before_worktree_modes_parse() {
+        let draft: AutomationDraft = serde_json::from_value(serde_json::json!({
+            "name": "n", "enabled": true, "schedule": "0 3 * * *", "cwd": "/r", "worktree": true, "prompt": "p", "plan": false, "catchUp": false
+        }))
+        .unwrap();
+        assert!(draft.worktree && draft.worktree_mode.is_none());
+        let list: AutomationList = serde_json::from_value(serde_json::json!({
+            "automations": [{ "id": "au1", "name": "n", "enabled": true, "schedule": "0 3 * * *", "cwd": "/r", "worktree": true, "prompt": "p", "plan": false, "catchUp": false, "herdrSession": "s", "createdAt": 1, "updatedAt": 2 }],
+            "runs": [{ "id": "ar1", "automationId": "au1", "at": 3, "trigger": "manual", "status": "started", "branch": "automation/n-20261128-0300", "path": "/w" }],
+            "scheduler": { "kind": "daemon", "persistent": false, "timezone": "UTC" }
+        }))
+        .unwrap();
+        assert!(list.worktree_modes.is_none() && list.automations[0].worktree_mode.is_none() && list.automations[0].dedicated.is_none());
+        assert!(list.runs[0].worktree_mode.is_none());
+
+        let own = AutomationWorktree { path: "/w/automation-n".into(), branch: "automation/n".into(), repo_root: "/r".into(), created_at: 5 };
+        let a = Automation { worktree_mode: Some(AutomationWorktreeMode::Dedicated), dedicated: Some(own), ..list.automations[0].clone() };
+        let v = serde_json::to_value(&a).unwrap();
+        assert_eq!((v["worktreeMode"].as_str(), v["dedicated"]["repoRoot"].as_str(), v["worktree"].as_bool()), (Some("dedicated"), Some("/r"), Some(true)));
+        assert_eq!(serde_json::from_value::<Automation>(v).unwrap(), a);
+        assert_eq!(serde_json::to_value(AutomationWorktreeMode::PerRun).unwrap(), "perRun");
+        assert_eq!(serde_json::to_value(AutomationWorktreeMode::InPlace).unwrap(), "inPlace");
+        assert_eq!(serde_json::to_value(AutomationWorktreeKind::Run).unwrap(), "run");
     }
 }

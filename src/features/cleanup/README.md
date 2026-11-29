@@ -8,9 +8,10 @@ card's Disk tile ("Clean up ›") and ⋯ menu, and the board's low-disk notice.
 ## Files
 
 ```ts
-// CleanupView.tsx — route screen (desktop + phone): disk tile, the two bulk tiles, agent groups (or repos) with their rows, omp storage
+// CleanupView.tsx — route screen (desktop + phone): disk tile, the two bulk tiles, automation and agent groups (or repos) with their rows, omp storage
 // AgentSection.tsx — one main agent's worktrees: header (state, count, size, used, Open, Delete N), paged rows
-// groups.ts — groupByOwner / ownerLabel / OWNER_STATE (classify.test.ts)
+// AutomationSection.tsx — one automation's worktrees: header (name, count, size, used, Automations, Delete N), its own worktree first, paged rows naming the run's agent
+// groups.ts — groupByAutomation / groupByOwner / automationKey / ownerLabel / OWNER_STATE (classify.test.ts)
 export function CleanupView(props: { hostId?: string }): JSX.Element;
 // WorktreeRow.tsx — one worktree: kind chip, branch, path, last agent, PR, created/used, changes, size, Delete / Forget (Forget off on hosts before 0.9.6)
 // StorageSection.tsx — omp storage: sessions kept (measured only), Check (dry run), per-category picks, Apply, last apply
@@ -78,6 +79,21 @@ the host's tf-hostd predates the page ("Update TeleFlock on <host>").
   several repositories are listed; "No agent" comes last. Groups agents without a card first, then ended, done and
   live ones; open while the page lists ≤ 24 worktrees, collapsed beyond (each open group shows 20 rows, then
   "Show more"). "By repository" (`store.ts` `groupBy`) keeps the old list, rows naming their agent and its state.
+- **By automation** (in the agent view, hosts ≥ 0.9.7 send `automationId` / `automationKind` / `automationInUse`; older
+  ones only the automation's name, grouped by it): the worktrees an automation made sit in one group per automation
+  (`groupByAutomation`, `AutomationSection.tsx`) above the agents ("Automations", then "Agents"), never under the
+  run's agent: its name (a deleted automation's as hostd's ledger kept it), count, size, last use, repositories and
+  kinds, a link to the Automations page, and "Delete N", which takes every worktree of it (`bulkSetIn(…,
+  "automation")`) through the same confirm and `removeMany` as the tiles: one `cleanup.remove` each with `expect`
+  (HEAD, branch, unpushed commits, agents, workspace; a merged or closed pull request asked of gh again), never force.
+  It leaves out what every bulk action leaves out (an agent working in it, locked, unsaved commits, uncommitted
+  changes), folders already gone (Forget, one by one), and the automation's own worktree while every run still works
+  in it (hold `reused`; the row is marked "reused by every run", first in its group): the confirm lists each with
+  why, and says that the own worktree goes only by its row's Delete (whose confirm says the next run makes it again on
+  its branch). Its own worktree is held from "Delete merged/closed" and "Prune stale" too, though its pull request
+  merged: the automation still works there. One it no longer uses (another mode or folder) is "former own worktree"
+  and goes like any other. Elsewhere (by repository) rows say "made by the automation …" or "own worktree of the
+  automation …".
 - **Report**: hosts ≥ 0.9.6 keep the report fresh by themselves (`CleanupReport.background`): a scan every
   30 min and a minute or two after a worktree, workspace or agent changed, below the agents' work, reusing what
   did not change. The page asks with `latest` and is answered from that report at once; a scan starts only
@@ -117,7 +133,10 @@ the host's tf-hostd predates the page ("Update TeleFlock on <host>").
 
 forge plays a 0.9.6 host. It lists its workspaces' worktrees, the parked agents' merged ones (gobump), and
 seeded ones only git knows: stale, gone, locked (external SSD), closed with 3 changes, a detached HEAD with
-unsaved commits, an automation's merged worktree, a merged docs fix. It starts with the report of a
+unsaved commits, a merged docs fix, and automation worktrees: the nightly audit's run worktrees (merged, PR open,
+2 uncommitted changes), the weekly triage's own worktree (in use, its pull request merged) and a run worktree from
+before it had one, and a run worktree of the deleted "Lockfile refresh". Attribution is hostd's join: the host's
+`automation.list` (runs, own worktrees) and the seeded ledger entries. It starts with the report of a
 background pass 12 minutes ago (sizes and pull requests filled in, quiet `stats`), so the page is answered
 at once ("Updated in the background · scanned 12m ago"); a short background pass runs every 30 minutes of
 demo time and 90 s after a removal. Rescan, a report older than 30 minutes, or an ask without `latest` and

@@ -14,7 +14,7 @@ import { WorktreeRow } from "./WorktreeRow";
 export const GROUP_PAGE = 20;
 
 /** The kinds a group header counts, in the page's order. */
-const KIND_WORDS: [WorktreeKind, string][] = [
+export const KIND_WORDS: [WorktreeKind, string][] = [
   ["merged", "merged"],
   ["closed", "closed"],
   ["stale", "stale"],

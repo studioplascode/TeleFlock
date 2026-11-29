@@ -86,19 +86,20 @@ fn normalize_key(p: &str) -> String {
 /// How the requested branch maps onto herdr's `worktree.create` (which checks out an
 /// existing local branch, or creates `branch` from `base`).
 #[derive(Debug, PartialEq)]
-struct BranchPlan {
-    branch: String,
-    base: Option<String>,
+pub(crate) struct BranchPlan {
+    pub branch: String,
+    pub base: Option<String>,
     /// A new branch forked from a remote-tracking base (`origin/main`): fetched first, and the
     /// upstream git gives it (`branch.autoSetupMerge`) is dropped after creation.
-    from_remote: bool,
+    pub from_remote: bool,
 }
 
 async fn ref_exists(root: &Path, r: &str) -> bool {
     git::git(root, &["rev-parse", "-q", "--verify", &format!("{r}^{{commit}}")], QUICK).await.map(|o| o.ok()).unwrap_or(false)
 }
 
-async fn plan_branch(root: &Path, p: &WorktreeCreateParams) -> Result<BranchPlan, ApiError> {
+/// The branch half of [`checkout`], before herdr runs (automations' tests make worktrees with it).
+pub(crate) async fn plan_branch(root: &Path, p: &WorktreeCreateParams) -> Result<BranchPlan, ApiError> {
     let branch = p.branch.trim();
     if branch.is_empty() {
         return Err(ApiError::new("invalid_params", "branch is empty"));

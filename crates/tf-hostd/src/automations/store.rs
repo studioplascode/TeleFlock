@@ -1,5 +1,6 @@
-//! `<home>/automations.json`: automation definitions, run history and per-automation schedule
-//! cursors. Owner-only (0600), written atomically after every change.
+//! `<home>/automations.json`: automation definitions, run history, per-automation schedule
+//! cursors and the worktrees automations made. Owner-only (0600), written atomically after every
+//! change.
 
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
@@ -7,7 +8,7 @@ use std::path::{Path, PathBuf};
 use serde::{Deserialize, Serialize};
 use tracing::warn;
 
-use tf_proto::{Automation, AutomationDraft, AutomationRun, Millis};
+use tf_proto::{Automation, AutomationDraft, AutomationRun, AutomationWorktreeKind, AutomationWorktreeMode, Millis};
 
 use super::cron::Cron;
 
@@ -34,6 +35,33 @@ pub struct StoreData {
     /// Automation id → its current run of identical skips (collapsed into one history entry).
     #[serde(default)]
     pub skip_streaks: BTreeMap<String, SkipStreak>,
+    /// Every worktree an automation made (one run's, or its own), newest first: what Cleanup
+    /// names a worktree's automation by. Kept apart from `runs`, so it never ages out with the
+    /// capped history, and kept when the automation is deleted; an entry goes once its folder is
+    /// gone and git no longer lists it (`super::worktrees::gone`).
+    #[serde(default)]
+    pub worktrees: Vec<MadeWorktree>,
+}
+
+/// A worktree an automation made (`StoreData.worktrees`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct MadeWorktree {
+    pub path: String,
+    /// Main worktree of its repository.
+    pub repo_root: String,
+    pub branch: String,
+    pub automation_id: String,
+    /// The automation's name then (it may be renamed or deleted since).
+    pub automation_name: String,
+    /// The herdr session the automation belongs to (Cleanup reports per session).
+    pub herdr_session: String,
+    /// The run that made it: a run's own worktree, or the automation's own made again by a run
+    /// that found its folder gone. Absent for one made when the automation was saved.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub run_id: Option<String>,
+    pub kind: AutomationWorktreeKind,
+    pub created_at: Millis,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -63,6 +91,9 @@ impl StoreData {
                     for a in &mut d.automations {
                         a.next_run_at = None;
                         a.last_run = None;
+                        // Definitions from before 0.9.7: `worktree` says a fresh worktree per run or in place.
+                        let m = mode(a);
+                        (a.worktree_mode, a.worktree) = (Some(m), m != AutomationWorktreeMode::InPlace);
                     }
                     // Files from before `lastStarted`: the newest started run still in the history.
                     for r in d.runs.iter().rev() {
@@ -140,7 +171,14 @@ impl StoreData {
         self.last_started.get(automation_id)
     }
 
-    /// Removes an automation and its cursor; its runs stay in the history until they age out.
+    /// Records a worktree an automation made (newest first; one entry per folder).
+    pub fn made(&mut self, w: MadeWorktree) {
+        self.worktrees.retain(|x| Path::new(&x.path) != Path::new(&w.path));
+        self.worktrees.insert(0, w);
+    }
+
+    /// Removes an automation and its cursor; its runs stay in the history until they age out, the
+    /// worktrees it made stay in `worktrees` (Cleanup still names them by it).
     pub fn remove(&mut self, id: &str) -> bool {
         let before = self.automations.len();
         self.automations.retain(|a| a.id != id);
@@ -160,9 +198,30 @@ fn clock(ms: Millis) -> String {
     jiff::Timestamp::from_millisecond(ms).map(|t| t.to_zoned(super::cron::local_tz()).strftime("%a %H:%M").to_string()).unwrap_or_default()
 }
 
+/// Where an automation's runs work (a definition from before 0.9.7 has no mode: `worktree` says).
+pub fn mode(a: &Automation) -> AutomationWorktreeMode {
+    a.worktree_mode.unwrap_or(if a.worktree { AutomationWorktreeMode::PerRun } else { AutomationWorktreeMode::InPlace })
+}
+
+/// Where a saved draft's runs work: its `worktreeMode`; without one (apps before 0.9.7)
+/// `worktree`, which keeps an automation that works in its own worktree there (`current`, the
+/// definition the draft replaces) and otherwise means a fresh worktree per run.
+pub fn mode_of(d: &AutomationDraft, current: Option<&Automation>) -> AutomationWorktreeMode {
+    use AutomationWorktreeMode as M;
+    match d.worktree_mode {
+        Some(m) => m,
+        None if !d.worktree => M::InPlace,
+        None if current.is_some_and(|a| a.worktree_mode == Some(M::Dedicated)) => M::Dedicated,
+        None => M::PerRun,
+    }
+}
+
 /// Checks a draft; returns the normalized draft. `cwd` must be an existing folder; it is
-/// stored with `~` expanded.
+/// stored with `~` expanded. A `worktreeMode` decides over `worktree`.
 pub fn validate(mut d: AutomationDraft) -> Result<AutomationDraft, String> {
+    if let Some(m) = d.worktree_mode {
+        d.worktree = m != AutomationWorktreeMode::InPlace;
+    }
     d.name = d.name.trim().to_string();
     if d.name.is_empty() {
         return Err("Give the automation a name.".into());
@@ -188,7 +247,7 @@ pub fn validate(mut d: AutomationDraft) -> Result<AutomationDraft, String> {
     }
     d.cwd = path.display().to_string();
     if d.worktree && !is_in_git_repo(&path) {
-        return Err(format!("{} is not inside a git repository (turn off “new worktree” to run in the folder itself)", d.cwd));
+        return Err(format!("{} is not inside a git repository (choose “In place” to run in the folder itself)", d.cwd));
     }
     d.prompt = d.prompt.trim().to_string();
     if d.prompt.is_empty() && !d.plan {
@@ -238,6 +297,7 @@ mod tests {
             schedule: " 0  3 * * * ".into(),
             cwd: dir.display().to_string(),
             worktree: false,
+            worktree_mode: None,
             prompt: " Check deps ".into(),
             model: Some(" ".into()),
             thinking: None,
@@ -260,6 +320,7 @@ mod tests {
             workspace_id: None,
             branch: None,
             path: None,
+            worktree_mode: None,
             error: None,
         }
     }
@@ -285,6 +346,7 @@ mod tests {
         assert!(bad(&|d| d.cwd = "relative/dir".into()).contains("absolute"));
         assert!(bad(&|d| d.prompt = "".into()).contains("prompt"));
         assert!(bad(&|d| d.worktree = true).contains("git repository"));
+        assert!(bad(&|d| d.worktree_mode = Some(AutomationWorktreeMode::Dedicated)).contains("git repository"), "its own worktree needs a repository too");
         assert!(bad(&|d| _ = d.role_models.insert("smol".into(), "no-provider".into())).contains("model role `smol`"));
         assert!(bad(&|d| _ = d.fallback_chains.insert("default".into(), vec!["a b/c".into()])).contains("fallback chain `default`"));
         let short = tf_proto::autoanswer::AutoAnswer { enabled: true, after_secs: 30, only_when_no_app: false };
@@ -300,6 +362,13 @@ mod tests {
         let mut d = draft(&dir.path().join("sub"));
         d.worktree = true;
         assert!(validate(d).is_ok());
+        // A mode decides over `worktree`.
+        let mut d = draft(&dir.path().join("sub"));
+        (d.worktree, d.worktree_mode) = (true, Some(AutomationWorktreeMode::InPlace));
+        assert!(!validate(d).unwrap().worktree);
+        let mut d = draft(&dir.path().join("sub"));
+        d.worktree_mode = Some(AutomationWorktreeMode::Dedicated);
+        assert!(validate(d).unwrap().worktree);
     }
 
     #[test]
@@ -315,6 +384,8 @@ mod tests {
             schedule: d.schedule,
             cwd: d.cwd,
             worktree: false,
+            worktree_mode: Some(AutomationWorktreeMode::InPlace),
+            dedicated: None,
             prompt: d.prompt,
             model: None,
             thinking: Some(tf_proto::ThinkingLevel::High),
@@ -330,6 +401,7 @@ mod tests {
             last_run: None,
         });
         data.scheduled_through.insert("au1".into(), 1234);
+        data.made(made("/wt/automation-nightly-audit", "au1", AutomationWorktreeKind::Dedicated, None));
         for i in 0..(RUN_CAP + 5) {
             data.push_run(run(&format!("r{i}"), "au1"));
         }
@@ -349,6 +421,100 @@ mod tests {
         std::fs::write(&path, b"{nope").unwrap();
         assert_eq!(StoreData::load(&path), StoreData::default());
         assert!(!path.exists());
+    }
+
+    fn made(path: &str, auto: &str, kind: AutomationWorktreeKind, run_id: Option<&str>) -> MadeWorktree {
+        MadeWorktree {
+            path: path.into(),
+            repo_root: "/r".into(),
+            branch: format!("automation/{}", path.rsplit('/').next().unwrap_or_default()),
+            automation_id: auto.into(),
+            automation_name: "Nightly audit".into(),
+            herdr_session: "tf-lab".into(),
+            run_id: run_id.map(str::to_string),
+            kind,
+            created_at: 7,
+        }
+    }
+
+    /// A file from before 0.9.7: its automations get their mode from `worktree`, and it has no
+    /// worktrees ledger yet (the history still names those worktrees, as before).
+    #[test]
+    fn older_files_load_with_modes_and_an_empty_ledger() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("automations.json");
+        let def = |id: &str, worktree: bool| {
+            serde_json::json!({ "id": id, "name": id, "enabled": true, "schedule": "0 3 * * *", "cwd": "/r", "worktree": worktree, "prompt": "p", "plan": false, "catchUp": false, "herdrSession": "s", "createdAt": 1, "updatedAt": 2 })
+        };
+        let old = serde_json::json!({ "automations": [def("au1", true), def("au2", false)], "runs": [], "scheduledThrough": {} });
+        std::fs::write(&path, serde_json::to_vec(&old).unwrap()).unwrap();
+        let back = StoreData::load(&path);
+        let modes: Vec<_> = back.automations.iter().map(|a| (a.worktree_mode, a.worktree, a.dedicated.is_some())).collect();
+        assert_eq!(modes, [(Some(AutomationWorktreeMode::PerRun), true, false), (Some(AutomationWorktreeMode::InPlace), false, false)]);
+        assert!(back.worktrees.is_empty());
+    }
+
+    /// An app before 0.9.7 knows `worktree` only: saving an automation that works in its own
+    /// worktree (the card's switch, its editor) keeps it there; `false` still means in place, and
+    /// any other automation with `true` gets a fresh worktree per run. A mode, when sent, decides.
+    #[test]
+    fn older_apps_drafts_keep_an_automation_in_its_own_worktree() {
+        use AutomationWorktreeMode as M;
+        let dir = tempfile::tempdir().unwrap();
+        let saved = |mode: M| Automation {
+            id: "au1".into(),
+            name: "n".into(),
+            enabled: true,
+            schedule: "0 3 * * *".into(),
+            cwd: "/r".into(),
+            worktree: mode != M::InPlace,
+            worktree_mode: Some(mode),
+            dedicated: None,
+            prompt: "p".into(),
+            model: None,
+            thinking: None,
+            plan: false,
+            role_models: Default::default(),
+            fallback_chains: Default::default(),
+            catch_up: false,
+            auto_answer: None,
+            herdr_session: "s".into(),
+            created_at: 1,
+            updated_at: 2,
+            next_run_at: None,
+            last_run: None,
+        };
+        let old_app = |worktree: bool| AutomationDraft { id: Some("au1".into()), worktree, worktree_mode: None, ..draft(dir.path()) };
+        assert_eq!(mode_of(&old_app(true), Some(&saved(M::Dedicated))), M::Dedicated, "kept in its own worktree");
+        assert_eq!(mode_of(&old_app(false), Some(&saved(M::Dedicated))), M::InPlace, "switched off: in place");
+        assert_eq!(mode_of(&old_app(true), Some(&saved(M::PerRun))), M::PerRun);
+        assert_eq!(mode_of(&old_app(true), Some(&saved(M::InPlace))), M::PerRun, "turned on: a fresh worktree per run, as it always meant");
+        assert_eq!(mode_of(&old_app(true), None), M::PerRun, "a new automation");
+        let new_app = AutomationDraft { worktree_mode: Some(M::PerRun), ..old_app(true) };
+        assert_eq!(mode_of(&new_app, Some(&saved(M::Dedicated))), M::PerRun, "a new app's mode decides");
+        let new_app = AutomationDraft { worktree_mode: Some(M::Dedicated), ..old_app(false) };
+        assert_eq!(mode_of(&new_app, Some(&saved(M::InPlace))), M::Dedicated);
+    }
+
+    /// Every worktree an automation made stays recorded past the capped history and past the
+    /// automation itself; a folder made again replaces its entry.
+    #[test]
+    fn the_worktrees_ledger_outlives_the_history_and_the_automation() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("automations.json");
+        let mut data = StoreData::default();
+        data.made(made("/wt/a-1", "au1", AutomationWorktreeKind::Run, Some("r1")));
+        data.made(made("/wt/own", "au1", AutomationWorktreeKind::Dedicated, None));
+        for i in 0..(RUN_CAP + 5) {
+            data.push_run(run(&format!("o{i}"), "au2"));
+        }
+        assert!(data.runs.iter().all(|r| r.automation_id == "au2"), "au1's runs aged out");
+        data.remove("au1");
+        data.made(MadeWorktree { run_id: Some("r9".into()), created_at: 9, ..made("/wt/own/", "au1", AutomationWorktreeKind::Dedicated, None) });
+        let paths: Vec<_> = data.worktrees.iter().map(|w| (w.path.as_str(), w.run_id.as_deref())).collect();
+        assert_eq!(paths, [("/wt/own/", Some("r9")), ("/wt/a-1", Some("r1"))], "newest first, one entry per folder");
+        data.save(&path).unwrap();
+        assert_eq!(StoreData::load(&path).worktrees, data.worktrees);
     }
 
     fn skip(id: &str, auto: &str, at: Millis, why: &str) -> AutomationRun {

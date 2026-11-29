@@ -142,6 +142,7 @@ fn run(at: i64, status: AutomationRunStatus) -> AutomationRun {
         workspace_id: None,
         branch: None,
         path: None,
+        worktree_mode: None,
         error: None,
     }
 }

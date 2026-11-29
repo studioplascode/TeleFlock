@@ -8,7 +8,7 @@ import { confirmAction } from "@/features/workspace/shared/overlays";
 import { tildify } from "@/features/workspace/shared/paths";
 import { cardsLeaveSentence, cardsLeaving } from "@/features/workspace/workspaceActions";
 import { expectOf } from "./background";
-import { type BulkKind, type BulkSet, type Hold } from "./classify";
+import { type BulkKind, type BulkSet, type Kept } from "./classify";
 
 /*
  * Removing worktrees from the Cleanup page, always through `cleanup.remove`. hostd checks each worktree
@@ -19,11 +19,14 @@ import { type BulkKind, type BulkSet, type Hold } from "./classify";
  * is gone, never a checkout (`not_missing` when anything is at its path).
  */
 
-export const HOLD_WORDS: Record<Hold, string> = {
+/** Why a bulk action leaves a worktree alone, as its confirm and the rows say it. */
+export const HOLD_WORDS: Record<Kept, string> = {
   busy: "an agent is working in it",
   locked: "locked",
   orphan: "unsaved commits on a detached HEAD",
   dirty: "uncommitted changes",
+  reused: "its automation's own worktree, reused by every run",
+  missing: "its folder is already gone: Forget it on its own",
 };
 
 function nameOf(w: CleanupWorktree): string {
@@ -76,6 +79,12 @@ function removeBody(hostId: string, w: CleanupWorktree, home: string | undefined
         <>
           {" "}
           The branch <span className="font-mono">{w.branch}</span> is kept.
+        </>
+      )}
+      {w.automationInUse && w.automation && (
+        <>
+          {" "}
+          The automation “{w.automation}” works in it on every run: its next run makes it again on its branch.
         </>
       )}
       {leaving && ` ${leaving}`}
@@ -235,6 +244,7 @@ const BULK_TITLE: Record<BulkKind, string> = {
   shipped: "Delete merged and closed worktrees?",
   stale: "Prune stale worktrees?",
   cleanable: "Delete merged, closed and stale worktrees?",
+  automation: "Delete this automation's worktrees?",
 };
 
 /** The confirm's list: exactly what goes, then what stays and why. */
@@ -255,6 +265,7 @@ function BulkList({ set, home }: { set: BulkSet; home?: string }) {
         Branches are kept; files git ignores (.env.local, local databases) go with the folders.
         {set.items.some((w) => w.workspaceId) && " Worktrees open in herdr close their workspace (their idle agents' sessions stay in Past sessions)."}
         {set.held.length > 0 && ` Left alone: ${set.held.map((h) => `${nameOf(h.worktree)} (${HOLD_WORDS[h.hold]})`).join(", ")}.`}
+        {set.held.some((h) => h.hold === "reused") && " An automation's own worktree goes only by the Delete on its row, and its next run makes it again."}
       </p>
     </div>
   );

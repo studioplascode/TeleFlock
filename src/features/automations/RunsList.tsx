@@ -1,10 +1,13 @@
-import { ExternalLink, FolderOpen, GitBranch, History } from "lucide-react";
+import { ExternalLink, History } from "lucide-react";
 import { navigate, useHostState } from "@/core";
-import type { Automation, AutomationRun } from "@/core/gen";
+import type { Automation, AutomationRun, AutomationWorktreeMode } from "@/core/gen";
 import { Button, EmptyState, Select, Tile, cn, formatAge, useNow } from "@/design";
 import { tildify } from "@/features/workspace/shared/paths";
-import { TRIGGER_LABEL, formatWhen } from "./format";
-import { RunChip } from "./parts";
+import { TRIGGER_LABEL, formatWhen, runPlace } from "./format";
+import { MODE_ICON, RunChip } from "./parts";
+
+/** What the runs list says before a run's branch or folder. */
+const PLACE: Record<AutomationWorktreeMode, string> = { perRun: "new worktree", dedicated: "own worktree", inPlace: "in" };
 
 const ALL = "all";
 
@@ -44,6 +47,7 @@ export function RunsList({ hostId, runs, automations, filter, onFilter, classNam
           <ol className="flex flex-col divide-y divide-line">
             {shown.map((r) => {
               const live = !!r.agentId && !!agents?.some((a) => a.id === r.agentId);
+              const place = runPlace(r);
               return (
                 <li key={r.id} className="flex flex-wrap items-center gap-x-3 gap-y-1.5 px-4 py-3 max-md:px-3.5">
                   <RunChip hostId={hostId} run={r} className="min-w-[78px] justify-center" />
@@ -54,12 +58,11 @@ export function RunsList({ hostId, runs, automations, filter, onFilter, classNam
                         {TRIGGER_LABEL[r.trigger]} · {formatAge(now - r.at)}
                       </span>
                     </div>
-                    {(r.branch || r.path) && (
-                      <div className="flex min-w-0 items-center gap-1.5 text-2xs text-mute-2">
-                        {r.branch ? <GitBranch className="size-3 shrink-0" /> : <FolderOpen className="size-3 shrink-0" />}
-                        <span className="min-w-0 truncate font-mono" title={r.path}>
-                          {r.branch ?? tildify(r.path ?? "", home)}
-                        </span>
+                    {place && (
+                      <div className="flex min-w-0 items-center gap-1.5 text-2xs text-mute-2 [&_svg]:size-3 [&_svg]:shrink-0" title={r.path}>
+                        {MODE_ICON[place.mode]}
+                        <span className="shrink-0">{PLACE[place.mode]}</span>
+                        <span className="min-w-0 truncate font-mono text-ink-2">{place.mode === "inPlace" ? tildify(place.text, home) : place.text}</span>
                       </div>
                     )}
                     {r.error && <p className="text-xs break-words text-error/90">{r.error}</p>}

@@ -53,6 +53,7 @@ export function WorktreeRow({
   owner,
   wait,
   forgetOff,
+  inAutomation,
 }: {
   hostId: string;
   worktree: CleanupWorktree;
@@ -77,6 +78,8 @@ export function WorktreeRow({
    * folder that came back instead of forgetting it. `wait` comes first.
    */
   forgetOff?: string;
+  /** Listed under the automation that made it: the row doesn't name it again, only marks its own worktree. */
+  inAutomation?: boolean;
 }) {
   const kind = KIND[verdict.kind];
   const pr = prLine(w, now);
@@ -110,6 +113,21 @@ export function WorktreeRow({
             <span className="inline-flex shrink-0 items-center gap-1 rounded-full bg-ink/6 px-1.5 text-2xs font-semibold text-mute" title="Repository">
               <FolderGit2 className="size-3" aria-hidden />
               {repo}
+            </span>
+          )}
+          {w.automationKind === "dedicated" && (
+            <span
+              className={cn(
+                "shrink-0 rounded-full px-1.5 text-2xs font-semibold",
+                w.automationInUse ? "bg-accent/14 text-accent-ink" : "bg-ink/6 text-mute",
+              )}
+              title={
+                w.automationInUse
+                  ? "The automation's own worktree: every run works in it, so bulk actions leave it alone. Deleted on its own, the next run makes it again."
+                  : "The automation's own worktree before it switched to another mode or folder: no run uses it any more."
+              }
+            >
+              {w.automationInUse ? "reused by every run" : "former own worktree"}
             </span>
           )}
         </div>
@@ -164,7 +182,11 @@ export function WorktreeRow({
             <span className="shrink-0 text-mute-2">· {formatAge(now - agent.at)}</span>
           </div>
         )}
-        {w.automation && <span className="text-2xs text-mute-2">made by the automation “{w.automation}”</span>}
+        {w.automation && !inAutomation && (
+          <span className="text-2xs text-mute-2">
+            {w.automationKind === "dedicated" ? "own worktree of the automation" : "made by the automation"} “{w.automation}”
+          </span>
+        )}
       </div>
       <div className="flex w-56 shrink-0 flex-col gap-0.5 text-xs text-mute max-md:w-full">
         <span className="flex min-w-0 items-center gap-1.5">

@@ -11,9 +11,10 @@ import { MobileHeader } from "@/features/shell/MobileHeader";
 import { tildify } from "@/features/workspace/shared/paths";
 import { removeMany, removeOne } from "./actions";
 import { AgentSection } from "./AgentSection";
+import { AutomationSection } from "./AutomationSection";
 import { backgroundNote, followsScan } from "./background";
 import { type BulkKind, STALE_DAYS, bulkSet, classify, sortForPage, staleCutoff, totals } from "./classify";
-import { type AgentGroup, groupByOwner, ownerLabel } from "./groups";
+import { type AgentGroup, type AutomationGroup, groupByAutomation, groupByOwner, ownerLabel } from "./groups";
 import { diskLevel } from "./disk";
 import { IdleShellsSection } from "./IdleShellsSection";
 import { StorageSection } from "./StorageSection";
@@ -66,7 +67,7 @@ function BulkTile({ title, about, count, held, bytes, label, disabled, progress,
       </div>
       <p className="text-2xs text-mute-2">
         {about}
-        {held > 0 && ` ${held} more left alone (uncommitted changes, locked, or unsaved commits).`}
+        {held > 0 && ` ${held} more left alone (uncommitted changes, locked, unsaved commits, or an automation's own worktree).`}
       </p>
       {children}
       <Button size="sm" variant="danger" icon={progress ? <Spinner /> : <Trash2 />} className="mt-auto self-start" disabled={disabled || count === 0} onClick={onRun}>
@@ -205,9 +206,11 @@ export function CleanupView({ hostId: routeHost }: { hostId?: string }) {
   const bulkDisabled = (!q.revalidates && scanning) || !!bulkRun || !!wait;
   // An older tf-hostd knows no `forget`: it would delete a folder that came back instead of forgetting it.
   const forgetOff = q.revalidates ? undefined : `Update TeleFlock on ${hostName} to forget worktrees here: its tf-hostd could delete a folder that came back instead of forgetting it.`;
-  // Hosts ≥ 0.9.0 say who each worktree belongs to; older ones are listed by repository only.
+  // Hosts ≥ 0.9.0 say who each worktree belongs to; older ones are listed by repository only. The worktrees an
+  // automation made are listed by automation instead, its own worktree among them.
   const byAgent = groupBy === "agent" && report?.owners !== undefined;
-  const groups = byAgent ? groupByOwner(report, now, staleDays) : [];
+  const autoGroups = byAgent ? groupByAutomation(report, now, staleDays) : [];
+  const groups = byAgent ? groupByOwner(report, now, staleDays, new Set(autoGroups.flatMap((g) => g.items.map((p) => p.worktree.path)))) : [];
   const owners = report?.owners ? new Map(report.owners.map((o) => [o.key, o])) : undefined;
 
   const deleteOne = async (w: CleanupWorktree) => {
@@ -248,10 +251,27 @@ export function CleanupView({ hostId: routeHost }: { hostId?: string }) {
     if (out) q.reload();
   };
 
+  /**
+   * An automation group's Delete: every worktree it made but the held ones and its own while every run works in it,
+   * with the bulk safety; none was chosen as stale, so its last use is not asked again.
+   */
+  const cleanAutomation = async (g: AutomationGroup) => {
+    if (!hostId) return;
+    const set = g.clean;
+    const paths = new Set(set.items.map((w) => w.path));
+    const n = set.items.length;
+    const out = await removeMany(hostId, "automation", set, home, (done) => setRemoving({ hostId, paths, bulk: { which: "automation", group: g.key, done, of: n } }), {
+      revalidates: q.revalidates,
+      title: `Delete ${n} worktree${n === 1 ? "" : "s"} of the automation “${g.name}”?`,
+    });
+    setRemoving({ hostId, paths: new Set() });
+    if (out) q.reload();
+  };
+
   const hostPicker = hostId && hostIds.length > 1 ? <HostPicker target={hostId} hostIds={hostIds} groups={[]} onChange={pickHost} /> : null;
   const counter = (run: NonNullable<typeof bulkRun>) => `Removing ${Math.min(run.done + 1, run.of)}/${run.of}…`;
   const progress = (which: BulkKind) => (bulkRun?.which === which ? counter(bulkRun) : null);
-  const groupProgress = (key: string | null) => (bulkRun?.which === "cleanable" && bulkRun.group === key ? counter(bulkRun) : null);
+  const groupProgress = (which: BulkKind, key: string | null) => (bulkRun?.which === which && bulkRun.group === key ? counter(bulkRun) : null);
 
   // Nothing to show yet: no report, or the host's first scan has nothing yet.
   const empty = !report || (report.scannedAt === undefined && report.repos.length === 0);
@@ -417,29 +437,57 @@ export function CleanupView({ hostId: routeHost }: { hostId?: string }) {
             />
           </Tile>
         ) : byAgent ? (
-          groups.map((g) => {
-            const key = g.key ?? "";
-            return (
-              <AgentSection
-                key={key}
-                hostId={hostId}
-                group={g}
-                home={home}
-                now={now}
-                staleDays={staleDays}
-                removing={busyPaths}
-                multiRepo={repos.length > 1}
-                open={toggled[key] ?? t.worktrees <= 24}
-                onToggle={() => setToggled((o) => ({ ...o, [key]: !(o[key] ?? t.worktrees <= 24) }))}
-                onDelete={(w) => void deleteOne(w)}
-                onClean={() => void cleanGroup(g)}
-                progress={groupProgress(g.key)}
-                disabled={bulkDisabled}
-                wait={wait}
-                forgetOff={forgetOff}
-              />
-            );
-          })
+          <>
+            {autoGroups.length > 0 && groups.length > 0 && <h2 className="kicker px-1">Automations</h2>}
+            {autoGroups.map((g) => {
+              const key = `automation:${g.key}`;
+              return (
+                <AutomationSection
+                  key={key}
+                  hostId={hostId}
+                  group={g}
+                  owners={owners}
+                  home={home}
+                  now={now}
+                  staleDays={staleDays}
+                  removing={busyPaths}
+                  multiRepo={repos.length > 1}
+                  open={toggled[key] ?? t.worktrees <= 24}
+                  onToggle={() => setToggled((o) => ({ ...o, [key]: !(o[key] ?? t.worktrees <= 24) }))}
+                  onDelete={(w) => void deleteOne(w)}
+                  onClean={() => void cleanAutomation(g)}
+                  progress={groupProgress("automation", g.key)}
+                  disabled={bulkDisabled}
+                  wait={wait}
+                  forgetOff={forgetOff}
+                />
+              );
+            })}
+            {autoGroups.length > 0 && groups.length > 0 && <h2 className="kicker px-1 pt-1">Agents</h2>}
+            {groups.map((g) => {
+              const key = g.key ?? "";
+              return (
+                <AgentSection
+                  key={key}
+                  hostId={hostId}
+                  group={g}
+                  home={home}
+                  now={now}
+                  staleDays={staleDays}
+                  removing={busyPaths}
+                  multiRepo={repos.length > 1}
+                  open={toggled[key] ?? t.worktrees <= 24}
+                  onToggle={() => setToggled((o) => ({ ...o, [key]: !(o[key] ?? t.worktrees <= 24) }))}
+                  onDelete={(w) => void deleteOne(w)}
+                  onClean={() => void cleanGroup(g)}
+                  progress={groupProgress("cleanable", g.key)}
+                  disabled={bulkDisabled}
+                  wait={wait}
+                  forgetOff={forgetOff}
+                />
+              );
+            })}
+          </>
         ) : (
           repos.map((r) => (
             <RepoSection

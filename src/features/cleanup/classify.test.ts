@@ -2,7 +2,7 @@ import { describe, expect, test } from "bun:test";
 import type { CleanupOwner, CleanupOwnerState, CleanupReport, CleanupWorktree } from "@/core/gen";
 import { bulkSet, classify, sortForPage, totals } from "./classify";
 import { CRITICAL_BYTES, diskLevel, showDiskNotice, SNOOZE_MS } from "./disk";
-import { type AgentGroup, groupByOwner, ownerLabel } from "./groups";
+import { type AgentGroup, type AutomationGroup, groupByAutomation, groupByOwner, ownerLabel } from "./groups";
 
 const DAY = 86_400_000;
 const NOW = 1_800_000_000_000;
@@ -169,5 +169,67 @@ describe("agent groups", () => {
     expect(gone.cleanable.items.map((w) => w.path)).toEqual(["/w/g-merged", "/w/g-stale"]);
     expect(gone.cleanable.held.map((h) => [h.worktree.path, h.hold])).toEqual([["/w/g-dirty", "dirty"]]);
     expect(nobody.cleanable.items.map((w) => w.path)).toEqual(["/w/nobody"]);
+  });
+});
+
+describe("automation groups", () => {
+  const made = (id: string, name: string, kind: "run" | "dedicated", inUse = false) => ({ automation: name, automationId: id, automationKind: kind, automationInUse: inUse });
+  const report: CleanupReport = {
+    scanning: false,
+    scannedAt: NOW,
+    owners: [],
+    repos: [
+      {
+        root: "/r/app",
+        name: "app",
+        worktrees: [
+          wt("/w/own", { ...made("au1", "Weekly triage", "dedicated", true), pr: pr("MERGED"), size: 500 }),
+          wt("/w/run-merged", { ...made("au1", "Weekly triage", "run"), pr: pr("MERGED"), size: 100 }),
+          wt("/w/run-open", { ...made("au1", "Weekly triage", "run"), pr: pr("OPEN"), size: 10 }),
+          wt("/w/run-dirty", { ...made("au1", "Weekly triage", "run"), dirty: 2, size: 5 }),
+          wt("/w/run-gone", { ...made("au1", "Weekly triage", "run"), missing: true, dirty: undefined }),
+          wt("/w/old-own", { ...made("au1", "Weekly triage", "dedicated"), activeAt: NOW - 30 * DAY, size: 1 }),
+          wt("/w/deleted", { ...made("au9", "Lockfile refresh", "run"), size: 7 }),
+          // A host before 0.9.7 names the automation only.
+          wt("/w/legacy", { automation: "Nightly audit", size: 3 }),
+          wt("/w/agent", { owner: { key: "/s/a.jsonl", subagents: [] }, size: 2 }),
+        ],
+      },
+    ],
+  };
+
+  test("its own worktree that every run works in is held from every bulk action, Delete merged/closed too", () => {
+    const own = report.repos[0]?.worktrees[0] as CleanupWorktree;
+    expect(classify(own, NOW, 14)).toMatchObject({ kind: "merged", hold: "reused", shipped: false });
+    expect(bulkSet(report, "shipped", NOW, 14).held.some((h) => h.worktree === own && h.hold === "reused")).toBe(true);
+    // No longer used by its automation: an ordinary worktree.
+    expect(classify({ ...own, automationInUse: false }, NOW, 14)).toMatchObject({ hold: undefined, shipped: true });
+  });
+
+  test("worktrees go under the automation that made it, its own first; the others stay with their agent", () => {
+    const groups = groupByAutomation(report, NOW, 14);
+    expect(groups.map((g) => [g.key, g.name])).toEqual([
+      ["au1", "Weekly triage"],
+      ["au9", "Lockfile refresh"],
+      ["name:Nightly audit", "Nightly audit"],
+    ]);
+    const triage = groups[0] as AutomationGroup;
+    expect(triage.items[0]?.worktree.path).toBe("/w/own");
+    expect(triage.own?.path).toBe("/w/own");
+    expect(triage.bytes).toBe(500 + 100 + 10 + 5 + 1);
+    const placed = new Set(groups.flatMap((g) => g.items.map((p) => p.worktree.path)));
+    const agents = groupByOwner(report, NOW, 14, placed);
+    expect(agents.flatMap((g) => g.items.map((p) => p.worktree.path))).toEqual(["/w/agent"]);
+  });
+
+  test("its Delete takes every worktree but the held ones, its own included, and lists what stays and why", () => {
+    const triage = groupByAutomation(report, NOW, 14)[0] as AutomationGroup;
+    expect(triage.clean.items.map((w) => w.path).sort()).toEqual(["/w/old-own", "/w/run-merged", "/w/run-open"]);
+    expect(triage.clean.bytes).toBe(111);
+    expect(triage.clean.held.map((h) => [h.worktree.path, h.hold])).toEqual([
+      ["/w/own", "reused"],
+      ["/w/run-gone", "missing"],
+      ["/w/run-dirty", "dirty"],
+    ]);
   });
 });

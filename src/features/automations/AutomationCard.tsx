@@ -1,4 +1,4 @@
-import { FolderOpen, GitBranchPlus, History, Pencil, Play, Trash2 } from "lucide-react";
+import { GitBranch, History, Pencil, Play, Trash2 } from "lucide-react";
 import { useState } from "react";
 import { core, navigate, toApiError } from "@/core";
 import type { Automation } from "@/core/gen";
@@ -6,8 +6,8 @@ import { Badge, Button, Chip, IconButton, Switch, Tile, cn, formatAge, toast, us
 import { confirmAction } from "@/features/workspace/shared/overlays";
 import { tildify } from "@/features/workspace/shared/paths";
 import { describeCron } from "@/core/cron";
-import { formatIn, formatWhen } from "./format";
-import { RunChip } from "./parts";
+import { MODES, formatIn, formatWhen, modeOf } from "./format";
+import { MODE_ICON, RunChip } from "./parts";
 import { toDraft } from "./useAutomations";
 
 export interface AutomationCardProps {
@@ -51,6 +51,8 @@ export function AutomationCard({ hostId, automation: a, home, now, onEdit, onHis
   if (pending && a.updatedAt !== pending.since) setPending(null);
   const enabled = pending?.enabled ?? a.enabled;
   const description = describeCron(a.schedule) ?? a.schedule;
+  const mode = modeOf(a);
+  const own = mode === "dedicated" ? a.dedicated : undefined;
 
   const toggle = async (v: boolean) => {
     setPending({ enabled: v, since: a.updatedAt });
@@ -74,7 +76,7 @@ export function AutomationCard({ hostId, automation: a, home, now, onEdit, onHis
   const remove = async () => {
     const ok = await confirmAction({
       title: `Delete “${a.name}”?`,
-      body: "Its schedule stops and its run history is removed. Agents and worktrees it already started stay as they are.",
+      body: `Its schedule stops and its run history is removed. Agents and worktrees it already started stay as they are${a.dedicated ? `, its own worktree ${a.dedicated.branch} too (Cleanup lists them with it)` : ""}.`,
       confirmLabel: "Delete",
       danger: true,
     });
@@ -113,8 +115,8 @@ export function AutomationCard({ hostId, automation: a, home, now, onEdit, onHis
     <div className="flex min-w-0 flex-col gap-1">
       <div className="flex min-w-0 flex-wrap items-center gap-2">
         <h3 className={cn("min-w-0 truncate text-md font-bold", enabled ? "text-ink" : "text-ink-2")}>{a.name}</h3>
-        <Chip icon={a.worktree ? <GitBranchPlus /> : <FolderOpen />} className="h-5 px-2 text-2xs">
-          {a.worktree ? "Worktree" : "In place"}
+        <Chip icon={MODE_ICON[mode]} className="h-5 px-2 text-2xs" title={MODES[mode].about}>
+          {MODES[mode].chip}
         </Chip>
         {!enabled && <Badge>Paused</Badge>}
       </div>
@@ -129,6 +131,14 @@ export function AutomationCard({ hostId, automation: a, home, now, onEdit, onHis
         {a.model && <span className="shrink-0">· {a.model.split("/").pop()}</span>}
         {a.plan && <span className="shrink-0">· plan</span>}
       </p>
+      {own && (
+        <p className="flex min-w-0 items-center gap-1.5 text-2xs text-mute-2" title={`Its own worktree, which every run works in: ${own.path}`}>
+          <GitBranch className="size-3 shrink-0" aria-hidden />
+          <span className="min-w-0 truncate font-mono">
+            <span className="text-ink-2">{own.branch}</span> · {tildify(own.path, home)}
+          </span>
+        </p>
+      )}
     </div>
   );
 

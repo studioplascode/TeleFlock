@@ -1,6 +1,7 @@
 import { describe, expect, test } from "bun:test";
 import { expectOf } from "@/features/cleanup/background";
 import { bulkSet, classify } from "@/features/cleanup/classify";
+import { groupByAutomation } from "@/features/cleanup/groups";
 import { DemoCleanup } from "./cleanup";
 import { ManualClock } from "./clock";
 import type { CleanupReport, CleanupStorage, CleanupWorktree } from "../gen";
@@ -201,5 +202,28 @@ describe("demo cleanup", () => {
     expect(health && health.diskFree / health.diskTotal).toBeLessThan(0.05);
     const old = new DemoCleanup({ supported: false, clock, state: () => ({}) as never, call: () => ({}) });
     expect(() => old.call("cleanup.worktrees", {})).toThrow();
+  });
+
+  test("automation worktrees group per automation; its Delete takes all but the held ones, its own worktree in use stays", async () => {
+    const r = rig();
+    const report = await r.call<CleanupReport>("forge", "cleanup.worktrees", { refresh: false, waitMs: 0, latest: true });
+    const now = r.clock.now();
+    const groups = groupByAutomation(report, now, 14);
+    const byName = new Map(groups.map((g) => [g.name, g]));
+    expect([...byName.keys()].sort()).toEqual(["Lockfile refresh", "Nightly dependency audit", "Weekly flaky test triage"]);
+    const triage = byName.get("Weekly flaky test triage");
+    expect(triage?.own?.branch).toBe("automation/weekly-flaky-test-triage");
+    expect(triage?.items[0]?.worktree).toMatchObject({ automationKind: "dedicated", automationInUse: true });
+    expect(triage?.clean.held.map((h) => h.hold)).toEqual(["reused"]);
+    // Delete merged/closed leaves it alone too, though its pull request is merged.
+    expect(bulkSet(report, "shipped", now, 14).held.some((h) => h.worktree.path === triage?.own?.path && h.hold === "reused")).toBe(true);
+    const audit = byName.get("Nightly dependency audit");
+    expect(audit?.clean.items).toHaveLength(2);
+    expect(audit?.clean.held.map((h) => h.hold)).toEqual(["dirty"]);
+    // The page's Delete: one `cleanup.remove` each, as confirmed.
+    for (const w of audit?.clean.items ?? []) await r.call("forge", "cleanup.remove", { path: w.path, force: false, trust: false, forget: false, expect: expectOf(w) });
+    const after = await r.call<CleanupReport>("forge", "cleanup.worktrees", { refresh: false, waitMs: 0, latest: true });
+    const left = groupByAutomation(after, now, 14).find((g) => g.name === "Nightly dependency audit");
+    expect(left?.items.map((p) => p.worktree.dirty)).toEqual([2]);
   });
 });

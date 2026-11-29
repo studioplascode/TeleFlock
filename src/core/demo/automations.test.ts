@@ -64,4 +64,35 @@ describe("demo automations", () => {
     const old = new DemoAutomations({ supported: false, now: () => 0, herdrSession: "default", call: () => ({}) });
     await expect(Promise.resolve().then(() => old.call("automation.list", {}))).rejects.toMatchObject({ code: "unknown_method" });
   });
+
+  test("three modes: a fresh worktree per run, its own worktree made at save and reused by every run, in place", async () => {
+    const r = rig();
+    const list = await r.call<AutomationList>("forge", "automation.list");
+    expect(list.worktreeModes).toEqual(["perRun", "dedicated", "inPlace"]);
+    expect(list.automations.map((a) => a.worktreeMode)).toEqual(["perRun", "inPlace", "dedicated"]);
+    const triage = list.automations[2] as Automation;
+    expect(triage.dedicated?.branch).toBe("automation/weekly-flaky-test-triage");
+    expect(list.runs.filter((x) => x.automationId === triage.id).some((x) => x.worktreeMode === "dedicated" && x.path === triage.dedicated?.path)).toBe(true);
+
+    const draft = { name: "Docs sweep", enabled: true, schedule: "0 9 * * 1-5", cwd: "/home/demo/code/teleflock", worktree: true, worktreeMode: "dedicated", prompt: "Fix stale docs", plan: false, catchUp: false };
+    const saved = await r.call<Automation>("forge", "automation.save", draft);
+    expect(saved).toMatchObject({ worktree: true, worktreeMode: "dedicated", dedicated: { branch: "automation/docs-sweep" } });
+    const first = await r.call<AutomationRun>("forge", "automation.run", { id: saved.id });
+    expect(first).toMatchObject({ status: "started", worktreeMode: "dedicated", branch: "automation/docs-sweep", path: saved.dedicated?.path });
+    // An app before 0.9.7 saves it without a mode: it stays in its own worktree, the same one.
+    const again = await r.call<Automation>("forge", "automation.save", { ...draft, id: saved.id, worktreeMode: undefined, enabled: false });
+    expect(again).toMatchObject({ worktreeMode: "dedicated", dedicated: saved.dedicated });
+    // Switched to in place: its own worktree is kept on the automation (switching back uses it again).
+    const inPlace = await r.call<Automation>("forge", "automation.save", { ...draft, id: saved.id, worktree: false, worktreeMode: undefined });
+    expect(inPlace).toMatchObject({ worktree: false, worktreeMode: "inPlace", dedicated: saved.dedicated });
+    const run = await r.call<AutomationRun>("forge", "automation.run", { id: saved.id });
+    expect(run).toMatchObject({ worktreeMode: "inPlace", path: "/home/demo/code/teleflock" });
+    // Saved paused, a new one gets its own worktree from its first run; pausing keeps the one it has.
+    const paused = await r.call<Automation>("forge", "automation.save", { ...draft, name: "Paused sweep", enabled: false });
+    expect(paused.dedicated).toBeUndefined();
+    const made = await r.call<AutomationRun>("forge", "automation.run", { id: paused.id });
+    expect(made).toMatchObject({ status: "started", worktreeMode: "dedicated", branch: "automation/paused-sweep" });
+    const back = await r.call<Automation>("forge", "automation.save", { ...draft, id: saved.id, enabled: false });
+    expect(back).toMatchObject({ worktreeMode: "dedicated", enabled: false, dedicated: saved.dedicated });
+  });
 });

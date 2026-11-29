@@ -21,6 +21,7 @@
 use crate::Millis;
 use crate::model::HerdrState;
 use crate::ApiError;
+use crate::methods::AutomationWorktreeKind;
 
 wire_struct! {
     /// `cleanup.worktrees`.
@@ -198,8 +199,19 @@ wire_struct! {
         /// The main agent it belongs to (hosts ≥ 0.9.0): one on the board in it, else the one whose
         /// session ran there, else the first whose subagents worked there.
         pub owner: Option<CleanupOwnerRef>,
-        /// The automation whose run created it.
+        /// The automation that made it: one of its runs, or as its own worktree (hosts ≥ 0.9.7).
+        /// Its name now; a deleted automation's as it was then (hosts ≥ 0.9.7 remember every
+        /// worktree an automation made, older ones only those of its last 100 runs).
         pub automation: Option<String>,
+        /// That automation's id (hosts ≥ 0.9.7).
+        pub automation_id: Option<String>,
+        /// Why it made it: for one run, or as its own worktree (hosts ≥ 0.9.7).
+        pub automation_kind: Option<AutomationWorktreeKind>,
+        /// Its automation's own worktree, which every run still works in (hosts ≥ 0.9.7): bulk
+        /// actions leave it alone; deleted on its own, the next run makes it again.
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        #[ts(as = "Option<bool>", optional)]
+        pub automation_in_use: bool,
     }
 }
 
@@ -592,6 +604,12 @@ mod tests {
         assert!(r.owners.is_none() && r.sessions_pending.is_none());
         assert!(w.owner.is_none() && w.active_by.is_none());
         assert_eq!(w.active_at, Some(5));
+        assert!(w.automation_id.is_none() && w.automation_kind.is_none() && !w.automation_in_use);
+        // A 0.9.7 row: the automation's own worktree its runs still use; `automationInUse` only when set.
+        let own = CleanupWorktree { automation: Some("Nightly".into()), automation_id: Some("au1".into()), automation_kind: Some(AutomationWorktreeKind::Dedicated), automation_in_use: true, ..w.clone() };
+        let v = serde_json::to_value(&own).unwrap();
+        assert_eq!((v["automationId"].as_str(), v["automationKind"].as_str(), v["automationInUse"].as_bool()), (Some("au1"), Some("dedicated"), Some(true)));
+        assert!(serde_json::to_value(w).unwrap().get("automationInUse").is_none());
     }
 
     #[test]

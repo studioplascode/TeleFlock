@@ -59,7 +59,10 @@ export function useAutomations(hostId: string | undefined): AutomationsQuery {
   return { data, error: q.error, loading: q.loading, waiting: q.waiting, outdated, reload };
 }
 
-/** The editable draft of a saved automation: everything it saved (the card's switch flips `enabled` on it). */
+/**
+ * The editable draft of a saved automation: everything it saved (the card's switch flips `enabled` on it), its
+ * `worktreeMode` too where the host sent one (hosts ≥ 0.9.7).
+ */
 export function toDraft(a: Automation): AutomationDraft {
   return {
     id: a.id,
@@ -68,6 +71,7 @@ export function toDraft(a: Automation): AutomationDraft {
     schedule: a.schedule,
     cwd: a.cwd,
     worktree: a.worktree,
+    worktreeMode: a.worktreeMode,
     prompt: a.prompt,
     model: a.model,
     thinking: a.thinking,
