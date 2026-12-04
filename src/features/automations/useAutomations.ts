@@ -1,6 +1,7 @@
 import { useEffect, useRef, useState } from "react";
 import { core, toApiError, useHosts } from "@/core";
 import type { ApiError, Automation, AutomationDraft, AutomationList, SchedulePreview } from "@/core/gen";
+import { ghLogin } from "@/features/hosts/github";
 import { useHostQuery } from "@/features/workspace/shared/useHostQuery";
 
 const POLL_MS = 30_000;
@@ -61,7 +62,8 @@ export function useAutomations(hostId: string | undefined): AutomationsQuery {
 
 /**
  * The editable draft of a saved automation: everything it saved (the card's switch flips `enabled` on it), its
- * `worktreeMode` too where the host sent one (hosts ≥ 0.9.7).
+ * `worktreeMode` too where the host sent one (hosts ≥ 0.9.7), and its `triggers` where the host sent them (hosts ≥ 0.9.8;
+ * one without triggers sends none, and its `schedule` "" keeps it so).
  */
 export function toDraft(a: Automation): AutomationDraft {
   return {
@@ -69,6 +71,7 @@ export function toDraft(a: Automation): AutomationDraft {
     name: a.name,
     enabled: a.enabled,
     schedule: a.schedule,
+    triggers: a.triggers,
     cwd: a.cwd,
     worktree: a.worktree,
     worktreeMode: a.worktreeMode,
@@ -81,6 +84,16 @@ export function toDraft(a: Automation): AutomationDraft {
     catchUp: a.catchUp,
     autoAnswer: a.autoAnswer,
   };
+}
+
+/**
+ * Who `@me` is on the host (`gh.authStatus`, asked while `wanted`): the signed-in account, `signedOut` when gh has none
+ * that works; neither while unknown (not asked yet, or a tf-hostd without it).
+ */
+export function useGhLogin(hostId: string, wanted: boolean): { login?: string; signedOut: boolean } {
+  const q = useHostQuery(hostId, "gh.authStatus", wanted ? {} : null);
+  const login = q.data && ghLogin(q.data);
+  return { login, signedOut: !!q.data && !login };
 }
 
 export interface PreviewState {

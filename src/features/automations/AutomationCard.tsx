@@ -1,13 +1,15 @@
-import { GitBranch, History, Pencil, Play, Trash2 } from "lucide-react";
+import { ChevronDown, GitBranch, History, MessageSquareText, Pencil, Play, Trash2, TriangleAlert } from "lucide-react";
 import { useState } from "react";
 import { core, navigate, toApiError } from "@/core";
-import type { Automation } from "@/core/gen";
-import { Badge, Button, Chip, IconButton, Switch, Tile, cn, formatAge, toast, useIsMobile } from "@/design";
+import type { Automation, AutomationTriggerSpec } from "@/core/gen";
+import { Badge, Button, Chip, DropdownMenu, DropdownMenuContent, DropdownMenuItem, DropdownMenuTrigger, IconButton, Switch, Textarea, Tile, cn, formatAge, toast, useIsMobile } from "@/design";
 import { confirmAction } from "@/features/workspace/shared/overlays";
 import { tildify } from "@/features/workspace/shared/paths";
+import { ResponsiveDialog } from "@/features/workspace/shared/ResponsiveDialog";
 import { describeCron } from "@/core/cron";
 import { MODES, formatIn, formatWhen, modeOf } from "./format";
-import { MODE_ICON, RunChip } from "./parts";
+import { EVENT_ICON, MODE_ICON, RunChip, TRIGGER_ICON } from "./parts";
+import { githubSummary, oneTimeDone, triggerLine, triggerSpecs } from "./triggers";
 import { toDraft } from "./useAutomations";
 
 export interface AutomationCardProps {
@@ -15,6 +17,8 @@ export interface AutomationCardProps {
   automation: Automation;
   home?: string;
   now: number;
+  /** The host has triggers (tf-hostd ≥ 0.9.8): the card lists them, and Run now can send a text. */
+  withTriggers?: boolean;
   onEdit(): void;
   /** Show this automation's runs. */
   onHistory(): void;
@@ -22,10 +26,10 @@ export interface AutomationCardProps {
   onChanged(): void;
 }
 
-/** Run now on the host; the toast links to the started agent. */
-async function runNow(hostId: string, a: Automation): Promise<void> {
+/** Run now on the host, with a text for this run (hosts ≥ 0.9.8); the toast links to the started agent. */
+async function runNow(hostId: string, a: Automation, text?: string): Promise<void> {
   try {
-    const run = await core.host(hostId).call("automation.run", { id: a.id });
+    const run = await core.host(hostId).call("automation.run", text ? { id: a.id, text } : { id: a.id });
     if (run.status === "started") {
       const agentId = run.agentId;
       toast({
@@ -42,17 +46,87 @@ async function runNow(hostId: string, a: Automation): Promise<void> {
   }
 }
 
-/** One automation: schedule, next/last run, enable switch and actions. */
-export function AutomationCard({ hostId, automation: a, home, now, onEdit, onHistory, onChanged }: AutomationCardProps) {
+/** Run now with a text: it reaches the agent after the prompt, as data. */
+function RunTextDialog({ name, onClose, onRun }: { name: string; onClose(): void; onRun(text: string): Promise<void> }) {
+  const mobile = useIsMobile();
+  const [text, setText] = useState("");
+  const [busy, setBusy] = useState(false);
+  const run = async () => {
+    if (!text.trim() || busy) return;
+    setBusy(true);
+    await onRun(text.trim());
+    onClose();
+  };
+  return (
+    <ResponsiveDialog
+      open
+      onOpenChange={(o) => !o && onClose()}
+      title={`Run “${name}” with text`}
+      description="The text reaches the agent after the prompt, marked as data: the agent acts on it only where the prompt says so."
+      icon={<MessageSquareText />}
+      width={560}
+      footer={
+        <div className="flex w-full items-center justify-end gap-2">
+          {!mobile && (
+            <Button variant="ghost" onClick={onClose}>
+              Cancel
+            </Button>
+          )}
+          <Button variant="primary" icon={<Play />} loading={busy} disabled={!text.trim()} onClick={() => void run()} className={mobile ? "flex-1" : undefined}>
+            Run now
+          </Button>
+        </div>
+      }
+    >
+      <Textarea
+        autoFocus
+        aria-label="Text for this run"
+        value={text}
+        onChange={(e) => setText(e.target.value)}
+        onKeyDown={(e) => {
+          if (e.key === "Enter" && (e.metaKey || e.ctrlKey)) {
+            e.preventDefault();
+            void run();
+          }
+        }}
+        placeholder="An alert, a log excerpt, a link: what this run is about"
+        maxHeight={280}
+        className="min-h-[5lh]"
+      />
+    </ResponsiveDialog>
+  );
+}
+
+/** One trigger on the card; a GitHub one says on hover what it takes and when the host last checked its repository. */
+function TriggerItem({ trigger: t, a, now }: { trigger: AutomationTriggerSpec; a: Automation; now: number }) {
+  let title: string | undefined;
+  if (t.kind === "github") {
+    const watch = a.watches?.find((w) => w.repo === t.repo);
+    title = [githubSummary(t), watch?.checkedAt !== undefined ? `Last checked ${formatAge(now - watch.checkedAt)} (${formatWhen(watch.checkedAt)})` : a.enabled ? "Not checked yet" : null].filter(Boolean).join("\n");
+  } else if (t.kind === "api") title = "Fired through tf-hostd fire on the host";
+  return (
+    <li className="flex max-w-full min-w-0 items-center gap-1.5" title={title}>
+      <span className="shrink-0 text-mute [&_svg]:size-3.5">{t.kind === "github" ? EVENT_ICON[t.event] : TRIGGER_ICON[t.kind]}</span>
+      <span className="min-w-0 truncate">{triggerLine(t)}</span>
+      {t.kind === "schedule" && <code className="shrink-0 font-mono text-2xs text-mute-2">{t.cron}</code>}
+    </li>
+  );
+}
+
+/** One automation: triggers (or its schedule), next/last run, enable switch and actions. */
+export function AutomationCard({ hostId, automation: a, home, now, withTriggers, onEdit, onHistory, onChanged }: AutomationCardProps) {
   const mobile = useIsMobile();
   const [running, setRunning] = useState(false);
+  const [withText, setWithText] = useState(false);
   // The switch shows the requested state until the saved automation (new updatedAt) arrives.
   const [pending, setPending] = useState<{ enabled: boolean; since: number } | null>(null);
   if (pending && a.updatedAt !== pending.since) setPending(null);
   const enabled = pending?.enabled ?? a.enabled;
-  const description = describeCron(a.schedule) ?? a.schedule;
   const mode = modeOf(a);
   const own = mode === "dedicated" ? a.dedicated : undefined;
+  const specs = withTriggers ? triggerSpecs(a) : undefined;
+  // A one-time automation that ran turned itself off: done, not paused.
+  const done = !!withTriggers && !enabled && oneTimeDone(a, now);
 
   const toggle = async (v: boolean) => {
     setPending({ enabled: v, since: a.updatedAt });
@@ -66,9 +140,9 @@ export function AutomationCard({ hostId, automation: a, home, now, onEdit, onHis
     onChanged();
   };
 
-  const run = async () => {
+  const run = async (text?: string) => {
     setRunning(true);
-    await runNow(hostId, a);
+    await runNow(hostId, a, text);
     setRunning(false);
     onChanged();
   };
@@ -76,7 +150,7 @@ export function AutomationCard({ hostId, automation: a, home, now, onEdit, onHis
   const remove = async () => {
     const ok = await confirmAction({
       title: `Delete “${a.name}”?`,
-      body: `Its schedule stops and its run history is removed. Agents and worktrees it already started stay as they are${a.dedicated ? `, its own worktree ${a.dedicated.branch} too (Cleanup lists them with it)` : ""}.`,
+      body: `${withTriggers ? "Its triggers stop" : "Its schedule stops"} and its run history is removed. Agents and worktrees it already started stay as they are${a.dedicated ? `, its own worktree ${a.dedicated.branch} too (Cleanup lists them with it)` : ""}.`,
       confirmLabel: "Delete",
       danger: true,
     });
@@ -90,11 +164,21 @@ export function AutomationCard({ hostId, automation: a, home, now, onEdit, onHis
     onChanged();
   };
 
-  const next = !enabled ? (
+  const next = done ? (
+    <span className="text-mute-2" title="Its one-time run is over, so it turned itself off">
+      Done
+    </span>
+  ) : !enabled ? (
     <span className="text-mute-2">Paused</span>
   ) : a.nextRunAt !== undefined ? (
     <span title={formatWhen(a.nextRunAt)} className="text-ink-2">
       {formatIn(a.nextRunAt - now)}
+    </span>
+  ) : specs?.length === 0 ? (
+    <span className="text-mute-2">Run now only</span>
+  ) : specs?.some((t) => t.kind === "github" || t.kind === "api") ? (
+    <span className="text-ink-2" title="Its GitHub events or the API start it">
+      On events
     </span>
   ) : (
     <span className="text-mute-2">—</span>
@@ -110,6 +194,7 @@ export function AutomationCard({ hostId, automation: a, home, now, onEdit, onHis
     <span className="text-xs text-mute-2">Never</span>
   );
   const sw = <Switch checked={enabled} onCheckedChange={(v) => void toggle(v)} label={enabled ? `Pause ${a.name}` : `Enable ${a.name}`} />;
+  const failing = a.watches?.filter((w) => w.error) ?? [];
 
   const info = (
     <div className="flex min-w-0 flex-col gap-1">
@@ -118,12 +203,36 @@ export function AutomationCard({ hostId, automation: a, home, now, onEdit, onHis
         <Chip icon={MODE_ICON[mode]} className="h-5 px-2 text-2xs" title={MODES[mode].about}>
           {MODES[mode].chip}
         </Chip>
-        {!enabled && <Badge>Paused</Badge>}
+        {done ? <Badge tone="done">Done</Badge> : !enabled && <Badge>Paused</Badge>}
       </div>
-      <p className="flex min-w-0 flex-wrap items-baseline gap-x-2 text-sm text-ink-2">
-        <span>{description}</span>
-        <code className="font-mono text-2xs text-mute-2">{a.schedule}</code>
-      </p>
+      {specs ? (
+        specs.length === 0 ? (
+          <p className="text-sm text-mute-2">No triggers: Run now only</p>
+        ) : (
+          <ul className="flex min-w-0 flex-wrap items-center gap-x-3.5 gap-y-0.5 text-sm text-ink-2">
+            {specs.map((t, i) => (
+              <TriggerItem key={`${t.kind}-${i}`} trigger={t} a={a} now={now} />
+            ))}
+          </ul>
+        )
+      ) : (
+        <p className="flex min-w-0 flex-wrap items-baseline gap-x-2 text-sm text-ink-2">
+          <span>{describeCron(a.schedule) ?? a.schedule}</span>
+          <code className="font-mono text-2xs text-mute-2">{a.schedule}</code>
+        </p>
+      )}
+      {failing.map((w) => (
+        <p
+          key={w.repo}
+          className="flex min-w-0 items-start gap-1.5 text-2xs font-semibold text-warn"
+          title={w.checkedAt !== undefined ? `Last successful check ${formatAge(now - w.checkedAt)} (${formatWhen(w.checkedAt)})` : "No successful check yet"}
+        >
+          <TriangleAlert className="mt-px size-3 shrink-0" />
+          <span className="min-w-0 break-words">
+            Can't watch <span className="font-mono">{w.repo}</span>: {w.error}
+          </span>
+        </p>
+      ))}
       <p className="flex min-w-0 items-center gap-2 text-2xs text-mute-2">
         <span className="min-w-0 truncate font-mono" title={a.cwd}>
           {tildify(a.cwd, home)}
@@ -142,9 +251,36 @@ export function AutomationCard({ hostId, automation: a, home, now, onEdit, onHis
     </div>
   );
 
+  // Hosts with triggers take a text with Run now: a menu beside the button.
+  const runButton = (className?: string) =>
+    withTriggers ? (
+      <div className={cn("inline-flex", className)}>
+        <Button size="sm" variant="secondary" icon={<Play />} loading={running} onClick={() => void run()} className="flex-1 rounded-r-none">
+          Run now
+        </Button>
+        <DropdownMenu>
+          <DropdownMenuTrigger asChild>
+            <Button size="sm" variant="secondary" aria-label={`More ways to run ${a.name}`} title="Run now with text…" disabled={running} className="rounded-l-none border-l border-line-2 px-1.5">
+              <ChevronDown />
+            </Button>
+          </DropdownMenuTrigger>
+          <DropdownMenuContent align="end">
+            <DropdownMenuItem icon={<MessageSquareText />} onSelect={() => setWithText(true)}>
+              Run now with text…
+            </DropdownMenuItem>
+          </DropdownMenuContent>
+        </DropdownMenu>
+      </div>
+    ) : (
+      <Button size="sm" variant="secondary" icon={<Play />} loading={running} onClick={() => void run()} className={className}>
+        Run now
+      </Button>
+    );
+  const textDialog = withText && <RunTextDialog name={a.name} onClose={() => setWithText(false)} onRun={(text) => run(text)} />;
+
   if (mobile) {
     return (
-      <Tile className={cn("flex flex-col gap-3 p-3.5", !enabled && "opacity-85")}>
+      <Tile className={cn("flex flex-col gap-3 p-3.5", !enabled && !done && "opacity-85")}>
         <div className="flex items-start gap-3">
           <div className="min-w-0 flex-1">{info}</div>
           <div className="pt-1">{sw}</div>
@@ -160,9 +296,7 @@ export function AutomationCard({ hostId, automation: a, home, now, onEdit, onHis
           </div>
         </div>
         <div className="flex items-center gap-1.5">
-          <Button size="sm" variant="secondary" icon={<Play />} loading={running} onClick={() => void run()} className="flex-1">
-            Run now
-          </Button>
+          {runButton("flex-1")}
           <IconButton label="Runs" size="md" onClick={onHistory}>
             <History />
           </IconButton>
@@ -173,12 +307,13 @@ export function AutomationCard({ hostId, automation: a, home, now, onEdit, onHis
             <Trash2 />
           </IconButton>
         </div>
+        {textDialog}
       </Tile>
     );
   }
 
   return (
-    <Tile className={cn("grid grid-cols-[minmax(0,1fr)_8.5rem_10.5rem_auto] items-center gap-5 px-5 py-4", !enabled && "opacity-85")}>
+    <Tile className={cn("grid grid-cols-[minmax(0,1fr)_8.5rem_10.5rem_auto] items-center gap-5 px-5 py-4", !enabled && !done && "opacity-85")}>
       {info}
       <div className="flex flex-col gap-1">
         <span className="kicker">Next run</span>
@@ -192,9 +327,7 @@ export function AutomationCard({ hostId, automation: a, home, now, onEdit, onHis
       </div>
       <div className="flex items-center gap-1.5">
         {sw}
-        <Button size="sm" variant="secondary" icon={<Play />} loading={running} onClick={() => void run()} className="ml-2">
-          Run now
-        </Button>
+        {runButton("ml-2")}
         <IconButton label="Edit" size="sm" onClick={onEdit}>
           <Pencil />
         </IconButton>
@@ -202,6 +335,7 @@ export function AutomationCard({ hostId, automation: a, home, now, onEdit, onHis
           <Trash2 />
         </IconButton>
       </div>
+      {textDialog}
     </Tile>
   );
 }

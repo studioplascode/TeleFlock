@@ -1,7 +1,8 @@
 import { describe, expect, test } from "bun:test";
-import type { Automation, AutoAnswer } from "@/core/gen";
+import type { Automation, AutomationTriggerSpec, AutoAnswer } from "@/core/gen";
 import { automationDraft, initialForm } from "./AutomationEditor";
 import { automationSlug, modeOf, runPlace } from "./format";
+import { triggerDraft } from "./triggers";
 import { toDraft } from "./useAutomations";
 
 const own: AutoAnswer = { enabled: true, afterSecs: 1_800, onlyWhenNoApp: true };
@@ -91,5 +92,55 @@ describe("automation drafts: where runs work", () => {
     expect(runPlace({ branch: "automation/x-1", path: "/w/z" })?.mode).toBe("perRun");
     expect(runPlace({ path: "/home/ada/notes" })?.mode).toBe("inPlace");
     expect(runPlace({ worktreeMode: "dedicated" })).toBeNull();
+  });
+});
+
+describe("automation drafts: triggers", () => {
+  const github: AutomationTriggerSpec = {
+    kind: "github",
+    repo: "ada/app",
+    event: "pullRequest",
+    actions: ["readyForReview"],
+    filters: [
+      { field: "author", op: "equals", values: ["alice"] },
+      { field: "reviewers", op: "equals", values: ["@me"] },
+    ],
+  };
+  const triggered: Automation = { ...saved, schedule: "0 9 * * 1-5", triggers: [{ kind: "schedule", cron: "0 9 * * 1-5" }, github, { kind: "api" }] };
+
+  test("a host with triggers gets them, and the first schedule as `schedule`", () => {
+    const form = initialForm(triggered);
+    expect(automationDraft(form, "au1", true, true, true, true)).toMatchObject({ schedule: "0 9 * * 1-5", triggers: triggered.triggers });
+    const eventsOnly = automationDraft({ ...form, triggers: form.triggers.filter((t) => t.kind !== "schedule") }, "au1", true, true, true, true);
+    expect(eventsOnly).toMatchObject({ schedule: "", triggers: [github, { kind: "api" }] });
+    expect(automationDraft({ ...form, triggers: [] }, "au1", true, true, true, true)).toMatchObject({ schedule: "", triggers: [] });
+  });
+
+  test("an older host gets the schedule alone, as before", () => {
+    const old = automationDraft(initialForm(saved), "au1", true, true, true, false);
+    expect(old.schedule).toBe("0 9 * * 1-5");
+    expect("triggers" in old).toBe(false);
+  });
+
+  test("the form reads the triggers, else (hosts before 0.9.8) the schedule; a new one starts on weekdays at 09:00", () => {
+    expect(initialForm(triggered).triggers.map((t) => t.kind)).toEqual(["schedule", "github", "api"]);
+    expect(initialForm(saved).triggers).toMatchObject([{ kind: "schedule", schedule: { kind: "weekdays", hour: 9, minute: 0 } }]);
+    // A host ≥ 0.9.8 leaves `triggers` out when there are none: `schedule` is "".
+    expect(initialForm({ ...saved, schedule: "" }).triggers).toEqual([]);
+    expect(initialForm(undefined).triggers).toMatchObject([{ kind: "schedule", schedule: { kind: "weekdays" } }]);
+    const fresh = { ...initialForm(undefined), name: "Notes", cwd: "/home/ada/notes", prompt: "Tidy the notes" };
+    expect(automationDraft(fresh, undefined, true, true, true, true)).toMatchObject({ schedule: "0 9 * * 1-5", triggers: [{ kind: "schedule", cron: "0 9 * * 1-5" }] });
+  });
+
+  test("edits to one trigger leave the others as saved", () => {
+    const form = initialForm(triggered);
+    const edited = form.triggers.map((t) => (t.kind === "github" ? { ...t, actions: [...t.actions, "opened" as const] } : t));
+    expect(automationDraft({ ...form, triggers: edited }, "au1", true, true, true, true).triggers).toEqual([triggered.triggers?.[0], { ...github, actions: ["readyForReview", "opened"] }, { kind: "api" }]);
+    expect(triggerDraft(github)).toMatchObject({ kind: "github", repo: "ada/app" });
+  });
+
+  test("the card's switch keeps every trigger", () => {
+    expect({ ...toDraft(triggered), enabled: false }).toMatchObject({ enabled: false, schedule: "0 9 * * 1-5", triggers: triggered.triggers });
+    expect(toDraft(saved).triggers).toBeUndefined();
   });
 });

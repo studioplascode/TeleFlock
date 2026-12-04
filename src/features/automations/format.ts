@@ -41,6 +41,9 @@ export const TRIGGER_LABEL: Record<AutomationTrigger, string> = {
   schedule: "Scheduled",
   manual: "Run now",
   catchUp: "Catch-up",
+  once: "One time",
+  github: "GitHub",
+  api: "API",
 };
 
 /** Where an automation's runs work: its `worktreeMode`, else (hosts before 0.9.7) `worktree`. */

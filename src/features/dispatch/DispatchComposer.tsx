@@ -1,5 +1,5 @@
 import { AnimatePresence, motion } from "motion/react";
-import { ArrowUp, Check, ClipboardList, Cpu, Goal, Layers, LayoutTemplate, Lock, Mic, MicOff, Paperclip, Slash, SlidersHorizontal, Sparkles, X } from "lucide-react";
+import { ArrowUp, Check, ClipboardList, Cpu, Goal, Layers, LayoutTemplate, Lock, Mic, MicOff, Paperclip, Slash, SlidersHorizontal, Sparkles, Split, X } from "lucide-react";
 import { type ClipboardEvent, type DragEvent, forwardRef, type KeyboardEvent, useImperativeHandle, useMemo, useRef, useState } from "react";
 import { type DraftImage, useAiNaming, useAiSuggestion, useCore, useDraft, useDraftImages, useHosts, useSettings } from "@/core";
 import { attachImages, dragHasFiles, splitAttachments, transferFiles } from "@/core/clipboardImages";
@@ -24,6 +24,7 @@ import { isSlashDraft } from "@/features/session/composer/slash";
 import { useSlashPalette } from "@/features/session/composer/SlashPalette";
 import { usePasteAttach } from "@/features/session/composer/usePasteAttach";
 import { useUndoHistory } from "@/features/session/composer/useUndoHistory";
+import { ACTIONS } from "@/features/shell/vocab";
 import { UploadChips } from "@/features/session/composer/UploadChips";
 import { type FirstCommand, firstCommand, NEW_AGENT_OFFER, useNewAgentCommands } from "./commands";
 import { MAX_TASK_IMAGES } from "./images";
@@ -60,6 +61,8 @@ export interface DispatchComposerProps {
   onSend(prompt: string, images: readonly DraftImage[], uploads: readonly string[], command?: FirstCommand): boolean;
   /** Why sending is impossible right now (no repo, host offline); disables the composer. */
   disabledReason?: string | null;
+  /** Present for a repository thread: the "Fan out" button beside Send (desktop; phones show it under the composer, `DispatchView`) hands the task to the Fan out dialog. */
+  onFanOut?: () => void;
   placeholder: string;
   mobile: boolean;
 }
@@ -72,10 +75,11 @@ export interface DispatchComposerProps {
  * the host (their paths go with the first prompt). `/` opens the session composer's command
  * palette, narrowed to what a new agent can run; a message that is a command (no attachments) is
  * run by its agent as such, and a line under the text says so, or why it can't be. The footer
- * holds the per-dispatch options: template or model + thinking, and plan mode.
+ * holds the per-dispatch options: template or model + thinking, and plan mode; beside the send
+ * button (desktop), "Fan out" (`onFanOut`) hands the task to the Fan out dialog instead.
  */
 export const DispatchComposer = forwardRef<DispatchComposerHandle, DispatchComposerProps>(function DispatchComposer(
-  { hostId, repo, folder = false, draftKey, uploadHost, options, onOptionsChange, onSend, disabledReason, placeholder, mobile },
+  { hostId, repo, folder = false, draftKey, uploadHost, options, onOptionsChange, onSend, disabledReason, onFanOut, placeholder, mobile },
   ref,
 ) {
   const [text, setText, clearText] = useDraft(draftKey);
@@ -363,7 +367,12 @@ export const DispatchComposer = forwardRef<DispatchComposerHandle, DispatchCompo
                 </span>
               )
             )}
-            <span className="ml-auto flex shrink-0 items-center">
+            <span className="ml-auto flex shrink-0 items-center gap-1.5">
+              {onFanOut && !mobile && (
+                <Button size="sm" icon={<Split />} onClick={onFanOut} disabled={disabled} title={ACTIONS.fanOut.description} className="h-7 rounded-full px-2.5 text-2xs">
+                  {ACTIONS.fanOut.label}
+                </Button>
+              )}
               <IconButton label={mobile ? "Dispatch" : "Dispatch (Enter)"} size={mobile ? "md" : "sm"} variant="primary" onClick={send} disabled={!canSend}>
                 <ArrowUp />
               </IconButton>

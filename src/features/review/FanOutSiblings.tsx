@@ -1,5 +1,5 @@
 import { motion } from "motion/react";
-import { Split } from "lucide-react";
+import { Split, Trophy } from "lucide-react";
 import { useMemo } from "react";
 import { navigate, useHostState } from "@/core";
 import type { Column } from "@/core/gen";
@@ -11,8 +11,8 @@ const COLUMN_STATUS: Record<Column, Status> = { running: "running", needs: "need
 
 /**
  * "Compare siblings": every worktree of the same fan-out (`fanout/<slug>/<variant>` branches in the
- * same repo) with its agent state and diffstat; click to review that variant. Renders nothing for
- * ordinary worktrees.
+ * same repo) with its agent state and diffstat; click to review that variant. The best of's worktree
+ * comes last, marked with a trophy. Renders nothing for ordinary worktrees.
  */
 export function FanOutSiblings({ hostId, workspaceId, className }: { hostId: string; workspaceId: string; className?: string }) {
   const host = useHostState(hostId);
@@ -25,9 +25,11 @@ export function FanOutSiblings({ hostId, workspaceId, className }: { hostId: str
       .filter((w) => w.repo?.root === repo && parseFanOutBranch(w.worktree?.branch)?.slug === mine.slug)
       .map((w) => {
         const agent = host.agents.find((a) => a.workspaceId === w.id);
-        return { ws: w, variant: parseFanOutBranch(w.worktree?.branch)?.variant ?? w.label, agent, current: w.id === workspaceId };
+        const variant = parseFanOutBranch(w.worktree?.branch)?.variant ?? w.label;
+        // The best of's worktree (`fanout/<slug>/best`, `best-2`… when taken), where its judge brought the best variant.
+        return { ws: w, variant, best: /^best(-\d+)?$/.test(variant), agent, current: w.id === workspaceId };
       })
-      .sort((a, b) => a.variant.localeCompare(b.variant));
+      .sort((a, b) => Number(a.best) - Number(b.best) || a.variant.localeCompare(b.variant));
   }, [host, workspaceId]);
   if (!siblings || siblings.length < 2) return null;
   const slug = parseFanOutBranch(siblings[0]?.ws.worktree?.branch)?.slug;
@@ -46,12 +48,13 @@ export function FanOutSiblings({ hostId, workspaceId, className }: { hostId: str
             type="button"
             aria-current={s.current ? "page" : undefined}
             onClick={() => !s.current && navigate({ name: "review", hostId, workspaceId: s.ws.id }, { replace: true })}
-            title={s.agent ? `${s.agent.name} · ${s.agent.title}` : s.ws.label}
+            title={`${s.best ? "Best of the variants · " : ""}${s.agent ? `${s.agent.name} · ${s.agent.title}` : s.ws.label}`}
             className={cn("relative flex h-8 shrink-0 items-center gap-2 rounded-sm px-2.5 text-xs font-bold transition-colors focus-ring", s.current ? "text-ink" : "text-mute hover:text-ink")}
           >
             {s.current && <motion.span layoutId="fanout-sibling" transition={spring.snappy} className="absolute inset-0 rounded-sm bg-tile-4 shadow-d1" aria-hidden />}
             <span className="relative flex items-center gap-2">
               {s.agent && <StatusOrb status={COLUMN_STATUS[s.agent.column]} size={7} label={null} />}
+              {s.best && <Trophy className="size-3.5 text-accent-hi" aria-label="Best of" />}
               <span className="font-mono">{s.variant}</span>
               {s.agent?.diff ? <DiffBar added={s.agent.diff.added} removed={s.agent.diff.removed} compact /> : <span className="text-2xs font-normal text-mute-2">no diff</span>}
             </span>

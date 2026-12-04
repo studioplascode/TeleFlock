@@ -7,6 +7,7 @@ pub mod attach;
 pub mod authflow;
 pub mod autoanswer;
 pub mod automations;
+pub mod bestof;
 pub mod bridge;
 pub mod browser;
 pub mod chats;

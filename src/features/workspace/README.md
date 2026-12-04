@@ -37,8 +37,13 @@ export function closePane(hostId: string, pane: PaneInfo): Promise<void>;
 export function cardsLeaving(hostId: string, t: { workspaceId?: string; path: string }): AgentView[];
 export function cardsLeaveSentence(cards: readonly { id: string; name: string; kind: string }[]): string | null;   // Past sessions named only for omp cards
 
-// @/features/worktree/FanOutDialog       kind "fanOut" { hostId?, cwd?, prompt? }
+// @/features/worktree/FanOutDialog       kind "fanOut" { hostId?, cwd?, prompt?, handoff?: { draftKey, text } }
 export function FanOutDialog(): JSX.Element | null;   // N worktrees fanout/<slug>/<variant>, agents <slug>-<variant>; finishes on the board with q = slug
+// "Use the best of these" (hosts with HostInfo.bestOf, ≥ 0.9.8; remembered per host with the judge's model and thinking, draft
+// "fanOut.bestOf"): once every variant runs, `fanout.bestOf` with their branches, folders, agents and models; tf-hostd waits for
+// them, then starts the judge <slug>-best in fanout/<slug>/best. With variants failed it waits for a retry, "Compare N" or any
+// way out of the dialog (board button, Esc, ✕, backdrop), which all register it over the variants running (a refusal: a toast).
+// `handoff` (Dispatch's Fan out button): that draft's text is cleared once a variant got the task, if it still holds `text`.
 export function parseFanOutBranch(branch?: string): { slug: string; variant: string } | null;
 
 // Templates (Settings.templates): picker + "Save as template" live inside AgentFields (New worktree / New agent);

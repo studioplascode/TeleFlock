@@ -61,4 +61,9 @@ decisions?: Array<AutoDecision>,
  * ≥ 0.9.5): TeleFlock's own processes, the SSH server and Tailscale run above the agents'
  * work. Absent from older daemons.
  */
-priority?: PriorityStatus, };
+priority?: PriorityStatus, 
+/**
+ * `true` on daemons that run a fan-out's best of (`fanout.bestOf`, hosts ≥ 0.9.8), so
+ * apps offer "Use the best of these" only there.
+ */
+bestOf?: boolean, };

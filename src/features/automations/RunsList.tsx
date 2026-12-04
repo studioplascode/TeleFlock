@@ -1,13 +1,33 @@
-import { ExternalLink, History } from "lucide-react";
-import { navigate, useHostState } from "@/core";
-import type { Automation, AutomationRun, AutomationWorktreeMode } from "@/core/gen";
+import { ExternalLink, History, MessageSquareText } from "lucide-react";
+import { linkProps, navigate, useHostState } from "@/core";
+import type { Automation, AutomationEvent, AutomationRun, AutomationWorktreeMode } from "@/core/gen";
 import { Button, EmptyState, Select, Tile, cn, formatAge, useNow } from "@/design";
 import { tildify } from "@/features/workspace/shared/paths";
 import { TRIGGER_LABEL, formatWhen, runPlace } from "./format";
-import { MODE_ICON, RunChip } from "./parts";
+import { MODE_ICON, RunChip, TRIGGER_ICON } from "./parts";
 
 /** What the runs list says before a run's branch or folder. */
 const PLACE: Record<AutomationWorktreeMode, string> = { perRun: "new worktree", dedicated: "own worktree", inPlace: "in" };
+
+/** What started an event run: the GitHub item (its page, when the host sent one) or the text's first line. */
+function EventLine({ event }: { event: AutomationEvent }) {
+  const link = linkProps(event.url);
+  return (
+    <div className="flex min-w-0 items-center gap-1.5 text-2xs text-mute-2 [&_svg]:size-3 [&_svg]:shrink-0">
+      {event.repo ? TRIGGER_ICON.github : <MessageSquareText />}
+      {event.repo && <span className="shrink-0 font-mono">{event.repo}</span>}
+      {link ? (
+        <a {...link} title={`${event.summary}\n${event.url}`} className="min-w-0 truncate rounded-xs font-semibold text-accent-hi underline decoration-accent-hi/40 underline-offset-2 focus-ring hover:decoration-accent-hi">
+          {event.summary}
+        </a>
+      ) : (
+        <span className="min-w-0 truncate text-ink-2" title={event.summary}>
+          {event.summary}
+        </span>
+      )}
+    </div>
+  );
+}
 
 const ALL = "all";
 
@@ -18,11 +38,13 @@ export interface RunsListProps {
   /** Automation id, or "all". */
   filter: string;
   onFilter(id: string): void;
+  /** The host has triggers (tf-hostd ≥ 0.9.8), not a schedule alone. */
+  withTriggers?: boolean;
   className?: string;
 }
 
 /** Recent runs of one automation or all of them, newest first. */
-export function RunsList({ hostId, runs, automations, filter, onFilter, className }: RunsListProps) {
+export function RunsList({ hostId, runs, automations, filter, onFilter, withTriggers, className }: RunsListProps) {
   const now = useNow(30_000);
   const home = useHostState(hostId)?.info.home;
   const agents = useHostState(hostId)?.agents;
@@ -40,7 +62,12 @@ export function RunsList({ hostId, runs, automations, filter, onFilter, classNam
       </div>
       {shown.length === 0 ? (
         <Tile className="p-0">
-          <EmptyState compact icon={<History />} title="No runs yet" description="Runs show up here when a schedule fires or you press Run now." />
+          <EmptyState
+            compact
+            icon={<History />}
+            title="No runs yet"
+            description={withTriggers ? "Runs show up here when a trigger fires or you press Run now." : "Runs show up here when a schedule fires or you press Run now."}
+          />
         </Tile>
       ) : (
         <Tile className="overflow-hidden p-0">
@@ -58,6 +85,7 @@ export function RunsList({ hostId, runs, automations, filter, onFilter, classNam
                         {TRIGGER_LABEL[r.trigger]} · {formatAge(now - r.at)}
                       </span>
                     </div>
+                    {r.event && <EventLine event={r.event} />}
                     {place && (
                       <div className="flex min-w-0 items-center gap-1.5 text-2xs text-mute-2 [&_svg]:size-3 [&_svg]:shrink-0" title={r.path}>
                         {MODE_ICON[place.mode]}

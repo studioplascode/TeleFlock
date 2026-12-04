@@ -1,7 +1,7 @@
 import { ArrowLeft, ClipboardList, Clock3, FolderGit2, FolderOpen, FolderSearch, History, Power, Sparkles } from "lucide-react";
-import { type ReactNode, useMemo, useState } from "react";
+import { type ReactNode, useEffect, useMemo, useRef, useState } from "react";
 import { core, toApiError, useHostState } from "@/core";
-import type { Automation, AutomationDraft, AutomationWorktreeMode, AutoAnswer, ThinkingLevel } from "@/core/gen";
+import type { Automation, AutomationDraft, AutomationTriggerKind, AutomationWorktreeMode, AutoAnswer, ThinkingLevel } from "@/core/gen";
 import { mainSelector, thinkingChoices } from "@/features/agentRoles/mainModel";
 import { Button, Field, Input, Select, type SelectOption, Switch, Textarea, cn, toast, useIsMobile } from "@/design";
 import { AgentRolesSection, rolesSummaryChip, useHostTakesRoles } from "@/features/agentRoles/AgentRolesSection";
@@ -19,6 +19,8 @@ import { MODES, automationSlug, modeOf } from "./format";
 import { MODE_ICON } from "./parts";
 import { DEFAULT_SCHEDULE, type ScheduleDraft, cronToSchedule, scheduleToCron } from "./schedule";
 import { ScheduleField } from "./ScheduleField";
+import { PAST_ONLY, type TriggerDraft, firstCron, newTrigger, startsOn, triggerDraft, triggerSpec, triggerSpecs, triggersProblem } from "./triggers";
+import { AddTrigger, TriggersField } from "./TriggersField";
 import { useSchedulePreview } from "./useAutomations";
 
 const DEFAULT = "default";
@@ -39,12 +41,31 @@ interface Form {
   autoAnswer?: AutoAnswer;
   catchUp: boolean;
   enabled: boolean;
+  /** Hosts before 0.9.8: its one trigger, a schedule. */
   schedule: ScheduleDraft;
+  /** Hosts ≥ 0.9.8 (`AutomationList.triggerKinds`): what starts it; empty = only Run now. */
+  triggers: TriggerDraft[];
 }
 
-/** The form of a new automation, or of the saved one being edited. */
+/** The form of a new automation (on weekdays at 09:00), or of the saved one being edited. */
 export function initialForm(a: Automation | undefined): Form {
-  if (!a) return { name: "", cwd: "", mode: "perRun", prompt: "", model: DEFAULT, thinking: DEFAULT, plan: false, roleModels: {}, fallbackChains: {}, catchUp: true, enabled: true, schedule: DEFAULT_SCHEDULE };
+  if (!a) {
+    return {
+      name: "",
+      cwd: "",
+      mode: "perRun",
+      prompt: "",
+      model: DEFAULT,
+      thinking: DEFAULT,
+      plan: false,
+      roleModels: {},
+      fallbackChains: {},
+      catchUp: true,
+      enabled: true,
+      schedule: DEFAULT_SCHEDULE,
+      triggers: [newTrigger("schedule")],
+    };
+  }
   return {
     name: a.name,
     cwd: a.cwd,
@@ -58,7 +79,8 @@ export function initialForm(a: Automation | undefined): Form {
     autoAnswer: a.autoAnswer,
     catchUp: a.catchUp,
     enabled: a.enabled,
-    schedule: cronToSchedule(a.schedule),
+    schedule: a.schedule ? cronToSchedule(a.schedule) : DEFAULT_SCHEDULE,
+    triggers: triggerSpecs(a).map(triggerDraft),
   };
 }
 
@@ -66,14 +88,18 @@ export function initialForm(a: Automation | undefined): Form {
  * What Save sends (`automation.save`): the form with the thinking level it shows. `decides` = the
  * host has decide for me; only such a host gets the runs' own policy. `takesRoles` = its tf-hostd
  * takes the runs' own roles. `modes` = it knows worktree modes (`AutomationList.worktreeModes`, hosts
- * ≥ 0.9.7): it gets `worktreeMode`; older hosts get `worktree` alone, as they always did.
+ * ≥ 0.9.7): it gets `worktreeMode`; older hosts get `worktree` alone, as they always did. `triggers` = it
+ * knows triggers (`AutomationList.triggerKinds`, hosts ≥ 0.9.8): it gets `triggers`, and `schedule` the
+ * first schedule's cron (or ""); older hosts get the schedule alone.
  */
-export function automationDraft(form: Form, id: string | undefined, decides: boolean, takesRoles = true, modes = true): AutomationDraft {
+export function automationDraft(form: Form, id: string | undefined, decides: boolean, takesRoles = true, modes = true, triggers = false): AutomationDraft {
+  const specs = triggers ? form.triggers.map(triggerSpec) : undefined;
   return {
     id,
     name: form.name.trim(),
     enabled: form.enabled,
-    schedule: scheduleToCron(form.schedule),
+    schedule: specs ? firstCron(specs) : scheduleToCron(form.schedule),
+    ...(specs ? { triggers: specs } : {}),
     cwd: form.cwd.trim(),
     worktree: form.mode !== "inPlace",
     ...(modes ? { worktreeMode: form.mode } : {}),
@@ -87,15 +113,23 @@ export function automationDraft(form: Form, id: string | undefined, decides: boo
   };
 }
 
-type FieldKey = "name" | "cwd" | "prompt" | "schedule" | "roles";
+type FieldKey = "name" | "cwd" | "prompt" | "schedule" | "triggers" | "roles";
 
-/** The field a save error is about (tf-hostd's `store::validate` messages), shown under it; else null. */
-function errorField(message: string): FieldKey | null {
-  if (/model role|fallback chain/i.test(message)) return "roles";
+/** How tf-hostd's messages about a trigger begin (`store::check_trigger`, `store::validate`, `resolve_repos`). */
+const TRIGGER_ERROR = /^(GitHub trigger: |The schedule `|Give the schedule trigger |Pick a date and time for the one-time run|Its one-time run is past)/;
+
+/**
+ * The field a save error is about (tf-hostd's `store::validate` messages), shown under it; else null (the footer).
+ * `triggers`: the host has triggers (≥ 0.9.8): its trigger messages, told by how they begin, go under the Triggers
+ * section; there is no Schedule field to take the rest.
+ */
+export function errorField(message: string, triggers = false): FieldKey | null {
+  if (triggers && TRIGGER_ERROR.test(message)) return "triggers";
+  if (/model role|fallback chain|autoAnswer/i.test(message)) return "roles";
   if (/\bnames?\b/i.test(message)) return "name";
   if (/\bprompt\b/i.test(message)) return "prompt";
   if (/repository|folder|absolute path/i.test(message)) return "cwd";
-  if (/schedule|never runs|minute|hour|day of|month|step|range/i.test(message)) return "schedule";
+  if (!triggers && /schedule|never runs|minute|hour|day of|month|step|range/i.test(message)) return "schedule";
   return null;
 }
 
@@ -165,9 +199,9 @@ function inRepo(cwd: string, repoRoot: string): boolean {
 }
 
 /**
- * What the picked mode does with this automation's worktrees: each run's branch, its own worktree (as saved, made
- * when saving, by its next run when saved paused, or anew in another repository), or that its own worktree stays
- * when it switches away.
+ * What the picked mode does with this automation's worktrees: each run's branch (a GitHub event's run's too), its own
+ * worktree (as saved, made when saving, by its next run when saved paused, or anew in another repository), or that its
+ * own worktree stays when it switches away.
  */
 function WhereNote({ form, automation, home }: { form: Form; automation?: Automation; home?: string }) {
   const own = automation?.dedicated;
@@ -205,6 +239,9 @@ function WhereNote({ form, automation, home }: { form: Form; automation?: Automa
     note = (
       <>
         {form.mode === "perRun" && <>Each run gets branch {code(`automation/${slug}-<yyyymmdd-hhmm>`)}, kept after the run: Cleanup lists them with this automation. </>}
+        {form.mode === "perRun" && form.triggers.some((t) => t.kind === "github") && (
+          <>A GitHub event's run gets {code(`automation/${slug}-pr123-<yyyymmdd-hhmm>`)} (issue45, release-v1-2-0), forked from a pull request's own branch unless it comes from a fork. </>
+        )}
         {own && <>Its own worktree {code(own.branch, own.path)} stays (Cleanup lists it with this automation); switching back uses it again.</>}
       </>
     );
@@ -220,6 +257,10 @@ export interface AutomationEditorProps {
   timezone?: string;
   /** The worktree modes the host runs automations in (`AutomationList.worktreeModes`; absent before 0.9.7). */
   worktreeModes?: readonly AutomationWorktreeMode[];
+  /** The trigger kinds the host offers (`AutomationList.triggerKinds`; absent before 0.9.8: a schedule alone). */
+  triggerKinds?: readonly AutomationTriggerKind[];
+  /** How to fire an automation's API trigger on the host (`AutomationList.fireCommand`). */
+  fireCommand?: string;
   /** The host's name, for what an older one can't do. */
   hostName?: string;
   open: boolean;
@@ -228,7 +269,7 @@ export interface AutomationEditorProps {
 }
 
 /** Create / edit an automation (dialog on desktop, full-height sheet on phones). Mount per opening. */
-export function AutomationEditor({ hostId, automation, timezone, worktreeModes, hostName, open, onOpenChange, onSaved }: AutomationEditorProps) {
+export function AutomationEditor({ hostId, automation, timezone, worktreeModes, triggerKinds, fireCommand, hostName, open, onOpenChange, onSaved }: AutomationEditorProps) {
   const mobile = useIsMobile();
   const home = useHostState(hostId)?.info.home;
   const decides = !!useHostAutoAnswer(hostId);
@@ -244,9 +285,20 @@ export function AutomationEditor({ hostId, automation, timezone, worktreeModes, 
     setError(null);
   };
 
+  // Hosts ≥ 0.9.8 take triggers (a Triggers section); older ones a schedule alone, previewed here.
+  const withTriggers = triggerKinds !== undefined;
   const cron = scheduleToCron(form.schedule);
-  const preview = useSchedulePreview(hostId, cron, open);
-  const scheduleProblem = preview.schedule === cron && !preview.loading && (preview.error ?? (preview.preview && !preview.preview.valid));
+  const preview = useSchedulePreview(hostId, cron, open && !withTriggers);
+  const scheduleProblem = !withTriggers && preview.schedule === cron && !preview.loading && (preview.error ?? (preview.preview && !preview.preview.valid));
+  const triggersBlocked = withTriggers ? triggersProblem(form.triggers, form.enabled, Date.now()) : null;
+  const kindsUsed = withTriggers ? [...new Set(form.triggers.map((t) => t.kind))] : (["schedule"] as AutomationTriggerKind[]);
+  const timed = kindsUsed.includes("schedule") || kindsUsed.includes("once");
+  const catchUpAbout = !kindsUsed.includes("github")
+    ? "Run once when the host comes back after missing a run"
+    : timed
+      ? "When the host comes back: one run for the missed schedule, one for each GitHub event it missed"
+      : "When the host comes back, run for each GitHub event it missed";
+  const enabledAbout = !form.enabled ? "Paused: only Run now starts it" : withTriggers ? (startsOn(kindsUsed) ?? "No triggers: only Run now starts it") : "Runs on schedule";
 
   const catalog = useModelCatalog(hostId);
   const defaultRole = catalog?.roles.find((r) => r.role === "default")?.model;
@@ -272,12 +324,24 @@ export function AutomationEditor({ hostId, automation, timezone, worktreeModes, 
     cwd: touched && !form.cwd.trim() ? (repo ? "Pick a repository" : "Pick a folder") : null,
     prompt: touched && !form.prompt.trim() && !form.plan ? "Tell the agent what to do (or turn on plan mode)" : null,
   };
-  const fieldError = (k: FieldKey) => (error?.field === k ? error.message : null) ?? (k === "schedule" || k === "roles" ? null : missing[k]);
+  const fieldError = (k: FieldKey) =>
+    (error?.field === k ? error.message : null) ??
+    (k === "triggers" ? (touched && triggersBlocked === PAST_ONLY ? PAST_ONLY : null) : k === "schedule" || k === "roles" ? null : missing[k]);
+
+  // A save that didn't go through: its first message under a field scrolls into view (the form is long).
+  const formRef = useRef<HTMLDivElement>(null);
+  const [failed, setFailed] = useState(0);
+  useEffect(() => {
+    if (failed > 0) formRef.current?.querySelector(".text-error")?.scrollIntoView({ block: "center", behavior: "smooth" });
+  }, [failed]);
 
   const save = async () => {
     setTouched(true);
-    if (!form.name.trim() || !form.cwd.trim() || (!form.prompt.trim() && !form.plan) || scheduleProblem) return;
-    const draft = automationDraft({ ...form, thinking }, automation?.id, decides, takesRoles, modes);
+    if (!form.name.trim() || !form.cwd.trim() || (!form.prompt.trim() && !form.plan) || scheduleProblem || triggersBlocked) {
+      setFailed((n) => n + 1);
+      return;
+    }
+    const draft = automationDraft({ ...form, thinking }, automation?.id, decides, takesRoles, modes, withTriggers);
     setSaving(true);
     try {
       const saved = await core.host(hostId).call("automation.save", draft);
@@ -285,7 +349,8 @@ export function AutomationEditor({ hostId, automation, timezone, worktreeModes, 
       onSaved(saved);
     } catch (e) {
       const err = toApiError(e);
-      setError({ field: errorField(err.message), message: err.hint ? `${err.message} · ${err.hint}` : err.message });
+      setError({ field: errorField(err.message, withTriggers), message: err.hint ? `${err.message} · ${err.hint}` : err.message });
+      setFailed((n) => n + 1);
     } finally {
       setSaving(false);
     }
@@ -328,7 +393,9 @@ export function AutomationEditor({ hostId, automation, timezone, worktreeModes, 
       // Esc / close while picking a folder goes back to the form instead of dropping it
       onOpenChange={(o) => (!o && browsing ? setBrowsing(false) : onOpenChange(o))}
       title={browsing ? (repo ? "Pick a repository" : "Pick a folder") : automation ? "Edit automation" : "New automation"}
-      description={browsing ? undefined : "An omp agent this host starts on a schedule, whether or not an app is connected."}
+      description={
+        browsing ? undefined : withTriggers ? "An omp agent this host starts by its triggers or Run now, whether or not an app is connected." : "An omp agent this host starts on a schedule, whether or not an app is connected."
+      }
       icon={<Clock3 />}
       width={720}
       tall
@@ -348,7 +415,7 @@ export function AutomationEditor({ hostId, automation, timezone, worktreeModes, 
           />
         </div>
       ) : (
-        <div className="flex flex-col gap-6 pb-1">
+        <div ref={formRef} className="flex flex-col gap-6 pb-1">
           <Field label="Name" error={fieldError("name")}>
             {(id) => <Input id={id} value={form.name} onChange={(e) => patch({ name: e.target.value })} placeholder="Nightly dependency audit" invalid={!!fieldError("name")} maxLength={80} />}
           </Field>
@@ -402,9 +469,26 @@ export function AutomationEditor({ hostId, automation, timezone, worktreeModes, 
             )}
           </Field>
 
-          <Section title="Schedule">
-            <ScheduleField draft={form.schedule} onChange={(p) => patch({ schedule: { ...form.schedule, ...p } })} preview={preview} timezone={timezone} error={fieldError("schedule")} />
-          </Section>
+          {withTriggers ? (
+            <Section title="Triggers" aside={<AddTrigger kinds={triggerKinds} triggers={form.triggers} onAdd={(t) => patch({ triggers: [...form.triggers, t] })} />}>
+              <TriggersField
+                hostId={hostId}
+                hostName={hostName}
+                triggers={form.triggers}
+                onChange={(triggers) => patch({ triggers })}
+                timezone={timezone}
+                fireCommand={fireCommand}
+                automationId={automation?.id}
+                active={open}
+                touched={touched}
+                error={fieldError("triggers")}
+              />
+            </Section>
+          ) : (
+            <Section title="Schedule">
+              <ScheduleField draft={form.schedule} onChange={(p) => patch({ schedule: { ...form.schedule, ...p } })} preview={preview} timezone={timezone} error={fieldError("schedule")} />
+            </Section>
+          )}
 
           <Section title="Agent">
             <div className="grid grid-cols-1 gap-3.5 md:grid-cols-2">
@@ -445,8 +529,8 @@ export function AutomationEditor({ hostId, automation, timezone, worktreeModes, 
 
           <Section title="Options">
             <div className="grid grid-cols-1 gap-3.5 md:grid-cols-2">
-              <ToggleRow icon={<History />} title="Catch up" description="Run once when the host comes back after missing a run" checked={form.catchUp} onChange={(catchUp) => patch({ catchUp })} />
-              <ToggleRow icon={<Power />} title="Enabled" description={form.enabled ? "Runs on schedule" : "Paused: only Run now starts it"} checked={form.enabled} onChange={(enabled) => patch({ enabled })} />
+              <ToggleRow icon={<History />} title="Catch up" description={catchUpAbout} checked={form.catchUp} onChange={(catchUp) => patch({ catchUp })} />
+              <ToggleRow icon={<Power />} title="Enabled" description={enabledAbout} checked={form.enabled} onChange={(enabled) => patch({ enabled })} />
             </div>
           </Section>
         </div>

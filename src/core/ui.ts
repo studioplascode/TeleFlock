@@ -8,7 +8,8 @@ export type UiDialog =
   | { kind: "hostEditor"; hostId?: string }
   | { kind: "hostSync"; hostId?: string; sourceHostId?: string }
   | { kind: "shortcuts" }
-  | { kind: "fanOut"; hostId?: string; cwd?: string; prompt?: string };
+  /** `handoff`: the Dispatch draft `prompt` came from (its key and text then); the fan-out clears it once its variants launched, while it still holds that text. */
+  | { kind: "fanOut"; hostId?: string; cwd?: string; prompt?: string; handoff?: { draftKey: string; text: string } };
 
 export type SplitState =
   | { kind: "terminal"; hostId: string; paneId?: string; agentId?: string }

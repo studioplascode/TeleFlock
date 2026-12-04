@@ -1,5 +1,6 @@
 //! 5-field cron schedules in the host's local time zone: parsing, next fire times (DST-safe)
-//! and a plain-English description.
+//! and a plain-English description; [`Timing`], when an automation's schedule and one-time
+//! triggers fire.
 //!
 //! Syntax: `minute hour day-of-month month day-of-week`, each field `*`, `a`, `a-b`, `*/n`,
 //! `a-b/n`, `a/n` or a comma list of those; month names `jan`–`dec`, weekday names
@@ -16,7 +17,7 @@ use jiff::civil::{Date, DateTime};
 use jiff::tz::{AmbiguousOffset, TimeZone};
 use jiff::Timestamp;
 
-use tf_proto::Millis;
+use tf_proto::{AutomationTriggerSpec, Millis};
 
 /// Upper bound of a DST shift: civil times further than this from a reference instant's civil
 /// time cannot map across it.
@@ -412,6 +413,62 @@ pub fn tz_name(tz: &TimeZone) -> String {
 /// `yyyymmdd-hhmm` of `at` in `tz` (automation branch names).
 pub fn stamp(at: Millis, tz: &TimeZone) -> String {
     Timestamp::from_millisecond(at).map(|t| t.to_zoned(tz.clone()).strftime("%Y%m%d-%H%M").to_string()).unwrap_or_default()
+}
+
+/// When an automation's schedule and one-time triggers start it: every tick of its crons and its
+/// one-time times (the scheduler's view of them, `super::decide`).
+#[derive(Debug, Clone, Default)]
+pub struct Timing {
+    crons: Vec<Cron>,
+    onces: Vec<Millis>,
+}
+
+impl Timing {
+    pub fn new(crons: Vec<Cron>, onces: Vec<Millis>) -> Timing {
+        Timing { crons, onces }
+    }
+
+    /// Of an automation's triggers: every schedule trigger whose cron parses (saving checked
+    /// them), every one-time trigger.
+    pub fn of(triggers: &[AutomationTriggerSpec]) -> Timing {
+        let mut t = Timing::default();
+        for trigger in triggers {
+            match trigger {
+                AutomationTriggerSpec::Schedule { cron } => t.crons.extend(Cron::parse(cron).ok()),
+                AutomationTriggerSpec::Once { at } => t.onces.push(*at),
+                AutomationTriggerSpec::Github { .. } | AutomationTriggerSpec::Api {} => {}
+            }
+        }
+        t
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.crons.is_empty() && self.onces.is_empty()
+    }
+
+    /// Whether `at` is one of its one-time times.
+    pub fn is_once(&self, at: Millis) -> bool {
+        self.onces.contains(&at)
+    }
+
+    /// The first time strictly after `after`: the earliest of every cron's next tick and every
+    /// one-time time after it.
+    pub fn next_after(&self, after: Millis, tz: &TimeZone) -> Option<Millis> {
+        let ticks = self.crons.iter().filter_map(|c| c.next_after(after, tz));
+        ticks.chain(self.onces.iter().copied().filter(|at| *at > after)).min()
+    }
+
+    /// The latest time in `(after, until]`, and whether a one-time trigger has it.
+    pub fn latest_between(&self, after: Millis, until: Millis, tz: &TimeZone) -> Option<(Millis, bool)> {
+        let tick = self.crons.iter().filter_map(|c| c.latest_between(after, until, tz)).max();
+        let once = self.onces.iter().copied().filter(|at| *at > after && *at <= until).max();
+        match (tick, once) {
+            (Some(t), Some(o)) if o >= t => Some((o, true)),
+            (Some(t), _) => Some((t, false)),
+            (None, Some(o)) => Some((o, true)),
+            (None, None) => None,
+        }
+    }
 }
 
 #[cfg(test)]

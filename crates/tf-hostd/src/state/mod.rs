@@ -1171,6 +1171,7 @@ fn initial_info(session: &str, relay_port: u16, relay: bool) -> HostInfo {
         pruned: Vec::new(),
         decisions: Vec::new(),
         priority: None,
+        best_of: None,
     }
 }
 

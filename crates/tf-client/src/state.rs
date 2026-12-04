@@ -81,6 +81,7 @@ pub(crate) mod fixtures {
                 pruned: Vec::new(),
                 decisions: Vec::new(),
                 priority: None,
+                best_of: None,
             },
             health: None,
             workspaces: vec![],

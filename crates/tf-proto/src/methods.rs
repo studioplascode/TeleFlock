@@ -1301,17 +1301,30 @@ wire_struct! { pub struct ToolsConfigParams { pub auto: bool } }
 // ───────────────────────────── automations ─────────────────────────────
 
 wire_struct! {
-    /// A scheduled task on the host: at every `schedule` tick tf-hostd starts an omp agent with
-    /// `prompt`, in a fresh worktree of `cwd` (forked from `origin/<default>`), in the automation's
-    /// own worktree of it, or in `cwd` itself (`worktreeMode`). Stored in
+    /// An automation on the host: tf-hostd starts an omp agent with `prompt` whenever one of its
+    /// `triggers` fires (a schedule tick, a one-time run, a GitHub event, `tf-hostd fire`) and on
+    /// Run now, in a fresh worktree of `cwd` (forked from `origin/<default>`), in the
+    /// automation's own worktree of it, or in `cwd` itself (`worktreeMode`). Stored in
     /// `~/.teleflock/automations.json`; runs whether or not an app is connected.
     pub struct Automation {
         pub id: String,
         pub name: String,
+        /// Off: no trigger starts it, only Run now.
         pub enabled: bool,
         /// 5-field cron expression (minute hour day-of-month month day-of-week) in the host's
-        /// local time, e.g. `0 9 * * 1-5`.
+        /// local time, e.g. `0 9 * * 1-5`: the cron of its first `schedule` trigger, `""` when it
+        /// has none (hosts ≥ 0.9.8; apps before them know only this).
         pub schedule: String,
+        /// What starts it by itself (hosts ≥ 0.9.8, which list `AutomationList.triggerKinds`;
+        /// older hosts: `schedule` alone). Empty: only Run now.
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        #[ts(as = "Option<Vec<AutomationTriggerSpec>>", optional)]
+        pub triggers: Vec<AutomationTriggerSpec>,
+        /// The GitHub repositories its GitHub triggers watch and how the host's last check of each
+        /// went (hosts ≥ 0.9.8; computed by `automation.list`, never stored).
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        #[ts(as = "Option<Vec<GithubWatch>>", optional)]
+        pub watches: Vec<GithubWatch>,
         /// Repository (worktree modes) or folder the agent starts in.
         pub cwd: String,
         /// Runs work in a worktree: a fresh one each run (`automation/<slug>-<yyyymmdd-hhmm>`), or
@@ -1343,13 +1356,166 @@ wire_struct! {
         pub herdr_session: String,
         pub created_at: Millis,
         pub updated_at: Millis,
-        /// Next scheduled run; absent while disabled.
+        /// Next run of its schedule and one-time triggers; absent while disabled or when none
+        /// is ahead.
         pub next_run_at: Option<Millis>,
         pub last_run: Option<AutomationRun>,
     }
 }
 
-wire_enum! { pub enum AutomationTrigger { Schedule, Manual, CatchUp } }
+/// One way an automation starts by itself (`Automation.triggers`, hosts ≥ 0.9.8). An automation
+/// combines any number of them; while it is off none of them starts it.
+#[derive(Debug, Clone, PartialEq, serde::Serialize, serde::Deserialize, ts_rs::TS)]
+#[serde(tag = "kind", rename_all = "camelCase", rename_all_fields = "camelCase")]
+#[ts(export)]
+pub enum AutomationTriggerSpec {
+    /// Every tick of a 5-field cron in the host's local time (`0 9 * * 1-5`).
+    Schedule { cron: String },
+    /// Once at `at`. When it has run and no other trigger can start the automation any more, the
+    /// automation turns itself off.
+    Once { at: Millis },
+    /// An event of a GitHub repository. tf-hostd notices it by asking GitHub through `gh` on the
+    /// host about once a minute; each matching event starts its own run.
+    Github {
+        /// `owner/name` (github.com) or `<host>/owner/name` (GitHub Enterprise). A draft may leave
+        /// it out: saving fills in the GitHub repository of the automation's folder.
+        repo: Option<String>,
+        event: GithubEvent,
+        /// The actions that start it; empty: every action of `event` the host notices.
+        #[serde(default)]
+        actions: Vec<GithubAction>,
+        /// Every filter must match.
+        #[serde(default)]
+        filters: Vec<GithubFilter>,
+    },
+    /// `tf-hostd fire <automation> [--text …]` on the host (`AutomationList.fireCommand`):
+    /// scripts, CI or alerting, locally or over ssh. The text reaches the agent as data.
+    Api {},
+}
+
+wire_enum! {
+    /// The trigger kinds a host offers (`AutomationList.triggerKinds`).
+    pub enum AutomationTriggerKind { Schedule, Once, Github, Api }
+}
+
+wire_enum! {
+    /// What a GitHub trigger listens to. The actions and filter fields each one takes:
+    /// - `pullRequest`: opened, edited, closed, reopened, synchronize, readyForReview,
+    ///   convertedToDraft, reviewRequested, labeled, unlabeled, assigned, unassigned; author,
+    ///   title, body, baseBranch, headBranch, labels, draft, merged, reviewers, assignees.
+    /// - `issue`: opened, edited, closed, reopened, labeled, unlabeled, assigned, unassigned;
+    ///   author, title, body, labels, assignees.
+    /// - `release`: created, published, released, prereleased, edited; author, title (its name),
+    ///   body, tag, draft, prerelease.
+    pub enum GithubEvent { PullRequest, Issue, Release }
+}
+
+wire_enum! {
+    /// GitHub's action names (webhook `action`, camelCase): what happened to the item.
+    pub enum GithubAction {
+        Opened,
+        /// Title, body (or a pull request's base branch; a release's name, body or tag) changed.
+        Edited,
+        Closed,
+        Reopened,
+        /// New commits on a pull request's head branch.
+        Synchronize,
+        /// A draft pull request was marked ready for review (one opened ready is `opened` with
+        /// `draft` false).
+        ReadyForReview,
+        ConvertedToDraft,
+        /// Someone (a user or a team) was asked to review the pull request.
+        ReviewRequested,
+        Labeled,
+        Unlabeled,
+        Assigned,
+        Unassigned,
+        /// A release (a draft too) appeared.
+        Created,
+        /// A release was published (or a draft one became public).
+        Published,
+        /// A published release that is no pre-release (or a pre-release that became one).
+        Released,
+        /// A published pre-release.
+        Prereleased,
+    }
+}
+
+wire_enum! {
+    /// What a GitHub trigger's filter looks at. Logins and labels compare case-insensitively.
+    pub enum GithubField {
+        /// Who opened it (a release: who published it).
+        Author,
+        /// A release: its name.
+        Title,
+        Body,
+        BaseBranch,
+        HeadBranch,
+        Labels,
+        /// `true` / `false`.
+        Draft,
+        /// `true` / `false`.
+        Merged,
+        /// Users (`login`) and teams (`org/slug`) currently asked to review.
+        Reviewers,
+        Assignees,
+        Tag,
+        /// `true` / `false`.
+        Prerelease,
+    }
+}
+
+wire_enum! {
+    /// How a filter compares. On a list field (labels, reviewers, assignees) it holds when an
+    /// item of the list matches (`notOneOf`: when none is one of the values). `matches` is a
+    /// regular expression over the whole value; booleans take `equals` only.
+    pub enum GithubOp { Equals, Contains, StartsWith, OneOf, NotOneOf, Matches }
+}
+
+wire_struct! {
+    pub struct GithubFilter {
+        pub field: GithubField,
+        pub op: GithubOp,
+        /// One value (`oneOf` / `notOneOf`: one or more). `@me` stands for the account gh is
+        /// signed in with on the host.
+        pub values: Vec<String>,
+    }
+}
+
+wire_struct! {
+    /// One repository an automation's GitHub triggers watch (`Automation.watches`).
+    pub struct GithubWatch {
+        pub repo: String,
+        /// The host's last successful check.
+        pub checked_at: Option<Millis>,
+        /// Why the last check failed (gh not signed in, no access to the repository, …).
+        pub error: Option<String>,
+    }
+}
+
+wire_struct! {
+    /// What started an event run (`AutomationRun.event`): a GitHub event, or the text sent with
+    /// `tf-hostd fire` or Run now.
+    pub struct AutomationEvent {
+        /// One line: `#123 Fix the login · ready for review`, `v1.2.0 · published`, or the
+        /// text's first line.
+        pub summary: String,
+        pub url: Option<String>,
+        pub repo: Option<String>,
+        /// The pull request's or issue's number.
+        pub number: Option<u32>,
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        #[ts(as = "Option<Vec<GithubAction>>", optional)]
+        pub actions: Vec<GithubAction>,
+    }
+}
+
+wire_enum! {
+    /// Why a run started: a schedule tick, Run now, a missed tick or event run when the host came
+    /// back (`catchUp`), a one-time trigger, a GitHub event, `tf-hostd fire` (hosts ≥ 0.9.8 for
+    /// the last three).
+    pub enum AutomationTrigger { Schedule, Manual, CatchUp, Once, Github, Api }
+}
 
 wire_enum! { pub enum AutomationRunStatus { Started, Failed, Skipped } }
 
@@ -1405,6 +1571,8 @@ wire_struct! {
         pub worktree_mode: Option<AutomationWorktreeMode>,
         /// Why it failed or was skipped.
         pub error: Option<String>,
+        /// The GitHub event or the text that started it (hosts ≥ 0.9.8).
+        pub event: Option<AutomationEvent>,
     }
 }
 
@@ -1436,6 +1604,13 @@ wire_struct! {
         /// hosts know only `worktree` (a fresh worktree per run, or in place): apps offer
         /// `dedicated` only where it is listed.
         pub worktree_modes: Option<Vec<AutomationWorktreeMode>>,
+        /// The trigger kinds this host offers (hosts ≥ 0.9.8: all four). Older hosts run
+        /// automations on `schedule` alone: apps edit `triggers` only where this is listed.
+        pub trigger_kinds: Option<Vec<AutomationTriggerKind>>,
+        /// How to fire an automation with an API trigger on this host, ready to append
+        /// `<automation id> [--text …]` (`/home/u/.teleflock/bin/tf-hostd fire`, with
+        /// `TF_HOSTD_HOME=…` in front for another home).
+        pub fire_command: Option<String>,
     }
 }
 
@@ -1445,7 +1620,12 @@ wire_struct! {
         pub id: Option<String>,
         pub name: String,
         pub enabled: bool,
+        /// Without `triggers` (apps before 0.9.8): its schedule trigger (`""`: none); its other
+        /// triggers stay as saved.
         pub schedule: String,
+        /// Its triggers (apps ≥ 0.9.8, to hosts whose `AutomationList.triggerKinds` lists them);
+        /// they decide over `schedule`.
+        pub triggers: Option<Vec<AutomationTriggerSpec>>,
         pub cwd: String,
         /// Without `worktreeMode` (apps before 0.9.7): true keeps an automation that works in its
         /// own worktree there, else means a fresh worktree per run; false = in place.
@@ -1470,6 +1650,16 @@ wire_struct! {
 
 wire_struct! { pub struct AutomationRef { pub id: String } }
 
+wire_struct! {
+    /// `automation.run`: run it now.
+    pub struct AutomationRunParams {
+        pub id: String,
+        /// Context for this run, which reaches the agent as data after the prompt (hosts ≥ 0.9.8;
+        /// older ones ignore it).
+        pub text: Option<String>,
+    }
+}
+
 wire_struct! { pub struct SchedulePreviewParams { pub schedule: String } }
 
 wire_struct! {
@@ -1482,6 +1672,89 @@ wire_struct! {
         pub description: Option<String>,
     }
 }
+
+// ───────────────────────────── fan-out: best of ─────────────────────────────
+
+wire_struct! {
+    /// One variant of a fan-out (`BestOfParams.variants`).
+    pub struct BestOfVariant {
+        /// Its key (`opus`): the last part of its branch.
+        pub key: String,
+        /// `fanout/<slug>/<key>`.
+        pub branch: String,
+        /// Its worktree folder.
+        pub path: String,
+        /// Its agent, as `worktree.create` started it.
+        pub agent_id: Option<String>,
+        /// What it runs (`provider/id`, `@role`; absent: the host default), for the judge.
+        pub model: Option<String>,
+    }
+}
+
+wire_struct! {
+    /// `fanout.bestOf`: once every variant of a fan-out is done, tf-hostd makes the worktree
+    /// `fanout/<slug>/best` from the variants' base and starts a judge agent there that compares
+    /// them and brings the best one into its branch.
+    pub struct BestOfParams {
+        /// The repository the variants were made in.
+        pub cwd: String,
+        /// The fan-out's name (`fanout/<slug>/…`).
+        pub slug: String,
+        /// The task every variant got.
+        pub task: String,
+        /// Their base as sent to `worktree.create` (absent: the default base).
+        pub base: Option<String>,
+        /// At least two.
+        pub variants: Vec<BestOfVariant>,
+        /// The variants' worktrees were made trusting the repository (`WorktreeCreateParams.trust`):
+        /// the judge's is too.
+        #[serde(default)]
+        pub trust: bool,
+        /// The judge agent: model, thinking, plan, roles, decide for me (kind, name and prompt
+        /// are the host's).
+        pub judge: AgentSpec,
+    }
+}
+
+wire_enum! {
+    /// Where a best-of is: waiting for its variants, its judge started, failed to start it, or
+    /// cancelled before it started.
+    pub enum BestOfStatus { Waiting, Started, Failed, Cancelled }
+}
+
+wire_struct! {
+    /// A best-of of this herdr session (`fanout.bestOfList`).
+    pub struct BestOf {
+        pub id: String,
+        pub cwd: String,
+        pub slug: String,
+        pub task: String,
+        pub base: Option<String>,
+        pub variants: Vec<BestOfVariant>,
+        pub status: BestOfStatus,
+        /// Variants done so far.
+        pub done: u32,
+        pub created_at: Millis,
+        /// When its judge started, failed or it was cancelled.
+        pub ended_at: Option<Millis>,
+        /// The judge's worktree branch (`fanout/<slug>/best`) and folder, once made.
+        pub branch: Option<String>,
+        pub path: Option<String>,
+        pub agent_id: Option<String>,
+        pub workspace_id: Option<String>,
+        /// Why it failed.
+        pub error: Option<String>,
+    }
+}
+
+wire_struct! {
+    pub struct BestOfList {
+        /// Newest first.
+        pub items: Vec<BestOf>,
+    }
+}
+
+wire_struct! { pub struct BestOfRef { pub id: String } }
 
 methods!(HostMethod, "HostMethods", {
     "state.get" => StateGet(Empty) -> HostState;
@@ -1625,8 +1898,13 @@ methods!(HostMethod, "HostMethods", {
     "automation.list" => AutomationListReq(Empty) -> AutomationList;
     "automation.save" => AutomationSave(AutomationDraft) -> Automation;
     "automation.delete" => AutomationDelete(AutomationRef) -> Empty;
-    "automation.run" => AutomationRunNow(AutomationRef) -> AutomationRun;
+    "automation.run" => AutomationRunNow(AutomationRunParams) -> AutomationRun;
     "automation.preview" => AutomationPreview(SchedulePreviewParams) -> SchedulePreview;
+
+    // Best of a fan-out (bestof.rs, hosts ≥ 0.9.8): a judge agent once every variant is done.
+    "fanout.bestOf" => FanoutBestOf(BestOfParams) -> BestOf;
+    "fanout.bestOfList" => FanoutBestOfList(Empty) -> BestOfList;
+    "fanout.bestOfCancel" => FanoutBestOfCancel(BestOfRef) -> BestOf;
 
     // Cleanup page (cleanup.rs): linked worktrees with their pull requests, sizes and agents; omp's storage gc.
     "cleanup.worktrees" => CleanupWorktrees(CleanupScanParams) -> CleanupReport;
@@ -1968,5 +2246,48 @@ mod tests {
         assert_eq!(serde_json::to_value(AutomationWorktreeMode::PerRun).unwrap(), "perRun");
         assert_eq!(serde_json::to_value(AutomationWorktreeMode::InPlace).unwrap(), "inPlace");
         assert_eq!(serde_json::to_value(AutomationWorktreeKind::Run).unwrap(), "run");
+    }
+
+    /// Triggers on the wire: tagged by `kind`; a draft from an app before 0.9.8 has none (its
+    /// `schedule` is its schedule trigger); runs and lists from older hosts lack the new fields.
+    #[test]
+    fn automation_triggers_parse() {
+        let draft: AutomationDraft = serde_json::from_value(serde_json::json!({
+            "name": "n", "enabled": true, "schedule": "", "cwd": "/r", "worktree": true, "prompt": "p", "plan": false, "catchUp": false,
+            "triggers": [
+                { "kind": "schedule", "cron": "0 9 * * 1-5" },
+                { "kind": "once", "at": 5 },
+                { "kind": "github", "event": "pullRequest", "actions": ["readyForReview"], "filters": [
+                    { "field": "author", "op": "equals", "values": ["alice"] },
+                    { "field": "reviewers", "op": "equals", "values": ["@me"] }
+                ] },
+                { "kind": "api" }
+            ]
+        }))
+        .unwrap();
+        let triggers = draft.triggers.unwrap();
+        assert_eq!(triggers[0], AutomationTriggerSpec::Schedule { cron: "0 9 * * 1-5".into() });
+        assert_eq!(triggers[1], AutomationTriggerSpec::Once { at: 5 });
+        let AutomationTriggerSpec::Github { repo, event, actions, filters } = &triggers[2] else { panic!("{:?}", triggers[2]) };
+        assert_eq!((repo, event, actions.as_slice()), (&None, &GithubEvent::PullRequest, [GithubAction::ReadyForReview].as_slice()));
+        assert_eq!(filters[1], GithubFilter { field: GithubField::Reviewers, op: GithubOp::Equals, values: vec!["@me".into()] });
+        assert_eq!(triggers[3], AutomationTriggerSpec::Api {});
+        // A GitHub trigger without actions or filters: any action, no filter.
+        let bare: AutomationTriggerSpec = serde_json::from_value(serde_json::json!({ "kind": "github", "repo": "o/r", "event": "release" })).unwrap();
+        assert_eq!(bare, AutomationTriggerSpec::Github { repo: Some("o/r".into()), event: GithubEvent::Release, actions: vec![], filters: vec![] });
+        assert_eq!(serde_json::to_value(GithubAction::ReadyForReview).unwrap(), "readyForReview");
+        assert_eq!(serde_json::to_value(GithubField::BaseBranch).unwrap(), "baseBranch");
+
+        let old: AutomationDraft = serde_json::from_value(serde_json::json!({
+            "name": "n", "enabled": true, "schedule": "0 3 * * *", "cwd": "/r", "worktree": true, "prompt": "p", "plan": false, "catchUp": false
+        }))
+        .unwrap();
+        assert!(old.triggers.is_none());
+        let run: AutomationRun = serde_json::from_value(serde_json::json!({ "id": "ar1", "automationId": "au1", "at": 3, "trigger": "github", "status": "started",
+            "event": { "summary": "#12 Fix login · ready for review", "url": "https://github.com/o/r/pull/12", "repo": "o/r", "number": 12, "actions": ["readyForReview"] } }))
+        .unwrap();
+        assert_eq!((run.trigger, run.event.unwrap().number), (AutomationTrigger::Github, Some(12)));
+        // Run now from an app before 0.9.8: no text.
+        assert!(matches!(HostMethod::parse("automation.run", serde_json::json!({ "id": "au1" })).unwrap(), HostMethod::AutomationRunNow(AutomationRunParams { text: None, .. })));
     }
 }
