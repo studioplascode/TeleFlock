@@ -230,8 +230,9 @@ pub fn line_of(msg: &ServerMsg) -> Option<Arc<str>> {
 
 static NEXT_CLIENT: AtomicU64 = AtomicU64::new(1);
 
-/// Internal control line (`tf-hostd stop` / `attach --replace`). `version` is the sender's
-/// `--version` line (older builds send none); `force` stops regardless of the stop policy.
+/// Internal control line (`tf-hostd stop` / `attach --replace` / `tf-hostd fire`). `version` is the
+/// sender's `--version` line (older builds send none); `force` stops regardless of the stop policy;
+/// `automation` and `text` are what `fire` runs (hosts ≥ 0.9.8).
 #[derive(serde::Deserialize)]
 struct CtlLine {
     ctl: String,
@@ -239,6 +240,10 @@ struct CtlLine {
     version: Option<String>,
     #[serde(default)]
     force: bool,
+    #[serde(default)]
+    automation: Option<String>,
+    #[serde(default)]
+    text: Option<String>,
 }
 
 /// Serves one accepted connection until it closes.
@@ -250,6 +255,14 @@ pub async fn serve(daemon: Arc<Daemon>, read: BoxRead, mut write: BoxWrite) {
         _ => return,
     }
     if let Ok(ctl) = serde_json::from_str::<CtlLine>(&first) {
+        if ctl.ctl == "fire" {
+            // An automation's API trigger: answered once its run is recorded (a launch can take minutes).
+            info!(requester = ctl.version.as_deref().unwrap_or("(unversioned)"), automation = ?ctl.automation, "fire requested");
+            let reply = crate::automations::fire_control(ctl.automation.as_deref(), ctl.text).await;
+            let _ = write.write_all(format!("{reply}\n").as_bytes()).await;
+            let _ = write.flush().await;
+            return;
+        }
         let mut reply = daemon.control(&ctl.ctl);
         let mut stop = false;
         if ctl.ctl == "stop" {

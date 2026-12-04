@@ -1307,6 +1307,8 @@ pub async fn probe_info(ctx: &Ctx) -> HostInfo {
         decisions: Vec::new(),
         // Kept by the state store (`set_info`): what runs above the agents' work.
         priority: None,
+        // This daemon judges fan-outs (`fanout.bestOf`, §3.37).
+        best_of: Some(true),
     }
 }
 

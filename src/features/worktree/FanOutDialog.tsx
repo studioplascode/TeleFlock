@@ -1,10 +1,10 @@
 import { AnimatePresence, motion } from "motion/react";
-import { ArrowLeft, ArrowRight, Check, GitBranch, LayoutDashboard, Plus, RotateCcw, ShieldAlert, Sparkles, Split, Trash2, X } from "lucide-react";
+import { ArrowLeft, ArrowRight, Check, GitBranch, LayoutDashboard, Plus, RotateCcw, ShieldAlert, Sparkles, Split, Trash2, Trophy, X } from "lucide-react";
 import { useEffect, useRef, useState } from "react";
-import { core, draftKey, navigate, suggestBranch, useAiNaming, useAiSuggestion, useDraft, useDraftState, useHostIds, useHostState, useHosts, useSettings } from "@/core";
+import { core, draftKey, drafts, navigate, suggestBranch, useAiNaming, useAiSuggestion, useDraft, useDraftState, useHostIds, useHostState, useHosts, useSettings } from "@/core";
 import type { AgentSpec, AgentTemplate, AutoAnswer, Started, ThinkingLevel, WorktreeCreateParams } from "@/core/gen";
 import { THINKING_LEVELS } from "@/features/ompSettings/model";
-import { Button, Chip, Field, IconButton, Input, Select, type SelectOption, SegmentedControl, Shimmer, Switch, Textarea, cn, spring, useIsMobile } from "@/design";
+import { Button, Chip, Field, IconButton, Input, Select, type SelectOption, SegmentedControl, Shimmer, Switch, Textarea, cn, spring, toast, useIsMobile } from "@/design";
 import { useBoard } from "@/features/board/boardStore";
 import { ACTIONS } from "@/features/shell/vocab";
 import { AgentRolesSection, rolesSummaryChip } from "@/features/agentRoles/AgentRolesSection";
@@ -44,6 +44,28 @@ const MAX_VARIANTS = 5;
 const MAX_KEY = 16;
 const CUSTOM = "__custom";
 const DEFAULT = "default";
+/** The best of's branch (`fanout/<slug>/best`) and its judge's name (`<slug>-best`) end so. */
+const BEST = "best";
+
+/** "Use the best of these" and its judge's model, remembered per host. */
+interface BestChoice {
+  on: boolean;
+  model: string;
+  thinking: ThinkingLevel | "default";
+}
+const NO_BEST: BestChoice = { on: false, model: DEFAULT, thinking: DEFAULT };
+
+/** What the best of needs, fixed at launch (the drafts clear once every variant runs). */
+interface BestPlan {
+  task: string;
+  base?: string;
+  judge: AgentSpec;
+}
+/** The best of on the launch step: waiting for the variants to launch, being registered, registered, or refused. */
+interface BestState {
+  phase: "waiting" | "registering" | "registered" | "failed";
+  error?: string;
+}
 
 interface Variant {
   id: number;
@@ -87,16 +109,32 @@ interface Row {
   started?: Started;
   path?: string;
   error?: { title: string; hint?: string; untrusted: boolean };
+  /** What the variant runs (`provider/id`, `@role`; absent: the host default), for the best of's judge. */
+  model?: string;
 }
 
 /** Mounted once by the shell; renders while `useUi().dialog.kind === "fanOut"`. */
 export function FanOutDialog() {
   const { open, payload, gen, close } = useDialogSession("fanOut");
   if (!payload) return null;
-  return <FanOut key={gen} open={open} initialHostId={payload.hostId} initialCwd={payload.cwd} initialPrompt={payload.prompt} onClose={close} />;
+  return <FanOut key={gen} open={open} initialHostId={payload.hostId} initialCwd={payload.cwd} initialPrompt={payload.prompt} handoff={payload.handoff} onClose={close} />;
 }
 
-function FanOut({ open, initialHostId, initialCwd, initialPrompt, onClose }: { open: boolean; initialHostId?: string; initialCwd?: string; initialPrompt?: string; onClose: () => void }) {
+function FanOut({
+  open,
+  initialHostId,
+  initialCwd,
+  initialPrompt,
+  handoff,
+  onClose,
+}: {
+  open: boolean;
+  initialHostId?: string;
+  initialCwd?: string;
+  initialPrompt?: string;
+  handoff?: { draftKey: string; text: string };
+  onClose: () => void;
+}) {
   const mobile = useIsMobile();
   const hostIds = useHostIds();
   const profiles = useHosts((s) => s.profiles);
@@ -107,6 +145,8 @@ function FanOut({ open, initialHostId, initialCwd, initialPrompt, onClose }: { o
   const decides = hostDecides(host?.info);
   const takesRoles = hostTakesRoles(host?.info);
   const catalog = useModelCatalog(hostId);
+  const hostName = profiles.find((p) => p.id === hostId)?.name ?? hostId ?? "this host";
+  const bestOfHost = host?.info.bestOf === true;
 
   const [step, setStep] = useState(initialCwd ? 1 : 0);
   const [repo, setRepo] = useState<FolderPick | null>(initialCwd ? { path: initialCwd } : null);
@@ -122,6 +162,13 @@ function FanOut({ open, initialHostId, initialCwd, initialPrompt, onClose }: { o
   const [nextId, setNextId] = useState(1);
   /** The fan-out name at launch: the rows and the board filter keep it after the drafts clear. */
   const [launchedSlug, setLaunchedSlug] = useState("");
+  // "Use the best of these" and the judge's model: remembered per host, across fan-outs.
+  const [best, setBest] = useDraftState<BestChoice>(draftKey("fanOut.bestOf", hostId ?? ""), NO_BEST);
+  const bestOn = best.on && bestOfHost;
+  const [bestPlan, setBestPlan] = useState<BestPlan | null>(null);
+  const [bestState, setBestState] = useState<BestState>({ phase: "waiting" });
+  /** The `fanout.bestOf` call in flight or done (null: none, or it was refused). */
+  const bestCall = useRef<Promise<string | null> | null>(null);
 
   // A task handed over by the caller (New worktree's "Try N approaches", Dispatch) replaces the stored
   // one, and follows the user (with their edits) to whichever repository they pick.
@@ -172,6 +219,7 @@ function FanOut({ open, initialHostId, initialCwd, initialPrompt, onClose }: { o
   const variantErrors = variants.map((v) => {
     if (!/^[a-z0-9][a-z0-9-]*$/.test(v.key)) return "Lowercase letters, digits and - only";
     if (v.key.length > MAX_KEY) return `At most ${MAX_KEY} characters`;
+    if (bestOn && v.key === BEST) return "The best of's branch ends in best";
     if (variants.filter((x) => x.key === v.key).length > 1) return "Two variants share this name";
     if (effSlug && existingBranches.has(branchOf(v))) return `${branchOf(v)} already exists`;
     if (effSlug && takenNames.includes(nameOf(v))) return `An agent named ${nameOf(v)} is running`;
@@ -210,6 +258,14 @@ function FanOut({ open, initialHostId, initialCwd, initialPrompt, onClose }: { o
       ...specAutoAnswer(v.autoAnswer, decides),
     };
   };
+  const judgeName = `${clipName(effSlug, AGENT_NAME_MAX - 1 - BEST.length)}-${BEST}`;
+  /** The judge: model and thinking from the option; roles and decide for me are the host's, name and prompt hostd's. */
+  const judgeSpec = (): AgentSpec => ({
+    kind: "omp",
+    model: best.model === DEFAULT ? undefined : best.model,
+    thinking: best.thinking === DEFAULT ? undefined : best.thinking,
+    plan: false,
+  });
   const paramsOf = (v: Variant, trustRepo: boolean): WorktreeCreateParams | null =>
     repo
       ? {
@@ -242,7 +298,8 @@ function FanOut({ open, initialHostId, initialCwd, initialPrompt, onClose }: { o
     if (!setupValid || launched) return;
     setStep(2);
     setLaunchedSlug(effSlug);
-    setRows(variants.map((v) => ({ key: v.key, phase: "queued" })));
+    setRows(variants.map((v) => ({ key: v.key, phase: "queued", model: v.model === DEFAULT ? undefined : v.model })));
+    setBestPlan(bestOn ? { task, base: baseParam(branches.data, base), judge: judgeSpec() } : null);
     // Staggered so the rows visibly start one after another (and herdr isn't hit all at once).
     variants.forEach((v, i) => window.setTimeout(() => void createOne(v, trust), i * 180));
   };
@@ -259,29 +316,84 @@ function FanOut({ open, initialHostId, initialCwd, initialPrompt, onClose }: { o
     for (const r of rows) {
       if (r.phase !== "starting" || !r.started) continue;
       const started = r.started;
-      if (agents.some((a) => (started.agentId && a.id === started.agentId) || a.paneId === started.paneId)) setRow(r.key, { phase: "running" });
+      const agent = agents.find((a) => (started.agentId && a.id === started.agentId) || a.paneId === started.paneId);
+      if (agent) setRow(r.key, { phase: "running", started: { ...started, agentId: agent.id } });
     }
   }, [rows, agents]);
 
   const done = !!rows && rows.every((r) => r.phase === "running" || r.phase === "failed");
   const ok = rows?.filter((r) => r.phase === "running").length ?? 0;
   const failed = rows?.filter((r) => r.phase === "failed") ?? [];
+
+  /** Registers the best of over the variants running now (`fanout.bestOf`), once; the error, or null once registered. */
+  const registerBest = (): Promise<string | null> => {
+    if (bestCall.current) return bestCall.current;
+    if (!bestPlan || !hostId || !repo || !rows) return Promise.resolve(null);
+    const running = rows.flatMap((r) =>
+      r.phase === "running" && r.path
+        ? [{ key: r.key, branch: `${FANOUT_PREFIX}${launchedSlug}/${r.key}`, path: r.path, agentId: r.started?.agentId, model: r.model }]
+        : [],
+    );
+    setBestState({ phase: "registering" });
+    const call = core
+      .host(hostId)
+      .call("fanout.bestOf", { cwd: repo.path, slug: launchedSlug, task: bestPlan.task, base: bestPlan.base, variants: running, trust, judge: bestPlan.judge })
+      .then(
+        () => {
+          setBestState({ phase: "registered" });
+          return null;
+        },
+        (e: unknown) => {
+          const error = describeError(e).title;
+          setBestState({ phase: "failed", error });
+          bestCall.current = null;
+          return error;
+        },
+      );
+    bestCall.current = call;
+    return call;
+  };
+  // Every variant runs: the best of registers. With some failed it waits: retry them, or compare the ones running.
+  useEffect(() => {
+    if (bestPlan && done && failed.length === 0 && ok >= MIN_VARIANTS && bestState.phase === "waiting") void registerBest();
+  }, [done, failed.length, ok]); // eslint-disable-line react-hooks/exhaustive-deps
+
+  /**
+   * Every way out (the board button, Esc, ✕, the backdrop): a best of still waiting on failed variants registers over
+   * the ones running, as its row says, and one being registered finishes; a refusal then shows as a toast.
+   */
+  const leave = () => {
+    const pending = bestPlan && done && ok >= MIN_VARIANTS && bestState.phase === "waiting" ? registerBest() : bestState.phase === "registering" ? bestCall.current : null;
+    const slug = launchedSlug;
+    void pending?.then((error) => error && toast({ title: `Best of ${slug} not started`, description: error, status: "error" }));
+    onClose();
+  };
   const openBoard = () => {
     useBoard.getState().setQ(launchedSlug);
-    onClose();
+    leave();
     navigate({ name: "board" });
   };
-  // All good: hold the finished state for a beat, then land on the board filtered to the siblings.
-  // Keyed on the outcome only, so host-state patches arriving meanwhile don't restart the timer.
+  // The Dispatch draft the task came from is out once a variant got it (the fan-out keeps its own until all run).
+  const handedOut = done && ok > 0;
+  useEffect(() => {
+    if (handedOut && handoff && drafts.get(handoff.draftKey) === handoff.text) drafts.clear(handoff.draftKey);
+  }, [handedOut]); // eslint-disable-line react-hooks/exhaustive-deps
+  // All good: hold the finished state for a beat (the best of registered too), then land on the board filtered to the
+  // siblings, the judge's branch included once it starts. Keyed on the outcome only, so host-state patches arriving
+  // meanwhile don't restart the timer.
   const allRunning = done && failed.length === 0 && ok > 0;
+  const bestSettled = !bestPlan || bestState.phase === "registered";
   useEffect(() => {
     if (!allRunning) return;
     clearPrompt();
     clearSlug();
     clearVariants();
+  }, [allRunning]); // eslint-disable-line react-hooks/exhaustive-deps
+  useEffect(() => {
+    if (!allRunning || !bestSettled) return;
     const t = window.setTimeout(openBoard, 1400);
     return () => window.clearTimeout(t);
-  }, [allRunning]); // eslint-disable-line react-hooks/exhaustive-deps
+  }, [allRunning, bestSettled]); // eslint-disable-line react-hooks/exhaustive-deps
 
   const session = host?.info.herdrSession;
   const fetchLine = fetchPreview(branches.data, baseRef, "many");
@@ -306,6 +418,35 @@ function FanOut({ open, initialHostId, initialCwd, initialPrompt, onClose }: { o
           ),
           note: [nameOf(v), v.model === DEFAULT ? "default model" : v.model, v.thinking !== DEFAULT && v.thinking, v.plan && "plan", takesRoles && overridesSummary(v.roleModels, v.fallbackChains)].filter(Boolean).join(" · "),
         })),
+        ...(bestOn
+          ? [
+              {
+                argv: herdrArgv(
+                  session,
+                  "worktree",
+                  "create",
+                  "--cwd",
+                  shellQuote(tildify(repo.path, home)),
+                  "--branch",
+                  shellQuote(`${FANOUT_PREFIX}${effSlug}/${BEST}`),
+                  "--base",
+                  shellQuote(baseRef),
+                  "--label",
+                  shellQuote(judgeName),
+                  "--no-focus",
+                  trust && "--trust-repository",
+                ),
+                note: [
+                  `best of: once every variant is done, tf-hostd starts ${judgeName} here (-2… when taken)`,
+                  best.model === DEFAULT ? "default model" : best.model,
+                  best.thinking !== DEFAULT && best.thinking,
+                  "it compares the variants and brings the best one in",
+                ]
+                  .filter(Boolean)
+                  .join(" · "),
+              },
+            ]
+          : []),
       ]
     : [];
 
@@ -358,7 +499,7 @@ function FanOut({ open, initialHostId, initialCwd, initialPrompt, onClose }: { o
   return (
     <ResponsiveDialog
       open={open}
-      onOpenChange={(o) => !o && (!launched || done) && onClose()}
+      onOpenChange={(o) => !o && (!launched || done) && leave()}
       title="Fan out"
       description={repo && step > 0 ? <span className="font-mono">{tildify(repo.path, home)}</span> : ACTIONS.fanOut.description}
       icon={<Split />}
@@ -543,6 +684,38 @@ function FanOut({ open, initialHostId, initialCwd, initialPrompt, onClose }: { o
                     })}
                   </AnimatePresence>
                 </div>
+                <div className={cn("rounded-lg p-3 shadow-hairline transition-colors duration-300", bestOn ? "bg-accent/8" : "bg-ink/[0.035]")}>
+                  <label className={cn("flex items-center gap-3", bestOfHost ? "cursor-pointer" : "cursor-not-allowed")}>
+                    <Trophy className={cn("size-4 shrink-0", bestOn ? "text-accent-hi" : "text-mute")} />
+                    <span className="flex min-w-0 flex-1 flex-col">
+                      <span className={cn("text-sm font-bold", !bestOfHost && "text-mute")}>Use the best of these</span>
+                      <span className="text-2xs text-mute-2">
+                        {bestOfHost ? (
+                          <>
+                            When every variant is done, a judge agent compares them and brings the best into{" "}
+                            <span className="font-mono">{effSlug ? `${FANOUT_PREFIX}${effSlug}/${BEST}` : `${FANOUT_PREFIX}<name>/${BEST}`}</span>, which you review like any worktree.
+                          </>
+                        ) : (
+                          `Update TeleFlock on ${hostName} to have a judge agent compare the variants and keep the best.`
+                        )}
+                      </span>
+                    </span>
+                    <Switch checked={bestOn} disabled={!bestOfHost} onCheckedChange={(on) => setBest((b) => ({ ...b, on }))} label="Use the best of these" />
+                  </label>
+                  {bestOn && (
+                    <div className="mt-3 grid grid-cols-1 items-center gap-2 pl-7 sm:grid-cols-[auto_minmax(0,1fr)_130px]">
+                      <span className="text-2xs font-bold text-mute">Judge</span>
+                      <Select value={best.model} onValueChange={(model) => setBest((b) => ({ ...b, model }))} options={modelOptions} className="w-full" aria-label="Judge model" />
+                      <Select
+                        value={best.thinking}
+                        onValueChange={(t) => setBest((b) => ({ ...b, thinking: t as BestChoice["thinking"] }))}
+                        options={thinkingOptions}
+                        className="w-full min-w-0"
+                        aria-label="Judge thinking"
+                      />
+                    </div>
+                  )}
+                </div>
                 {preview.length > 0 && <CommandPreview lines={preview} />}
               </>
             )}
@@ -552,6 +725,17 @@ function FanOut({ open, initialHostId, initialCwd, initialPrompt, onClose }: { o
                 {rows.map((r, i) => (
                   <LaunchRow key={r.key} row={r} index={i} name={`${launchedSlug}-${r.key}`} home={home} />
                 ))}
+                {bestPlan && (
+                  <BestOfRow
+                    state={bestState}
+                    index={rows.length}
+                    branch={`${FANOUT_PREFIX}${launchedSlug}/${BEST}`}
+                    done={done}
+                    running={ok}
+                    failed={failed.length}
+                    onRegister={() => void registerBest()}
+                  />
+                )}
                 {failed.some((r) => r.error?.untrusted) && (
                   <div className="flex flex-wrap items-center gap-3 rounded-lg bg-warn/8 p-3 text-xs shadow-[inset_0_0_0_1px_color-mix(in_srgb,var(--color-warn)_35%,transparent)]">
                     <ShieldAlert className="size-4 text-warn" />
@@ -564,9 +748,9 @@ function FanOut({ open, initialHostId, initialCwd, initialPrompt, onClose }: { o
                   </div>
                 )}
                 <AnimatePresence>
-                  {done && failed.length === 0 && (
+                  {allRunning && bestSettled && (
                     <motion.p initial={{ opacity: 0, y: 6 }} animate={{ opacity: 1, y: 0 }} transition={spring.bouncy} className="flex items-center justify-center gap-2 pt-2 text-sm font-bold text-done">
-                      <Check className="size-4" /> All {ok} agents are running. Opening the board…
+                      <Check className="size-4" /> All {ok} agents are running{bestPlan ? ", the best of waits for them" : ""}. Opening the board…
                     </motion.p>
                   )}
                 </AnimatePresence>
@@ -576,6 +760,60 @@ function FanOut({ open, initialHostId, initialCwd, initialPrompt, onClose }: { o
         </AnimatePresence>
       </div>
     </ResponsiveDialog>
+  );
+}
+
+/**
+ * The best of on the launch step: waits for the variants to launch, then registers (`fanout.bestOf`); with some
+ * variants failed it waits for a retry, or compares the ones running when asked.
+ */
+function BestOfRow({ state, index, branch, done, running, failed, onRegister }: { state: BestState; index: number; branch: string; done: boolean; running: number; failed: number; onRegister(): void }) {
+  const registered = state.phase === "registered";
+  const refused = state.phase === "failed";
+  const busy = state.phase === "registering";
+  const held = state.phase === "waiting" && done && failed > 0;
+  const tooFew = held && running < MIN_VARIANTS;
+  return (
+    <motion.div
+      initial={{ opacity: 0, x: -12 }}
+      animate={{ opacity: 1, x: 0, ...(refused ? { x: [0, -5, 4, -2, 0] } : {}) }}
+      transition={{ ...spring.smooth, delay: index * 0.06 }}
+      className={cn(
+        "flex items-center gap-3 rounded-lg p-3 transition-[background-color,box-shadow] duration-500",
+        refused ? "bg-error/8 shadow-[inset_0_0_0_1px_color-mix(in_srgb,var(--color-error)_40%,transparent)]" : registered ? "bg-done/8 shadow-[inset_0_0_0_1px_color-mix(in_srgb,var(--color-done)_35%,transparent)]" : "bg-ink/[0.035] shadow-hairline",
+      )}
+    >
+      <span className={cn("grid size-8 shrink-0 place-items-center rounded-full", refused ? "bg-error/20 text-error" : registered ? "bg-done/20 text-done" : "bg-tile-3 text-mute")}>
+        {refused ? <X className="size-4" /> : <Trophy className="size-4" />}
+      </span>
+      <span className="flex min-w-0 flex-1 flex-col">
+        <span className="truncate text-sm font-bold">
+          Best of <span className="font-mono font-semibold text-mute">· {branch}</span>
+        </span>
+        {refused ? (
+          <span className="truncate text-2xs text-error" title={state.error}>
+            Not started: {state.error}
+          </span>
+        ) : busy ? (
+          <Shimmer className="text-2xs font-semibold">Registering…</Shimmer>
+        ) : (
+          <span className="truncate text-2xs text-mute">
+            {registered
+              ? "Waits for the variants, then a judge agent compares them and brings the best in"
+              : tooFew
+                ? `Needs ${MIN_VARIANTS} running variants: retry the failed ones`
+                : held
+                  ? `${failed} failed: retry them, or compare the ${running} running (closing compares them too)`
+                  : "Waits for the variants"}
+          </span>
+        )}
+      </span>
+      {(refused || (held && !tooFew)) && (
+        <Button size="sm" icon={refused ? <RotateCcw /> : <Trophy />} onClick={onRegister}>
+          {refused ? "Retry" : `Compare ${running}`}
+        </Button>
+      )}
+    </motion.div>
   );
 }
 

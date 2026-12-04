@@ -2,6 +2,7 @@
 import type { Automation } from "./Automation";
 import type { AutomationRun } from "./AutomationRun";
 import type { AutomationScheduler } from "./AutomationScheduler";
+import type { AutomationTriggerKind } from "./AutomationTriggerKind";
 import type { AutomationWorktreeMode } from "./AutomationWorktreeMode";
 
 export type AutomationList = { 
@@ -18,4 +19,15 @@ runs: Array<AutomationRun>, scheduler: AutomationScheduler,
  * hosts know only `worktree` (a fresh worktree per run, or in place): apps offer
  * `dedicated` only where it is listed.
  */
-worktreeModes?: Array<AutomationWorktreeMode>, };
+worktreeModes?: Array<AutomationWorktreeMode>, 
+/**
+ * The trigger kinds this host offers (hosts ≥ 0.9.8: all four). Older hosts run
+ * automations on `schedule` alone: apps edit `triggers` only where this is listed.
+ */
+triggerKinds?: Array<AutomationTriggerKind>, 
+/**
+ * How to fire an automation with an API trigger on this host, ready to append
+ * `<automation id> [--text …]` (`/home/u/.teleflock/bin/tf-hostd fire`, with
+ * `TF_HOSTD_HOME=…` in front for another home).
+ */
+fireCommand?: string, };

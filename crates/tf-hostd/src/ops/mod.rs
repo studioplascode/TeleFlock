@@ -180,6 +180,7 @@ pub async fn dispatch(ctx: &Arc<Ctx>, req: HostMethod, client: &ClientHandle) ->
         "omp" => omp_config::handle(ctx, req, client).await,
         "skills" | "plugins" => plugins::handle(ctx, req).await,
         "automation" => automation::handle(ctx, req, client).await,
+        "fanout" => crate::bestof::handle(ctx, req).await,
         "cleanup" => cleanup::handle(ctx, req, client).await,
         "ai" => ai::handle(ctx, req, client).await,
         "upload" => upload::handle(ctx, req, client).await,

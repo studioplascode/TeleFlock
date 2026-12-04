@@ -8,6 +8,7 @@ Host daemon (architecture §3). Owners: HostdCore (everything not listed below),
 tf-hostd daemon [--relay-port P]                             # exit 3 when another daemon holds the lock
 tf-hostd attach [--session S] [--replace] [--relay-port P]   # stdio <-> hostd.sock, starts the daemon if needed
 tf-hostd stop [--force]
+tf-hostd fire <automation id|name> [--text T | --text-file PATH|-] [--json]   # exit 0 started, 1 not, 2 usage
 tf-hostd --version                                           # "tf-hostd 0.1.0 proto 1"
 ```
 - `TF_HOSTD_HOME` overrides `~/.teleflock` (lab: `/tmp/tf-lab-core-home`). Layout in `src/paths.rs`.
@@ -29,7 +30,13 @@ tf-hostd --version                                           # "tf-hostd 0.1.0 p
 - One daemon serves every herdr session: the client's `hello.herdrSession` picks the session context.
 - Internal control lines on the socket: `{"ctl":"info"|"stop","version":"<--version line>","force":bool}`
   (used by `stop` / `--replace`). `info` reports `version`, `exe`, `pid` and `clients` (connected now);
-  a refused `stop` answers `"ok":false,"refused":"<why>"`.
+  a refused `stop` answers `"ok":false,"refused":"<why>"`. `{"ctl":"fire","version":…,"automation":"<id or
+  name>","text":…}` (`tf-hostd fire`, hosts ≥ 0.9.8; it starts the daemon like `ensure` when none runs and
+  waits ≤ 10 min) runs an automation that is on and has an API trigger, with trigger `api`, and answers
+  once the run is recorded (after a launch of the automation in flight):
+  `{"ok":true,"run":<AutomationRun>,"name":<automation>,"agent":<agent name>}`, or
+  `{"ok":false,"error":"<why>"}` when it was refused (none or several automations by that name, off, no API
+  trigger, text over 128 KiB).
 - Logs: `<home>/hostd.log` (rolled to `.log.1` at 8 MiB; level via `TF_HOSTD_LOG`).
 
 ## Dispatcher contract (`src/ops/mod.rs`)

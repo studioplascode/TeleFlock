@@ -1,0 +1,128 @@
+#!/usr/bin/env bash
+# Triggers lab stand-in for gh (setup.sh puts it first on the lab tf-hostd's PATH): answers what the
+# GitHub watch runs (crates/tf-hostd/src/automations/github.rs: `resolve_repo`, `me`, `gh_api`):
+#   gh repo view --json nameWithOwner,url              lab/repo, when the folder's origin is github.com/lab/repo
+#   gh api --hostname github.com repos/lab/repo …       {full_name: lab/repo, …}
+#   gh api --hostname github.com user …                 {login: labuser}
+#   gh api --hostname github.com repos/lab/repo/{pulls,issues,releases}?<query>
+#                                                       the JSON array in <lab>/gh/{pulls,issues,releases}.json
+#                                                       ([] when missing), filtered by `state` (open|closed|all)
+#                                                       and `since` (updated_at at or after it), latest change
+#                                                       first, paged by `per_page` and `page`
+# `--jq`/`-q EXPR` is applied to the answer (jq -r), as gh does; `repo view` answers the `--json` fields
+# asked for. Host setup's probes (`gh --version`, `gh auth status [--json hosts]`) see gh signed in as
+# labuser; `gh pr view` in a run's worktree answers as gh does for a branch without a pull request.
+# A file <lab>/gh/FAIL makes every call fail with its text on
+# stderr (e.g. "HTTP 401: Bad credentials"). Every call is logged to <lab>/logs/gh.log with its
+# arguments, exit code and answer size.
+set -uo pipefail
+here="$(cd "$(dirname "$0")" && pwd)"
+lab="$here/.."
+data="$lab/gh"
+log="$lab/logs/gh.log"
+
+out=""
+code=0
+fail() { printf '%s\n' "$1" >&2; code="${2:-1}"; }
+finish() {
+  printf '%s pid=%s cwd=%s exit=%s bytes=%s args=%s\n' "$(date -u +%FT%T.%3NZ)" "$$" "$PWD" "$code" "${#out}" "$*" >>"$log"
+  [ "$code" = 0 ] && printf '%s\n' "$out"
+  exit "$code"
+}
+
+args=("$@")
+if [ -f "$data/FAIL" ]; then
+  fail "$(cat "$data/FAIL")"
+  finish "${args[@]}"
+fi
+
+jq_of() { # <args…>: the --jq / -q expression among them
+  while [ $# -gt 0 ]; do
+    case "$1" in --jq|-q) printf '%s' "${2:-}"; return ;; esac
+    shift
+  done
+}
+case "${1:-} ${2:-}" in
+  "--version "*)
+    out="gh version 2.83.0 (lab)"
+    finish "${args[@]}"
+    ;;
+  "auth status")
+    out='{"hosts":{"github.com":[{"state":"success","active":true,"host":"github.com","login":"labuser","tokenSource":"keyring","scopes":"repo, read:org","gitProtocol":"https"}]}}'
+    if [ "${3:-}" != --json ]; then out="github.com
+  ✓ Logged in to github.com account labuser (keyring)"; fi
+    finish "${args[@]}"
+    ;;
+  "repo view")
+    fields=nameWithOwner,url
+    for ((i = 0; i < ${#args[@]}; i++)); do [ "${args[i]}" = --json ] && fields="${args[i + 1]:-}"; done
+    url="$(git remote get-url origin 2>/dev/null)"
+    case "$url" in
+      https://github.com/lab/repo|https://github.com/lab/repo.git|git@github.com:lab/repo.git)
+        out="$(jq -cn --arg f "$fields" '{nameWithOwner: "lab/repo", url: "https://github.com/lab/repo", name: "repo", owner: {login: "lab"}, defaultBranchRef: {name: "main"}} as $r
+          | [$f | split(",")[] | {key: ., value: $r[.]}] | from_entries')" ;;
+      "") fail "no git remotes found" ;;
+      *) fail "none of the git remotes configured for this repository point to a known GitHub host. To tell gh about a new GitHub host, please use \`gh auth login\`" ;;
+    esac
+    expr="$(jq_of "${args[@]}")"
+    if [ "$code" = 0 ] && [ -n "$expr" ]; then out="$(printf '%s' "$out" | jq -r "$expr")"; fi
+    finish "${args[@]}"
+    ;;
+  "pr view")
+    branch="${3:-}"
+    case "$branch" in ""|-*) branch="$(git rev-parse --abbrev-ref HEAD 2>/dev/null)" ;; esac
+    fail "no pull requests found for branch \"$branch\""
+    finish "${args[@]}"
+    ;;
+  "api "*) ;;
+  *)
+    fail "lab gh: only \`gh repo view\`, \`gh pr view\` and \`gh api\` are played here"
+    finish "${args[@]}"
+    ;;
+esac
+
+shift
+host=github.com
+jq_expr=""
+path=""
+while [ $# -gt 0 ]; do
+  case "$1" in
+    --hostname) host="$2"; shift 2 ;;
+    --jq|-q) jq_expr="$2"; shift 2 ;;
+    -*) fail "lab gh: unknown flag $1"; finish "${args[@]}" ;;
+    *) path="$1"; shift ;;
+  esac
+done
+[ "$host" = github.com ] || { fail "HTTP 404: Not Found (https://$host/api/v3/$path)"; finish "${args[@]}"; }
+
+endpoint="${path%%\?*}"
+query=""
+[ "$endpoint" != "$path" ] && query="${path#*\?}"
+param() { printf '%s' "$query" | tr '&' '\n' | sed -n "s/^$1=//p" | head -1; }
+
+list() { # <file> : the array, filtered and paged by the query
+  local file="$data/$1.json" state since page per
+  state="$(param state)"
+  since="$(param since)"
+  page="$(param page)"
+  per="$(param per_page)"
+  [ -f "$file" ] || { echo '[]'; return; }
+  jq -c --arg state "${state:-}" --arg since "${since:-}" --argjson page "${page:-1}" --argjson per "${per:-30}" '
+    [ .[] | select($state == "" or $state == "all" or .state == $state) | select($since == "" or .updated_at >= $since) ]
+    | sort_by(.updated_at) | reverse
+    | .[(($page - 1) * $per) : ($page * $per)]' "$file"
+}
+
+case "$endpoint" in
+  user) out='{"login":"labuser","id":4242,"type":"User","name":"Lab User"}' ;;
+  repos/lab/repo) out='{"id":777,"name":"repo","full_name":"lab/repo","private":false,"html_url":"https://github.com/lab/repo","default_branch":"main"}' ;;
+  repos/lab/repo/pulls) out="$(list pulls)" || fail "lab gh: bad $data/pulls.json" ;;
+  repos/lab/repo/issues) out="$(list issues)" || fail "lab gh: bad $data/issues.json" ;;
+  repos/lab/repo/releases) out="$(list releases)" || fail "lab gh: bad $data/releases.json" ;;
+  repos/*) fail "gh: Not Found (HTTP 404)" ;;
+  *) fail "lab gh: no answer for api $path" ;;
+esac
+if [ "$code" = 0 ] && [ -n "$jq_expr" ]; then
+  out="$(printf '%s' "$out" | jq -r "$jq_expr")" || fail "lab gh: --jq $jq_expr failed"
+fi
+finish "${args[@]}"

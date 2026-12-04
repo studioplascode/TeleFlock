@@ -1,4 +1,5 @@
-//! `automation.*` methods: scheduled agent runs on this host (architecture §3.11). The daemon's
+//! `automation.*` methods: agent runs on this host that triggers start (a schedule, a one-time run,
+//! a GitHub event, `tf-hostd fire`) or Run now (architecture §3.11). The daemon's
 //! [`crate::automations::Automations`] does the work; a client sees the automations of its own
 //! herdr session.
 
@@ -25,7 +26,7 @@ pub async fn handle(ctx: &Ctx, req: HostMethod, _client: &ClientHandle) -> Resul
             a.sync_keepalive().await;
             to_value(Empty {})
         }
-        M::AutomationRunNow(r) => to_value(a.run_now(ctx, &r.id).await?),
+        M::AutomationRunNow(r) => to_value(a.run_now(ctx, &r.id, r.text).await?),
         M::AutomationPreview(p) => to_value(crate::automations::preview(&p.schedule)),
         other => Err(ApiError::new("unknown_method", format!("{} is not an automation method", other.name()))),
     }

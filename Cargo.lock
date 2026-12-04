@@ -6211,6 +6211,7 @@ dependencies = [
  "jiff",
  "libc",
  "memchr",
+ "regex",
  "rusqlite",
  "serde",
  "serde_json",

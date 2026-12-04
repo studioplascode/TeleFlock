@@ -40,6 +40,9 @@ pub struct Paths {
     pub bin: PathBuf,
     /// Automations and their run history `<home>/automations.json`.
     pub automations: PathBuf,
+    /// Fan-out best-ofs waiting for their variants, and how they ended, `<home>/bestof.json`
+    /// (`crate::bestof`).
+    pub best_of: PathBuf,
     /// Files uploaded for prompts (videos) `<home>/uploads/<yyyy-mm-dd>/<name>` (`ops::upload`).
     pub uploads: PathBuf,
     /// Moves to and from other hosts (`ops::moves`): `<home>/moves/<move id>/`, the source's packed
@@ -93,6 +96,7 @@ impl Paths {
             overlay: home.join("omp-overlay.yml"),
             bin: home.join("bin"),
             automations: home.join("automations.json"),
+            best_of: home.join("bestof.json"),
             uploads: home.join("uploads"),
             moves: home.join("moves"),
             chats: home.join("chats"),
