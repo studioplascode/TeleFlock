@@ -1884,6 +1884,45 @@ fn s41_bash_replies_tool_commands_access_and_changes() {
     assert_eq!((d.files[0].path.as_str(), d.files[0].omitted, d.files[0].added, d.files[0].removed), ("/w/big.json", Some(true), 0, 0));
 }
 
+/// One bash call can bring thousands of change cards (omp caps `details.changes` at 4096 a call):
+/// each folds into the session's changed files once. Every path once, where it first changed,
+/// with its lines summed; the result message settling the call again counts nothing twice.
+#[test]
+fn s41_thousands_of_change_cards_fold_each_file_once() {
+    const PATHS: usize = 1_500;
+    let call = serde_json::json!({ "type": "toolCall", "id": "c5", "name": "bash", "arguments": { "command": "./regen.sh" } });
+    let write = |i: usize, content: &str| {
+        let path = format!("/w/gen/f{i}.txt");
+        serde_json::json!({ "tool": "write", "mode": "execute", "exitCode": 0, "args": { "path": path, "content": content }, "inner": { "resolvedPath": path } })
+    };
+    // Every path written twice: two lines, then one.
+    let changes: Vec<Value> = (0..PATHS).map(|i| write(i, "a\nb\n")).chain((0..PATHS).map(|i| write(i, "c\n"))).collect();
+    let mut events = vec![assistant_call(9_000, call.clone(), true), serde_json::json!({ "type": "tool_execution_start", "toolCallId": "c5", "toolName": "bash", "args": call["arguments"] })];
+    let result = serde_json::json!({ "content": [{ "type": "text", "text": "regenerated" }], "details": { "changes": changes, "wallTimeMs": 900 } });
+    events.extend(result_events("c5", "bash", 9_900, result, false));
+    let r = run_events(&events);
+    let files = &r.replica.meta().files;
+    assert_eq!(files.len(), PATHS);
+    assert!(files.iter().enumerate().all(|(i, f)| f.path == format!("/w/gen/f{i}.txt") && f.added == 3), "{:?}", &files[..3]);
+}
+
+/// A call settled again with other changes (its result message unlike its end event) replaces
+/// what it counted in the session's changed files.
+#[test]
+fn s41_a_call_settled_again_with_other_changes_counts_the_last() {
+    let call = serde_json::json!({ "type": "toolCall", "id": "c6", "name": "bash", "arguments": { "command": "./regen.sh" } });
+    let result = |content: &str| {
+        let change = serde_json::json!({ "tool": "write", "mode": "execute", "exitCode": 0, "args": { "path": "/w/a.txt", "content": content }, "inner": {} });
+        serde_json::json!({ "content": [], "details": { "changes": [change] } })
+    };
+    let [end, _] = result_events("c6", "bash", 9_900, result("a\nb\nc\n"), false);
+    let [_, message] = result_events("c6", "bash", 9_900, result("a\n"), false);
+    let start = serde_json::json!({ "type": "tool_execution_start", "toolCallId": "c6", "toolName": "bash", "args": call["arguments"] });
+    let r = run_events(&[assistant_call(9_000, call, true), start, end, message]);
+    let files: Vec<(&str, u32)> = r.replica.meta().files.iter().map(|f| (f.path.as_str(), f.added)).collect();
+    assert_eq!(files, [("/w/a.txt", 1)]);
+}
+
 #[test]
 fn s42_backgrounded_bash_names_its_job_and_help_commands() {
     let call = serde_json::json!({ "type": "toolCall", "id": "c3", "name": "bash", "arguments": { "command": "teleflock_board --help; sleep 60" } });

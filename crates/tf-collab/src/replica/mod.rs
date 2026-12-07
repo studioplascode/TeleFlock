@@ -425,8 +425,15 @@ pub struct Replica {
     subs: BTreeMap<String, SubState>,
     ui: ui::UiState,
     ended: bool,
-    /// Files each successful edit/write call changed (call id → files), for `SessionMeta.files`.
+    /// Files each successful edit/write call changed (call id → files), in call order, for
+    /// `SessionMeta.files`.
     file_edits: Vec<(String, Vec<ChangedFile>)>,
+    /// Each call's place in `file_edits`.
+    file_edit_at: HashMap<String, usize>,
+    /// Each path's place in `meta.files`.
+    changed_file_at: HashMap<String, usize>,
+    /// A call settled again with other files: `meta.files` is folded anew ([`Self::refresh_meta`]).
+    changed_files_stale: bool,
     /// Prompts we sent, awaiting their echo: (trimmed text, author device).
     expected_authors: VecDeque<(String, String)>,
     /// Prompts TeleFlock sent while omp was streaming, listed in `meta.queue` until their
@@ -511,6 +518,9 @@ impl Replica {
             ui: ui::UiState::default(),
             ended: false,
             file_edits: Vec::new(),
+            file_edit_at: HashMap::new(),
+            changed_file_at: HashMap::new(),
+            changed_files_stale: false,
             expected_authors: VecDeque::new(),
             queued_sent: VecDeque::new(),
             notes: HashMap::new(),
@@ -2092,24 +2102,32 @@ impl Replica {
                 old_path: None,
             })
             .collect();
-        match self.file_edits.iter_mut().find(|(c, _)| c == call_id) {
-            Some(e) => e.1 = files,
-            None => self.file_edits.push((call_id.to_owned(), files)),
+        // Each call's files are folded in once: a resync replays every call again, and one bash
+        // call brings up to thousands of change cards (`details.changes`).
+        if let Some(&at) = self.file_edit_at.get(call_id) {
+            if self.file_edits[at].1 != files {
+                self.file_edits[at].1 = files;
+                self.changed_files_stale = true;
+            }
+            return;
         }
-        let mut agg: Vec<ChangedFile> = Vec::new();
-        for f in self.file_edits.iter().flat_map(|(_, fs)| fs) {
-            match agg.iter_mut().find(|a| a.path == f.path) {
-                Some(a) => {
-                    a.added += f.added;
-                    a.removed += f.removed;
-                    if f.status == FileStatus::Deleted {
-                        a.status = FileStatus::Deleted;
-                    }
-                }
-                None => agg.push(f.clone()),
+        if !self.changed_files_stale {
+            for f in &files {
+                fold_changed_file(&mut self.meta.files, &mut self.changed_file_at, f);
             }
         }
-        self.meta.files = agg;
+        self.file_edit_at.insert(call_id.to_owned(), self.file_edits.len());
+        self.file_edits.push((call_id.to_owned(), files));
+    }
+
+    /// `meta.files` folded anew from every call's files, once a call's own files changed.
+    fn refold_changed_files(&mut self) {
+        self.changed_files_stale = false;
+        self.meta.files.clear();
+        self.changed_file_at.clear();
+        for f in self.file_edits.iter().flat_map(|(_, fs)| fs) {
+            fold_changed_file(&mut self.meta.files, &mut self.changed_file_at, f);
+        }
     }
 
     fn tool_result(&mut self, msg: &Value, effects: bool, out: &mut Update) {
@@ -2579,6 +2597,9 @@ impl Replica {
     }
 
     fn refresh_meta(&mut self) {
+        if self.changed_files_stale {
+            self.refold_changed_files();
+        }
         let cwd = self.session_cwd();
         let subagents = self.subagents();
         let cost = self.usage();
@@ -2662,6 +2683,25 @@ impl Replica {
             if self.emit {
                 out.events.push(SessionEvent::Remove { id: id.to_owned() });
             }
+        }
+    }
+}
+
+/// Folds one call's changed file into the session's (`at`: each path's place in `files`): the
+/// first call to change a path places it, the line counts add up and a deletion sticks.
+fn fold_changed_file(files: &mut Vec<ChangedFile>, at: &mut HashMap<String, usize>, f: &ChangedFile) {
+    match at.get(&f.path) {
+        Some(&i) => {
+            let a = &mut files[i];
+            a.added += f.added;
+            a.removed += f.removed;
+            if f.status == FileStatus::Deleted {
+                a.status = FileStatus::Deleted;
+            }
+        }
+        None => {
+            at.insert(f.path.clone(), files.len());
+            files.push(f.clone());
         }
     }
 }
