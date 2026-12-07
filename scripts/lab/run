@@ -26,8 +26,8 @@ repo="$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)"
 root="/tmp/tf-lab-$name"
 home="$root/home"
 xdg="$root/xdg"
-mkdir -p "$home" "$xdg/config" "$xdg/data" "$xdg/state" "$xdg/cache" "$root/run" "$root/teleflock" "$root/omp-agent" "$root/omp-natives"
-chmod 700 "$root/run"
+mkdir -p "$home" "$xdg/config" "$xdg/data" "$xdg/state" "$xdg/cache" "$root/run" "$root/tmp" "$root/teleflock" "$root/omp-agent" "$root/omp-natives"
+chmod 700 "$root/run" "$root/tmp"
 
 # Tools live in the caller's HOME (omp, herdr, bun, cargo); the lab sees them through PATH only.
 caller_home="${HOME:-/root}"
@@ -52,6 +52,9 @@ env_vars=(
   "XDG_STATE_HOME=$xdg/state"
   "XDG_CACHE_HOME=$xdg/cache"
   "XDG_RUNTIME_DIR=$root/run"
+  # Temporary files stay in the lab too (Bun, omp, mktemp and the drivers honour TMPDIR), so a lab
+  # never writes or searches the shared /tmp tree.
+  "TMPDIR=$root/tmp"
   "TF_HOSTD_HOME=$root/teleflock"
   "PI_CODING_AGENT_DIR=$root/omp-agent"
   "CARGO_HOME=${CARGO_HOME:-$caller_home/.cargo}"
