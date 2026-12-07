@@ -11,6 +11,7 @@
 // dispatch (socket callbacks, timers, promise chains, session listeners, dialog wrappers) is wrapped,
 // and the ticker goes through `ctx.setInterval`.
 import fs from "node:fs";
+import { spawnSync } from "node:child_process";
 import crypto from "node:crypto";
 import net from "node:net";
 import os from "node:os";
@@ -7906,9 +7907,30 @@ export function findSecret(dir: string, name: string): string | undefined {
 	return names.find(n => SECRET_NAME_RE.test(n) && n.toLowerCase() === lower);
 }
 
+/** The current Windows user's SID (`whoami /user`), for owner-only DACLs; read once. */
+let windowsSid: string | undefined;
+export function currentWindowsSid(run: typeof spawnSync = spawnSync): string {
+	if (windowsSid) return windowsSid;
+	const r = run("whoami", ["/user", "/fo", "csv", "/nh"], { encoding: "utf8", windowsHide: true });
+	const sid = /"(S-1-[0-9-]+)"/.exec(String(r.stdout ?? ""))?.[1];
+	if (r.status !== 0 || !sid) throw new Error("could not read the Windows user's SID (whoami /user)");
+	windowsSid = sid;
+	return sid;
+}
+
+/** Windows: gives `dir` a DACL of the user `sid` and SYSTEM only, passed down to every folder and
+ *  file made in it, as tf-hostd's `secure.rs` does through the Windows API (Node sets no DACL, so a
+ *  new folder or file would take whatever its parent passes down: from a shared parent, other users'
+ *  read access). Throws when icacls fails: a secret is never written where others might read it. */
+export function protectWindowsDir(dir: string, sid: string, run: typeof spawnSync = spawnSync): void {
+	const r = run("icacls", [dir, "/inheritance:r", "/grant:r", `*${sid}:(OI)(CI)F`, "*S-1-5-18:(OI)(CI)F", "/q"], { encoding: "utf8", windowsHide: true });
+	if (r.status !== 0) throw new Error(`could not make ${dir} private (icacls: ${String(r.stderr || r.stdout || r.error?.message || r.status).trim()})`);
+}
+
 function privateDir(dir: string): void {
 	fs.mkdirSync(dir, { recursive: true, mode: 0o700 });
-	if (process.platform !== "win32") fs.chmodSync(dir, 0o700);
+	if (process.platform === "win32") protectWindowsDir(dir, currentWindowsSid());
+	else fs.chmodSync(dir, 0o700);
 }
 
 /** Writes `data` owner-only through `tmp` and renames it into place (a reader never sees part of it). */

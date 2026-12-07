@@ -2,7 +2,8 @@ import { describe, expect, test } from "bun:test";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
-import { DialogHub, findSecret, ompSecretId, raceMember, registerSecret, registerSecretTool, SECRET_NAME_RE, secretMask, secretMaskingOf, secretsDir, secretToolText, ShellPresenter, storeSecret, type SecretOutcome, type ShellVizKit } from "./teleflock-bridge";
+import type { spawnSync } from "node:child_process";
+import { currentWindowsSid, DialogHub, findSecret, ompSecretId, protectWindowsDir, raceMember, registerSecret, registerSecretTool, SECRET_NAME_RE, secretMask, secretMaskingOf, secretsDir, secretToolText, ShellPresenter, storeSecret, type SecretOutcome, type ShellVizKit } from "./teleflock-bridge";
 
 const SID = "019b0c2e-7a1f-7e55-9d3e-aa01bb02cc03";
 const VALUE = "hunter2-correct-horse\n";
@@ -56,6 +57,20 @@ describe("secret files", () => {
 		expect(() => storeSecret(h, "../etc", "K", "v", "sent", undefined)).toThrow();
 		expect(() => storeSecret(h, SID, "K", "", "sent", undefined)).toThrow();
 		expect(secretsDir(h, "..")).toBeUndefined();
+	});
+
+	test("Windows: each folder gets the user and SYSTEM only, passed down to its files; icacls failing is an error", () => {
+		const calls: string[][] = [];
+		const run = ((cmd: string, args: string[]) => {
+			calls.push([cmd, ...args]);
+			if (cmd === "whoami") return { status: 0, stdout: '"pc\\\\ana","S-1-5-21-1004336348-1177238915-682003330-1001"\r\n', stderr: "" };
+			return { status: args[0]?.includes("denied") ? 5 : 0, stdout: "", stderr: args[0]?.includes("denied") ? "Access is denied." : "" };
+		}) as unknown as typeof spawnSync;
+		const sid = currentWindowsSid(run);
+		expect(sid).toBe("S-1-5-21-1004336348-1177238915-682003330-1001");
+		protectWindowsDir("C:\\Users\\ana\\.teleflock\\secrets", sid, run);
+		expect(calls.at(-1)).toEqual(["icacls", "C:\\Users\\ana\\.teleflock\\secrets", "/inheritance:r", "/grant:r", `*${sid}:(OI)(CI)F`, "*S-1-5-18:(OI)(CI)F", "/q"]);
+		expect(() => protectWindowsDir("D:\\denied\\secrets", sid, run)).toThrow(/Access is denied/);
 	});
 });
 
