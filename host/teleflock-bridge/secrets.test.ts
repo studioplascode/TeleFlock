@@ -3,7 +3,7 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import type { spawnSync } from "node:child_process";
-import { currentWindowsSid, DialogHub, findSecret, ompSecretId, protectWindowsDir, raceMember, registerSecret, registerSecretTool, SECRET_NAME_RE, secretMask, secretMaskingOf, secretsDir, secretToolText, ShellPresenter, storeSecret, type SecretOutcome, type ShellVizKit } from "./teleflock-bridge";
+import { currentWindowsSid, DialogHub, findSecret, foreignAllowed, ompSecretId, protectWindowsDir, raceMember, registerSecret, registerSecretTool, SECRET_NAME_RE, secretMask, secretMaskingOf, secretsDir, secretToolText, ShellPresenter, storeSecret, type SecretOutcome, type ShellVizKit } from "./teleflock-bridge";
 
 const SID = "019b0c2e-7a1f-7e55-9d3e-aa01bb02cc03";
 const VALUE = "hunter2-correct-horse\n";
@@ -59,18 +59,35 @@ describe("secret files", () => {
 		expect(secretsDir(h, "..")).toBeUndefined();
 	});
 
-	test("Windows: each folder gets the user and SYSTEM only, passed down to its files; icacls failing is an error", () => {
+	test("Windows: each folder gets the user and SYSTEM only and must allow no one else; icacls failing is an error", () => {
+		const WIN_SID = "S-1-5-21-1004336348-1177238915-682003330-1001";
+		const dir = home();
 		const calls: string[][] = [];
+		let dacl = `D:PAI(A;OICI;FA;;;SY)(A;OICI;FA;;;${WIN_SID})`;
 		const run = ((cmd: string, args: string[]) => {
 			calls.push([cmd, ...args]);
-			if (cmd === "whoami") return { status: 0, stdout: '"pc\\\\ana","S-1-5-21-1004336348-1177238915-682003330-1001"\r\n', stderr: "" };
-			return { status: args[0]?.includes("denied") ? 5 : 0, stdout: "", stderr: args[0]?.includes("denied") ? "Access is denied." : "" };
+			if (cmd === "whoami") return { status: 0, stdout: `"pc\\\\ana","${WIN_SID}"\r\n`, stderr: "" };
+			if (args[0]?.includes("denied")) return { status: 5, stdout: "", stderr: "Access is denied." };
+			// `icacls <dir> /save <file>`: the folder's name, then its DACL, UTF-16 with a BOM.
+			if (args[1] === "/save") fs.writeFileSync(args[2]!, Buffer.from(`\ufeffsecrets\r\n${dacl}\r\n`, "utf16le"));
+			return { status: 0, stdout: "", stderr: "" };
 		}) as unknown as typeof spawnSync;
-		const sid = currentWindowsSid(run);
-		expect(sid).toBe("S-1-5-21-1004336348-1177238915-682003330-1001");
-		protectWindowsDir("C:\\Users\\ana\\.teleflock\\secrets", sid, run);
-		expect(calls.at(-1)).toEqual(["icacls", "C:\\Users\\ana\\.teleflock\\secrets", "/inheritance:r", "/grant:r", `*${sid}:(OI)(CI)F`, "*S-1-5-18:(OI)(CI)F", "/q"]);
-		expect(() => protectWindowsDir("D:\\denied\\secrets", sid, run)).toThrow(/Access is denied/);
+		expect(currentWindowsSid(run)).toBe(WIN_SID);
+		protectWindowsDir(dir, WIN_SID, run);
+		expect(calls.find(c => c[2] === "/inheritance:r")).toEqual(["icacls", dir, "/inheritance:r", "/grant:r", `*${WIN_SID}:(OI)(CI)F`, "*S-1-5-18:(OI)(CI)F", "/q"]);
+		// A folder that already existed keeps another account's explicit entry through icacls: refused.
+		dacl = `D:PAI(A;OICI;FA;;;SY)(A;OICI;FA;;;${WIN_SID})(A;OICI;FR;;;WD)(A;OICI;0x1200a9;;;S-1-5-21-9-9-9-1002)`;
+		expect(() => protectWindowsDir(dir, WIN_SID, run)).toThrow(/WD, S-1-5-21-9-9-9-1002/);
+		expect(fs.readdirSync(dir)).toEqual([]);
+		expect(() => protectWindowsDir("D:\\denied\\secrets", WIN_SID, run)).toThrow(/Access is denied/);
+	});
+
+	test("reading a saved DACL: aliases, a null DACL, no DACL at all", () => {
+		const admin = "S-1-5-21-1-2-3-500";
+		expect(foreignAllowed("secrets\r\nD:PAI(A;OICI;FA;;;SY)(A;OICI;FA;;;LA)(D;OICI;FA;;;WD)\r\n", admin)).toEqual([]);
+		expect(foreignAllowed("secrets\r\nD:PAI(A;OICI;FA;;;SY)(A;OICI;FA;;;LA)\r\n", "S-1-5-21-1-2-3-1001")).toEqual(["LA"]);
+		expect(foreignAllowed("D:\\data\\secrets\r\nD:NO_ACCESS_CONTROL\r\n", admin)).toEqual(["everyone (no DACL)"]);
+		expect(foreignAllowed("D:\\data\\secrets\r\n", admin)).toEqual(["anyone (no DACL found)"]);
 	});
 });
 

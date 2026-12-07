@@ -11,7 +11,7 @@
 // dispatch (socket callbacks, timers, promise chains, session listeners, dialog wrappers) is wrapped,
 // and the ticker goes through `ctx.setInterval`.
 import fs from "node:fs";
-import { spawnSync } from "node:child_process";
+import { spawnSync, type SpawnSyncReturns } from "node:child_process";
 import crypto from "node:crypto";
 import net from "node:net";
 import os from "node:os";
@@ -7921,10 +7921,43 @@ export function currentWindowsSid(run: typeof spawnSync = spawnSync): string {
 /** Windows: gives `dir` a DACL of the user `sid` and SYSTEM only, passed down to every folder and
  *  file made in it, as tf-hostd's `secure.rs` does through the Windows API (Node sets no DACL, so a
  *  new folder or file would take whatever its parent passes down: from a shared parent, other users'
- *  read access). Throws when icacls fails: a secret is never written where others might read it. */
+ *  read access). icacls removes the inherited entries and replaces the user's and SYSTEM's, but keeps
+ *  another account's explicit entry on a folder that already existed, so the result is read back
+ *  (`icacls /save`: the DACL as SDDL) and must allow nobody else. Throws otherwise: a secret is never
+ *  written where others might read it. */
 export function protectWindowsDir(dir: string, sid: string, run: typeof spawnSync = spawnSync): void {
-	const r = run("icacls", [dir, "/inheritance:r", "/grant:r", `*${sid}:(OI)(CI)F`, "*S-1-5-18:(OI)(CI)F", "/q"], { encoding: "utf8", windowsHide: true });
-	if (r.status !== 0) throw new Error(`could not make ${dir} private (icacls: ${String(r.stderr || r.stdout || r.error?.message || r.status).trim()})`);
+	const opts = { encoding: "utf8", windowsHide: true } as const;
+	const failed = (r: SpawnSyncReturns<string>) => String(r.stderr || r.stdout || r.error?.message || r.status).trim();
+	const set = run("icacls", [dir, "/inheritance:r", "/grant:r", `*${sid}:(OI)(CI)F`, "*S-1-5-18:(OI)(CI)F", "/q"], opts);
+	if (set.status !== 0) throw new Error(`could not make ${dir} private (icacls: ${failed(set)})`);
+	const saved = path.join(dir, `.acl-${crypto.randomBytes(6).toString("hex")}`);
+	let text: string;
+	try {
+		const save = run("icacls", [dir, "/save", saved, "/q"], opts);
+		if (save.status !== 0) throw new Error(`could not read ${dir}'s permissions (icacls: ${failed(save)})`);
+		text = fs.readFileSync(saved).toString("utf16le");
+	} finally {
+		fs.rmSync(saved, { force: true });
+	}
+	const others = foreignAllowed(text, sid);
+	if (others.length) throw new Error(`${dir} also lets ${others.join(", ")} in: not storing a secret there`);
+}
+
+/** Who else than the user `sid` and SYSTEM the DACL in `saved` (`icacls /save`: a line with the
+ *  folder's name, then one with its DACL in SDDL, `D:PAI(A;OICI;FA;;;SY)…`) allows in, every kind
+ *  of allow entry counted. A null DACL lets everyone in, a file without a DACL line is read as
+ *  letting anyone in. SDDL names the built-in Administrator and Guest accounts by alias (`LA`, `LG`). */
+export function foreignAllowed(saved: string, sid: string): string[] {
+	const dacl = saved
+		.split(/\r?\n/)
+		.map(l => l.replace(/^\ufeff/, "").trim())
+		.find(l => /^D:(?:NO_ACCESS_CONTROL|[A-Z]*(?:\(|$))/.test(l));
+	if (dacl === undefined) return ["anyone (no DACL found)"];
+	if (dacl.startsWith("D:NO_ACCESS_CONTROL")) return ["everyone (no DACL)"];
+	const own = new Set([sid, "SY", "S-1-5-18", ...(sid.endsWith("-500") ? ["LA"] : []), ...(sid.endsWith("-501") ? ["LG"] : [])]);
+	const out: string[] = [];
+	for (const m of dacl.matchAll(/\((?:A|OA|XA|ZA);[^;]*;[^;]*;[^;]*;[^;]*;([^;)]+)/g)) if (!own.has(m[1]!) && !out.includes(m[1]!)) out.push(m[1]!);
+	return out;
 }
 
 function privateDir(dir: string): void {
