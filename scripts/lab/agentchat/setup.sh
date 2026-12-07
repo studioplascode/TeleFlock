@@ -17,16 +17,17 @@
 # Prepares: the omp agent dir (models.yml, config.yml: every role on the mock, yolo, no wizard, no
 # speculative launch or completion probe), the devserver data dir (hosts.json: one `local` host, id
 # `lab`, on herdr session tf-lab-<lab>), the work folder <lab home>/src/chat-lab (a git repo with one
-# commit) the agents start in, and old-bridge.ts: the bridge of the last release (git HEAD), for the
-# driver's older-bridge case.
+# commit) the agents start in, and old-bridge.ts: the bridge of 0.8.1 (tag v0.8.1, 2.2.0, the newest
+# without `caps.agentChat`; omp 19.4 refuses to load it, so the agent is served through omp's
+# collab), for the driver's older-bridge case.
 # Starts: herdr (session tf-lab-<lab>, omp integration installed), the mock (127.0.0.1:18791),
 # tf-devserver (127.0.0.1:7471; it deploys and attaches tf-hostd with the lab's TF_HOSTD_HOME, relay
 # port 47791), vite (127.0.0.1:1471). Prints the page URL; /tmp/tf-lab-<lab>/lab.env has every path.
 #
-# Prompts to the main agent (the mock keys on the marker; see mock.ts):
-#   ACB-TREE  the scripted tree: spawns, a broadcast, a progress note, a question that wakes a
-#             finished worker and omp's wake relay back, an unknown recipient, a send to itself,
-#             results; ends with `ACB-LAB tree done`
+# Prompts to the main agent (the mock keys on the marker; see mock.ts; omp ≥ 19.4):
+#   ACB-TREE  the scripted tree: spawns, a subagent's broadcast omp refuses, Main's broadcast, a
+#             progress note, a question that wakes a finished worker and omp's wake relay back, an
+#             unknown recipient, a send to itself, results; ends with `ACB-LAB tree done`
 #   ACB-PING  Main asks the idle Orchestrator, which writes back; ends with `ACB-LAB ping done`
 # Scripted run with every check (live, after a tf-hostd restart, an older bridge):
 #   bun scripts/lab/agentchat/drive.ts <lab>        (--help for its options)
@@ -41,7 +42,7 @@ hostd="$repo/target/shared/debug/tf-hostd"
 devserver="$repo/target/shared/debug/tf-devserver"
 omp="${HOME:-/root}/.local/bin/omp"
 fresh=0
-usage() { sed -n '2,36p' "$0" | sed 's/^# \{0,1\}//'; }
+usage() { sed -n '2,35p' "$0" | sed 's/^# \{0,1\}//'; }
 while [ $# -gt 0 ]; do
   case "$1" in
     --hostd) hostd="$2"; shift 2 ;;
@@ -90,7 +91,7 @@ pin "$devserver" "$root/pinned/tf-devserver"
 omp="$root/bin/omp" hostd="$root/pinned/tf-hostd" devserver="$root/pinned/tf-devserver"
 lab_path="$("$run" "$lab" --print-env | sed -n 's/^PATH=//p')"
 for rc in .profile .bashrc; do printf 'export PATH="%s:%s"\n' "$root/bin" "$lab_path" >"$home/$rc"; done
-git -C "$repo" show HEAD:host/teleflock-bridge/teleflock-bridge.ts >"$root/old-bridge.ts"
+git -C "$repo" show v0.8.1:host/teleflock-bridge/teleflock-bridge.ts >"$root/old-bridge.ts"
 
 "$run" "$lab" -- true # creates the lab's directories
 agent="$root/omp-agent"
@@ -159,7 +160,7 @@ LOGS=$logs
 WS=ws://127.0.0.1:$dev_port/ws?token=$token
 URL=$url
 EOF
-echo "lab $lab ready ($("$hostd" --version); $("$root/bin/omp" --version))"
+echo "lab $lab ready ($("$run" "$lab" -- "$hostd" --version); $("$run" "$lab" -- "$root/bin/omp" --version))"
 printf '  %-9s %s\n' \
   herdr "pid $(cat "$logs/herdr.pid"), session $session, log $logs/herdr.log" \
   mock "pid $(cat "$logs/mock.pid"), 127.0.0.1:$mock_port, log $logs/mock.log" \

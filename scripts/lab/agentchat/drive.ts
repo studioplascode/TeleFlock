@@ -3,8 +3,8 @@
  * Agent chat lab driver: does over the lab devserver's /ws what the app's message board does (the
  * same frames: `{id, hostId, method, params}` → `{id, result | error}`; `{event}` frames are
  * ignored) and checks the board's data, `session.agentChat`, against the tree the mock plays (see
- * mock.ts). Run it after setup.sh, outside the lab (it talks to 127.0.0.1, and to the lab's
- * tf-hostd and herdr through scripts/lab/run):
+ * mock.ts; omp ≥ 19.4: only the main agent may broadcast). Run it after setup.sh, outside the lab
+ * (it talks to 127.0.0.1, and to the lab's tf-hostd and herdr through scripts/lab/run):
  *
  *   bun scripts/lab/agentchat/drive.ts <lab> [--only LIST] [--agent ID]
  *     --only LIST  comma-separated phases, in order (default: live,restart,ping,old)
@@ -15,18 +15,20 @@
  *            (epoch + after) while the tree runs, then sends what the user sends from the board
  *            (`agent.subagent` chat: one subagent, then all three as one broadcast); checks every
  *            message of the tree once, in causal order, with sender, recipients, flags, reply link and
- *            receipts; the incremental copy equals a full fetch; the session meta names the log
+ *            receipts (a subagent's broadcast refused with omp's words); the incremental copy equals
+ *            a full fetch; the session meta names the log
  *   restart  stops tf-hostd (`tf-hostd stop`; the devserver attaches a new daemon), waits for the
  *            agent's bridge, checks a new epoch and the log rebuilt from the session files: the same
  *            messages, once each, in the same order; receipts as omp's files tell them
  *   ping     prompts ACB-PING (Main asks the idle Orchestrator, which writes back): both messages
  *            once, live, after the restart
- *   old      the bridge of the last release (old-bridge.ts, 2.2.0: no `caps.agentChat`) for a second
- *            agent `oldchat`: its log is not live and comes from the transcript files alone; the
- *            same tree's messages once each
+ *   old      the bridge of 0.8.1 (old-bridge.ts, 2.2.0, the newest without `caps.agentChat`) for a
+ *            second agent `oldchat`: omp 19.4 refuses to load it, so TeleFlock serves the agent
+ *            through omp's collab; its log is not live and comes from the transcript files alone;
+ *            the same tree's messages once each
  * Exit 0 when every check passed. The last log of each phase is printed as a table.
  */
-import { copyFileSync, existsSync, readFileSync } from "node:fs";
+import { copyFileSync, existsSync, readdirSync, readFileSync } from "node:fs";
 import { join } from "node:path";
 
 type Json = Record<string, any>;
@@ -232,7 +234,8 @@ interface Want {
 	wakeRelay?: boolean;
 	/** `key` of the message it answers. */
 	replyTo?: string;
-	/** Per recipient: the outcomes that are right (the first one is what the lab normally sees). */
+	/** Per receipt (by recipient; a broadcast omp refused has one, `all`): the outcomes that are
+	 *  right once it settled (the first one is what the lab normally sees). */
 	outcomes: Record<string, string[]>;
 	/** The error a failed receipt carries (a part of it). */
 	error?: string;
@@ -240,29 +243,36 @@ interface Want {
 	after?: string[];
 }
 
+/** omp queued it for a busy recipient (`injected`): `received` once the recipient's transcript has
+ *  it, live (the host reads the transcripts again while a message waits) and rebuilt alike. */
+const QUEUED = ["received"];
 const TREE: Want[] = [
-	{ key: "plan", text: "ACB orch→all:", from: O, to: ["Main", A, B], broadcast: true, outcomes: { Main: ["injected"], [A]: ["injected"], [B]: ["injected"] } },
-	{ key: "main", text: "ACB main→orch: Got the plan", from: "Main", to: [O], outcomes: { [O]: ["injected"] }, after: ["plan"] },
-	{ key: "progress", text: "ACB a→orch (progress):", from: A, to: [O], progress: true, outcomes: { [O]: ["injected"] }, after: ["plan"] },
+	// omp ≥ 19 lets only the main agent broadcast: the Orchestrator's `write agent://all` is refused
+	// before any delivery (omp 18 sent it to every agent), so it went to no one and failed with omp's
+	// words. Main broadcasts the plan instead.
+	{ key: "refused", text: "ACB orch→all:", from: O, to: [], broadcast: true, outcomes: { all: ["failed"] }, error: "Only the main agent can broadcast" },
+	{ key: "ask-main", text: "ACB orch→main: Please broadcast", from: O, to: ["Main"], outcomes: { Main: QUEUED }, after: ["refused"] },
+	{ key: "plan", text: "ACB main→all:", from: "Main", to: [O, A, B], broadcast: true, outcomes: { [O]: QUEUED, [A]: QUEUED, [B]: QUEUED }, after: ["ask-main"] },
+	{ key: "progress", text: "ACB a→orch (progress):", from: A, to: [O], progress: true, outcomes: { [O]: QUEUED }, after: ["plan"] },
 	{ key: "ask", text: "ACB a→b:", from: A, to: [B], outcomes: { [B]: ["woken", "revived"] }, after: ["progress"] },
-	{ key: "relay", text: "ACB b→a:", from: B, to: [A], wakeRelay: true, replyTo: "ask", outcomes: { [A]: ["injected"] }, after: ["ask"] },
+	{ key: "relay", text: "ACB b→a:", from: B, to: [A], wakeRelay: true, replyTo: "ask", outcomes: { [A]: QUEUED }, after: ["ask"] },
 	{ key: "nobody", text: "ACB a→nobody:", from: A, to: ["Nobody"], outcomes: { Nobody: ["failed"] }, error: "Unknown agent", after: ["relay"] },
 	{ key: "self", text: "ACB a→a:", from: A, to: [A], outcomes: { [A]: ["failed"] }, error: "yourself", after: ["nobody"] },
-	{ key: "report", text: "ACB a→orch: The API is up", from: A, to: [O], outcomes: { [O]: ["injected"] }, after: ["self"] },
+	{ key: "report", text: "ACB a→orch: The API is up", from: A, to: [O], outcomes: { [O]: QUEUED }, after: ["self"] },
 ];
 const USER: Want[] = [
-	{ key: "user-a", text: "ACB user→a:", from: "user", to: [A], outcomes: { [A]: ["injected"] }, after: ["report"] },
-	{ key: "user-all", text: "ACB user→all:", from: "user", to: [O, A, B], broadcast: true, outcomes: { [O]: ["injected"], [A]: ["injected"], [B]: ["injected"] }, after: ["user-a"] },
+	{ key: "user-a", text: "ACB user→a:", from: "user", to: [A], outcomes: { [A]: QUEUED }, after: ["report"] },
+	{ key: "user-all", text: "ACB user→all:", from: "user", to: [O, A, B], broadcast: true, outcomes: { [O]: QUEUED, [A]: QUEUED, [B]: QUEUED }, after: ["user-a"] },
 ];
 const PING: Want[] = [
 	{ key: "ping", text: "ACB main→orch: Still there", from: "Main", to: [O], outcomes: { [O]: ["woken", "revived"] } },
-	{ key: "pong", text: "ACB orch→main: Still here", from: O, to: ["Main"], outcomes: { Main: ["woken", "injected"] }, after: ["ping"] },
+	{ key: "pong", text: "ACB orch→main: Still here", from: O, to: ["Main"], outcomes: { Main: ["woken", ...QUEUED] }, after: ["ping"] },
 ];
 
-/** Checks `msgs` (a log, oldest first) against `wants`: each once, fields, receipts, order.
- *  `filesOnly`: no tap; omp's transcript rows of a wake relay do not always say so (its `wait`
- *  result can lack `wakeRelay`), so only its reply link is checked. */
-function checkLog(label: string, msgs: Json[], wants: Want[], opts: { outcomes?: (w: Want, to: string) => string[]; filesOnly?: boolean } = {}): Map<string, Json> {
+/** Checks `msgs` (a log, oldest first) against `wants`: each once, fields, receipts, order. The
+ *  files tell a wake relay as the tap does: omp 19.4 hands every message to its recipient as an
+ *  `irc:incoming` row with omp's flags (omp 18.15's `wait` result could lack `wakeRelay`). */
+function checkLog(label: string, msgs: Json[], wants: Want[]): Map<string, Json> {
 	const found = new Map<string, Json>();
 	for (const w of wants) {
 		const hits = msgs.filter(m => String(m.text).startsWith(w.text));
@@ -270,12 +280,13 @@ function checkLog(label: string, msgs: Json[], wants: Want[], opts: { outcomes?:
 		const m = hits[0];
 		if (!m) continue;
 		found.set(w.key, m);
-		const flags = (x: Json) => `broadcast=${!!x.broadcast} progress=${!!x.progress}${opts.filesOnly && w.wakeRelay ? "" : ` wakeRelay=${!!x.wakeRelay}`}`;
-		check(`${label}: ${w.key}: from ${w.from} to ${w.to.join(", ")}`, m.from === w.from && JSON.stringify([...m.to].sort()) === JSON.stringify([...w.to].sort()), `${m.from} → ${m.to.join(", ")}`);
+		const flags = (x: Json) => `broadcast=${!!x.broadcast} progress=${!!x.progress} wakeRelay=${!!x.wakeRelay}`;
+		check(`${label}: ${w.key}: from ${w.from} to ${w.to.join(", ") || "no one"}`, m.from === w.from && JSON.stringify([...m.to].sort()) === JSON.stringify([...w.to].sort()), `${m.from} → ${m.to.join(", ") || "no one"}`);
 		check(`${label}: ${w.key}: ${flags(w)}`, flags(m) === flags(w), flags(m));
 		const got = Object.fromEntries((m.receipts ?? []).map((r: Json) => [r.to, r]));
-		const ok = w.to.every(to => (opts.outcomes?.(w, to) ?? w.outcomes[to] ?? []).includes(got[to]?.outcome)) && (m.receipts ?? []).length === w.to.length;
-		check(`${label}: ${w.key}: receipts ${w.to.map(to => `${to}:${(opts.outcomes?.(w, to) ?? w.outcomes[to] ?? []).join("|")}`).join(" ")}`, ok, receipts(m));
+		const legs = Object.keys(w.outcomes);
+		const ok = legs.every(to => w.outcomes[to]!.includes(got[to]?.outcome)) && (m.receipts ?? []).length === legs.length;
+		check(`${label}: ${w.key}: receipts ${legs.map(to => `${to}:${w.outcomes[to]!.join("|")}`).join(" ")}`, ok, receipts(m));
 		if (w.error) check(`${label}: ${w.key}: the failure says why`, (m.receipts ?? []).some((r: Json) => String(r.error ?? "").includes(w.error!)), (m.receipts ?? []).map((r: Json) => r.error).join(" | "));
 	}
 	for (const w of wants) {
@@ -303,20 +314,27 @@ function table(label: string, msgs: Json[]): void {
 	const t = (ms: number) => new Date(ms).toISOString().slice(11, 23);
 	for (const m of msgs) {
 		const flags = [m.broadcast && "broadcast", m.progress && "progress", m.wakeRelay && "wakeRelay", m.replyTo && `replyTo ${m.replyTo}`].filter(Boolean).join(", ");
-		console.log(`  ${m.id.padEnd(4)} ${t(m.at)} ${m.from} → ${m.to.join(", ")}${flags ? ` [${flags}]` : ""}: ${JSON.stringify(String(m.text).slice(0, 70))}  {${receipts(m)}}`);
+		console.log(`  ${m.id.padEnd(4)} ${t(m.at)} ${m.from} → ${m.to.join(", ") || "no one"}${flags ? ` [${flags}]` : ""}: ${JSON.stringify(String(m.text).slice(0, 70))}  {${receipts(m)}}`);
 	}
 }
 
-/** Follows the log until `done` holds (every 400 ms, incrementally). */
+/** Follows the log until `done` holds (every 400 ms, incrementally); on giving up, shows what the
+ *  board got. */
 async function follow(board: Board, secs: number, done: (msgs: Json[]) => boolean): Promise<Json[]> {
 	return until("the board never got every message", secs, async () => {
 		await board.fetch();
 		const msgs = board.messages();
 		return done(msgs) ? msgs : undefined;
-	}, 400);
+	}, 400).catch(e => {
+		table("the board when following gave up", board.messages());
+		throw e;
+	});
 }
 
-const settledReceipts = (msgs: Json[], wants: Want[]) => wants.every(w => msgs.some(m => String(m.text).startsWith(w.text) && (m.receipts ?? []).length === w.to.length && m.receipts.every((r: Json) => r.outcome !== "pending")));
+/** Every message of `wants` is on the board with its receipts settled: omp's outcome known and, for
+ *  one omp queued (`injected`), the recipient has it. */
+const settledReceipts = (msgs: Json[], wants: Want[]) =>
+	wants.every(w => msgs.some(m => String(m.text).startsWith(w.text) && (m.receipts ?? []).length === Object.keys(w.outcomes).length && m.receipts.every((r: Json) => r.outcome !== "pending" && r.outcome !== "injected")));
 
 async function meta(agentId: string): Promise<Json | undefined> {
 	return (await call("session.open", { agentId, limit: 1 })).meta?.agentChat;
@@ -352,7 +370,9 @@ for (const phase of order) {
 		const started = await startAgent("chatlab");
 		agentId = started.agentId;
 		const exe = Bun.spawnSync(["readlink", "-f", `/proc/${started.first.omp.pid}/exe`]).stdout.toString().trim();
-		check("the agent runs the lab's pinned omp 18.15.0", exe === env.OMP && String(started.first.omp.version).includes("18.15.0"), `${exe}, ${started.first.omp.version}`);
+		// The version of the omp the lab pinned (`omp --version` prints `omp/<version>`), asked inside the lab.
+		const pinned = Bun.spawnSync([RUN, lab!, "--", env.OMP!, "--version"], { stdout: "pipe", stderr: "pipe" }).stdout.toString().trim().replace(/^omp\//, "");
+		check(`the agent runs the lab's pinned omp ${pinned}`, !!pinned && exe === env.OMP && String(started.first.omp.version).includes(pinned), `${exe}, ${started.first.omp.version}`);
 		const before = await meta(agentId);
 		check("the session meta names a live log (bridge 2.3.0, caps.agentChat)", before?.live === true && typeof before.epoch === "string", JSON.stringify(before));
 		const board = new Board(agentId);
@@ -387,10 +407,9 @@ for (const phase of order) {
 		const board = new Board(agentId);
 		const msgs = await follow(board, 60, x => x.length >= before.messages.length).catch(() => board.messages());
 		table("after the restart (rebuilt from the session files)", msgs);
-		// What omp's files cannot tell: a wake relay has no sender-side record (omp sends it, not a
-		// `write` call), and the user's request is not in a file (the subagent's prompt is), so their
-		// receipts are what the recipients' files show.
-		checkLog("restart", msgs, [...TREE, ...USER], { filesOnly: true, outcomes: (w, to) => (w.key === "relay" || w.from === "user" ? ["received"] : w.outcomes[to]!) });
+		// The files tell the same receipts: omp's outcome from the sender's `write` result, `received`
+		// from the recipient's transcript (a wake relay and the user's messages have no sender record).
+		checkLog("restart", msgs, [...TREE, ...USER]);
 		const shape = (x: Json[]) => x.map(y => `${y.from}>${[...y.to].sort().join(",")}:${y.text}`);
 		check("restart: the same messages as before the restart, in the same order", JSON.stringify(shape(msgs)) === JSON.stringify(shape(before.messages)), `${msgs.length} vs ${before.messages.length}`);
 	}
@@ -407,6 +426,9 @@ for (const phase of order) {
 		check("ping: still a live log after the restart", page.live === true);
 	}
 	if (phase === "old") {
+		// 0.8.1's bridge (2.2.0), the newest without `caps.agentChat`, imports pi-tui modules omp 19.4
+		// dropped: omp refuses to load it, and TeleFlock serves the agent through omp's collab, as it
+		// does any omp without its bridge. Either way the log comes from the transcript files alone.
 		const ext = join(env.HOSTD_HOME!, "ext", "teleflock-bridge.ts");
 		const keep = `${ext}.lab-keep`;
 		copyFileSync(ext, keep);
@@ -417,12 +439,20 @@ for (const phase of order) {
 		} finally {
 			copyFileSync(keep, ext);
 		}
-		const hello = await until("hostd never logged the old agent's bridge", 30, async () =>
-			readFileSync(join(env.HOSTD_HOME!, "hostd.log"), "utf8")
-				.split("\n")
-				.find(l => l.includes("bridge connected") && l.includes(`pid=${old.first.omp.pid}`)),
+		const pid = old.first.omp.pid;
+		const ompLogs = join(env.ROOT!, "home", ".omp", "logs");
+		const lineOf = (files: string[], match: (l: string) => boolean) => files.flatMap(f => readFileSync(f, "utf8").split("\n")).find(match);
+		const refused = await until("omp never logged the old bridge's load", 30, async () =>
+			lineOf(readdirSync(ompLogs).filter(f => f.endsWith(`.${pid}.log`)).map(f => join(ompLogs, f)), l => l.includes("Failed to load extension") && l.includes("teleflock-bridge.ts")),
+		).catch(() => undefined);
+		const joined = await until("hostd never joined the old agent's omp session", 30, async () =>
+			lineOf([join(env.HOSTD_HOME!, "hostd.log")], l => l.includes("joined omp session") && l.includes(`pid=${pid}`)),
+		).catch(() => undefined);
+		check(
+			"old: omp does not load 0.8.1's bridge (2.2.0); TeleFlock serves the agent through omp's collab",
+			!!refused && !!joined && old.first.omp.bridge === false,
+			`${refused?.replace(/^.*"error":"/, "").slice(0, 150) ?? "omp logged no refusal"}; ${joined ? "collab joined" : "no collab"}; bridge ${old.first.omp.bridge}`,
 		);
-		check("old: the agent loaded the last release's bridge (2.2.0)", hello.includes("version=2.2.0"), hello.replace(/^.*bridge connected/, "bridge connected"));
 		const m = await meta(old.agentId);
 		check("old: the meta names a log that is not live (no caps.agentChat)", m?.live === false, JSON.stringify(m));
 		const board = new Board(old.agentId);
@@ -430,7 +460,7 @@ for (const phase of order) {
 		table("older bridge (transcript files only)", msgs);
 		// Without the tap, a leg's outcome is what omp's files hold: the sender's `write` result (its
 		// receipts), else the recipient's row (`received`).
-		checkLog("old", msgs, [...TREE, ...USER], { filesOnly: true, outcomes: (w, to) => (w.key === "relay" ? ["received"] : w.outcomes[to]!) });
+		checkLog("old", msgs, [...TREE, ...USER]);
 		check("old: the log says it is not live", board.live === false);
 	}
 }

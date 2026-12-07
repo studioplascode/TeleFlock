@@ -4,14 +4,18 @@
  * lab's models.yml; POST /v1/messages with `stream: true`, SSE `message_start` … `content_block_*`
  * … `message_delta` / `message_stop`). Keyless, never calls anything.
  *
- * It plays one agent tree whose agents talk over omp's IRC (`write agent://…`, `wait`); every
- * message text starts with `ACB <from>→<to>`:
- *   Main (prompt `ACB-TREE`)        spawns Orchestrator and waits; answers the Orchestrator's plan
- *                                   (`ACB main→orch`); ends with `ACB-LAB tree done` once the
+ * It plays one agent tree whose agents talk over omp's IRC (`write agent://…`, `wait`) by omp
+ * 19.4's rules (only the main agent may write `agent://all`; a subagent's `yield` takes an object);
+ * every message text starts with `ACB <from>→<to>`:
+ *   Main (prompt `ACB-TREE`)        spawns Orchestrator and waits; asked by the Orchestrator, it
+ *                                   broadcasts the plan (`ACB main→all`, `agent://all`: omp sends
+ *                                   it to every running or idle agent but Main: the Orchestrator
+ *                                   and both workers); ends with `ACB-LAB tree done` once the
  *                                   Orchestrator's result is in
- *   Orchestrator (`ACB-ROLE orchestrator`)  spawns WorkerA and WorkerB, broadcasts the plan
- *                                   (`agent://all`: omp sends it to every running or idle agent:
- *                                   Main and both workers), waits until both results are in
+ *   Orchestrator (`ACB-ROLE orchestrator`)  spawns WorkerA and WorkerB, tries to broadcast the plan
+ *                                   (`ACB orch→all`: omp refuses it, "Only the main agent can
+ *                                   broadcast"), asks Main to broadcast it (`ACB orch→main`), waits
+ *                                   until both results are in
  *   WorkerB (`ACB-ROLE worker-b`)   polls (`bash sleep 1`) until the plan arrived, then finishes;
  *                                   woken later by WorkerA's question, it answers in its wake turn,
  *                                   which omp relays back to WorkerA (`wakeRelay`, `replyTo`)
@@ -23,7 +27,8 @@
  * Later prompts to Main:
  *   `ACB-PING`  Main asks the idle Orchestrator `ACB main→orch: Still there…`; woken, the
  *               Orchestrator writes back `ACB orch→main: Still here.` (omp relays no wake turn to
- *               the agent that spawned it), which wakes Main: `ACB-LAB ping done`
+ *               the agent that spawned it: it gets the turn's end as a job), which wakes Main:
+ *               `ACB-LAB ping done`
  * What the user sends a subagent from TeleFlock (`ACB user→…`) gets a one-line answer.
  * A subagent finishes through omp's `yield` tool when it is offered one, else with its last text.
  *
@@ -31,10 +36,10 @@
  * which of its scripted tool calls the history holds (the mock's tool_use ids name the step), and
  * what reached it (texts of user messages and tool results). Two gates hold a response (pinging the
  * stream meanwhile) until something happened elsewhere; the mock serves the whole tree, so it knows:
- *   the Orchestrator's broadcast waits until both workers asked for their first step (their
- *   sessions exist and stream, so omp injects the plan into both);
- *   WorkerA's question to WorkerB waits until WorkerB's final step went out 2 s ago (it is idle, so
- *   omp wakes it).
+ *   Main's broadcast waits until both workers asked for their first step (their sessions exist and
+ *   stream, so omp injects the plan into both);
+ *   WorkerA's question to WorkerB waits until WorkerB, its result given, sent its latest step 2 s
+ *   ago (the end of its backgrounded poll gives it one more turn), so it is idle and omp wakes it.
  * A new tree (Main's first `ACB-TREE` step) clears the gates. Every other request (session title,
  * side calls) gets a short text.
  *
@@ -161,7 +166,8 @@ interface Step {
 
 const WORKER_TASK = (role: string, name: string, does: string) =>
 	`ACB-ROLE ${role}\nYou are ${name} of the agent chat lab. ${does} Talk to the other agents with \`write agent://<id>\`; finish with your result.`;
-const ORCH_TASK = "ACB-ROLE orchestrator\nYou orchestrate the agent chat lab: spawn WorkerA (the API) and WorkerB (the UI), broadcast the plan, wait for both results and report them.";
+const ORCH_TASK = "ACB-ROLE orchestrator\nYou orchestrate the agent chat lab: spawn WorkerA (the API) and WorkerB (the UI), get the plan to both, wait for both results and report them.";
+const PLAN = "Plan: WorkerA builds the API, WorkerB the UI. Tell each other your ports and report to the Orchestrator.";
 
 function decide(v: View, tools: Tools): Step {
 	const has = (step: string) => v.steps.includes(step);
@@ -172,10 +178,10 @@ function decide(v: View, tools: Tools): Step {
 	const write = (kind: string, to: string, content: string, extra: Partial<Step> = {}) => call(kind, tools.names.write, { path: `agent://${to}`, content }, `Messaging ${to.split("?")[0]}`, extra);
 	const wait = (kind: string) => call(kind, tools.names.wait, {}, "Waiting for the others");
 	const poll = (kind: string) => call(kind, tools.names.bash, { command: "sleep 1" }, "Waiting for the plan");
-	/** A subagent's result: omp's `yield` when offered, else its last text. */
+	/** A subagent's result: omp's `yield` when offered (its `data` is an object), else its last text. */
 	const finish = (role: string, result: string, extra: Partial<Step> = {}): Step =>
 		tools.names.yield && !has(`${role}-done`)
-			? call(`${role}-done`, tools.names.yield, { data: result }, "Submitting the result", extra)
+			? call(`${role}-done`, tools.names.yield, { data: { result } }, "Submitting the result", extra)
 			: { kind: `${role}-done`, text: result, ...extra };
 	const finished = (role: string, result: string) => has(`${role}-done`) || v.said.includes(result.slice(0, 24));
 
@@ -196,8 +202,14 @@ function decide(v: View, tools: Tools): Step {
 					},
 				});
 			}
-			if (heard("ACB-RESULT orchestrator")) return { kind: "main-done", text: "ACB-LAB tree done: the Orchestrator reported both workers." };
-			if (heard("ACB orch→all") && !has("main-reply")) return write("main-reply", "Orchestrator", "ACB main→orch: Got the plan. Report when both workers are done.");
+			// Its report is in: anything after (a job's end, a notice) gets a short text.
+			if (heard("ACB-RESULT orchestrator")) return v.said.includes("ACB-LAB tree done") ? { kind: "main-noted", text: "ACB-LAB noted." } : { kind: "main-done", text: "ACB-LAB tree done: the Orchestrator reported both workers." };
+			// Only the main agent may broadcast (omp ≥ 19): it sends the plan the Orchestrator could not.
+			if (heard("ACB orch→main: Please broadcast") && !has("main-all"))
+				return write("main-all", "all", `ACB main→all: ${PLAN}`, {
+					gate: () => firstAsked.has("worker-a") && firstAsked.has("worker-b"),
+					gateMs: 60_000,
+				});
 			if (count("main-wait") >= MAX_LOOPS) return { kind: "main-done", text: "ACB-LAB gave up waiting for the Orchestrator." };
 			return wait("main-wait");
 		}
@@ -210,11 +222,10 @@ function decide(v: View, tools: Tools): Step {
 				if (tools.batch) return call("orch-task", tools.names.task, { context: "# Goal\nThe agent chat lab's workers.", tasks: [a, b] }, "Starting the workers");
 				return has("orch-task-a") ? call("orch-task", tools.names.task, b, "Starting WorkerB") : call("orch-task-a", tools.names.task, a, "Starting WorkerA");
 			}
-			if (!has("orch-all"))
-				return write("orch-all", "all", "ACB orch→all: Plan: WorkerA builds the API, WorkerB the UI. Tell each other your ports and report to me.", {
-					gate: () => firstAsked.has("worker-a") && firstAsked.has("worker-b"),
-					gateMs: 60_000,
-				});
+			// omp refuses a subagent's broadcast before delivery ("Only the main agent can broadcast"):
+			// the board shows it failed, with omp's text. Main sends the plan instead.
+			if (!has("orch-all")) return write("orch-all", "all", `ACB orch→all: ${PLAN}`);
+			if (!has("orch-ask")) return write("orch-ask", "Main", "ACB orch→main: Please broadcast the plan; omp lets only you write to everyone.");
 			const result = "ACB-RESULT orchestrator: the API runs on port 7421, the UI on 7420.";
 			// Its last text is its result (a later notice, a background job's end, must not replace it).
 			if (finished("orch", result)) return { kind: "orch-again", text: result };
@@ -224,18 +235,20 @@ function decide(v: View, tools: Tools): Step {
 		}
 		case "worker-b": {
 			const result = "ACB-RESULT worker-b: the UI runs on port 7420.";
+			// Its last step so far went out now (a background job's end can start one more turn after its result).
+			const stepped = { sent: () => finishedAt.set("worker-b", Date.now()) };
 			if (finished("b", result)) {
 				// A wake turn: omp relays its text to whoever woke it.
 				if (v.latest.includes("ACB a→b")) return { kind: "b-answer", text: "ACB b→a: The UI uses port 7420." };
-				return { kind: "b-again", text: result };
+				return { kind: "b-again", text: result, ...stepped };
 			}
-			if (!heard("ACB orch→all") && count("b-poll") < MAX_LOOPS) return poll("b-poll");
-			return finish("b", result, { sent: () => finishedAt.set("worker-b", Date.now()) });
+			if (!heard("ACB main→all") && count("b-poll") < MAX_LOOPS) return poll("b-poll");
+			return finish("b", result, stepped);
 		}
 		case "worker-a": {
 			const result = "ACB-RESULT worker-a: the API runs on port 7421.";
 			if (finished("a", result)) return { kind: "a-again", text: result };
-			if (!heard("ACB orch→all") && count("a-poll") < MAX_LOOPS) return poll("a-poll");
+			if (!heard("ACB main→all") && count("a-poll") < MAX_LOOPS) return poll("a-poll");
 			if (!has("a-progress")) return write("a-progress", "Orchestrator?progress", "ACB a→orch (progress): API scaffolded; asking WorkerB for the UI port next.");
 			if (!has("a-ask"))
 				return write("a-ask", "Orchestrator.WorkerB", "ACB a→b: Which port does the UI use?", {
