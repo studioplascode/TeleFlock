@@ -1,5 +1,5 @@
 import { Check, ChevronDown, Copy, Timer } from "lucide-react";
-import { Fragment, useContext, useLayoutEffect, useMemo, useRef, useState } from "react";
+import { Fragment, type ReactNode, useContext, useLayoutEffect, useMemo, useRef, useState } from "react";
 import type { BashView, ShellRow, ShellScript, ToolItem } from "@/core/gen";
 import { cn, Shimmer, useNow } from "@/design";
 import { useHerdrFreeze } from "@/features/hosts/HerdrControls";
@@ -27,6 +27,7 @@ import {
   watchValue,
   wrappedRows,
 } from "./shellScript";
+import { bashFacts, soleCommand } from "./toolCommands";
 
 /** Rows past the fold a script shows rather than fold (CodeBlock's FOLD_SLACK). */
 const FOLD_SLACK = 4;
@@ -41,7 +42,7 @@ const TOGGLE = "touch-hit focus-ring rounded-xs px-1.5 py-0.5 font-semibold tran
  * row per statement, × failed, ▶ executing, values it set, effects), then the output's last lines
  * and the run time against the timeout. Raw shows the command as written.
  */
-export function ShellScriptBody({ item, view, script, output }: { item: ToolItem; view: BashView; script: ShellScript; output: string }) {
+export function ShellScriptBody({ item, view, script, output, commands }: { item: ToolItem; view: BashView; script: ShellScript; output: string; commands?: ReactNode }) {
   const live = item.status === "running";
   // Only a live call executes: a view sealed mid-statement never stays dimmed.
   const running = live && script.running === true && script.traced !== false;
@@ -91,8 +92,10 @@ export function ShellScriptBody({ item, view, script, output }: { item: ToolItem
           </>
         )}
       </div>
-      {item.status !== "pending" && <ScriptOutput text={output} live={live} findRow={item.id} />}
-      <ScriptFooter item={item} timeoutS={view.timeoutS} timedOut={view.timedOut} />
+      {/* The tools it ran as commands lead the output, as in omp's bash card; one that was the whole call shows the output itself. */}
+      {commands}
+      {item.status !== "pending" && !soleCommand(view) && <ScriptOutput text={output} live={live} findRow={item.id} />}
+      <ScriptFooter item={item} view={view} />
     </div>
   );
 }
@@ -131,9 +134,10 @@ function ScriptRows({ rows, running, findRow }: { rows: ShellRow[]; running: boo
 }
 
 /**
- * One row: the gutter (× failed, ▶ executing), the indent, then its spans in the highlighter's
- * colours, its effect glyphs, `meta` and the values it set. Wrapped lines hang under the row's
- * text, not under the gutter. Its text is exactly `rowText(row)`: Find counts that.
+ * One row as omp's terminal draws it: the gutter (× failed, ▶ executing), the indent, its effect
+ * glyphs, then its spans in the highlighter's colours, `meta` and the values it set. Wrapped lines
+ * hang under the row's text, not under the gutter or the glyphs. Its text is exactly
+ * `rowText(row)`: Find counts that.
  */
 function ScriptRowView({ row, running }: { row: ShellRow; running: boolean }) {
   const mark = gutterMark(row, running);
@@ -148,71 +152,73 @@ function ScriptRowView({ row, running }: { row: ShellRow; running: boolean }) {
         {mark === "fail" ? "×" : mark === "run" ? "▶\uFE0E" : ""}
       </span>
       <span
-        className="min-w-0 flex-1 whitespace-pre-wrap [overflow-wrap:anywhere]"
+        className="flex min-w-0 flex-1"
         // omp's indent: two cells a level, at most half the row on a narrow card
         style={row.depth > 0 ? { paddingLeft: `min(${row.depth * 2}ch, 50%)` } : undefined}
       >
-        {state && (
-          <span data-find-skip className="sr-only">
-            {state}:{" "}
-          </span>
-        )}
-        {(row.segments ?? []).map((s, i) => {
-          const look = segmentLook(s, row, running);
-          const tone = segmentClass(s.style);
-          const cls = cn(tone, look.faint && FAINT, look.bold && "font-bold");
-          const text = flat(s.text);
-          // A pill holds the chip's words; the spaces around them stay plain text.
-          const pill = tone === SEGMENT_CHIP ? /^(\s*)([\s\S]*?)(\s*)$/.exec(text) : null;
-          return (
-            <Fragment key={i}>
-              {s.state === "fail" && !(i === 0 && mark === "fail") && (
-                <span data-find-skip className={cn("text-error", muted && FAINT)}>
-                  <span aria-hidden>× </span>
-                  <span className="sr-only">failed: </span>
-                </span>
-              )}
-              {pill ? (
-                <span title={s.tip}>
-                  {pill[1]}
-                  <span className={cls}>{pill[2]}</span>
-                  {pill[3]}
-                </span>
-              ) : (
-                <span className={cls} title={s.tip}>
-                  {text}
-                </span>
-              )}
-            </Fragment>
-          );
-        })}
         {effects.length > 0 && (
-          <span data-find-skip className={cn("text-mute", muted && FAINT)}>
+          <span data-find-skip className={cn("shrink-0 pr-[1ch]", muted && FAINT)}>
             {effects.map((e, i) => (
-              <span key={i} role="img" aria-label={effectTip(e)} title={effectTip(e)} className="ml-[1ch] cursor-help">
+              <span key={i} role="img" aria-label={effectTip(e)} title={effectTip(e)} className="cursor-help">
                 {e.glyph}
               </span>
             ))}
           </span>
         )}
-        {row.meta && <span className={row.state === "fail" ? "text-error" : "text-mute-2"}>{`  ${flat(row.meta)}`}</span>}
-        {watches.length > 0 && (
-          <span>
-            {"  "}
-            <span className="text-mute">‹</span>{" "}
-            {watches.map((w, i) => (
+        <span className="min-w-0 flex-1 whitespace-pre-wrap [overflow-wrap:anywhere]">
+          {state && (
+            <span data-find-skip className="sr-only">
+              {state}:{" "}
+            </span>
+          )}
+          {(row.segments ?? []).map((s, i) => {
+            const look = segmentLook(s, row, running);
+            const tone = segmentClass(s.style);
+            const cls = cn(tone, look.faint && FAINT, look.bold && "font-bold");
+            const text = flat(s.text);
+            // A pill holds the chip's words; the spaces around them stay plain text.
+            const pill = tone === SEGMENT_CHIP ? /^(\s*)([\s\S]*?)(\s*)$/.exec(text) : null;
+            return (
               <Fragment key={i}>
-                {i > 0 && <span className="text-mute"> · </span>}
-                <span className={cn(muted && FAINT)}>
-                  <span className={TOKEN_CLASS.var}>{flat(w.name)}</span>
-                  <span className="text-mute"> = </span>
-                  <span className={TOKEN_CLASS.str}>{watchValue(w)}</span>
-                </span>
+                {s.state === "fail" && !(i === 0 && mark === "fail") && (
+                  <span data-find-skip className={cn("text-error", muted && FAINT)}>
+                    <span aria-hidden>× </span>
+                    <span className="sr-only">failed: </span>
+                  </span>
+                )}
+                {pill ? (
+                  <span title={s.tip}>
+                    {pill[1]}
+                    <span className={cls}>{pill[2]}</span>
+                    {pill[3]}
+                  </span>
+                ) : (
+                  <span className={cls} title={s.tip}>
+                    {text}
+                  </span>
+                )}
               </Fragment>
-            ))}{" "}
-            <span className="text-mute">›</span>
-          </span>
-        )}
+            );
+          })}
+          {row.meta && <span className={row.state === "fail" ? "text-error" : "text-mute-2"}>{`  ${flat(row.meta)}`}</span>}
+          {watches.length > 0 && (
+            <span>
+              {"  "}
+              <span className="text-mute">‹</span>{" "}
+              {watches.map((w, i) => (
+                <Fragment key={i}>
+                  {i > 0 && <span className="text-mute"> · </span>}
+                  <span className={cn(muted && FAINT)}>
+                    <span className={TOKEN_CLASS.var}>{flat(w.name)}</span>
+                    <span className="text-mute"> = </span>
+                    <span className={TOKEN_CLASS.str}>{watchValue(w)}</span>
+                  </span>
+                </Fragment>
+              ))}{" "}
+              <span className="text-mute">›</span>
+            </span>
+          )}
+        </span>
       </span>
     </div>
   );
@@ -313,20 +319,32 @@ function OutputTail({ text, onExpand }: { text: string; onExpand: () => void }) 
   );
 }
 
-/** omp's footer: the run time (live while it runs) over the call's timeout, `21.0s/1m30s`. */
-function ScriptFooter({ item, timeoutS, timedOut }: { item: ToolItem; timeoutS?: number; timedOut: boolean }) {
+/** omp's footer: the run time (live while it runs) over the call's timeout, `21.0s/1m30s`, then what the run did through omp's shell and the job it became. */
+function ScriptFooter({ item, view }: { item: ToolItem; view: BashView }) {
   const live = item.status === "running";
   // herdr is down: the call ended with the pane, its clock stops where the outage began
   const frozenAt = useHerdrFreeze(useContext(SessionCtx)?.hostId ?? "");
   const now = useNow(live && frozenAt === undefined ? 1000 : null);
+  const timeoutS = view.timeoutS ?? undefined;
   const text = footerText(live ? liveElapsed((frozenAt ?? now) - item.at) : (item.durationMs ?? undefined), timeoutS);
-  if (!text) return null;
+  const facts = bashFacts(view);
+  if (!text && facts.length === 0) return null;
   return (
-    <div data-find-skip className={cn("flex items-center gap-1.5 border-t border-line px-3 py-1 font-mono text-2xs text-mute-2 tabular max-md:px-2.5", timedOut && "text-warn")}>
-      <Timer className="size-3 shrink-0" aria-hidden />
-      <span className="sr-only">{timeoutS ? "Run time / timeout:" : "Run time:"}</span>
-      {text}
-      {timedOut && <span className="font-sans font-semibold">· timed out</span>}
+    <div data-find-skip className={cn("flex items-center gap-1.5 border-t border-line px-3 py-1 font-mono text-2xs text-mute-2 tabular max-md:px-2.5", view.timedOut && "text-warn")}>
+      {text && (
+        <>
+          <Timer className="size-3 shrink-0" aria-hidden />
+          <span className="sr-only">{timeoutS ? "Run time / timeout:" : "Run time:"}</span>
+          {text}
+        </>
+      )}
+      {view.timedOut && <span className="font-sans font-semibold">· timed out</span>}
+      {facts.map((f, i) => (
+        <span key={f} className="font-sans">
+          {text || i > 0 ? "· " : ""}
+          {f}
+        </span>
+      ))}
     </div>
   );
 }

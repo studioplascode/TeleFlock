@@ -14,25 +14,25 @@ use tf_proto::ApiError;
 
 use crate::ops::{herdr_err, Ctx};
 
-/// The omp TUI builtins and aliases TeleFlock runs (omp `slash-commands/builtin-*.ts`, checked
-/// against omp 19.3: `seance` left with omp 18.20.3, `ultrafast` came in 19.3 ([`SINCE`]);
-/// `commit`, `unpin`, `local` and the `subagents` alias are not offered yet). Anything else would
-/// reach the model as a prompt (rule I3). Commands that open a selector, panel or dashboard are
-/// included: the client opens the agent's terminal next to them, and later injections refuse to
-/// run while the overlay is up (`preflight`).
+/// The omp TUI builtins and aliases TeleFlock runs (omp `slash-commands/builtin-*.ts` and its
+/// bundled custom commands `review`, `green`, `annotate`, checked against omp 19.4.8: `seance` left
+/// with omp 18.20.3, newer ones are gated by [`SINCE`]; the `subagents` alias is not offered yet).
+/// Anything else would reach the model as a prompt (rule I3). Commands that open a selector, panel
+/// or dashboard are included: the client opens the agent's terminal next to them, and later
+/// injections refuse to run while the overlay is up (`preflight`).
 pub const CATALOG: &[&str] = &[
     // modes and model
-    "model", "models", "switch", "effort", "fast", "ultrafast", "slow", "plan", "plan-review", "goal", "guided-goal",
-    "vibe", "loop", "queue", "skillful", "extended-context", "computer", "prewalk", "modelpreset", "ratchet",
-    "security", "settings", "setup", "providers",
+    "model", "models", "switch", "effort", "fast", "ultrafast", "slow", "sampling", "plan", "plan-review", "goal",
+    "guided-goal", "vibe", "loop", "queue", "skillful", "extended-context", "computer", "prewalk", "modelpreset",
+    "ratchet", "security", "settings", "setup", "providers", "secrets",
     // session
     "new", "resume", "fork", "branch", "rewind", "tree", "rename", "handoff", "compact", "shake", "clear", "fresh",
-    "delete", "btw", "tan", "pin", "todo", "session", "context", "tools", "jobs", "usage", "changelog",
-    "hotkeys", "stats", "trace", "export", "dump", "share", "copy", "open", "agents", "hub", "extensions", "status",
-    "debug", "git", "move", "wt", "worktree", "add-dir", "remove-dir", "dirs", "login", "logout", "mcp", "memory",
-    "skills", "advisor", "collab", "join", "leave", "force", "pause", "live", "record", "forget-approvals",
-    "marketplace", "plugins", "plugin", "reload-plugins", "retry", "restart", "exit", "quit", "q", "browser", "ssh",
-    "omfg", "cleanse",
+    "delete", "btw", "tan", "pin", "unpin", "schedule", "commit", "local", "todo", "session", "context", "tools",
+    "jobs", "usage", "changelog", "hotkeys", "stats", "trace", "export", "dump", "share", "copy", "open", "agents",
+    "hub", "extensions", "status", "debug", "git", "move", "cd", "wt", "worktree", "add-dir", "remove-dir", "dirs",
+    "login", "logout", "mcp", "memory", "skills", "advisor", "collab", "join", "leave", "force", "pause", "live",
+    "record", "forget-approvals", "marketplace", "plugins", "plugin", "reload-plugins", "retry", "restart", "exit",
+    "quit", "q", "browser", "ssh", "omfg", "cleanse", "review", "green", "annotate",
 ];
 
 /// The command name of `/name args` (`parseSlashCommand` splits at the first whitespace or `:`;
@@ -68,7 +68,14 @@ pub fn validate(command: &str) -> Result<(), ApiError> {
 
 /// Builtins of the catalog older omp lacks, with the omp that brought them: on an older omp the
 /// command would reach the model as a prompt (rule I3).
-const SINCE: &[(&str, (u32, u32, u32))] = &[("ultrafast", (19, 3, 0))];
+const SINCE: &[(&str, (u32, u32, u32))] = &[
+    ("commit", (18, 20, 1)),
+    ("ultrafast", (19, 3, 0)),
+    ("schedule", (19, 4, 0)),
+    ("sampling", (19, 4, 2)),
+    ("secrets", (19, 4, 2)),
+    ("cd", (19, 4, 7)),
+];
 
 /// [`validate`] for an agent whose omp reports `omp_version` (its bridge's hello; `None`: not
 /// known, e.g. no bridge): a builtin newer than that omp, or one whose omp is not known, is refused.
@@ -711,6 +718,14 @@ mod tests {
         assert!(old.message.contains("needs omp 19.3.0") && old.message.contains("omp 19.2.1"), "{}", old.message);
         assert_eq!(validate_for("/ultrafast", None).unwrap_err().code, "unsupported", "an unknown omp may not have it");
         assert!(validate_for("/fast on", None).is_ok(), "other builtins don't depend on the version");
+        // omp 19.4's commands, and `/cd` (an alias omp 19.4.7 added) on the omp before it.
+        assert!(validate_for("/schedule 2h30m rerun the suite", Some("19.4.8")).is_ok());
+        assert_eq!(validate_for("/schedule list", Some("19.3.0")).unwrap_err().code, "unsupported");
+        assert!(validate_for("/sampling temperature 0.2", Some("19.4.2")).is_ok());
+        assert_eq!(validate_for("/secrets", Some("19.4.1")).unwrap_err().code, "unsupported");
+        assert!(validate_for("/move /srv/app", Some("19.4.6")).is_ok());
+        assert!(validate_for("/cd /srv/app", Some("19.4.6")).unwrap_err().message.contains("needs omp 19.4.7"));
+        assert!(validate_for("/commit tidy subject", Some("19.3.0")).is_ok());
     }
 
     #[test]

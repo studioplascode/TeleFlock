@@ -126,8 +126,54 @@ import type {
  *           overlays and dock for `state.userWait` text (read from their nodes), `interceptInput`
  *           for typing; /btw answers stream from omp's ephemeral turn (`runEphemeralTurn`,
  *           `purpose: "btw"`, omp ≥ 19.0). omp ≤ 19.1 keeps the pi-tui walk.
+ *  2.9.0: TeleFlock 0.9.8 (docs/bridge-protocol.md "Bridge 2.9.0"):
+ *         - `secrets` (docs/bridge-protocol.md "Secrets"): `secretRegister {sessionId, name}` reads a
+ *           secret tf-hostd stored (`<home>/secrets/<session id>/<NAME>`) and registers it with omp's
+ *           secret masking (`AgentSession.registerNamedSecret`, omp ≥ 19.4) in the main session and
+ *           its live subagents; a session's stored secrets are registered again whenever omp starts
+ *           or switches to it; `state.secretMasking` says whether omp masks them (`omp`, `off`,
+ *           `unsupported`). The `request_secret` tool asks the user for one through the dialog race
+ *           (`input` with `secret: true`, masked in the TUI), stores it in that layout and returns
+ *           its path and placeholder (`secret_stored` tells hostd). An input with `secret: true` goes
+ *           to hostd only when its `welcome` says `caps.secretDialogs`, as an editor with `secret`.
+ *           A multi-line request says in omp's dialog title that line breaks become spaces there and
+ *           to give the value in TeleFlock (omp's masked input takes one line). Every text of a bash
+ *           call's script view (segments, tips, meta, effect labels, values, omp's message) goes out
+ *           through the session's secret masking (`secretMask`): a live run holds the values omp put
+ *           back for a placeholder; when the masking throws, the call goes out without a script.
+ *         - (no flag; `caps.shellViz` again) the script view on omp 19.4, which replaced
+ *           `shellVisualization` with `attachedShellVisualization` (the live run, bound weakly) and
+ *           `restoreShellVisualization`: frames present the run itself (the presenter holds it from
+ *           a call's first frame to its result message, as omp's cards do), else the trace restored
+ *           once with the native `ShellVisualization`; `shellPresent` and the present mode restore and
+ *           present off omp's event loop (`presentAsync`). omp 19.4 saves results without the values
+ *           the run bound (`persistedShellTrace`): scripts read back from files show none.
+ *         - `mesh`: omp's agent mesh (omp ≥ 19.3, top-level omp instances messaging each other's
+ *           agents, `agent://<pid>`): `mesh` events say whether this omp is in it (`joined`, `off`
+ *           by `task.crossInstance`, `unavailable` without its daemon's `agents` room,
+ *           `unsupported` before omp 19.3) and list the other instances (pid, title, session, cwd,
+ *           status, subagents), read every 2 s through omp's `agent://peers` handler and sent when
+ *           they changed.
+ *         - (no flag) an `irc` leg from another instance carries omp's `fromLabel` (its title).
+ *         - (no flag) ask forms keep the user's answers: each question of a form of several carries
+ *           `nav.skip` (left unanswered, the form goes on; a required one too) and, once one has an
+ *           answer, `nav.finish` (the form ends with the answers given and its hidden inputs), with
+ *           `nav.answered`; omp ≥ 19.4's `<booldeck>` cards follow the fields as selects of their
+ *           two sides with `card` (content as Markdown; `true` / `false`, skipped: left out); omp ≥
+ *           19.4's `declinableFormDialog` (MCP elicitation) is offered too, with `nav.decline`; a
+ *           form's pictures go along as `media` (`data:` URLs), Mermaid diagrams as fences,
+ *           `<mark>` as `==…==`; a message the user sends instead reports what they answered from
+ *           TeleFlock as the TUI's answers are (omp ≥ 19.4 `onAbandon`).
+ *         - `agentTools`: TeleFlock's agent tools (`teleflock_agents`, `teleflock_message`,
+ *           `teleflock_dispatch`, `teleflock_automations`, `teleflock_automation`, `teleflock_usage`,
+ *           `teleflock_activity`, `teleflock_notify`; discoverable, so omp ≥ 19.3 mounts them as bash
+ *           commands with `--help`) in every session. Their calls go to hostd as `call` frames
+ *           (answered by `ret`), only to a hostd whose `welcome` says `caps.agentTools`, through the
+ *           owner copy (subagents' too), with timeouts, failed when the connection goes. A call hostd
+ *           answers `approval_required` asks the user (the main session's select, raced against
+ *           TeleFlock: Allow once, Allow for this session, Deny) and goes again with the answer.
  */
-const BRIDGE_VERSION = "2.8.0";
+const BRIDGE_VERSION = "2.9.0";
 const PROTOCOL = 1;
 const RETRY_MS = 5_000;
 const TICK_MS = 1_000;
@@ -345,7 +391,8 @@ interface BridgeSlot {
 	 *  ExtensionUiController hand it each dialog (installOmpDialogWrappers), and `irc`: the
 	 *  process's IRC tap (installIrcTap) hands it every leg omp's IRC bus sends. 2.5.0 owners add
 	 *  `userRun`: the process's run tap (installUserRunTap) hands it each `!` / `$` run omp records,
-	 *  with the AgentSession it ran in. */
+	 *  with the AgentSession it ran in. 2.9.0 owners add `agentCall`: a `teleflock_*` tool in any
+	 *  session calls hostd through the owner (with the asking subagent). */
 	owners: Record<
 		string,
 		{
@@ -355,11 +402,13 @@ interface BridgeSlot {
 			report?(turn: ReportedTurn): void;
 			linked?(): boolean;
 			askBrowser?(reason: string, signal?: AbortSignal, asker?: BrowserAsker): Promise<BrowserOutcome>;
+			askSecret?(req: SecretRequest, signal?: AbortSignal): Promise<SecretOutcome>;
 			browserTurnEnded?(session: string, idle?: Promise<unknown>): void;
 			ompDialog?(name: OmpDialogMethod, original: AnyFn, self: unknown, args: unknown[]): unknown;
 			irc?(leg: IrcLeg): void;
 			userRun?(message: Json, session: unknown): void;
 			btwTurn?(event: BtwTurnEvent): void;
+			agentCall?(method: string, params: Json, asker: AgentAsker | undefined, signal?: AbortSignal): Promise<CallReply>;
 		}
 	>;
 	/** The session command context, stored by whichever copy's /teleflock-control handler omp ran. */
@@ -956,6 +1005,8 @@ interface CtlState {
 	/** 2.6.0 (hostd's `welcome.caps.progress`): the main agent's latest answer to the progress question
 	 *  of its current run (ProgressProbe); absent before the first one and once the run ended. */
 	progress?: MainProgress;
+	/** 2.9.0 (`caps.secrets`): whether omp masks the session's secrets now. */
+	secretMasking?: SecretMasking;
 }
 
 interface ReviewInfo {
@@ -1191,12 +1242,16 @@ export function withoutFallbackCredit(message: unknown): unknown {
 // run's native RunTrace, else from the trace restored once), compacts that to the rows TeleFlock
 // draws (tf-proto `ShellScript`) and sends it as `details.shellViz` in the trace's place; a call
 // that has not run yet gets its parsed command (docs/bridge-protocol.md "Script view").
+// 2.9.0: omp 19.4 binds a trace to its run weakly (`attachedShellVisualization`) and saves results
+// without the values the run bound (`persistedShellTrace`): the presenter holds each call's run
+// from its first frame to its result message, as omp's own cards do, so the end still shows them.
 
 /** Largest script (as JSON) a frame carries; a bigger one is left out (the card shows the command). */
 const MAX_SCRIPT_BYTES = 256 * 1024;
 /** Traces one `shellPresent` request may carry. */
 export const MAX_PRESENT_TRACES = 64;
-/** Calls whose end script the presenter keeps for the result message that repeats the end's trace. */
+/** Calls whose end script the presenter keeps for the result message that repeats the end's
+ *  trace, and (omp ≥ 19.4) whose live run it holds until that message. */
 const RECENT_SCRIPTS = 64;
 const SHELL_STATES: Record<string, true> = { pending: true, running: true, ok: true, fail: true, skipped: true };
 const SHELL_EFFECTS: Record<string, true> = { network: true, write: true, destructive: true, secret: true, privilege: true, background: true };
@@ -1207,27 +1262,80 @@ const STRUCTURAL_ROLES: Record<string, true> = { head: true, mid: true, tail: tr
  *  do), from the modules omp serves extensions: `ShellVizPresentation`s, `undefined` when the engine
  *  refuses the input. */
 export interface ShellVizKit {
-	/** A traced run: the live run omp bound the trace to, else the trace restored (omp keeps it on the object). */
+	/** A traced run, presented now: the live run omp bound the trace to, else the trace restored
+	 *  (once per trace object). */
 	trace(trace: object): unknown;
+	/** omp ≥ 19.4: the live run omp bound the trace to, while something holds it (omp binds it
+	 *  weakly; the presenter holds it for the call). */
+	run?(trace: object): object | undefined;
+	/** omp ≥ 19.4: a saved trace restored and presented off omp's event loop (`shellPresent`, the
+	 *  present mode); without it {@link trace} presents those too. */
+	restore?(trace: object): Promise<unknown>;
 	/** A command before it runs; absent without omp's native `RunTrace`. */
 	script?(command: string): unknown;
 }
 
-/** The kit from omp's `tools/shell-viz` (`shellVisualization`, `readShellPresentation`,
- *  `defaultShellVizPreferences`: pseudo view, every layer, live) and the native `RunTrace`;
- *  `undefined` without the former (omp < 18.17). */
+/**
+ * The kit from omp's `tools/shell-viz` (`readShellPresentation`, `defaultShellVizPreferences`:
+ * pseudo view, every layer, live) and its natives (`RunTrace`, `ShellVisualization`). omp 18.17–19.3:
+ * `shellVisualization` hands the live run or the trace restored (kept on the trace). omp ≥ 19.4:
+ * `attachedShellVisualization` hands the live run while something holds it, else the native
+ * `ShellVisualization` restores the trace (cached per trace object), without the run's output (omp
+ * threads that in itself); saved traces go through `restoreShellVisualization` and `presentAsync`.
+ * `undefined` without either (omp < 18.17).
+ */
 export function shellVizKit(core: Json | undefined, natives: Json | undefined): ShellVizKit | undefined {
-	const visualization = core?.shellVisualization;
 	const read = core?.readShellPresentation;
 	const preferences = core?.defaultShellVizPreferences;
-	if (typeof visualization !== "function" || typeof read !== "function" || typeof preferences !== "function") return undefined;
+	if (typeof read !== "function" || typeof preferences !== "function") return undefined;
 	const RunTrace = natives?.RunTrace;
+	const script = typeof RunTrace === "function" ? (command: string) => read(new (RunTrace as new (script: string) => object)(command), preferences()) : undefined;
+	const visualization = core?.shellVisualization;
+	if (typeof visualization === "function") {
+		return {
+			trace: trace => {
+				const source: unknown = visualization(trace);
+				return source === undefined || source === null ? undefined : read(source, preferences(), trace);
+			},
+			script,
+		};
+	}
+	const attached = core?.attachedShellVisualization;
+	const Visualization = natives?.ShellVisualization;
+	if (typeof attached !== "function" || typeof Visualization !== "function") return undefined;
+	const run = (trace: object): object | undefined => {
+		const live: unknown = attached(trace);
+		return isObj(live) ? live : undefined;
+	};
+	/** Restored traces; `null`: one the engine refused, not restored again. */
+	const restored = new WeakMap<object, object | null>();
+	const restore = core?.restoreShellVisualization;
+	const options = core?.shellPresentationOptions;
+	const decode = core?.decodeShellPresentation;
 	return {
 		trace: trace => {
-			const source: unknown = visualization(trace);
-			return source === undefined || source === null ? undefined : read(source, preferences(), trace);
+			let source = run(trace) ?? restored.get(trace);
+			if (source === undefined) {
+				try {
+					source = new (Visualization as new (snapshot: string) => object)(JSON.stringify(trace));
+				} catch (err) {
+					restored.set(trace, null);
+					throw err;
+				}
+				restored.set(trace, source);
+			}
+			return source === null ? undefined : read(source, preferences(), trace, "");
 		},
-		script: typeof RunTrace === "function" ? command => read(new (RunTrace as new (script: string) => object)(command), preferences()) : undefined,
+		run,
+		restore:
+			typeof restore === "function" && typeof options === "function" && typeof decode === "function"
+				? async trace => {
+						const source: unknown = await restore(trace);
+						if (!isObj(source) || typeof source.presentAsync !== "function") return undefined;
+						return decode(await source.presentAsync(options(preferences(), trace, true)));
+					}
+				: undefined,
+		script,
 	};
 }
 
@@ -1265,9 +1373,11 @@ const someText = (v: unknown): string | undefined => (typeof v === "string" && v
  * tail row) or alongside its inline marks, and a segment keeps `fail` only where omp draws an
  * inline × (the first failed segment of each command). Other segment states are sent where they
  * differ from the row's, `active: false` only inside an active row. `undefined` for something
- * that is no presentation, or a script over {@link MAX_SCRIPT_BYTES}.
+ * that is no presentation, or a script over {@link MAX_SCRIPT_BYTES}. 2.9.0: every text it shows
+ * (segments, tips, meta, effect labels, values, the message) goes out through `mask`, the session's
+ * secret masking: a live run holds the values omp put back for a secret's placeholder.
  */
-export function compactShellScript(presentation: unknown, traced: boolean): Json | undefined {
+export function compactShellScript(presentation: unknown, traced: boolean, mask: (text: string) => string = text => text): Json | undefined {
 	if (!isObj(presentation) || !Array.isArray(presentation.rows)) return undefined;
 	const rows: Json[] = [];
 	for (const row of presentation.rows) {
@@ -1278,7 +1388,7 @@ export function compactShellScript(presentation: unknown, traced: boolean): Json
 		const segments: Json[] = [];
 		for (const seg of row.segments) {
 			if (!isObj(seg) || typeof seg.text !== "string") return undefined;
-			const out: Json = { text: seg.text };
+			const out: Json = { text: mask(seg.text) };
 			const style = someText(seg.style);
 			if (style) out.style = style;
 			let state = typeof seg.state === "string" && SHELL_STATES[seg.state] ? seg.state : undefined;
@@ -1290,7 +1400,7 @@ export function compactShellScript(presentation: unknown, traced: boolean): Json
 			if (state) out.state = state;
 			if (seg.active === true || (seg.active === false && rowActive)) out.active = seg.active;
 			const tip = someText(seg.tip);
-			if (tip) out.tip = tip;
+			if (tip) out.tip = mask(tip);
 			segments.push(out);
 		}
 		let rowState = typeof row.state === "string" && SHELL_STATES[row.state] ? row.state : undefined;
@@ -1303,16 +1413,16 @@ export function compactShellScript(presentation: unknown, traced: boolean): Json
 		// omp's `label` is the kind's word ("network"); its `why` says what the row does ("curl → example.com …").
 		const effects = (Array.isArray(row.effects) ? row.effects : [])
 			.filter((e): e is Json => isObj(e) && typeof e.kind === "string" && SHELL_EFFECTS[e.kind] === true && typeof e.glyph === "string" && typeof e.label === "string")
-			.map(e => ({ kind: e.kind, glyph: e.glyph, label: someText(e.why) ?? e.label }));
+			.map(e => ({ kind: e.kind, glyph: e.glyph, label: mask(someText(e.why) ?? (e.label as string)) }));
 		if (effects.length) out.effects = effects;
 		const meta = someText(row.meta);
-		if (meta) out.meta = meta;
+		if (meta) out.meta = mask(meta);
 		const annotations = (Array.isArray(row.annotations) ? row.annotations : [])
 			.filter((w): w is Json => isObj(w) && typeof w.name === "string" && typeof w.value === "string")
 			.map(w => {
 				const value = w.value as string;
 				const truncated = typeof w.fullLength === "number" && w.fullLength > Buffer.byteLength(value, "utf8");
-				return truncated ? { name: w.name, value, truncated } : { name: w.name, value };
+				return truncated ? { name: w.name, value: mask(value), truncated } : { name: w.name, value: mask(value) };
 			});
 		if (annotations.length) out.annotations = annotations;
 		rows.push(out);
@@ -1322,7 +1432,7 @@ export function compactShellScript(presentation: unknown, traced: boolean): Json
 	if (presentation.executing === true) script.executing = true;
 	script.traced = traced;
 	const message = someText(presentation.message);
-	if (message) script.message = message;
+	if (message) script.message = mask(message);
 	return JSON.stringify(script).length > MAX_SCRIPT_BYTES ? undefined : script;
 }
 
@@ -1331,36 +1441,39 @@ export function compactShellScript(presentation: unknown, traced: boolean): Json
  *  as a copy that only a restore could present (tens of ms for a big one). */
 export class ShellPresenter {
 	readonly #ends = new Map<string, { seq: unknown; script: Json | undefined }>();
+	/** omp ≥ 19.4: each call's live run, held from its first presented frame to its result message
+	 *  (omp binds a trace to its run weakly; its own cards hold the run the same way). */
+	readonly #runs = new Map<string, object>();
 
 	constructor(
 		readonly kit: () => ShellVizKit | undefined,
 		/** omp's `display.shellVisualization` now: off, a call that has not run gets no script (omp shows the command). */
 		readonly enabled: () => boolean = () => true,
 		readonly log: (msg: string) => void = () => {},
+		/** 2.9.0: the session's secret masking now (`secretMask`), absent while omp masks nothing. */
+		readonly mask: () => ((text: string) => string) | undefined = () => undefined,
 	) {}
 
 	/** The script of a traced run (a `ShellTrace`). `end`: the call's end (kept for `settled`);
 	 *  `settled`: its result message or session entry, which reuses the end's when the trace is the
-	 *  same (`seq`). */
+	 *  same (`seq`) and lets the call's run go. */
 	trace(trace: unknown, callId: string | undefined, phase: "live" | "end" | "settled" = "live"): Json | undefined {
 		const kit = this.kit();
 		if (!kit || !isObj(trace)) return undefined;
 		const ended = phase === "settled" && callId ? this.#ends.get(callId) : undefined;
-		if (ended && ended.seq !== undefined && ended.seq === trace.seq) return ended.script;
 		let script: Json | undefined;
-		try {
-			script = compactShellScript(kit.trace(trace), true);
-		} catch (err) {
-			this.log(`shell trace: ${String(err)}`);
-		}
-		if (phase === "end" && callId) {
-			this.#ends.delete(callId);
-			this.#ends.set(callId, { seq: trace.seq, script });
-			for (const id of this.#ends.keys()) {
-				if (this.#ends.size <= RECENT_SCRIPTS) break;
-				this.#ends.delete(id);
+		if (ended && ended.seq !== undefined && ended.seq === trace.seq) script = ended.script;
+		else {
+			try {
+				const run = phase !== "settled" && callId ? kit.run?.(trace) : undefined;
+				if (run && callId) remember(this.#runs, callId, run);
+				script = compactShellScript(kit.trace(trace), true, this.mask());
+			} catch (err) {
+				this.log(`shell trace: ${String(err)}`);
 			}
 		}
+		if (phase === "end" && callId) remember(this.#ends, callId, { seq: trace.seq, script });
+		if (phase === "settled" && callId) this.#runs.delete(callId);
 		return script;
 	}
 
@@ -1370,11 +1483,21 @@ export class ShellPresenter {
 		if (!kit?.script || typeof command !== "string" || !command.trim()) return undefined;
 		try {
 			if (!this.enabled()) return undefined;
-			return compactShellScript(kit.script(command), false);
+			return compactShellScript(kit.script(command), false, this.mask());
 		} catch (err) {
 			this.log(`shell script: ${String(err)}`);
 			return undefined;
 		}
+	}
+}
+
+/** `key` set to `value` as the newest of at most {@link RECENT_SCRIPTS} entries. */
+function remember<V>(map: Map<string, V>, key: string, value: V): void {
+	map.delete(key);
+	map.set(key, value);
+	for (const id of map.keys()) {
+		if (map.size <= RECENT_SCRIPTS) break;
+		map.delete(id);
 	}
 }
 
@@ -1407,7 +1530,8 @@ export function wireEntry(entry: unknown, shell?: ShellPresenter): unknown {
 /**
  * Saved traces (a session file's `details.trace`) as scripts, `null` where omp presents none: the
  * `shellPresent` op and the present mode. One trace per macrotask, so omp's event loop runs in
- * between (restoring a big trace takes omp tens of ms).
+ * between (restoring a big trace takes omp tens of ms; omp ≥ 19.4 restores and presents it on a
+ * native worker).
  */
 export async function presentTraces(kit: ShellVizKit, traces: readonly unknown[]): Promise<Array<Json | null>> {
 	const scripts: Array<Json | null> = [];
@@ -1419,7 +1543,7 @@ export async function presentTraces(kit: ShellVizKit, traces: readonly unknown[]
 		}
 		let script: Json | undefined;
 		try {
-			script = isObj(trace) ? compactShellScript(kit.trace(trace), true) : undefined;
+			script = isObj(trace) ? compactShellScript(await (kit.restore ? kit.restore(trace) : kit.trace(trace)), true) : undefined;
 		} catch {
 			script = undefined;
 		}
@@ -1896,9 +2020,24 @@ type WireSelectItem = string | { label: string; description?: string };
 /** 2.2.0: where a question of a multi-question ask stands (TeleFlock's addition to omp's collab
  *  `ui-request`): its 0-based `index` of `total`, the `ui-response` value that goes `back` to the
  *  previous question (from the second on), and the `answer` it already has (option labels as shown,
- *  the "Other" text). */
-export type AskNav = { index: number; total: number; back?: string; answer?: { choices: string[]; text?: string } };
-/** 2.5.0: `about` (TeleFlock's addition too): the text of an ask form that leads to the field, as Markdown. */
+ *  the "Other" text). 2.9.0, an ask form's questions: the values that `skip` the question (left
+ *  unanswered, the form goes on), `finish` the form with the answers given so far (once one has an
+ *  answer) and `decline` a declinable form (MCP elicitation), and how many questions are `answered`. */
+export type AskNav = {
+	index: number;
+	total: number;
+	back?: string;
+	answer?: { choices: string[]; text?: string };
+	skip?: string;
+	finish?: string;
+	decline?: string;
+	answered?: number;
+};
+/** 2.9.0: a `<booldeck>` card's dialog: the option labels of its two sides (right: yes, left: no) and its
+ *  content besides the question, as Markdown. */
+export type DialogCard = { yes: string; no: string; content?: string };
+/** 2.5.0: `about` (TeleFlock's addition too): the text of an ask form that leads to the field, as Markdown.
+ *  2.9.0: `media`, the pictures `about` and a card's content show (`![alt](media:<n>)`, as `data:` URLs). */
 export type DialogDraft =
 	| {
 			kind: "select";
@@ -1911,8 +2050,10 @@ export type DialogDraft =
 			helpText?: string;
 			nav?: AskNav;
 			about?: string;
+			card?: DialogCard;
+			media?: string[];
 	  }
-	| { kind: "editor"; title: string; prefill?: string; nav?: AskNav; about?: string };
+	| { kind: "editor"; title: string; prefill?: string; nav?: AskNav; about?: string; media?: string[]; secret?: Json };
 export type DialogRequest = DialogDraft & { reqId: number };
 /** `answered` carries hostd's value (`undefined` is an explicit cancel); `unavailable` means no answer
  *  will come (the dialog was settled locally, aborted, or this bridge stood down). */
@@ -2303,6 +2444,19 @@ export function raceAsk<T>(
 // lists, tables) as Markdown. A radio's checked option is the agent's recommendation (omp tells the
 // model to preselect it) and carries omp's ` (Recommended)` mark. The result is omp's `{data}`
 // (hidden fields included); a cancel ends the ask as omp's Esc does (`undefined`).
+//
+// 2.9.0 keeps the user's answers. Each question of a form of several carries `nav.skip`: it stays
+// unanswered (out of `data`, as omp leaves out any unanswered field; a required one too: the user
+// moves on and the agent sees it missing) and the form goes on; Back reaches a skipped question as
+// any other. Once a question has an answer, `nav.finish` ends the form at once with the answers
+// given and the hidden inputs; `nav.answered` counts them. omp ≥ 19.4's `<booldeck>` cards follow
+// the fields, one dialog each: a select of the card's two sides with `card` (which side is which,
+// its content as Markdown), answered `true` or `false`, a skipped card left out (omp's own guest
+// flow). omp ≥ 19.4's `declinableFormDialog` (MCP elicitation) runs the same flow with `nav.decline`
+// on every question. The form's pictures (`<img>` from the web, a `data:` URL or a file in the
+// session's folder, an inline `<svg>`) go along as `media`, Mermaid diagrams as fences, `<mark>` as
+// `==…==`. A message the user sends instead closes the form (omp's `onAbandon`): what they answered
+// from TeleFlock reaches the agent as what they gave in the TUI does.
 
 /** A run of text in omp's parsed form (`@oh-my-pi/pi-coding-agent/tools/html-form/parse`). */
 export interface FormSpan {
@@ -2344,12 +2498,27 @@ export type FormBlock =
 	| { kind: "table"; rows: FormSpan[][][]; headerRows?: number }
 	| { kind: "image"; src: string; alt: string }
 	| { kind: "svg"; markup: string; alt: string }
-	| { kind: "field"; field: FormField };
-/** omp's parsed form (`parseHtmlForm`): its sections in order, every control, the hidden inputs. */
+	/** omp ≥ 19.4: a Mermaid diagram (`<pre class="mermaid">`). */
+	| { kind: "mermaid"; source: string }
+	/** `optionsEnd`: a radio or checkbox group with text between its options ends before this block. */
+	| { kind: "field"; field: FormField; optionsEnd?: number };
+/** omp ≥ 19.4: one yes/no question of a `<booldeck>` deck (`SwipeCard`). */
+export interface FormCard {
+	/** The name its answer goes under (omp asks no card without one). */
+	name: string;
+	/** Its content: pictures, diagrams, text, lists, code and tables. */
+	blocks: FormBlock[];
+	/** What its two sides mean: swiped right (`true`) and left (`false`). */
+	yes: string;
+	no: string;
+}
+/** omp's parsed form (`parseHtmlForm`): its sections in order, every control, the hidden inputs and
+ *  (omp ≥ 19.4) the cards of its `<booldeck>` decks. */
 export interface FormSpec {
 	sections: Array<{ title: FormSpan[]; blocks: FormBlock[] }>;
 	fields: FormField[];
 	hidden: Array<[string, string]>;
+	cards?: FormCard[];
 }
 /** omp's html-form functions (`@oh-my-pi/pi-coding-agent/tools/html-form/{parse,data}`), which define the form's answers. */
 export interface FormKit {
@@ -2364,23 +2533,31 @@ export interface FormKit {
 	fieldError(field: FormField, value: unknown): string | undefined;
 }
 export type FormResult = { data: Record<string, unknown> };
+/** omp ≥ 19.4: how a declinable form ended without a submit (`ExtensionFormDismissal`). */
+export type FormDismissal = "decline" | "cancel";
 
 /** omp's mark on a select's recommended option (`addRecommendedSuffix`); hostd shows it as ★. */
 const RECOMMENDED_SUFFIX = " (Recommended)";
 /** A field's `about` before hostd bounds it (hostd keeps the end, nearest the question). */
 const FORM_ABOUT_MAX = 16 * 1024;
+/** 2.9.0: the `nav` values that skip a form's question, finish the form and decline it (reserved, as `nav.back`). */
+const FORM_SKIP = "\u0000skip";
+const FORM_FINISH = "\u0000finish";
+const FORM_DECLINE = "\u0000decline";
+/** Labels no option of a form shows. */
+const FORM_RESERVED = [ASK_OTHER, ASK_CHAT, ASK_NEXT, ASK_BACK, FORM_SKIP, FORM_FINISH, FORM_DECLINE];
 
 const spansText = (spans: readonly FormSpan[]): string => spans.map(s => s.text).join("");
 
-/** Form text as Markdown: bold, italics and code kept, line breaks as hard breaks. */
+/** Form text as Markdown: bold, italics, code and highlights (`==…==`) kept, line breaks as hard breaks. */
 function spansMarkdown(spans: readonly FormSpan[]): string {
 	return spans
 		.map(({ text, style }) => {
 			const core = text.trim();
-			if (!core || (style !== "strong" && style !== "em" && style !== "code")) return text;
+			if (!core || (style !== "strong" && style !== "em" && style !== "code" && style !== "mark")) return text;
 			const lead = text.slice(0, text.length - text.trimStart().length);
 			const trail = text.slice(text.trimEnd().length);
-			const mark = style === "strong" ? "**" : style === "em" ? "*" : core.includes("`") ? "``" : "`";
+			const mark = style === "strong" ? "**" : style === "em" ? "*" : style === "mark" ? "==" : core.includes("`") ? "``" : "`";
 			const pad = mark === "``" ? " " : "";
 			return `${lead}${mark}${pad}${core}${pad}${mark}${trail}`;
 		})
@@ -2388,8 +2565,14 @@ function spansMarkdown(spans: readonly FormSpan[]): string {
 		.replace(/\n/g, "  \n");
 }
 
+/** 2.9.0: a picture's Markdown destination (`media:p<k>`, the form's k-th loaded picture), if it loaded. */
+type PictureRef = (block: FormBlock) => string | undefined;
+
+/** A web address as a Markdown link destination (spaces, parentheses and angle brackets escaped). */
+const linkTarget = (url: string): string => url.replace(/[\s()<>]/g, c => `%${c.charCodeAt(0).toString(16).toUpperCase().padStart(2, "0")}`);
+
 /** A block of the form as Markdown, and as plain text (to tell it apart from a field's question). */
-function blockMarkdown(block: Exclude<FormBlock, { kind: "field" }>): { md: string; plain: string } {
+function blockMarkdown(block: Exclude<FormBlock, { kind: "field" }>, picture?: PictureRef): { md: string; plain: string } {
 	switch (block.kind) {
 		case "text": {
 			const plain = spansText(block.spans).trim();
@@ -2398,6 +2581,11 @@ function blockMarkdown(block: Exclude<FormBlock, { kind: "field" }>): { md: stri
 		case "pre": {
 			const fence = block.text.includes("```") ? "~~~" : "```";
 			return { md: block.text.trim() ? `${fence}\n${block.text}\n${fence}` : "", plain: block.text.trim() };
+		}
+		case "mermaid": {
+			const source = block.source.trim();
+			const fence = source.includes("```") ? "~~~" : "```";
+			return { md: source ? `${fence}mermaid\n${source}\n${fence}` : "", plain: source };
 		}
 		case "list":
 			return {
@@ -2414,8 +2602,15 @@ function blockMarkdown(block: Exclude<FormBlock, { kind: "field" }>): { md: stri
 			return { md: [line(head), `|${" --- |".repeat(width)}`, ...body.map(line)].join("\n"), plain: "" };
 		}
 		case "image":
-		case "svg":
+		case "svg": {
+			const ref = picture?.(block);
+			// Alt text that fits between `![` and `]`.
+			const alt = block.alt.replace(/[[\]\\]/g, "").replace(/\s+/g, " ").trim();
+			if (ref) return { md: `![${alt}](${ref})`, plain: block.alt };
+			// A picture from the web that did not load: its link.
+			if (block.kind === "image" && /^https?:\/\//i.test(block.src)) return { md: `[${alt || "Picture"}](${linkTarget(block.src)})`, plain: block.alt };
 			return { md: block.alt ? `*${block.alt}*` : "", plain: block.alt };
+		}
 	}
 }
 
@@ -2423,42 +2618,219 @@ function blockMarkdown(block: Exclude<FormBlock, { kind: "field" }>): { md: stri
  * The form's text that leads to each named field, as Markdown: what came after the previous field
  * (the form's intro for the first), its section's title when it is not the field's question, and
  * for the last field what follows it. A block that only repeats the field's question is left out.
+ * Text between a radio or checkbox group's own options (omp's `optionsEnd`) stays with that group,
+ * unless a named field sits among them, as omp's `fieldContexts` keeps it.
  */
-export function formAbout(form: FormSpec, questions: ReadonlyMap<FormField, string>): Map<FormField, string> {
-	const out = new Map<FormField, string>();
+export function formAbout(form: FormSpec, questions: ReadonlyMap<FormField, string>, picture?: PictureRef): Map<FormField, string> {
+	const parts = new Map<FormField, string[]>();
 	const flat = (s: string): string => s.replace(/\s+/g, " ").trim();
 	let pending: Array<{ md: string; plain: string }> = [];
-	let last: FormField | undefined;
+	let last: string[] | undefined;
 	for (const section of form.sections) {
 		const plainTitle = flat(spansText(section.title));
 		const title = plainTitle ? { md: `**${spansMarkdown(section.title).trim()}**`, plain: plainTitle } : undefined;
 		if (title) pending.push(title);
-		for (const block of section.blocks) {
+		let owner: string[] | undefined;
+		let ownerEnd = 0;
+		section.blocks.forEach((block, index) => {
 			if (block.kind !== "field") {
-				const b = blockMarkdown(block);
-				if (b.md) pending.push(b);
-				continue;
+				const b = blockMarkdown(block, picture);
+				if (!b.md) return;
+				if (owner && index < ownerEnd) owner.push(b.md);
+				else pending.push(b);
+				return;
 			}
 			const field = block.field;
-			if (!field.name) continue;
+			if (!field.name) return;
 			const question = flat(questions.get(field) ?? field.name);
 			// Every field of a section reads under its title.
 			const chunks = title && !pending.includes(title) ? [title, ...pending] : pending;
-			const md = chunks
-				.filter(c => flat(c.plain) !== question)
-				.map(c => c.md)
-				.join("\n\n");
-			if (md) out.set(field, md.slice(-FORM_ABOUT_MAX));
+			const own = chunks.filter(c => flat(c.plain) !== question).map(c => c.md);
+			parts.set(field, own);
 			pending = [];
-			last = field;
-		}
+			last = own;
+			owner = own;
+			const end = block.optionsEnd ?? 0;
+			const among = section.blocks.some((later, at) => at > index && at < end && later.kind === "field" && later.field.name);
+			ownerEnd = among ? 0 : end;
+		});
 	}
-	if (last && pending.length > 0) {
-		const tail = pending.map(c => c.md).join("\n\n");
-		const own = out.get(last);
-		out.set(last, (own ? `${own}\n\n${tail}` : tail).slice(-FORM_ABOUT_MAX));
+	if (last && pending.length > 0) last.push(...pending.map(c => c.md));
+	const out = new Map<FormField, string>();
+	for (const [field, own] of parts) {
+		const md = own.join("\n\n");
+		if (md) out.set(field, md.slice(-FORM_ABOUT_MAX));
 	}
 	return out;
+}
+
+/** The whole form's text as Markdown (titles and blocks in order): what leads to the first card of a
+ *  form that asks cards only. */
+function formText(form: FormSpec, picture?: PictureRef): string {
+	const parts: string[] = [];
+	for (const section of form.sections) {
+		const title = spansMarkdown(section.title).trim();
+		if (title) parts.push(`**${title}**`);
+		for (const block of section.blocks) {
+			if (block.kind === "field") continue;
+			const md = blockMarkdown(block, picture).md;
+			if (md) parts.push(md);
+		}
+	}
+	return parts.join("\n\n").slice(-FORM_ABOUT_MAX);
+}
+
+/** omp's `cardQuestion`: a card's first text block, else its first picture's alt text, else its name. */
+function cardQuestion(card: FormCard): string {
+	const flat = (s: string): string => s.replace(/\s+/g, " ").trim();
+	const title = card.blocks.find(b => b.kind === "text");
+	if (title?.kind === "text") return flat(spansText(title.spans));
+	for (const block of card.blocks) if ((block.kind === "image" || block.kind === "svg") && block.alt) return flat(block.alt);
+	return card.name;
+}
+
+/** 2.9.0 `card.content`: a card's content besides its question (its first text block), as Markdown. */
+function cardContent(card: FormCard, picture?: PictureRef): string {
+	const title = card.blocks.findIndex(b => b.kind === "text");
+	return card.blocks
+		.flatMap((block, i) => (i === title || block.kind === "field" ? [] : [blockMarkdown(block, picture).md]))
+		.filter(md => md !== "")
+		.join("\n\n")
+		.slice(-FORM_ABOUT_MAX);
+}
+
+/** 2.9.0: a picture goes along up to this many bytes … */
+const FORM_PICTURE_MAX = 512 * 1024;
+/** … and a dialog's pictures up to this many characters of `data:` URLs together. */
+const FORM_MEDIA_MAX = 2 * 1024 * 1024;
+/** How long a picture from the web may take to load (omp's TUI loads it as well). */
+const FORM_PICTURE_FETCH_MS = 4_000;
+/** The picture types the app shows, by file extension and by content type. */
+const PICTURE_TYPES: Record<string, string> = {
+	".png": "image/png",
+	".jpg": "image/jpeg",
+	".jpeg": "image/jpeg",
+	".gif": "image/gif",
+	".webp": "image/webp",
+	".avif": "image/avif",
+	".svg": "image/svg+xml",
+};
+const PICTURE_MIME = /^image\/(?:png|jpeg|gif|webp|avif|svg\+xml)$/;
+const DATA_PICTURE = /^data:image\/(?:png|jpe?g|gif|webp|avif|svg\+xml)[;,]/i;
+
+/** 2.9.0: where an ask form's pictures load from. */
+export interface FormEnv {
+	/** The session's working directory: a picture's relative path starts there, as in omp's TUI. */
+	cwd(): string | undefined;
+}
+
+/** omp's `standaloneSvg` (ui/forms/html-form/media.ts): an inline svg with its namespace, sized from its viewBox. */
+function standaloneSvg(markup: string): string {
+	const open = /<svg\b[^>]*>/i.exec(markup)?.[0];
+	if (!open) return markup;
+	const added: string[] = [];
+	if (!/\bxmlns\s*=/i.test(open)) added.push(`xmlns="http://www.w3.org/2000/svg"`);
+	const box = /\bviewBox\s*=\s*["']\s*[-\d.]+[\s,]+[-\d.]+[\s,]+([\d.]+)[\s,]+([\d.]+)\s*["']/i.exec(open);
+	if (box && !/\swidth\s*=/i.test(open) && !/\sheight\s*=/i.test(open)) added.push(`width="${box[1]}"`, `height="${box[2]}"`);
+	return added.length > 0 ? markup.replace(/<svg\b/i, `<svg ${added.join(" ")}`) : markup;
+}
+
+/** A response's body up to `max` bytes; `undefined` past them. */
+async function boundedBody(res: Response, max: number): Promise<Buffer | undefined> {
+	const reader = res.body?.getReader();
+	if (!reader) return undefined;
+	const chunks: Uint8Array[] = [];
+	let size = 0;
+	for (;;) {
+		const { done, value } = await reader.read();
+		if (done) return Buffer.concat(chunks);
+		size += value.byteLength;
+		if (size > max) {
+			await reader.cancel().catch(() => {});
+			return undefined;
+		}
+		chunks.push(value);
+	}
+}
+
+/** One picture of a form as a `data:` URL the app shows, as omp's TUI loads it (`formMedia`): an inline
+ *  svg, a `data:` URL, from the web, a `file:` URL or a path from the session's folder. `undefined` when
+ *  it is larger than {@link FORM_PICTURE_MAX}, does not load or is no picture: its alt text stands. */
+async function formPicture(block: FormBlock, env: FormEnv | undefined, signal: AbortSignal): Promise<string | undefined> {
+	if (block.kind === "svg") {
+		const svg = Buffer.from(standaloneSvg(block.markup));
+		return svg.byteLength <= FORM_PICTURE_MAX ? `data:image/svg+xml;base64,${svg.toString("base64")}` : undefined;
+	}
+	if (block.kind !== "image") return undefined;
+	const src = block.src.trim();
+	if (/^data:/i.test(src)) return DATA_PICTURE.test(src) && src.length <= Math.ceil((FORM_PICTURE_MAX * 4) / 3) + 64 ? src : undefined;
+	if (/^https?:\/\//i.test(src)) {
+		const res = await fetch(src, { signal: AbortSignal.any([signal, AbortSignal.timeout(FORM_PICTURE_FETCH_MS)]) });
+		const raw = (res.headers.get("content-type") ?? "").split(";")[0]!.trim().toLowerCase();
+		const type = raw === "image/jpg" ? "image/jpeg" : raw;
+		if (!res.ok || !PICTURE_MIME.test(type)) {
+			await res.body?.cancel().catch(() => {});
+			return undefined;
+		}
+		const bytes = await boundedBody(res, FORM_PICTURE_MAX);
+		return bytes ? `data:${type};base64,${bytes.toString("base64")}` : undefined;
+	}
+	const cwd = env?.cwd();
+	const file = /^file:/i.test(src) ? fileURLToPath(src) : cwd ? path.resolve(cwd, src) : undefined;
+	const type = file && PICTURE_TYPES[path.extname(file).toLowerCase()];
+	if (!file || !type) return undefined;
+	const stat = await fs.promises.stat(file);
+	if (!stat.isFile() || stat.size > FORM_PICTURE_MAX) return undefined;
+	return `data:${type};base64,${(await fs.promises.readFile(file)).toString("base64")}`;
+}
+
+/** 2.9.0: the pictures of a form and of its cards as `data:` URLs, loaded together before its first
+ *  dialog, and the Markdown destination of each that loaded. */
+async function formPictures(form: FormSpec, env: FormEnv | undefined, signal: AbortSignal): Promise<{ urls: string[]; ref: PictureRef }> {
+	const blocks = [...form.sections.flatMap(s => s.blocks), ...(form.cards ?? []).flatMap(c => c.blocks)].filter(b => b.kind === "image" || b.kind === "svg");
+	const loaded = await Promise.all(blocks.map(b => formPicture(b, env, signal).catch(() => undefined)));
+	const urls: string[] = [];
+	const ids = new Map<FormBlock, number>();
+	blocks.forEach((block, i) => {
+		const url = loaded[i];
+		if (!url) return;
+		ids.set(block, urls.length);
+		urls.push(url);
+	});
+	return {
+		urls,
+		ref: block => {
+			const id = ids.get(block);
+			return id === undefined ? undefined : `media:p${id}`;
+		},
+	};
+}
+
+/** A loaded picture in a form's Markdown: `![alt](media:p<k>)`. */
+const PICTURE_REF = /!\[([^\]]*)\]\(media:p(\d+)\)/g;
+
+/** One dialog's texts with the form's pictures they show as the dialog's own (`media:<n>`), and those
+ *  pictures (`media`); a picture past {@link FORM_MEDIA_MAX} reads as its alt text. */
+function dialogMedia(texts: ReadonlyArray<string | undefined>, pictures: readonly string[]): { texts: Array<string | undefined>; media?: string[] } {
+	const media: string[] = [];
+	const local = new Map<number, number>();
+	let size = 0;
+	const out = texts.map(text =>
+		text?.replace(PICTURE_REF, (_whole, alt: string, k: string) => {
+			const id = Number(k);
+			let at = local.get(id);
+			if (at === undefined) {
+				const url = pictures[id];
+				if (url === undefined || size + url.length > FORM_MEDIA_MAX) return alt ? `*${alt}*` : "";
+				at = media.length;
+				media.push(url);
+				size += url.length;
+				local.set(id, at);
+			}
+			return `![${alt}](media:${at})`;
+		}),
+	);
+	return { texts: out, ...(media.length > 0 ? { media } : {}) };
 }
 
 /** A field's answer so far: the ticked options (indices into its options), the "Other" text, the typed text. */
@@ -2467,7 +2839,49 @@ interface FormFieldState {
 	other?: string;
 	text?: string;
 }
-type FormFieldAnswer = { state: FormFieldState; value: unknown } | { back: FormFieldState } | "cancelled" | "unavailable";
+
+/** 2.9.0: where a question of an ask form stands (its `nav`): its place, how many of the form's
+ *  questions have an answer, and whether it may be skipped, end the form or decline it. */
+interface FormPlace {
+	index: number;
+	total: number;
+	answered: number;
+	skip: boolean;
+	finish: boolean;
+	decline: boolean;
+}
+
+/** A form question's `nav`, with the answer it has. */
+function formNav(place: FormPlace | undefined, answer?: { choices: string[]; text?: string }): { nav?: AskNav } {
+	if (!place) return {};
+	const has = answer !== undefined && (answer.choices.length > 0 || answer.text !== undefined);
+	return {
+		nav: {
+			index: place.index,
+			total: place.total,
+			...(place.index > 0 ? { back: ASK_BACK } : {}),
+			...(has ? { answer } : {}),
+			...(place.skip ? { skip: FORM_SKIP } : {}),
+			...(place.finish ? { finish: FORM_FINISH } : {}),
+			...(place.decline ? { decline: FORM_DECLINE } : {}),
+			answered: place.answered,
+		},
+	};
+}
+
+/** How a question ends the form's walk short of an answer: skipped, the form finished or declined. */
+type FormEnd = "skip" | "finish" | "decline";
+
+/** The end `value` asks for, where the question offers it. */
+function formEnd(place: FormPlace | undefined, value: string): FormEnd | undefined {
+	if (!place) return undefined;
+	if (place.skip && value === FORM_SKIP) return "skip";
+	if (place.finish && value === FORM_FINISH) return "finish";
+	if (place.decline && value === FORM_DECLINE) return "decline";
+	return undefined;
+}
+
+type FormFieldAnswer = { state: FormFieldState; value: unknown } | { back: FormFieldState } | { end: FormEnd } | "cancelled" | "unavailable";
 
 /** One field of an ask form as hostd's dialogs, from the answer it already has (Back reopens it so). */
 async function guestFormField(
@@ -2475,24 +2889,31 @@ async function guestFormField(
 	kit: FormKit,
 	field: FormField,
 	question: string,
-	extra: { nav?: AskPlace; about?: string },
+	extra: { place?: FormPlace; about?: string; pictures: readonly string[] },
 	earlier: FormFieldState | undefined,
 	signal: AbortSignal,
 ): Promise<FormFieldAnswer> {
 	const state: FormFieldState = { checked: new Set(earlier?.checked ?? []), other: earlier?.other, text: earlier?.text };
-	const place = extra.nav;
+	const place = extra.place;
 	const canBack = place !== undefined && place.index > 0;
 	const isBack = (value: string): boolean => canBack && value === ASK_BACK;
-	const about = extra.about ? { about: extra.about } : {};
+	// The field's `about` and the pictures it shows, as each of its dialogs carries them.
+	const {
+		texts: [aboutText],
+		media,
+	} = dialogMedia([extra.about], extra.pictures);
+	const shown = { ...(aboutText ? { about: aboutText } : {}), ...(media ? { media } : {}) };
 	if (field.kind === "text") {
 		let prefill = state.text ?? field.value;
 		let error: string | undefined;
 		for (;;) {
-			const nav = place ? { nav: { index: place.index, total: place.total, ...(canBack ? { back: ASK_BACK } : {}), ...(state.text !== undefined ? { answer: { choices: [], text: state.text } } : {}) } } : {};
-			const draft: DialogDraft = { kind: "editor", title: error ? `${question} (${error})` : question, ...(prefill ? { prefill } : {}), ...nav, ...about };
+			const nav = formNav(place, state.text !== undefined ? { choices: [], text: state.text } : undefined);
+			const draft: DialogDraft = { kind: "editor", title: error ? `${question} (${error})` : question, ...(prefill ? { prefill } : {}), ...nav, ...shown };
 			const input = await requestString(hub, draft, signal);
 			if (input.kind !== "answered") return input.kind;
 			if (isBack(input.value)) return { back: { ...state, text: prefill } };
+			const end = formEnd(place, input.value);
+			if (end) return { end };
 			const typed = field.multiline ? input.value : input.value.replace(/[\r\n]+/g, " ");
 			const value = kit.textValue(field, typed);
 			error = kit.fieldError(field, value);
@@ -2511,25 +2932,23 @@ async function guestFormField(
 		const label = sanitizeCR(spansText(o.label).replace(/\s+/g, " ").trim() || o.value);
 		return marked.has(at) ? `${label}${RECOMMENDED_SUFFIX}` : label;
 	});
-	const labels = displayLabels(raw, [ASK_OTHER, ASK_CHAT, ASK_NEXT, ASK_BACK]);
+	const labels = displayLabels(raw, FORM_RESERVED);
 	const optionOf = (value: string): number | undefined => {
 		const at = labels.indexOf(value);
 		return at >= 0 ? enabled[at] : undefined;
 	};
 	const customTitle = `${CUSTOM_ANSWER}${question}`.replace(/\s+/g, " ").trim();
-	const nav = (): { nav?: AskNav } => {
-		if (!place) return {};
-		const choices = labels.filter((_, at) => state.checked.has(enabled[at]!));
-		const answer = choices.length > 0 || state.other !== undefined ? { answer: { choices, ...(state.other !== undefined ? { text: state.other } : {}) } } : {};
-		return { nav: { index: place.index, total: place.total, ...(canBack ? { back: ASK_BACK } : {}), ...answer } };
-	};
+	const nav = (): { nav?: AskNav } =>
+		formNav(place, { choices: labels.filter((_, at) => state.checked.has(enabled[at]!)), ...(state.other !== undefined ? { text: state.other } : {}) });
 	const done = (): FormFieldAnswer => ({ state, value: kit.choiceValue(field, state.checked, state.other) });
 	/** The "Other" editor: the typed text, `retry` (cancelled or blank: the select again), or how the field ends. */
 	const other = async (): Promise<{ text: string } | "retry" | { end: FormFieldAnswer }> => {
-		const input = await requestString(hub, { kind: "editor", title: customTitle, ...(state.other !== undefined ? { prefill: state.other } : {}), ...nav(), ...about }, signal);
+		const input = await requestString(hub, { kind: "editor", title: customTitle, ...(state.other !== undefined ? { prefill: state.other } : {}), ...nav(), ...shown }, signal);
 		if (input.kind === "unavailable") return { end: "unavailable" };
 		if (input.kind === "cancelled") return "retry";
 		if (isBack(input.value)) return { end: { back: state } };
+		const end = formEnd(place, input.value);
+		if (end) return { end: { end } };
 		const text = input.value.replace(/[\r\n]+/g, " ");
 		return text.trim() ? { text } : "retry";
 	};
@@ -2541,12 +2960,14 @@ async function guestFormField(
 		const choice = await requestString(
 			hub,
 			field.multi
-				? { kind: "select", title: question, options, selectionMarker: "checkbox", checkedIndices: ticked, markableCount: labels.length, helpText: askHelpText("toggle", mayEnd ? "Next → continue  " : ""), ...nav(), ...about }
-				: { kind: "select", title: question, options, initialIndex, selectionMarker: "radio", markableCount: labels.length, helpText: askHelpText("select"), ...nav(), ...about },
+				? { kind: "select", title: question, options, selectionMarker: "checkbox", checkedIndices: ticked, markableCount: labels.length, helpText: askHelpText("toggle", mayEnd ? "Next → continue  " : ""), ...nav(), ...shown }
+				: { kind: "select", title: question, options, initialIndex, selectionMarker: "radio", markableCount: labels.length, helpText: askHelpText("select"), ...nav(), ...shown },
 			signal,
 		);
 		if (choice.kind !== "answered") return choice.kind;
 		if (isBack(choice.value)) return { back: state };
+		const end = formEnd(place, choice.value);
+		if (end) return { end };
 		if (field.multi && choice.value === ASK_NEXT) return done();
 		if (field.other && choice.value === ASK_OTHER) {
 			const typed = await other();
@@ -2569,48 +2990,180 @@ async function guestFormField(
 	}
 }
 
-/** The guest side of an ask form, field by field, Back included; `unavailable` when no answer came,
- *  `undefined` when it was cancelled. */
-export async function runGuestForm(hub: DialogHub, kit: FormKit, form: FormSpec, signal: AbortSignal): Promise<FormResult | "unavailable" | undefined> {
+type FormCardAnswer = { value: boolean } | { back: true } | { end: FormEnd } | "cancelled" | "unavailable";
+
+/** 2.9.0: a `<booldeck>` card as hostd's dialog: a select of its two sides, which `card` names (and the
+ *  card's content besides its question), opening on the side it had when Back (undo) reopens it. */
+async function guestFormCard(
+	hub: DialogHub,
+	card: FormCard,
+	extra: { place: FormPlace; about?: string; content: string; pictures: readonly string[] },
+	earlier: boolean | undefined,
+	signal: AbortSignal,
+): Promise<FormCardAnswer> {
+	const [yes = card.yes, no = card.no] = displayLabels([card.yes, card.no], FORM_RESERVED);
+	const question = sanitizeCR(cardQuestion(card)).replace(/\s+/g, " ").trim() || card.name;
+	const {
+		texts: [about, content],
+		media,
+	} = dialogMedia([extra.about, extra.content], extra.pictures);
+	for (;;) {
+		const choice = await requestString(
+			hub,
+			{
+				kind: "select",
+				title: question,
+				options: [yes, no],
+				initialIndex: earlier === false ? 1 : 0,
+				helpText: askHelpText("select"),
+				card: { yes, no, ...(content ? { content } : {}) },
+				...formNav(extra.place, earlier === undefined ? undefined : { choices: [earlier ? yes : no] }),
+				...(about ? { about } : {}),
+				...(media ? { media } : {}),
+			},
+			signal,
+		);
+		if (choice.kind !== "answered") return choice.kind;
+		if (extra.place.index > 0 && choice.value === ASK_BACK) return { back: true };
+		const end = formEnd(extra.place, choice.value);
+		if (end) return { end };
+		if (choice.value === yes) return { value: true };
+		if (choice.value === no) return { value: false };
+	}
+}
+
+/** 2.9.0: how a form runs: declinable (MCP elicitation), where its pictures load from, and where the
+ *  answers given so far are kept by name, in the form's order (omp's `onAbandon` reports them). */
+export interface FormRun {
+	declinable?: boolean;
+	env?: FormEnv;
+	given?: Map<string, unknown>;
+}
+
+/** One question of a form: a named field, or (omp ≥ 19.4) a named card after the fields. */
+type FormQuestion = { field: FormField } | { card: FormCard };
+
+/** The guest side of an ask form, question by question, Back included; `unavailable` when no answer
+ *  came, `undefined` when it was cancelled, `decline` when a declinable form was declined. */
+export async function runGuestForm(hub: DialogHub, kit: FormKit, form: FormSpec, signal: AbortSignal, run: FormRun = {}): Promise<FormResult | "decline" | "unavailable" | undefined> {
 	const questions = kit.questions(form);
-	const about = formAbout(form, questions);
-	// The fields omp asks (a choice with nothing to pick and nothing to type has no answer).
-	const asked = form.fields.filter(f => f.name && (f.kind === "text" || f.other === true || f.options.some(o => !o.disabled)));
-	const states = new Map<FormField, FormFieldState>();
-	const values = new Map<FormField, unknown>();
+	const pictures = await formPictures(form, run.env, signal);
+	if (signal.aborted) return "unavailable";
+	const about = formAbout(form, questions, pictures.ref);
+	// The fields omp asks (a choice with nothing to pick and nothing to type has no answer), then the cards.
+	const asked: FormQuestion[] = [
+		...form.fields.filter(f => f.name && (f.kind === "text" || f.other === true || f.options.some(o => !o.disabled))).map(field => ({ field })),
+		...(form.cards ?? []).filter(card => card.name).map(card => ({ card })),
+	];
+	// A form of cards only: its text leads to the first card.
+	const intro = asked.some(q => "field" in q) ? undefined : formText(form, pictures.ref);
+	const states = new Map<FormQuestion, FormFieldState>();
+	const values = new Map<FormQuestion, unknown>();
+	const nameOf = (q: FormQuestion): string => ("field" in q ? q.field.name : q.card.name);
+	const settle = (q: FormQuestion, value: unknown): void => {
+		if (value === undefined) values.delete(q);
+		else values.set(q, value);
+		if (!run.given) return;
+		run.given.clear();
+		for (const each of asked) if (values.has(each)) run.given.set(nameOf(each), values.get(each));
+	};
+	const result = (): FormResult => {
+		// No prototype: a field named `__proto__` is a field like any other.
+		const data = Object.create(null) as Record<string, unknown>;
+		for (const [name, value] of form.hidden) data[name] = value;
+		for (const q of asked) if (values.has(q)) data[nameOf(q)] = values.get(q);
+		return { data };
+	};
 	let index = 0;
 	while (index < asked.length) {
-		const field = asked[index]!;
-		const question = sanitizeCR(questions.get(field) ?? field.name).replace(/\s+/g, " ").trim() || field.name;
-		const nav = asked.length > 1 ? { index, total: asked.length } : undefined;
-		const answer = await guestFormField(hub, kit, field, question, { nav, about: about.get(field) }, states.get(field), signal);
+		const q = asked[index]!;
+		const several = asked.length > 1;
+		const place: FormPlace = { index, total: asked.length, answered: values.size, skip: several || "card" in q, finish: several && values.size > 0, decline: run.declinable === true };
+		const answer =
+			"card" in q
+				? await guestFormCard(hub, q.card, { place, about: index === 0 ? intro : undefined, content: cardContent(q.card, pictures.ref), pictures: pictures.urls }, values.get(q) as boolean | undefined, signal)
+				: await guestFormField(
+						hub,
+						kit,
+						q.field,
+						sanitizeCR(questions.get(q.field) ?? q.field.name).replace(/\s+/g, " ").trim() || q.field.name,
+						// A lone field of a form that cannot be declined goes without `nav`, as before 2.9.0.
+						{ place: several || place.decline ? place : undefined, about: about.get(q.field), pictures: pictures.urls },
+						states.get(q),
+						signal,
+					);
 		if (answer === "unavailable") return "unavailable";
 		if (answer === "cancelled") return undefined;
+		if ("end" in answer) {
+			if (answer.end === "decline") return "decline";
+			if (answer.end === "finish") return result();
+			states.delete(q);
+			settle(q, undefined);
+			index += 1;
+			continue;
+		}
 		if ("back" in answer) {
-			states.set(field, answer.back);
+			if (answer.back !== true) states.set(q, answer.back);
 			index = Math.max(0, index - 1);
 			continue;
 		}
-		states.set(field, answer.state);
-		values.set(field, answer.value);
+		if ("state" in answer) states.set(q, answer.state);
+		settle(q, answer.value);
 		index += 1;
 	}
-	// No prototype: a field named `__proto__` is a field like any other.
-	const data = Object.create(null) as Record<string, unknown>;
-	for (const [name, value] of form.hidden) data[name] = value;
-	for (const field of asked) {
-		const value = values.get(field);
-		if (value !== undefined) data[field.name] = value;
-	}
-	return { data };
+	return result();
 }
 
-/** omp's form dialog (`local`) against the guest flow above; `undefined` when the form has no field
- *  hostd could answer (omp's dialog runs alone then). */
-export function raceForm<T>(hub: DialogHub, kit: FormKit, html: string, signal: AbortSignal | undefined, local: (signal: AbortSignal) => T | Promise<T>): Promise<T | FormResult | undefined> | undefined {
+/**
+ * omp's form dialog (`local`, called with its dialog options) against the guest flow above;
+ * `undefined` when the form asks nothing hostd could answer (omp's dialog runs alone then). A
+ * declinable form (omp ≥ 19.4 `declinableFormDialog`) ends in `decline` or `cancel` short of a
+ * submit. A message the user sends instead closes the form (omp ≥ 19.4 `onAbandon`, whose answers
+ * reach the agent): the TUI reports what was given there, the bridge what was answered from TeleFlock,
+ * the two together (TeleFlock's over the TUI's where both answered).
+ */
+export function raceForm<T>(
+	hub: DialogHub,
+	kit: FormKit,
+	html: string,
+	opts: Json | undefined,
+	local: (opts: Json) => T | Promise<T>,
+	run: { declinable?: boolean; env?: FormEnv } = {},
+): Promise<T | FormResult | FormDismissal | undefined> | undefined {
 	const form = kit.parse(html);
-	if (!form.fields.some(f => f.name)) return undefined;
-	return raceFlow(signal, local, s => runGuestForm(hub, kit, form, s));
+	if (!form.fields.some(f => f.name) && !(form.cards ?? []).some(c => c.name)) return undefined;
+	const signal = opts?.signal instanceof AbortSignal ? opts.signal : undefined;
+	const onAbandon = typeof opts?.onAbandon === "function" ? (opts.onAbandon as (given: Json) => void) : undefined;
+	const given = new Map<string, unknown>();
+	let tui: Json | undefined;
+	const abandon = (): void => {
+		if (!onAbandon || (!tui && given.size === 0)) return;
+		const data = Object.create(null) as Record<string, unknown>;
+		if (isObj(tui?.data)) for (const [name, value] of Object.entries(tui.data)) data[name] = value;
+		for (const [name, value] of given) data[name] = value;
+		onAbandon({ ...tui, data });
+	};
+	if (onAbandon) signal?.addEventListener("abort", abandon, { once: true });
+	const localOpts = (s: AbortSignal): Json => ({
+		...opts,
+		signal: s,
+		// omp's dialog reports its answers when its signal closes it, also when hostd's answer did.
+		...(onAbandon
+			? {
+					onAbandon: (g: unknown) => {
+						if (!signal?.aborted || !isObj(g)) return;
+						tui = g;
+						abandon();
+					},
+				}
+			: {}),
+	});
+	const raced = raceFlow(
+		signal,
+		s => local(localOpts(s)),
+		s => runGuestForm(hub, kit, form, s, { ...run, given }),
+	).finally(() => signal?.removeEventListener("abort", abandon));
+	return run.declinable ? raced.then(v => v ?? "cancel") : raced;
 }
 
 /** omp's approval prompt (`ExtensionApprovalPrompt`) and answer, and its select-menu mapping
@@ -2652,7 +3205,7 @@ export const fallbackApproval: ApprovalLabels = {
 	},
 };
 
-export const DIALOG_MEMBERS = ["askDialog", "formDialog", "approve", "select", "editor", "confirm", "input"] as const;
+export const DIALOG_MEMBERS = ["askDialog", "formDialog", "declinableFormDialog", "approve", "select", "editor", "confirm", "input"] as const;
 export type DialogMember = (typeof DIALOG_MEMBERS)[number];
 type AnyFn = (this: unknown, ...args: unknown[]) => unknown;
 const DIALOG_WRAP = Symbol.for("teleflock.bridge.dialogWrap");
@@ -2816,9 +3369,10 @@ const keepsLocal = (opts: Json | undefined): boolean => opts?.secret === true ||
 /**
  * One wrapped dialog call: hostd's draft for `name` and the race (omp's collab mirroring for
  * select / editor / approve / ask / form, the same select / editor mapping for confirm and input,
- * which omp keeps local). `undefined` when the arguments are not what omp passes, the dialog stays in
- * the TUI ({@link keepsLocal}), or a form comes without omp's form functions (`form`): the caller
- * runs the original alone.
+ * which omp keeps local; a declinable form as a form that also offers Decline). `undefined` when the
+ * arguments are not what omp passes, the dialog stays in the TUI ({@link keepsLocal}), or a form
+ * comes without omp's form functions (`form`): the caller runs the original alone. `formEnv`: where
+ * a form's pictures load from.
  */
 export function raceMember(
 	hub: DialogHub,
@@ -2828,6 +3382,8 @@ export function raceMember(
 	args: unknown[],
 	approval: ApprovalLabels,
 	form?: FormKit,
+	formEnv?: FormEnv,
+	secretDialogs = false,
 ): Promise<unknown> | undefined {
 	const optsAt = (i: number): Json | undefined => {
 		const arg = args[i];
@@ -2860,7 +3416,11 @@ export function raceMember(
 		}
 		case "input": {
 			const [title] = args;
-			if (typeof title !== "string" || keepsLocal(optsAt(2))) return undefined;
+			if (typeof title !== "string") return undefined;
+			// 2.9.0: a secret input goes to a hostd that masks it and never keeps its answer.
+			const opts = optsAt(2);
+			if (opts?.secret === true) return secretDialogs ? raceDialog(hub, { kind: "editor", title, secret: secretDraft(opts) }, signalAt(2), local(2), same) : undefined;
+			if (keepsLocal(opts)) return undefined;
 			return raceDialog(hub, { kind: "editor", title }, signalAt(2), local(2), same);
 		}
 		case "confirm": {
@@ -2881,10 +3441,13 @@ export function raceMember(
 			if (!Array.isArray(questions)) return undefined;
 			return raceAsk(hub, questions, signalAt(1), local(1));
 		}
-		case "formDialog": {
+		case "formDialog":
+		case "declinableFormDialog": {
 			const [html] = args;
 			if (typeof html !== "string" || !form) return undefined;
-			return raceForm(hub, form, html, signalAt(1), local(1));
+			const rest = args.slice(2);
+			const localForm = (opts: Json) => localSide(() => original.apply(self, [html, opts, ...rest]));
+			return raceForm(hub, form, html, optsAt(1), localForm, { declinable: name === "declinableFormDialog", env: formEnv });
 		}
 	}
 }
@@ -2921,6 +3484,8 @@ export interface OmpDialogPolicy {
 	commanding(): boolean;
 	/** Nobody typed in the TUI for {@link TUI_QUIET_MS}. */
 	unattended(): boolean;
+	/** 2.9.0: hostd masks a secret input and never keeps its answer (`welcome.caps.secretDialogs`). */
+	secretDialogs?(): boolean;
 }
 
 /**
@@ -2955,6 +3520,7 @@ export function raceOmpDialog(hub: DialogHub, name: OmpDialogMethod, original: A
 		case "showHookEditor":
 			return raceDialog(hub, { kind: "editor", title, prefill: typeof second === "string" ? second : undefined }, signal, local, same);
 		case "showHookInput":
+			if (opts?.secret === true) return policy.secretDialogs?.() ? raceDialog(hub, { kind: "editor", title, secret: secretDraft(opts) }, signal, local, same) : undefined;
 			if (keepsLocal(opts)) return undefined;
 			return raceDialog(hub, { kind: "editor", title }, signal, local, same);
 	}
@@ -3282,6 +3848,9 @@ export interface IrcLeg {
 	broadcast?: boolean;
 	wakeRelay?: boolean;
 	progress?: boolean;
+	/** 2.9.0: omp's name of a sender in another omp instance (omp's agent mesh: its session title,
+	 *  `<title>/<id>` for one of its subagents); `from` is its address (`<pid>`, `<pid>/<id>`). */
+	fromLabel?: string;
 	/** Once settled: omp's receipt (`injected`, `woken`, `revived`, `failed`). */
 	outcome?: string;
 	error?: string;
@@ -3329,6 +3898,8 @@ export function ircLegOf(msg: unknown, tap: IrcTap): IrcLeg | undefined {
 	if (msg.broadcast === true) leg.broadcast = true;
 	if (msg.wakeRelay === true) leg.wakeRelay = true;
 	if (msg.progress === true) leg.progress = true;
+	const fromLabel = strField(msg, "fromLabel");
+	if (fromLabel) leg.fromLabel = fromLabel;
 	return leg;
 }
 
@@ -3385,22 +3956,240 @@ export function installIrcTap(proto: object, notify: (leg: IrcLeg) => void = leg
 }
 
 /** 2.3.0 `agentChat`: finds omp's IRC bus (a root export of `createAgentHubRuntime` wins, else the
- *  literal subpath import, which omp maps to its own loaded module) and taps it. */
-async function probeIrcTap(ns: Record<string, unknown>, load: (mod: Promise<unknown>) => Promise<Json | undefined>): Promise<boolean> {
+ *  literal subpath import, which omp maps to its own loaded module). */
+async function probeIrcBus(ns: Record<string, unknown>, load: (mod: Promise<unknown>) => Promise<Json | undefined>): Promise<object | undefined> {
 	const own: unknown = ns.createAgentHubRuntime;
 	const create: unknown = typeof own === "function" ? own : (await load(import("@oh-my-pi/pi-coding-agent/modes/agent-hub-runtime")))?.createAgentHubRuntime;
-	if (typeof create !== "function") return false;
+	if (typeof create !== "function") return undefined;
 	let bus: unknown;
 	try {
 		// A stand-in activity index: the runtime would build omp's own otherwise, none of which is needed.
 		const runtime: unknown = (create as (options: Json) => unknown)({ activity: {} });
 		bus = isObj(runtime) ? runtime.irc : undefined;
 	} catch {
-		return false;
+		return undefined;
 	}
-	if (!isObj(bus) || typeof bus.send !== "function") return false;
-	const proto: unknown = Object.getPrototypeOf(bus);
+	return isObj(bus) && typeof bus.send === "function" ? bus : undefined;
+}
+
+/** Taps omp's IRC bus (installIrcTap on its prototype); whether the tap runs. */
+function tapIrcBus(bus: object | undefined): boolean {
+	const proto: unknown = bus === undefined ? undefined : Object.getPrototypeOf(bus);
 	return isObj(proto) && installIrcTap(proto);
+}
+
+// ─── 2.9.0: omp's agent mesh (`caps.mesh`) ──────────────────────────────────────────────────────
+// docs/bridge-protocol.md "Bridge 2.9.0", architecture §3.34. omp ≥ 19.3 lets the top-level omp
+// instances of one machine message each other's agents through its daemon's `agents` room
+// (`irc/mesh.ts`, `irc/mesh-link.ts`): `agent://<pid>` is that instance's main agent,
+// `agent://<pid>/<id>` one of its subagents, and the room keeps a roster (title, session, cwd,
+// status per pid). omp's compiled builds serve extensions no `irc/*` module (the package's root
+// wildcard export stays out of their module registry), so the bridge reads the mesh through
+// modules they do serve: the roster through omp's own `agent://` handler
+// (`internal-urls/agent-protocol` `AgentProtocolHandler`, `agent://peers?all&json`, which lists
+// `agentMesh().peers({allProjects: true})`; omp 19.3 answers Markdown, no `json`), the setting
+// through `task/settings` `cfgTaskCrossInstance`, and whether this instance is in the room through
+// omp's own bus, past the tap: a send to pid 0, which omp refuses without delivering anything ("No
+// live omp instance with pid 0." in the room, "Not connected to the agent mesh." outside it,
+// "Unknown agent" when the session runs no mesh). The owner copy sends hostd a `mesh` event
+// whenever what it reads changed.
+
+/** Another omp instance in the room, as omp's roster lists it (`mesh` event). */
+export interface MeshPeerWire {
+	pid: number;
+	/** Its session title: what omp shows in place of the pid. */
+	title?: string;
+	sessionId?: string;
+	sessionFile?: string;
+	cwd?: string;
+	/** The project directory it runs in. */
+	project?: string;
+	/** Its main agent's status (`running`, `idle`, `parked`, …). */
+	status?: string;
+	/** When its main agent last did something (epoch ms). */
+	lastActivity?: number;
+	subagents?: { id: string; status?: string; sessionFile?: string }[];
+}
+
+/** The `mesh` event: whether this instance is in omp's agent mesh, and the other instances. */
+export interface MeshReport {
+	/** `joined`; `off`: omp's `task.crossInstance` is off; `unavailable`: on, but omp is not in the
+	 *  room (its daemon has no `agents` room, no daemon runs, omp is still joining, or the session
+	 *  runs no mesh); `unsupported`: omp before 19.3; `unknown`: the bridge cannot tell. */
+	state: "joined" | "off" | "unavailable" | "unsupported" | "unknown";
+	/** Why it is not in the room (`unavailable`): omp's words, then what they mean for the user. */
+	note?: string;
+	/** The other instances, every project (none unless joined). */
+	peers: MeshPeerWire[];
+}
+
+/** Where this instance stands with omp's mesh room ({@link meshRoom}). */
+export type MeshRoom = { in: "joined" } | { in: "unjoined" | "absent"; note: string };
+
+/** How the bridge reads omp's agent mesh ({@link probeMesh}). */
+export interface MeshKit {
+	/** omp's `task.crossInstance` now; `undefined`: not readable. */
+	enabled(): boolean | undefined;
+	/** The other instances (`agent://peers?all&json`); `undefined` when omp did not answer. */
+	roster(): Promise<MeshPeerWire[] | undefined>;
+	/** Whether this instance is in the room; absent without omp's IRC bus. */
+	room?(): Promise<MeshRoom | undefined>;
+}
+
+/** The owner copy reads the mesh every this many ticks (2 s: the roster changes as instances come and go). */
+const MESH_EVERY_TICKS = 2;
+/** A reading of omp's mesh that takes longer is given up (omp's handler, its bus). */
+const MESH_READ_MS = 2_000;
+
+/** One roster row of `agent://peers?json` (omp's `peerJson`: nulls for what it lacks). */
+function meshPeerOf(row: unknown): MeshPeerWire | undefined {
+	if (!isObj(row) || typeof row.pid !== "number" || !Number.isInteger(row.pid) || row.pid <= 0) return undefined;
+	const peer: MeshPeerWire = { pid: row.pid };
+	for (const k of ["title", "sessionId", "sessionFile", "cwd", "project", "status"] as const) {
+		const v = strField(row, k);
+		if (v) peer[k] = v;
+	}
+	if (typeof row.lastActivity === "number" && Number.isFinite(row.lastActivity)) peer.lastActivity = row.lastActivity;
+	if (Array.isArray(row.agents)) {
+		const subagents = row.agents.flatMap(a => {
+			const id = strField(a, "id");
+			if (!id) return [];
+			const sub: { id: string; status?: string; sessionFile?: string } = { id };
+			const status = strField(a, "status");
+			const sessionFile = strField(a, "sessionFile");
+			if (status) sub.status = status;
+			if (sessionFile) sub.sessionFile = sessionFile;
+			return [sub];
+		});
+		if (subagents.length) peer.subagents = subagents;
+	}
+	return peer;
+}
+
+/**
+ * The roster omp's `agent://peers?all&json` answers (`content`): a JSON array (omp ≥ 19.4), else
+ * omp 19.3's Markdown, `## <project>` over `- agent://<pid> (<status>): <title>` lines.
+ * `undefined` for anything else.
+ */
+export function meshRosterOf(content: unknown): MeshPeerWire[] | undefined {
+	if (typeof content !== "string") return undefined;
+	const text = content.trim();
+	if (text.startsWith("[")) {
+		try {
+			const rows: unknown = JSON.parse(text);
+			return Array.isArray(rows) ? rows.flatMap(r => meshPeerOf(r) ?? []) : undefined;
+		} catch {
+			return undefined;
+		}
+	}
+	const out: MeshPeerWire[] = [];
+	let project: string | undefined;
+	for (const line of text.split("\n")) {
+		const heading = /^## (.+?)(?: \(this project\))?\s*$/.exec(line);
+		if (heading) {
+			project = heading[1];
+			continue;
+		}
+		const row = /^- agent:\/\/(\d+) \(([^)]*)\)(?:: (.+))?$/.exec(line.trim());
+		if (!row) continue;
+		const peer = meshPeerOf({ pid: Number(row[1]), status: row[2], title: row[3]?.trim(), project });
+		if (peer) out.push(peer);
+	}
+	return out;
+}
+
+/**
+ * Whether this instance is in omp's mesh room: a send to pid 0 through omp's IRC bus `bus`,
+ * past the tap (hostd never hears it), which omp refuses before delivering anything, in words that
+ * tell. `undefined` when omp answered otherwise.
+ */
+export async function meshRoom(bus: object): Promise<MeshRoom | undefined> {
+	const send: unknown = Reflect.get(bus, "send");
+	if (typeof send !== "function") return undefined;
+	const original: unknown = Reflect.get(send, IRC_TAP_WRAP) ?? send;
+	if (typeof original !== "function") return undefined;
+	let receipt: unknown;
+	try {
+		receipt = await settleWithin(Promise.resolve(original.call(bus, { from: "Main", to: "0", body: "TeleFlock: is this omp in the agent mesh?" })), MESH_READ_MS);
+	} catch {
+		return undefined;
+	}
+	if (strField(receipt, "outcome") !== "failed") return undefined;
+	const error = strField(receipt, "error") ?? "";
+	if (/\bpid 0\b/.test(error)) return { in: "joined" };
+	// omp's words, then why: its mesh link has no room when its daemon offers none (an older daemon
+	// omp could not upgrade) or none started, and then it does not try again until omp restarts.
+	if (/not connected/i.test(error)) return { in: "unjoined", note: `${error} omp's daemon has no agents room (an older omp started it) or none runs. Restart the agent to try again.` };
+	if (/^unknown agent/i.test(error)) return { in: "absent", note: "This omp session runs no agent mesh (omp joins it in its TUI and RPC modes)." };
+	return undefined;
+}
+
+/** What `kit` reads of omp's agent mesh now (`undefined` kit: an omp without one). */
+export async function readMesh(kit: MeshKit | undefined): Promise<MeshReport> {
+	if (!kit) return { state: "unsupported", peers: [] };
+	if (kit.enabled() === false) return { state: "off", peers: [] };
+	const [roster, room] = await Promise.all([kit.roster(), kit.room?.()]);
+	const peers = roster ?? [];
+	// A roster row comes from the room alone: listed peers prove this instance is in it.
+	if (room?.in === "joined" || peers.length > 0) return { state: "joined", peers };
+	if (room) return { state: "unavailable", note: room.note, peers: [] };
+	return { state: "unknown", peers: [] };
+}
+
+/**
+ * 2.9.0 `mesh`: omp's `agent://` handler, the `task.crossInstance` handle and the live Settings
+ * (root exports win, else the literal subpath imports, which omp maps to its own loaded modules),
+ * and the IRC bus `bus` for {@link meshRoom}. `undefined` for an omp without the mesh (< 19.3).
+ */
+async function probeMesh(ns: Record<string, unknown>, load: (mod: Promise<unknown>) => Promise<Json | undefined>, bus: object | undefined): Promise<MeshKit | undefined> {
+	const isSetting = (v: unknown): v is { get(scope: object): unknown } => isObj(v) && typeof v.get === "function";
+	const [protocolMod, taskMod, settingsMod] = await Promise.all([
+		typeof ns.AgentProtocolHandler === "function" ? undefined : load(import("@oh-my-pi/pi-coding-agent/internal-urls/agent-protocol")),
+		isSetting(ns.cfgTaskCrossInstance) ? undefined : load(import("@oh-my-pi/pi-coding-agent/task/settings")),
+		ns.Settings !== undefined ? undefined : load(import("@oh-my-pi/pi-coding-agent/config/settings")),
+	]);
+	const Handler: unknown = typeof ns.AgentProtocolHandler === "function" ? ns.AgentProtocolHandler : protocolMod?.AgentProtocolHandler;
+	const setting: unknown = isSetting(ns.cfgTaskCrossInstance) ? ns.cfgTaskCrossInstance : taskMod?.cfgTaskCrossInstance;
+	const Settings: unknown = ns.Settings ?? settingsMod?.Settings;
+	if (typeof Handler !== "function" || !isSetting(setting)) return undefined;
+	let handler: unknown;
+	try {
+		handler = Reflect.construct(Handler, []);
+	} catch {
+		return undefined;
+	}
+	if (!isObj(handler) || typeof handler.resolve !== "function") return undefined;
+	const resolve = handler.resolve;
+	// `Settings.instance` throws until omp initialised it (always done before extensions load).
+	const settings = (): object | undefined => {
+		try {
+			const s: unknown = (isObj(Settings) || typeof Settings === "function") && "instance" in Settings ? Settings.instance : undefined;
+			return isObj(s) ? s : undefined;
+		} catch {
+			return undefined;
+		}
+	};
+	return {
+		enabled: () => {
+			const s = settings();
+			try {
+				return s === undefined ? undefined : setting.get(s) === true;
+			} catch {
+				return undefined;
+			}
+		},
+		roster: async () => {
+			const s = settings();
+			if (!s) return undefined;
+			try {
+				const res: unknown = await settleWithin(Promise.resolve(resolve.call(handler, new URL("agent://peers?all&json"), { settings: s })), MESH_READ_MS);
+				return meshRosterOf(isObj(res) ? res.content : undefined);
+			} catch {
+				return undefined;
+			}
+		},
+		room: bus === undefined ? undefined : () => meshRoom(bus),
+	};
 }
 
 // ─── 2.5.0: omp's quick commands (`caps.shell`) ────────────────────────────────────────────────
@@ -4034,6 +4823,8 @@ interface Internals {
 	browser?: BrowserSettings;
 	/** 2.3.0 `agentChat`: omp's IRC bus is tapped (installIrcTap). */
 	ircTap?: boolean;
+	/** 2.9.0 `mesh`: how omp's agent mesh is read (omp ≥ 19.3; absent: an omp without one). */
+	mesh?: MeshKit;
 	/** 2.4.0: omp's `steeringMode` handle, telling whether the user set it (applySteeringMode). */
 	steering?: SteeringSetting;
 	/** 2.5.0: omp's html-form functions (omp ≥ 18.18): its ask tool's forms reach hostd. */
@@ -6739,6 +7530,589 @@ export function registerBrowserTool(pi: ExtensionAPI, ask: (reason: string, sign
 	return true;
 }
 
+// ─── 2.9.0: TeleFlock's agent tools (`caps.agentTools`) ────────────────────────────────────────
+// docs/bridge-protocol.md "Agent tools", architecture §3.37. An agent uses TeleFlock on its own
+// host: each `teleflock_*` tool sends one `call` frame to hostd, only to a hostd whose `welcome`
+// says `caps.agentTools`, and hostd answers it with one `ret`. hostd decides by the host's policy;
+// a call it answers `approval_required` asks the user here (the main session's select, which races
+// omp's TUI against TeleFlock as every dialog of the session does) and goes again with the answer.
+// Every session registers the tools; the owner copy holds the connection and makes the calls.
+
+/** hostd's answer to a `call` (its `ret`), or the bridge's own failure of it. */
+export type CallReply = { ok: true; result: unknown } | { ok: false; error: CallError };
+export interface CallError {
+	code: string;
+	message: string;
+	hint?: string;
+	/** `approval_required`: the question for the user, and its policy group. */
+	ask?: { question: string; group: string };
+}
+/** A subagent making a call (absent: the main agent). */
+export interface AgentAsker {
+	id: string;
+	name: string;
+}
+export interface CallOptions {
+	agent?: Json;
+	/** The user's answer, when the call repeats one hostd asked them about. */
+	approve?: "once" | "session" | "deny";
+	timeoutMs: number;
+	signal?: AbortSignal;
+}
+
+export const callFailure = (code: string, message: string): CallReply => ({ ok: false, error: { code, message } });
+
+function callError(e: unknown): CallError {
+	if (!isObj(e)) return { code: "omp_error", message: "TeleFlock refused the call" };
+	const out: CallError = { code: typeof e.code === "string" ? e.code : "omp_error", message: typeof e.message === "string" ? e.message : "TeleFlock refused the call" };
+	if (typeof e.hint === "string") out.hint = e.hint;
+	if (isObj(e.ask) && typeof e.ask.question === "string") out.ask = { question: e.ask.question, group: typeof e.ask.group === "string" ? e.ask.group : "" };
+	return out;
+}
+
+/** The owner copy's pending `call`s: ids, timeouts, abort, and all of them failed when the
+ *  connection goes (a `ret` can only come on the connection the call went out on). */
+export class HostdCalls {
+	#seq = 0;
+	readonly #pending = new Map<number, (reply: CallReply) => void>();
+
+	/** `write` sends a frame on the current connection; false when there is none. */
+	constructor(readonly write: (frame: Json) => boolean) {}
+
+	get size(): number {
+		return this.#pending.size;
+	}
+
+	call(method: string, params: Json, opts: CallOptions): Promise<CallReply> {
+		if (opts.signal?.aborted) return Promise.resolve(callFailure("aborted", "the tool call was aborted"));
+		const id = ++this.#seq;
+		const { promise, resolve } = Promise.withResolvers<CallReply>();
+		let done = false;
+		const settle = (reply: CallReply): void => {
+			if (done) return;
+			done = true;
+			clearTimeout(timer);
+			opts.signal?.removeEventListener("abort", onAbort);
+			this.#pending.delete(id);
+			resolve(reply);
+		};
+		const onAbort = (): void => settle(callFailure("aborted", "the tool call was aborted"));
+		const timer = setTimeout(() => settle(callFailure("timeout", `TeleFlock did not answer within ${Math.round(opts.timeoutMs / 1000)} s`)), opts.timeoutMs);
+		timer.unref?.();
+		opts.signal?.addEventListener("abort", onAbort, { once: true });
+		this.#pending.set(id, settle);
+		const frame: Json = { t: "call", id, method, params };
+		if (opts.agent) frame.agent = opts.agent;
+		if (opts.approve) frame.approve = opts.approve;
+		if (!this.write(frame)) settle(callFailure("not_connected", "TeleFlock is not connected to this omp session"));
+		return promise;
+	}
+
+	/** hostd's `ret`; false when no pending call has its id (late: timed out, or aborted). */
+	ret(frame: Json): boolean {
+		const settle = typeof frame.id === "number" ? this.#pending.get(frame.id) : undefined;
+		if (!settle) return false;
+		settle(frame.ok === true ? { ok: true, result: frame.result } : { ok: false, error: callError(frame.error) });
+		return true;
+	}
+
+	/** The connection went: every pending call fails. */
+	fail(code: string, message: string): void {
+		for (const settle of [...this.#pending.values()]) settle(callFailure(code, message));
+	}
+}
+
+/** The approval question's options, in omp's order for its own approvals. hostd's replica draws a
+ *  select with exactly these as an approval card (`AGENT_TOOL_CHOICES` in tf-collab `replica/ui.rs`). */
+export const APPROVAL_CHOICES = ["Allow once", "Allow for this session", "Deny"] as const;
+
+/** The user's pick as hostd takes it: anything but an allow denies. */
+export function approvalAnswer(choice: string | null): "once" | "session" | "deny" {
+	return choice === APPROVAL_CHOICES[0] ? "once" : choice === APPROVAL_CHOICES[1] ? "session" : "deny";
+}
+
+/** How long each method may take at hostd (its own budget plus the way there and back). */
+const TOOL_TIMEOUT_MS: Record<string, number> = { dispatch: 315_000, automation: 315_000, notify: 30_000 };
+export const toolTimeoutMs = (method: string): number => TOOL_TIMEOUT_MS[method] ?? 105_000;
+
+/** What one tool call needs from the owner copy. */
+export interface AgentToolPort {
+	call(method: string, params: Json, opts: CallOptions): Promise<CallReply>;
+	/** Asks the user the approval question: their pick, `null` when they dismissed it, `undefined`
+	 *  when nobody could be asked. */
+	ask(question: string, signal?: AbortSignal): Promise<string | null | undefined>;
+}
+
+/** One tool call: to hostd, and when hostd says the user has to allow it, the question to the user
+ *  and the call again with their answer (once: a second `approval_required` is the answer). */
+export async function runAgentTool(port: AgentToolPort, method: string, params: Json, agent: Json | undefined, signal?: AbortSignal): Promise<CallReply> {
+	const timeoutMs = toolTimeoutMs(method);
+	const first = await port.call(method, params, { agent, timeoutMs, signal });
+	if (first.ok || first.error.code !== "approval_required" || !first.error.ask) return first;
+	const choice = await port.ask(first.error.ask.question, signal);
+	if (signal?.aborted) return callFailure("aborted", "the tool call was aborted");
+	if (choice === undefined) return callFailure("unanswered", "Nobody could be asked to allow it: no terminal or TeleFlock app shows this session's questions.");
+	return port.call(method, params, { agent, approve: approvalAnswer(choice), timeoutMs, signal });
+}
+
+/** A tool's result for hostd's answer: its text and details; a refusal (the user said no, the host
+ *  turned it off, nobody could answer) as words the model reads; anything else thrown, so omp marks
+ *  the call failed; an abort as omp's abort. */
+export function agentToolResult(reply: CallReply, signal?: AbortSignal): { content: Array<{ type: "text"; text: string }>; details: Json } {
+	if (reply.ok) {
+		const r = isObj(reply.result) ? reply.result : {};
+		return { content: [{ type: "text", text: typeof r.text === "string" ? r.text : JSON.stringify(r) }], details: isObj(r.details) ? r.details : {} };
+	}
+	const e = reply.error;
+	if (e.code === "aborted") throw abortError(signal);
+	const text = `${e.message}${/[.!?)]$/.test(e.message) ? "" : "."}${e.hint ? ` ${e.hint}.` : ""}`;
+	if (e.code === "denied" || e.code === "off" || e.code === "unanswered") return { content: [{ type: "text", text }], details: { allowed: false, code: e.code } };
+	throw new Error(text);
+}
+
+interface ToolSchemaField {
+	optional(): ToolSchemaField;
+	describe(text: string): ToolSchemaField;
+}
+interface ToolSchema {
+	object(shape: Record<string, unknown>): unknown;
+	string(): ToolSchemaField;
+	enum(values: readonly string[]): ToolSchemaField;
+	boolean(): ToolSchemaField;
+	number(): ToolSchemaField & { int(): ToolSchemaField };
+}
+/** omp's `pi.zod` with what the agent tools' parameters use. */
+const isToolSchema = (v: unknown): v is ToolSchema => isPresentSchema(v) && typeof Reflect.get(v as object, "boolean") === "function" && typeof Reflect.get(v as object, "number") === "function";
+
+type ToolTier = "read" | "write" | "exec";
+
+/** One agent tool: what the model reads (`summary` is its line in omp's tool-command catalog,
+ *  `description` its `--help`), its approval tier, hostd's method and the parameters. */
+interface AgentToolSpec {
+	name: string;
+	label: string;
+	method: string;
+	summary: string;
+	description: string;
+	approval: ToolTier | ((args: unknown) => ToolTier);
+	parameters(z: ToolSchema): Record<string, unknown>;
+}
+
+const ASKS_FIRST = "The user may be asked to allow it first: the call waits for their answer.";
+
+export const AGENT_TOOLS: readonly AgentToolSpec[] = [
+	{
+		name: "teleflock_agents",
+		label: "TeleFlock agents",
+		method: "agents",
+		summary: "The other agents on this host as TeleFlock's board shows them (state, task, repo and branch, model, progress, what they ask), or one agent in full.",
+		description: [
+			"The agents on this host as the user sees them on TeleFlock's board: each one's name, state (needs the user, working, idle after a turn, done), task, repository and branch (or chat), model, progress estimate and the question it waits on. You are marked (you).",
+			"Use it to find an agent to coordinate with, to see whether some work is already under way before you start more, or to follow an agent you dispatched. Give `agent` (a name or id) for one agent in full: its folder, model and context use, spend, progress, idle recap, todos, subagents and what it asks.",
+			"Returns short text; `details` has the same as JSON.",
+		].join("\n"),
+		approval: "read",
+		parameters: z => ({
+			agent: z.string().optional().describe("An agent's name or id: show that agent in full. Leave out for the whole board."),
+			state: z.enum(["needs", "working", "idle", "done"]).optional().describe("Only agents in this state: needs (waits for the user), working, idle (finished a turn), done."),
+		}),
+	},
+	{
+		name: "teleflock_message",
+		label: "Message an agent",
+		method: "message",
+		summary: "Send another agent on this host a message: a working one reads it at its next step (or after its turn with follow_up), an idle or done one starts on it.",
+		description: [
+			"Send another agent on this host's TeleFlock board a message, as if the user typed it into that agent's session: a working agent reads it at its next step (with `follow_up`, once its current turn ends), an idle one starts a turn on it, a done one resumes with it. It arrives with a first line naming you and saying how to answer; the user sees it in that agent's transcript.",
+			"Its reply does not come back to you: check on it with teleflock_agents, or ask it to answer with teleflock_message. For a back-and-forth with an agent of another omp process on this machine, omp's own agent messages are the better path when they are on (`write agent://<pid>`, peers listed by `read agent://peers`): they wake the agent and bring its reply back to you. teleflock_message reaches any agent on the board by its TeleFlock name, idle and done ones included.",
+			ASKS_FIRST,
+		].join("\n"),
+		approval: "read",
+		parameters: z => ({
+			agent: z.string().describe("The agent's name or id on the board (teleflock_agents lists them)."),
+			text: z.string().describe("The message: what you need from it, self-contained."),
+			follow_up: z.boolean().optional().describe("Wait until its current turn ends instead of steering it now."),
+		}),
+	},
+	{
+		name: "teleflock_dispatch",
+		label: "Dispatch an agent",
+		method: "dispatch",
+		summary: "Start a new agent on this host for a task: in a new git worktree of a repository (the default), in a folder itself, or as a chat.",
+		description: [
+			"Start a new omp agent on this host to work on a task in parallel, as TeleFlock's Dispatch does: by default in a new git worktree of the repository (its branch named like the agent, from the repository's default base); with `place: folder` in the folder itself (shared with whoever works there); with `place: chat` in a new empty folder of its own. The task is its first prompt: write it so it stands on its own, the new agent sees nothing of your conversation.",
+			"`repo` (a path on this host) defaults to your own repository. Optional: `name` (the agent's and its branch's name; else made from the task), `base` (the branch a new worktree starts from), `model` (`provider/id` or `@<role>`), `thinking`, `plan` (start in plan mode).",
+			"Returns the new agent's name, branch and folder. It does not report back to you: follow it with teleflock_agents. " + ASKS_FIRST,
+		].join("\n"),
+		approval: "exec",
+		parameters: z => ({
+			task: z.string().describe("What the new agent should do: its first prompt, self-contained."),
+			repo: z.string().optional().describe("The repository or folder on this host (absolute path). Default: your own repository."),
+			place: z.enum(["worktree", "folder", "chat"]).optional().describe("worktree: a new git worktree of the repository (default); folder: the folder itself; chat: a new folder, no repository."),
+			name: z.string().optional().describe("The agent's name (lowercase, digits, - and _): also its branch. Default: from the task."),
+			base: z.string().optional().describe("The branch a new worktree starts from. Default: the repository's default base (origin's default branch)."),
+			model: z.string().optional().describe("Main model, `provider/id` or `@<role>` (e.g. `@slow`). Default: the host's."),
+			thinking: z.enum(Object.keys(THINKING_LEVELS)).optional().describe("Thinking level. Default: the model's."),
+			plan: z.boolean().optional().describe("Start in plan mode: it plans and waits for the user's approval."),
+		}),
+	},
+	{
+		name: "teleflock_automations",
+		label: "TeleFlock automations",
+		method: "automations",
+		summary: "This host's TeleFlock automations (scheduled agents): schedules, next runs, where they run, prompts and recent runs.",
+		description: [
+			"The automations of this host: scheduled omp agents TeleFlock starts at the times of a cron schedule. For each: name and id, on or off, its schedule in words, next run, where its runs work (a new worktree each run, a worktree of its own, or the folder itself), model and prompt; then the recent runs and how they went. Give `automation` (an id or name) for one only.",
+			"Use it before changing automations with teleflock_automation.",
+		].join("\n"),
+		approval: "read",
+		parameters: z => ({
+			automation: z.string().optional().describe("An automation's id or name: show only that one."),
+		}),
+	},
+	{
+		name: "teleflock_automation",
+		label: "Change an automation",
+		method: "automation",
+		summary: "Create, change, turn on or off, run now or delete a TeleFlock automation: a scheduled omp agent on this host.",
+		description: [
+			"Create, change, turn on or off, run now or delete an automation: an omp agent TeleFlock starts on this host at the times of a 5-field cron schedule in the host's local time (`0 9 * * 1-5`: 09:00 Monday to Friday; `*/30 * * * *`: every 30 minutes), with `prompt` as its first prompt.",
+			"- create: `name`, `schedule`, `prompt`; optional `cwd` (default: your repository), `worktree` (per_run: a new worktree each run, the default in a repository; dedicated: one worktree of its own; in_place: the folder itself), `model`, `thinking`, `plan`, `catch_up` (run once after a time it missed), `enabled` (default on).",
+			"- update: `automation` (its id or name) and only the fields to change.",
+			"- enable, disable, run (now, once), delete: `automation`.",
+			"Returns the automation as saved, with its next runs. " + ASKS_FIRST,
+		].join("\n"),
+		approval: args => (isObj(args) && args.action === "run" ? "exec" : "write"),
+		parameters: z => ({
+			action: z.enum(["create", "update", "enable", "disable", "run", "delete"]).describe("What to do."),
+			automation: z.string().optional().describe("The automation's id or name (all actions but create)."),
+			name: z.string().optional().describe("Its name (create; update renames)."),
+			schedule: z.string().optional().describe("5-field cron schedule in the host's local time, e.g. `0 3 * * *` (every day at 03:00)."),
+			prompt: z.string().optional().describe("The first prompt of each run's agent, self-contained."),
+			cwd: z.string().optional().describe("The repository or folder its runs work in (absolute path on this host)."),
+			worktree: z.enum(["per_run", "dedicated", "in_place"]).optional().describe("per_run: a new worktree each run; dedicated: one worktree of its own; in_place: the folder itself."),
+			model: z.string().optional().describe("Main model, `provider/id` or `@<role>`; empty for the host's."),
+			thinking: z.enum(Object.keys(THINKING_LEVELS)).optional().describe("Thinking level of its agents."),
+			plan: z.boolean().optional().describe("Its agents start in plan mode."),
+			catch_up: z.boolean().optional().describe("Run once after a scheduled time it missed (the host was off)."),
+			enabled: z.boolean().optional().describe("On or off (create defaults to on)."),
+		}),
+	},
+	{
+		name: "teleflock_usage",
+		label: "TeleFlock usage",
+		method: "usage",
+		summary: "Spend and tokens on this host for a period, by day, model, project, agent type and session, and the subscription limits with when they reset.",
+		description: [
+			"What this host's omp agents spent: cost (an API-equivalent estimate) and tokens for `period` (today by default; yesterday, 7d, 30d, month or all), by day, model, project, agent type and top sessions; then each subscription account's limits: how much of each window is used and when it resets (`limits: false` leaves them out).",
+			"Use it before expensive work, to pick a model with room left, or when the user asks about cost or limits.",
+		].join("\n"),
+		approval: "read",
+		parameters: z => ({
+			period: z.enum(["today", "yesterday", "7d", "30d", "month", "all"]).optional().describe("The window, in host-local days. Default today."),
+			limits: z.boolean().optional().describe("Include the subscription limits (default true)."),
+		}),
+	},
+	{
+		name: "teleflock_activity",
+		label: "TeleFlock activity",
+		method: "activity",
+		summary: "Recent events on this host's TeleFlock board: finished turns, questions and answers, errors, commits, agents started, stopped and messaged.",
+		description: [
+			"The host's activity feed, newest first: turns that finished, questions agents asked and the answers, approvals, errors and failed tools, commits, compactions, model changes, agents started, stopped or marked done, and what agents did through TeleFlock's tools. Give `agent` (a name or id) for one agent's events; `limit` (default 20, at most 100).",
+		].join("\n"),
+		approval: "read",
+		parameters: z => ({
+			agent: z.string().optional().describe("Only this agent's events (its name or id)."),
+			limit: z.number().int().optional().describe("How many events, newest first (default 20, at most 100)."),
+		}),
+	},
+	{
+		name: "teleflock_notify",
+		label: "Notify the user",
+		method: "notify",
+		summary: "Send the user a notification on their devices (TeleFlock on their phone and desktop, their push channels) for something they should know now.",
+		description: [
+			"Notify the user on their devices through TeleFlock: the app alerts on the device they use (else their phone), and their push channels may deliver it. For what they need to know now while away: a long task finished, a decision only they can make, something broke. Not for routine progress.",
+			"`message`: one or two sentences. `title`: optional (default: your name and the message's start). " + ASKS_FIRST,
+		].join("\n"),
+		approval: "read",
+		parameters: z => ({
+			message: z.string().describe("What the user should know, in one or two sentences."),
+			title: z.string().optional().describe("A short title (default: your name and the message's start)."),
+		}),
+	},
+];
+
+/** Registers the `teleflock_*` tools with omp (needs the extension API's `zod`; false without it).
+ *  `run` gets hostd's method, the parameters, omp's abort signal and the calling session's context. */
+export function registerAgentTools(pi: ExtensionAPI, run: (method: string, params: Json, signal?: AbortSignal, ctx?: ExtensionContext) => Promise<CallReply>): boolean {
+	const api: unknown = pi;
+	const z = isObj(api) && isToolSchema(api.zod) ? api.zod : undefined;
+	if (!z || typeof pi.registerTool !== "function") return false;
+	for (const spec of AGENT_TOOLS) {
+		const tool = {
+			name: spec.name,
+			label: spec.label,
+			summary: spec.summary,
+			description: spec.description,
+			// omp ≥ 19.3 mounts discoverable tools as bash commands with `--help` from the schema.
+			loadMode: "discoverable",
+			approval: spec.approval,
+			parameters: z.object(spec.parameters(z)),
+			async execute(...args: unknown[]) {
+				const params: Json = isObj(args[1]) ? { ...args[1] } : {};
+				const signal = args.find((a): a is AbortSignal => a instanceof AbortSignal);
+				return agentToolResult(await run(spec.method, params, signal, args.find(isToolContext)), signal);
+			},
+		};
+		// execute reads omp's arguments by shape, not by the position omp's typings give them.
+		const definition = tool as unknown as Parameters<ExtensionAPI["registerTool"]>[0];
+		pi.registerTool(definition);
+	}
+	return true;
+}
+
+// ─── 2.9.0: secrets for agents (`caps.secrets`) ──────────────────────────────────────────────────
+// docs/bridge-protocol.md "Secrets", architecture §3.38. A value the user gives the agent lives in a
+// file only the user can read, `<hostd home>/secrets/<omp session id>/<NAME>` (tf-hostd's
+// `secrets.rs` writes the same layout): the agent gets the path, and omp's placeholder once the value
+// is registered with omp's secret masking (`AgentSession.registerNamedSecret`, omp ≥ 19.4: tool
+// output and the model's context show the placeholder, omp's own tools get the value back for it in
+// their arguments). omp keeps registered values per session and drops them when it switches to
+// another session, so the bridge registers a session's stored secrets whenever omp starts or switches
+// to it. omp copies a session's registered values into a subagent when it starts it.
+
+/** Secret names (tf-proto `valid_secret_name`). */
+export const SECRET_NAME_RE = /^[A-Za-z0-9][A-Za-z0-9._-]{0,47}$/;
+const SECRET_VALUE_MAX = 64 * 1024;
+const SECRET_NOTE_MAX = 500;
+const SECRET_SESSION_RE = /^[A-Za-z0-9_-][A-Za-z0-9._-]{0,127}$/;
+
+/** `<home>/secrets/<sid>`; undefined for an id that cannot name a folder. */
+export function secretsDir(home: string, sid: string): string | undefined {
+	return SECRET_SESSION_RE.test(sid) ? path.join(home, "secrets", sid) : undefined;
+}
+
+/** The stored secret's name for `name` regardless of case (names are unique per session that way). */
+export function findSecret(dir: string, name: string): string | undefined {
+	let names: string[];
+	try {
+		names = fs.readdirSync(dir);
+	} catch {
+		return undefined;
+	}
+	const lower = name.toLowerCase();
+	return names.find(n => SECRET_NAME_RE.test(n) && n.toLowerCase() === lower);
+}
+
+function privateDir(dir: string): void {
+	fs.mkdirSync(dir, { recursive: true, mode: 0o700 });
+	if (process.platform !== "win32") fs.chmodSync(dir, 0o700);
+}
+
+/** Writes `data` owner-only through `tmp` and renames it into place (a reader never sees part of it). */
+function writePrivate(target: string, tmp: string, data: Buffer): void {
+	fs.rmSync(tmp, { force: true });
+	const fd = fs.openSync(tmp, "wx", 0o600);
+	try {
+		fs.writeFileSync(fd, data);
+		fs.fsyncSync(fd);
+	} finally {
+		fs.closeSync(fd);
+	}
+	try {
+		fs.renameSync(tmp, target);
+	} catch (err) {
+		fs.rmSync(tmp, { force: true });
+		throw err;
+	}
+}
+
+/** Stores a secret as tf-hostd does: owner-only folders and file, the value then its metadata (never
+ *  the value), each renamed into place; the name in another case is replaced. */
+export function storeSecret(home: string, sid: string, name: string, value: string, source: "sent" | "requested", note: string | undefined, now = Date.now()): { name: string; path: string; size: number; replaced: boolean } {
+	const dir = secretsDir(home, sid);
+	if (!dir || !SECRET_NAME_RE.test(name)) throw new Error("not a secret name or an omp session id");
+	const bytes = Buffer.from(value, "utf8");
+	if (bytes.length === 0 || bytes.length > SECRET_VALUE_MAX) throw new Error("a secret is empty or larger than 64 KiB");
+	privateDir(path.join(home, "secrets"));
+	privateDir(dir);
+	const metaDir = path.join(dir, ".meta");
+	privateDir(metaDir);
+	const lower = name.toLowerCase();
+	const others = fs.readdirSync(dir).filter(n => SECRET_NAME_RE.test(n) && n.toLowerCase() === lower);
+	const suffix = crypto.randomBytes(6).toString("hex");
+	const file = path.join(dir, name);
+	writePrivate(file, path.join(dir, `.tmp-${name}-${suffix}`), bytes);
+	const kept = Array.from((note ?? "").split(/\s+/).filter(Boolean).join(" ")).slice(0, SECRET_NOTE_MAX).join("");
+	const meta = { source, created: now, ...(kept ? { note: kept } : {}) };
+	writePrivate(path.join(metaDir, `${name}.json`), path.join(metaDir, `.tmp-${name}-${suffix}`), Buffer.from(JSON.stringify(meta)));
+	for (const other of others) {
+		if (other === name) continue;
+		try {
+			if (fs.realpathSync(path.join(dir, other)) === fs.realpathSync(file)) continue;
+			fs.rmSync(path.join(metaDir, `${other}.json`), { force: true });
+			fs.rmSync(path.join(dir, other), { force: true });
+		} catch {
+			// gone already
+		}
+	}
+	return { name, path: file, size: bytes.length, replaced: others.length > 0 };
+}
+
+/** Whether omp masks secrets in a session: `omp` (it registers named secrets, `secrets.enabled` is not
+ *  `off`), `off`, or `unsupported` (omp < 19.4). */
+export type SecretMasking = "omp" | "off" | "unsupported";
+/** omp's `SecretObfuscator`, as far as the bridge uses it. */
+interface OmpObfuscator {
+	getNamedSecrets?(): Array<{ id: string; value: string }>;
+	obfuscates?(): boolean;
+	obfuscate?(text: string): string;
+	withOutputRedaction?<T>(operation: () => T): T;
+}
+interface SecretSession {
+	registerNamedSecret(id: string, value: string, options?: { ephemeral?: boolean }): Promise<{ placeholder: string }>;
+	obfuscator?: OmpObfuscator;
+	settings?: { get?(key: string): unknown };
+}
+const isSecretSession = (s: unknown): s is SecretSession => isObj(s) && typeof s.registerNamedSecret === "function";
+export function secretMaskingOf(session: unknown): SecretMasking {
+	if (!isSecretSession(session)) return "unsupported";
+	try {
+		if (session.settings?.get?.("secrets.enabled") === "off") return "off";
+	} catch {
+		// omp's default, `auto`, masks them
+	}
+	return "omp";
+}
+
+/** omp's mask for text shown outside its own tools' results (what omp's `sanitizeText` does for
+ *  them): the session's registered secrets as their placeholders; undefined while omp masks nothing
+ *  (no secrets, `secrets.enabled: off`, omp < 19.4). */
+export function secretMask(session: unknown): ((text: string) => string) | undefined {
+	const o = isSecretSession(session) ? session.obfuscator : undefined;
+	const obfuscate = o?.obfuscate;
+	if (!o || typeof obfuscate !== "function" || o.obfuscates?.() !== true) return undefined;
+	return text => (typeof o.withOutputRedaction === "function" ? o.withOutputRedaction(() => obfuscate.call(o, text)) : obfuscate.call(o, text));
+}
+
+/** omp's id for secret `name` (omp's ids are lowercase): `tf.<name>`, numbered while that id holds
+ *  another value, so a value replaced under the same name stays masked too. */
+export function ompSecretId(name: string, value: string, named: ReadonlyArray<{ id: string; value: string }>): string {
+	const base = `tf.${name.toLowerCase()}`;
+	let id = base;
+	for (let n = 2; n < 1000 && named.some(e => e.id === id && e.value !== value); n++) id = `${base}.${n}`;
+	return id;
+}
+
+/** Registers `value` as secret `name` with omp's masking in `session`: omp's placeholder, or why none. */
+export async function registerSecret(session: unknown, name: string, value: string): Promise<{ masking: SecretMasking; placeholder?: string }> {
+	const masking = secretMaskingOf(session);
+	if (masking !== "omp" || !isSecretSession(session)) return { masking };
+	let named: Array<{ id: string; value: string }> = [];
+	try {
+		named = session.obfuscator?.getNamedSecrets?.() ?? [];
+	} catch {
+		// none known
+	}
+	try {
+		const { placeholder } = await session.registerNamedSecret(ompSecretId(name, value, named), value);
+		return { masking, placeholder };
+	} catch (err) {
+		return { masking: /disabled/i.test(String(err)) ? "off" : "unsupported" };
+	}
+}
+
+/** A secret input's `secret` for hostd: what `request_secret` says about it (`teleflockSecret`), else bare. */
+function secretDraft(opts: Json): Json {
+	const s = opts.teleflockSecret;
+	if (!isObj(s)) return {};
+	const out: Json = {};
+	if (typeof s.name === "string") out.name = s.name;
+	if (typeof s.reason === "string") out.reason = s.reason;
+	if (s.multiline === true) out.multiline = true;
+	return out;
+}
+
+/** What `request_secret` asks for. */
+export interface SecretRequest {
+	name: string;
+	reason: string;
+	multiline: boolean;
+	/** Ask even when a secret of that name is stored. */
+	replace: boolean;
+}
+/** How a `request_secret` call ended. */
+export interface SecretOutcome {
+	kind: "stored" | "existing" | "declined" | "unavailable";
+	name: string;
+	path?: string;
+	size?: number;
+	masking?: SecretMasking;
+	placeholder?: string;
+	why?: string;
+}
+
+const SECRET_USE =
+	'Use it without reading it: hand the file to the one command that needs it, e.g. `docker login -u USER --password-stdin < FILE`, `curl -H "Authorization: Bearer $(cat FILE)" URL`, or `TOKEN="$(cat FILE)" some-command` in that same command. Never print, echo, cat or log it, and never copy it into other files, commits, messages or other agents.';
+
+/** The `request_secret` result: where the secret is and how to use it, never the value. */
+export function secretToolText(o: SecretOutcome): string {
+	if (o.kind === "declined") return `The user declined to give ${o.name}. Do not ask for it again unless the user says so; go on without it or ask how to proceed.`;
+	if (o.kind === "unavailable") return `Nobody could be asked for ${o.name}: ${o.why ?? "no one can answer"}.`;
+	const lines = [`${o.kind === "existing" ? `The user gave ${o.name} before. It` : `The user gave ${o.name}. It`} is in the file ${o.path} (${o.size} bytes, readable by this user only).`];
+	if (o.masking === "omp" && o.placeholder) lines.push(`omp hides the value from you: tool output shows ${o.placeholder} in its place, and ${o.placeholder} in the arguments of a bash command (or another of omp's own tools) becomes the value when it runs.`);
+	else if (o.masking === "off") lines.push("omp's secret protection is off in this session (secrets.enabled: off), so nothing hides the value from you: never read it.");
+	else lines.push("Nothing hides the value from you in this session: never read it.");
+	if (o.kind === "existing") lines.push("To ask the user for a new value, call request_secret again with replace: true.");
+	lines.push(SECRET_USE);
+	return lines.join("\n");
+}
+
+const SECRET_TOOL_DESCRIPTION = [
+	"Ask the user for a secret (a password, an API token, a key file, any string you must not see) without it entering the conversation: the user types it in a masked field (omp's terminal or the TeleFlock app), it is stored in a file only this user can read, and you get the file's path, and omp's placeholder for it when omp masks it.",
+	"Use it whenever a task needs a credential you do not have; never ask for one in chat. Give a `name` (letters, digits, `.`, `_`, `-`, e.g. STAGING_DB_PASSWORD) and a short `reason` the user reads; set `multiline` for a key file or a certificate (the TeleFlock app keeps its line breaks; omp's own one-line input turns pasted line breaks into spaces).",
+	"A secret the user already gave under that name comes back at once without asking; `replace: true` asks for a new value.",
+	'Then use the file without reading it (`--password-stdin < FILE`, `"$(cat FILE)"` inside the one command that needs it); never print, echo or cat it.',
+].join("\n");
+
+/** Registers `request_secret` with omp (needs the extension API's `zod`; false without it). */
+export function registerSecretTool(pi: ExtensionAPI, ask: (req: SecretRequest, signal?: AbortSignal) => Promise<SecretOutcome>): boolean {
+	const api: unknown = pi;
+	const z = isObj(api) && isPresentSchema(api.zod) ? api.zod : undefined;
+	if (!z || typeof pi.registerTool !== "function") return false;
+	const boolean: unknown = Reflect.get(z, "boolean");
+	const flag = (text: string) => (typeof boolean === "function" ? (boolean.call(z) as PresentSchemaField) : z.enum(["true", "false"])).optional().describe(text);
+	const parameters = z.object({
+		name: z.string().describe("The secret's name: letters, digits, `.`, `_` or `-`, starting with a letter or a digit, at most 48 characters (e.g. STAGING_DB_PASSWORD)."),
+		reason: z.string().describe("What you need it for, in one sentence the user reads."),
+		multiline: flag("The value spans lines (a key file, a certificate)."),
+		replace: flag("Ask for a new value even if the user gave one under this name before."),
+	});
+	const tool = {
+		name: "request_secret",
+		label: "Ask for a secret",
+		description: SECRET_TOOL_DESCRIPTION,
+		loadMode: "essential",
+		parameters,
+		async execute(...args: unknown[]) {
+			const params = isObj(args[1]) ? args[1] : {};
+			const name = typeof params.name === "string" ? params.name.trim() : "";
+			if (!SECRET_NAME_RE.test(name)) throw new Error("`name` must be letters, digits, `.`, `_` or `-`, starting with a letter or a digit, at most 48 characters (e.g. STAGING_DB_PASSWORD).");
+			const reason = typeof params.reason === "string" ? Array.from(params.reason.replace(/\s+/g, " ").trim()).slice(0, SECRET_NOTE_MAX).join("") : "";
+			if (!reason) throw new Error("Give a `reason`: what you need the secret for. The user reads it.");
+			const signal = args.find((a): a is AbortSignal => a instanceof AbortSignal);
+			const out = await ask({ name, reason, multiline: params.multiline === true || params.multiline === "true", replace: params.replace === true || params.replace === "true" }, signal);
+			return { content: [{ type: "text", text: secretToolText(out) }], details: { name: out.name, outcome: out.kind, path: out.path, masking: out.masking } };
+		},
+	};
+	// execute reads omp's arguments by shape, not by the position omp's typings give them.
+	const definition = tool as unknown as Parameters<ExtensionAPI["registerTool"]>[0];
+	pi.registerTool(definition);
+	return true;
+}
+
 export default async function teleflockBridge(pi: ExtensionAPI) {
 	const schemaOut = process.env.TF_OMP_SCHEMA_OUT;
 	if (schemaOut) {
@@ -6782,11 +8156,13 @@ function bridge(pi: ExtensionAPI) {
 		report: turn => onReportedTurn(turn),
 		linked: () => connected,
 		askBrowser: (reason, signal, asker) => browserLink.ask(reason, signal, asker),
+		askSecret: (req, signal) => askSecret(req, signal),
 		browserTurnEnded: (session, idle) => browserLink.turnEnded(idle, session),
 		ompDialog: (name, original, self, args) => ompDialog(name, original, self, args),
 		irc: leg => onIrcLeg(leg),
 		userRun: (message, session) => onUserRun(message, session),
 		btwTurn: event => onBtwTurn(event),
+		agentCall: (method, params, asker, signal) => agentCall(method, params, asker, signal),
 	};
 	let active = false; // between session_start and session_shutdown
 	let sock: net.Socket | undefined;
@@ -6854,6 +8230,8 @@ function bridge(pi: ExtensionAPI) {
 			return !setting || !agentSession || setting.get(agentSession) !== false;
 		},
 		msg => bridgeLog(msg),
+		// 2.9.0: secrets omp masks stay masked in the scripts (the live run holds their values).
+		() => secretMask(agentSession ?? (ctxRef ? findSession(ctxRef) : undefined)),
 	);
 	let msgSeq = 0; // bumped on every message_start: keys one message's cumulative updates
 	let endedMsg = -1; // msgSeq of the last message_end (no update may follow it)
@@ -6866,6 +8244,8 @@ function bridge(pi: ExtensionAPI) {
 	let lastLiveState = "";
 	let lastAgents = "";
 	let dialogsReady = false;
+	/** 2.9.0: hostd masks a secret dialog and never keeps its answer (`welcome.caps.secretDialogs`). */
+	let secretDialogsOk = false;
 	/** Marks this binding's dialog wrappers (see installDialogWrappers). */
 	const dialogToken = {};
 	// 2.3.0: omp's own dialogs and waits (see "omp's own dialogs and waits").
@@ -6951,7 +8331,9 @@ function bridge(pi: ExtensionAPI) {
 		internals.roles = await probeRoleSettings(ns, load);
 		internals.resume = await probeResume(ns, load);
 		internals.browser = await probeBrowserSettings(ns, load);
-		internals.ircTap = await probeIrcTap(ns, load);
+		const ircBus = await probeIrcBus(ns, load);
+		internals.ircTap = tapIrcBus(ircBus);
+		internals.mesh = await probeMesh(ns, load, ircBus);
 		internals.steering = await probeSteeringSetting(ns, load);
 		internals.form = await probeFormKit(load);
 		internals.completionProbe = await probeCompletionSetting(ns, load);
@@ -7151,6 +8533,7 @@ function bridge(pi: ExtensionAPI) {
 			attached: bridgeSlot().cmdCtx !== undefined,
 			userWait: userWaitInfo(),
 			progress: progressProbe.progress,
+			secretMasking: secretMaskingOf(agentSession ?? findSession(ctx)),
 		};
 	};
 
@@ -7192,7 +8575,9 @@ function bridge(pi: ExtensionAPI) {
 			// `agentChat` omp's IRC bus is tapped (`irc` events).
 			// 2.5.0: `shell` omp's quick commands (`!`, `!!`, `$`, `$$`) go through its TUI composer (`shell`).
 			// 2.8.0: `shellViz` bash frames carry omp's script view instead of the trace; `shellPresent`.
-			caps: { live: 1, dialogs: dialogsReady, subagentCtl: internals.lifecycle !== undefined, prompt: true, roleModels: internals.roles !== undefined, ...resumeCaps(ctx), notices: true, context: true, jobs: jobsReady(ctx), restore: restoreReady(ctx), restoreSelect: restoreSelectReady(ctx), ompDialogs: ompUiProto !== undefined && bridgeSlot().ompController !== undefined, userWaits: userWaitsReady, browser: internals.browser !== undefined, agentChat: internals.ircTap === true, shell: ctx.mode === "tui", shellViz: internals.shellViz !== undefined },
+			// 2.9.0: `mesh` `mesh` events say where this omp stands in omp's agent mesh, with the other instances.
+			// 2.9.0: `secrets` `secretRegister`, the `request_secret` tool, `state.secretMasking`.
+			caps: { live: 1, dialogs: dialogsReady, subagentCtl: internals.lifecycle !== undefined, prompt: true, roleModels: internals.roles !== undefined, ...resumeCaps(ctx), notices: true, context: true, jobs: jobsReady(ctx), restore: restoreReady(ctx), restoreSelect: restoreSelectReady(ctx), ompDialogs: ompUiProto !== undefined && bridgeSlot().ompController !== undefined, userWaits: userWaitsReady, browser: internals.browser !== undefined, agentChat: internals.ircTap === true, shell: ctx.mode === "tui", shellViz: internals.shellViz !== undefined, mesh: true, agentTools: agentToolsReady, secrets: true },
 			state: readState(ctx),
 		};
 	};
@@ -7226,6 +8611,9 @@ function bridge(pi: ExtensionAPI) {
 			lastStateJson = JSON.stringify(hello.state);
 			lastQueueJson = JSON.stringify(hello.state.queue);
 			lastJobsJson = JOBS_NONE; // the new session's jobs (or this connection's) go out on the next tick
+			// Each connection hears where this omp stands in the agent mesh at the next tick.
+			lastMeshJson = "";
+			meshWait = 0;
 			send(hello);
 			steerTogether(agentSession);
 			// A pending `use_user_browser` request belonged to the previous connection or session.
@@ -7693,12 +9081,15 @@ function bridge(pi: ExtensionAPI) {
 		}
 	};
 
+	/** Where an ask form's pictures load from (2.9.0): the session's folder, as in omp's TUI. */
+	const formEnv: FormEnv = { cwd: () => (ctxRef ? ctxRef.sessionManager.getCwd() || ctxRef.cwd : undefined) };
+
 	/** A dialog member's wrapper: races omp's dialog against hostd while this copy bridges, else omp's alone. */
 	const dialogWrapper = (name: DialogMember, original: AnyFn): AnyFn =>
 		function (this: unknown, ...args: unknown[]): unknown {
 			if (ownsSlot()) {
 				try {
-					const raced = raceMember(hub, name, original, this, args, internals.approval, internals.form);
+					const raced = raceMember(hub, name, original, this, args, internals.approval, internals.form, formEnv, secretDialogsOk);
 					if (raced) return raced;
 				} catch (err) {
 					bridgeLog(`dialog ${name}: ${String(err)}`);
@@ -7735,6 +9126,88 @@ function bridge(pi: ExtensionAPI) {
 			const slot = bridgeSlot();
 			return slot.typingTuis !== undefined && Date.now() - (slot.typedAt ?? 0) >= TUI_QUIET_MS;
 		},
+		secretDialogs: () => secretDialogsOk,
+	};
+
+	// ─── 2.9.0: secrets (`caps.secrets`, see "secrets for agents") ─────────────────────────────
+	/** The omp session and AgentSession whose stored secrets were registered last. */
+	let secretsRegistered: { sid: string; session: object } | undefined;
+	/** The main AgentSession and its live subagents' sessions. */
+	const secretSessions = (): unknown[] => {
+		const out: unknown[] = [];
+		const main = agentSession ?? (ctxRef ? findSession(ctxRef) : undefined);
+		if (main) out.push(main);
+		try {
+			for (const ref of internals.registry?.list() ?? []) if (ref.kind === "sub" && isObj(ref.session) && !out.includes(ref.session)) out.push(ref.session);
+		} catch {
+			// no registry: the main session alone
+		}
+		return out;
+	};
+	/** Registers one stored secret with omp's masking in the main session and its live subagents. */
+	const registerEverywhere = async (name: string, value: string): Promise<{ masking: SecretMasking; placeholder?: string }> => {
+		const [main, ...subs] = secretSessions();
+		const result = await registerSecret(main, name, value);
+		for (const s of subs) registerSecret(s, name, value).catch(() => {});
+		return result;
+	};
+	/** omp starts without registered secrets and drops them when it switches sessions: registers the
+	 *  current session's stored ones (once per session and AgentSession). */
+	const registerStored = (): void => {
+		const sid = sessionId();
+		const session = agentSession ?? (ctxRef ? findSession(ctxRef) : undefined);
+		const dir = sid ? secretsDir(home, sid) : undefined;
+		if (!sid || !dir || !isObj(session) || (secretsRegistered?.sid === sid && secretsRegistered.session === session)) return;
+		secretsRegistered = { sid, session };
+		let names: string[];
+		try {
+			names = fs.readdirSync(dir).filter(n => SECRET_NAME_RE.test(n));
+		} catch {
+			return;
+		}
+		for (const name of names) {
+			try {
+				const value = fs.readFileSync(path.join(dir, name), "utf8");
+				if (value) registerSecret(session, name, value).catch(() => {});
+			} catch (err) {
+				bridgeLog(`secret ${name}: ${String(err)}`);
+			}
+		}
+	};
+	/** `request_secret` (any session of the process): a stored secret of that name, else the user's
+	 *  answer to a masked input, stored and registered. */
+	const askSecret = async (req: SecretRequest, signal?: AbortSignal): Promise<SecretOutcome> => {
+		const ctx = ctxRef;
+		const sid = sessionId();
+		const dir = sid ? secretsDir(home, sid) : undefined;
+		if (!ctx || !sid || !dir) return { kind: "unavailable", name: req.name, why: "this omp session cannot store secrets" };
+		const existing = req.replace ? undefined : findSecret(dir, req.name);
+		if (existing) {
+			const file = path.join(dir, existing);
+			const value = fs.readFileSync(file, "utf8");
+			return { kind: "existing", name: existing, path: file, size: Buffer.byteLength(value), ...(await registerEverywhere(existing, value)) };
+		}
+		// omp's input takes one line and its frame shows this title, not the placeholder: a paste's line
+		// breaks become spaces there (lab, omp 19.4.8). TeleFlock's field keeps them; hostd reads the
+		// name and reason from `secret`, so the hint stays in the terminal.
+		const title = `The agent asks for the secret ${req.name}\n${req.reason}${req.multiline ? "\nLine breaks become spaces here: give a multi-line value in TeleFlock." : ""}`;
+		const secret: Json = { name: req.name, reason: req.reason, ...(req.multiline ? { multiline: true } : {}) };
+		let value: string | undefined;
+		if (ctx.hasUI) {
+			const ui = baseContext(ctx).ui as unknown as { input(title: string, placeholder?: string, opts?: Json): Promise<string | undefined> };
+			value = await ui.input(title, "Type or paste it", { secret: true, signal, teleflockSecret: secret });
+		} else if (connected && secretDialogsOk) {
+			const answered = await hub.request({ kind: "editor", title, secret }, signal);
+			value = answered?.kind === "answered" ? answered.value : undefined;
+		} else {
+			return { kind: "unavailable", name: req.name, why: "omp runs without a terminal and TeleFlock is not connected" };
+		}
+		if (signal?.aborted) throw new Error("request_secret was cancelled");
+		if (value === undefined || value === "") return { kind: "declined", name: req.name };
+		const stored = storeSecret(home, sid, req.name, value, "requested", req.reason);
+		const reg = await registerEverywhere(stored.name, value);
+		if (connected) emit("secret_stored", { name: stored.name });
+		return { kind: "stored", name: stored.name, path: stored.path, size: stored.size, ...reg };
 	};
 
 	/** One of omp's ExtensionUiController dialogs, handed over by the process's wrappers (`ompDialog`):
@@ -7817,6 +9290,10 @@ function bridge(pi: ExtensionAPI) {
 		browserLink.unlinked();
 		// The next hostd says in its own `welcome` whether it reads the agent's progress.
 		hostdReadsProgress = false;
+		// 2.9.0: the agent tools' calls went out on this connection: none of them gets its `ret`
+		// now, and the next hostd says in its `welcome` whether it serves them.
+		hostdAgentTools = 0;
+		hostdCalls.fail("not_connected", "TeleFlock's connection to this omp closed during the call; try again");
 		if (s) {
 			try {
 				s.destroy();
@@ -7988,6 +9465,7 @@ function bridge(pi: ExtensionAPI) {
 			sync();
 			btwTick();
 			jobsTick();
+			meshTick();
 		} catch (err) {
 			bridgeLog(`tick: ${String(err)}`);
 		}
@@ -8125,6 +9603,34 @@ function bridge(pi: ExtensionAPI) {
 		lastJobsJson = json;
 		emit("jobs", JSON.parse(json));
 	};
+
+	// ─── omp's agent mesh (2.9.0, `caps.mesh`) ──────────────────────────────────────────────────
+	/** JSON of the last `mesh` event; "" after every hello, so each connection hears it. */
+	let lastMeshJson = "";
+	/** Ticks to let pass before the next reading (0 after every hello: the first tick reads). */
+	let meshWait = 0;
+	let meshReading = false;
+	/** The `mesh` event: omp's mesh read every {@link MESH_EVERY_TICKS} ticks, sent when it changed. */
+	const meshTick = (): void => {
+		if (!connected || !helloSessionId || meshReading) return;
+		if (meshWait > 0) {
+			meshWait--;
+			return;
+		}
+		meshReading = true;
+		meshWait = MESH_EVERY_TICKS - 1;
+		readMesh(internals.mesh)
+			.then(report => {
+				const json = JSON.stringify(report);
+				if (!connected || json === lastMeshJson) return;
+				lastMeshJson = json;
+				emit("mesh", report);
+			})
+			.catch((err: unknown) => bridgeLog(`mesh: ${String(err)}`))
+			.finally(() => {
+				meshReading = false;
+			});
+	};
 	/** `jobs`: every listed job; the inspected ones (or all) with output, pids, exit code, folder, artifact. */
 	const jobsView = (inspect: ReadonlySet<string> | "all"): JobsViewWire => {
 		const list = listJobs(jobsSession(), publicJobs()) ?? fail("unsupported", "this omp has no background jobs API");
@@ -8157,6 +9663,41 @@ function bridge(pi: ExtensionAPI) {
 		const view = jobsView(new Set());
 		jobsTick();
 		return view;
+	};
+
+	// ─── TeleFlock's agent tools (2.9.0, `welcome.caps.agentTools`) ────────────────────────────
+	/** The `teleflock_*` tools are registered in this binding (`hello.caps.agentTools`). */
+	let agentToolsReady = false;
+	/** The version of the agent-tool methods the connected hostd serves (its `welcome`); 0: none. */
+	let hostdAgentTools = 0;
+	/** The connected hostd's version (its `welcome`), to say what an older one lacks. */
+	let hostdVersion: string | undefined;
+	const hostdCalls = new HostdCalls(frame => {
+		if (!connected || !writer) return false;
+		send(frame);
+		return true;
+	});
+	/** The approval question: the main session's select (raced against TeleFlock through the dialog
+	 *  wrappers), else, without a UI, the question to TeleFlock alone. */
+	const askApproval = async (question: string, signal?: AbortSignal): Promise<string | null | undefined> => {
+		const ctx = ctxRef;
+		if (ctx?.hasUI) {
+			const choice: unknown = await ctx.ui.select(question, [...APPROVAL_CHOICES], { signal });
+			return typeof choice === "string" ? choice : null;
+		}
+		const remote = writer?.subscribed ? hub.request({ kind: "select", title: question, options: [...APPROVAL_CHOICES] }, signal) : null;
+		if (!remote) return undefined;
+		const r = await remote;
+		return r.kind === "answered" ? (r.value ?? null) : undefined;
+	};
+	/** One `teleflock_*` call of any session of this process (`me.agentCall`). */
+	const agentCall = (method: string, params: Json, asker: AgentAsker | undefined, signal?: AbortSignal): Promise<CallReply> => {
+		if (!connected || !ownsSlot()) return Promise.resolve(callFailure("not_connected", "TeleFlock is not connected to this omp session: no TeleFlock daemon runs on this host, or it is restarting"));
+		if (hostdAgentTools < 1) {
+			return Promise.resolve(callFailure("unsupported", `This host's TeleFlock daemon${hostdVersion ? ` (tf-hostd ${hostdVersion})` : ""} has no agent tools: they need TeleFlock 0.9.8 or newer on this host`));
+		}
+		const agent: Json = asker ? { kind: "sub", id: asker.id, name: asker.name } : { kind: "main", id: ctxRef?.agent?.id };
+		return runAgentTool({ call: (m, p, o) => hostdCalls.call(m, p, o), ask: askApproval }, method, params, agent, signal);
 	};
 
 	// ─── the main agent's progress (2.6.0, `welcome.caps.progress`) ────────────────────────────
@@ -8239,6 +9780,16 @@ function bridge(pi: ExtensionAPI) {
 		// 2.6.0: `welcome` says what hostd reads (`caps.progress`: `state.progress`, worth asking the agent).
 		if (isObj(raw) && raw.t === "welcome") {
 			hostdReadsProgress = isObj(raw.caps) && raw.caps.progress === true;
+			// 2.9.0: this hostd masks secret dialogs and never keeps their answers.
+			secretDialogsOk = isObj(raw.caps) && raw.caps.secretDialogs === true;
+			// 2.9.0: the agent-tool methods this hostd serves (`call`s go only to one that says so).
+			hostdAgentTools = isObj(raw.caps) && typeof raw.caps.agentTools === "number" ? raw.caps.agentTools : 0;
+			hostdVersion = typeof raw.hostd === "string" ? raw.hostd : undefined;
+			return;
+		}
+		// 2.9.0: hostd's answer to one of the agent tools' calls.
+		if (isObj(raw) && raw.t === "ret") {
+			hostdCalls.ret(raw);
 			return;
 		}
 		// Non-objects and unknown frame types are ignored.
@@ -9977,6 +11528,22 @@ function bridge(pi: ExtensionAPI) {
 				if (on) for (const arm of [...(slot.armGuards ?? [])]) arm();
 				return {};
 			}
+			case "secretRegister": {
+				// 2.9.0 `caps.secrets`: a secret hostd stored, read here (its value crosses no socket
+				// again) and registered with omp's masking.
+				const sid = str(p, "sessionId", true);
+				const name = str(p, "name", true);
+				if (!SECRET_NAME_RE.test(name)) fail("invalid_params", "not a secret name");
+				if (sid !== sessionId()) fail("session_changed", "the agent follows another omp session now");
+				const dir = secretsDir(home, sid) ?? fail("invalid_params", "not an omp session id");
+				let value: string;
+				try {
+					value = fs.readFileSync(path.join(dir, name), "utf8");
+				} catch {
+					return fail("not_found", `this session has no secret ${name}`);
+				}
+				return await registerEverywhere(name, value);
+			}
 			case "shellPresent": {
 				// 2.8.0 `caps.shellViz`: the bash traces of session files (hostd's rows built from them).
 				const traces = Array.isArray(p.traces) ? p.traces : fail("invalid_params", '"traces" must be an array');
@@ -10009,6 +11576,32 @@ function bridge(pi: ExtensionAPI) {
 		});
 	} catch (err) {
 		bridgeLog(`use_user_browser: ${String(err)}`);
+	}
+
+	// 2.9.0 `request_secret`: registered in every session (subagents too); the owner copy asks the
+	// user, stores the secret and registers it.
+	try {
+		registerSecretTool(pi, (req, signal) => {
+			const owner = bridgeSlot().owners[endpoint];
+			if (!owner?.askSecret) return Promise.resolve({ kind: "unavailable", name: req.name, why: "TeleFlock's bridge does not run in this omp process" });
+			return owner.askSecret(req, signal);
+		});
+	} catch (err) {
+		bridgeLog(`request_secret: ${String(err)}`);
+	}
+
+	// 2.9.0 `agentTools`: registered in every session (subagents too); the owner copy calls hostd,
+	// a subagent's call naming that subagent.
+	try {
+		agentToolsReady = registerAgentTools(pi, (method, params, signal, ctx) => {
+			const owner = bridgeSlot().owners[endpoint];
+			if (!owner?.agentCall) return Promise.resolve(callFailure("not_connected", "TeleFlock is not connected to this omp session"));
+			const agent = ctx?.agent;
+			const asker = agent?.kind === "sub" ? { id: agent.id, name: (isObj(agent) && typeof agent.name === "string" && agent.name) || agent.id } : undefined;
+			return owner.agentCall(method, params, asker, signal);
+		});
+	} catch (err) {
+		bridgeLog(`agent tools: ${String(err)}`);
 	}
 
 	// ─── omp wiring ───────────────────────────────────────────────────────────────────────────
@@ -10058,6 +11651,7 @@ function bridge(pi: ExtensionAPI) {
 				pendingReview = undefined;
 			}
 			bridgeSession(ctx);
+			registerStored();
 		} catch (err) {
 			bridgeLog(`session_start: ${String(err)}`);
 		}
@@ -10069,6 +11663,7 @@ function bridge(pi: ExtensionAPI) {
 			active = true;
 			goalFromEvent = undefined;
 			bridgeSession(ctx);
+			registerStored();
 		} catch (err) {
 			bridgeLog(`session change: ${String(err)}`);
 		}

@@ -125,8 +125,8 @@ pub struct Question {
 }
 
 /// The question of `agent` decide-for-me may answer: an answerable `ask` (never approvals, plan
-/// reviews, confirmations, free-text input or terminal-only prompts) with a ★ recommended option.
-/// A single choice picks the first recommended option, a multi-select every recommended one.
+/// reviews, confirmations, free-text input, secrets or terminal-only prompts) with a ★ recommended
+/// option. A single choice picks the first recommended option, a multi-select every recommended one.
 /// A question that already has the user's answer (`NeedsYou.step`: Back reopened it, or it came up
 /// again) gets that answer instead: its options and its typed text.
 pub fn qualifying(agent: &Agent) -> Option<Question> {
@@ -134,7 +134,7 @@ pub fn qualifying(agent: &Agent) -> Option<Question> {
         return None;
     }
     let n = agent.needs.as_ref()?;
-    if n.kind != NeedsKind::Ask || !n.answerable {
+    if n.kind != NeedsKind::Ask || !n.answerable || n.secret.is_some() {
         return None;
     }
     let request_id = n.request_id.clone()?;
@@ -738,6 +738,7 @@ mod tests {
             context: None,
             step: None,
             browser: false,
+            secret: None,
         }
     }
 
@@ -824,6 +825,18 @@ mod tests {
         let mut parked = live("a1", Some(ask("4")));
         parked.parked = Some(serde_json::from_value(json!({ "at": 0, "sessionFile": "/s.jsonl" })).unwrap());
         assert_eq!(c.observe(&parked, T0, false).unwrap().countdown, None);
+        // A secret request: whatever its kind and options say, nothing here may answer it.
+        let mut secret = ask("5");
+        secret.secret = Some(tf_proto::SecretAsk { name: Some("TOKEN".into()), reason: None, multiline: false });
+        assert!(qualifying(&live("a1", Some(secret.clone()))).is_none());
+        assert_eq!(c.observe(&live("a1", Some(secret)), T0, false).unwrap().countdown, None);
+        // A `<booldeck>` card has no ★: decide for me leaves it to the user, also when Back (undo)
+        // brought it up again with the side it had.
+        let mut card = needs(NeedsKind::Ask, "6", vec![opt("Yes", false), opt("No", false)], false);
+        let side = tf_proto::SwipeCard { yes: "Yes".into(), no: "No".into(), content: None };
+        card.step = Some(AskStep { index: 1, total: 3, can_back: true, choices: vec!["No".into()], text: None, can_skip: true, can_finish: true, answered: Some(1), can_decline: false, card: Some(side) });
+        assert!(qualifying(&live("a1", Some(card.clone()))).is_none());
+        assert_eq!(c.observe(&live("a1", Some(card)), T0, false).unwrap().countdown, None);
     }
 
     #[test]
@@ -842,7 +855,7 @@ mod tests {
     fn a_question_with_an_earlier_answer_gets_that_answer() {
         let with = |req: &str, choices: &[&str], text: Option<&str>| {
             let mut n = ask(req);
-            n.step = Some(AskStep { index: 1, total: 3, can_back: true, choices: choices.iter().map(|c| c.to_string()).collect(), text: text.map(str::to_owned) });
+            n.step = Some(AskStep { index: 1, total: 3, can_back: true, choices: choices.iter().map(|c| c.to_string()).collect(), text: text.map(str::to_owned), can_skip: false, can_finish: false, answered: None, can_decline: false, card: None });
             live("a1", Some(n))
         };
         let mut c = core_with(policy(20, false));

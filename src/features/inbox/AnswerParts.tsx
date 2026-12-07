@@ -1,8 +1,9 @@
-import { Check, X } from "lucide-react";
+import { Ban, Check, SkipForward, Send, X } from "lucide-react";
 import { motion } from "motion/react";
-import type { ReactNode } from "react";
-import type { NeedsOption, OptionTone } from "@/core/gen";
-import { Spinner, cn, spring } from "@/design";
+import { type ReactNode, useState } from "react";
+import type { Answer, AskStep, NeedsOption, OptionTone } from "@/core/gen";
+import { Button, Dialog, DialogContent, Spinner, cn, spring } from "@/design";
+import { answersText, dismissAsks, formControls } from "./answers";
 
 /*
  * One option model for every answer surface: board cards and the lane hero, Inbox, the HUD,
@@ -202,5 +203,96 @@ export function SkipButton({ onClick, disabled, sunset = false, className }: { o
       <X className="size-3.5" aria-hidden />
       Skip <span className="font-semibold opacity-70">(answer nothing)</span>
     </button>
+  );
+}
+
+/** A quiet text button of an answer surface's last row (Skip, Skip question, Dismiss form). */
+const quietButton = (sunset: boolean) =>
+  cn(
+    "pressable focus-ring inline-flex items-center gap-1.5 rounded-full px-2.5 py-1.5 text-xs font-bold disabled:opacity-50",
+    sunset ? "text-white/85 hover:bg-black/20 hover:text-white" : "text-mute hover:bg-ink/5 hover:text-ink",
+  );
+
+/**
+ * Asks before a dismiss throws away the answers a form has (omp cancels the whole form and stops the
+ * agent's turn): Send them instead where the host can (bridge ≥ 2.9.0), Discard all, or Keep
+ * answering, which has the focus so no one key discards.
+ */
+export function DismissFormDialog({ open, onOpenChange, answered, canSend, onSend, onDiscard }: { open: boolean; onOpenChange(open: boolean): void; answered: number; canSend: boolean; onSend(): void; onDiscard(): void }) {
+  const close = (then: () => void) => () => {
+    onOpenChange(false);
+    then();
+  };
+  return (
+    <Dialog open={open} onOpenChange={onOpenChange}>
+      <DialogContent
+        title="Dismiss this form?"
+        width={460}
+        footer={
+          // three buttons: they wrap on a phone instead of leaving the dialog
+          <div className="flex min-w-0 flex-wrap items-center justify-end gap-2">
+            <Button variant="ghost" data-autofocus onClick={() => onOpenChange(false)}>
+              Keep answering
+            </Button>
+            <Button variant="danger" onClick={close(onDiscard)}>
+              Discard all
+            </Button>
+            {canSend && (
+              <Button variant="primary" onClick={close(onSend)}>
+                Send {answersText(answered)}
+              </Button>
+            )}
+          </div>
+        }
+      >
+        <p className="text-sm text-mute">
+          You answered {answered === 1 ? "1 question. Discarding it" : `${answered} questions. Discarding them`} also stops the agent's turn.
+          {!canSend && " This host can't send part of a form; update TeleFlock on it to send the answers so far."}
+        </p>
+      </DialogContent>
+    </Dialog>
+  );
+}
+
+/**
+ * An ask form's own buttons (bridge ≥ 2.9.0 `step`): Skip question (a card has its own), Send answers
+ * so far (N), a declinable form's Decline, and Dismiss form, which asks first when it would throw
+ * answers away ({@link DismissFormDialog}; with an older bridge too). Nothing for a lone question that
+ * is no declinable form: its Skip is {@link SkipButton}.
+ */
+export function FormActions({ step, sunset = false, disabled = false, onAnswer, className }: { step: AskStep | undefined; sunset?: boolean; disabled?: boolean; onAnswer(answer: Partial<Answer>, label: string): void; className?: string }) {
+  const [asking, setAsking] = useState(false);
+  const c = formControls(step);
+  if (!c || (!c.form && !c.decline)) return null;
+  const send = () => onAnswer({ finish: true }, `Sent ${answersText(c.answered)}`);
+  const discard = () => onAnswer({ cancel: true }, "Dismissed the form");
+  return (
+    <div className={cn("flex flex-wrap items-center gap-1", className)}>
+      {c.skip && !c.card && (
+        <button type="button" disabled={disabled} onClick={() => onAnswer({ skip: true }, "Skipped")} className={quietButton(sunset)} title="Leave this question unanswered and go on">
+          <SkipForward className="size-3.5" aria-hidden />
+          Skip question
+        </button>
+      )}
+      {c.finish && (
+        <button type="button" disabled={disabled} onClick={send} className={cn(quietButton(sunset), sunset ? "text-white" : "text-ink")} title="End the form now with the answers given">
+          <Send className="size-3.5" aria-hidden />
+          Send answers so far ({c.answered})
+        </button>
+      )}
+      {c.decline && (
+        <button type="button" disabled={disabled} onClick={() => onAnswer({ decline: true }, "Declined")} className={quietButton(sunset)} title="Refuse the whole form">
+          <Ban className="size-3.5" aria-hidden />
+          Decline
+        </button>
+      )}
+      {c.form && (
+        <button type="button" disabled={disabled} onClick={() => (dismissAsks(c) ? setAsking(true) : discard())} className={quietButton(sunset)} title="Cancel the whole form">
+          <X className="size-3.5" aria-hidden />
+          Dismiss form
+        </button>
+      )}
+      <DismissFormDialog open={asking} onOpenChange={setAsking} answered={c.answered} canSend={c.finish} onSend={send} onDiscard={discard} />
+    </div>
   );
 }

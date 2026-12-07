@@ -1,4 +1,4 @@
-import { ArrowUp, ChevronDown, CircleX, CornerDownLeft, Hourglass, ListFilter, Lock, Megaphone, MessagesSquare, RefreshCw, Reply, Search, Sparkles, Users, X } from "lucide-react";
+import { ArrowUp, ChevronDown, CircleX, CornerDownLeft, Hourglass, ListFilter, Lock, Megaphone, MessagesSquare, Network, RefreshCw, Reply, Search, Sparkles, Users, X } from "lucide-react";
 import { type ReactNode, type RefObject, useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { core, draftKey, drafts, openSession, parseAgentKey, useAgent, useDraft, useSession } from "@/core";
 import type { Subagent } from "@/core/gen";
@@ -61,6 +61,8 @@ import {
 } from "./chat";
 import { DeliveryState } from "./DeliveryState";
 import { buildGraph, sessionTree } from "./graph";
+import { failureText, meshStateText, parseMeshAddress, peerTip, queuedNote } from "./mesh";
+import { openMesh, useAgentMesh, useMeshInfo, usePeerOf } from "./meshStore";
 import { useIrcSeen } from "./seen";
 import { BOARD_POLL_MS, syncAgentChat, useAgentChat, useOldChatHost, useSeenMark } from "./store";
 
@@ -123,7 +125,10 @@ export function MessageBoard({ agentKey, mobile }: { agentKey: string; mobile: b
   const chat = useAgentChat(agentKey, BOARD_POLL_MS);
   const subs = meta?.subagents ?? NO_SUBS;
   const mainName = agent?.name ?? MAIN;
-  const agentOf = useMemo(() => agentNamer(subs, mainName), [subs, mainName]);
+  // Agents of other omp instances on the host (omp's agent mesh: `5894`, `5894/Scout`) are named by the host.
+  const meshy = useMemo(() => chat.peers.length > 0 || chat.messages.some((m) => parseMeshAddress(m.from) || m.to.some((t) => parseMeshAddress(t))), [chat.peers, chat.messages]);
+  const peerOf = usePeerOf(agentKey, chat.peers, meshy);
+  const agentOf = useMemo(() => agentNamer(subs, mainName, peerOf), [subs, mainName, peerOf]);
   const people = useMemo(() => participants(chat.messages, subs, agentOf), [chat.messages, subs, agentOf]);
   const tree = useMemo(() => sessionTree(subs), [subs]);
   const graph = useMemo(() => buildGraph(chat.messages, tree), [chat.messages, tree]);
@@ -235,7 +240,7 @@ export function MessageBoard({ agentKey, mobile }: { agentKey: string; mobile: b
         </TabsTrigger>
         <TabsTrigger value="graph">Graph</TabsTrigger>
       </TabsList>
-      <Notices agentKey={agentKey} source={chat.source} error={chat.error} truncated={chat.truncated} mainName={mainName} onRetry={chat.refresh} />
+      <Notices agentKey={agentKey} source={chat.source} error={chat.error} truncated={chat.truncated} mainName={mainName} meshy={meshy} onRetry={chat.refresh} />
       <TabsContent value="board" className="flex min-h-0 flex-1 flex-col">
         <Toolbar
           mobile={mobile}
@@ -495,13 +500,22 @@ function AgentFilter({ people, picked, onPick, names }: { people: readonly Parti
 }
 
 /** Why the board shows less than the whole tree, or couldn't refresh. */
-function Notices({ agentKey, source, error, truncated, mainName, onRetry }: { agentKey: string; source: "log" | "transcript"; error?: string; truncated: boolean; mainName: string; onRetry: () => void }) {
+function Notices({ agentKey, source, error, truncated, mainName, meshy, onRetry }: { agentKey: string; source: "log" | "transcript"; error?: string; truncated: boolean; mainName: string; meshy: boolean; onRetry: () => void }) {
   const { meta } = useSession(agentKey);
-  const lines: { key: string; text: ReactNode; retry?: boolean }[] = [];
+  const { hostId, agentId } = parseAgentKey(agentKey);
+  // The host's agent mesh (tf-hostd ≥ 0.9.8): whether this agent is in it, and why not.
+  const mesh = useAgentMesh(useMeshInfo(hostId) ? hostId : undefined);
+  const own = mesh.view?.instances.find((i) => i.agentId === agentId);
+  const lines: { key: string; text: ReactNode; retry?: boolean; mesh?: boolean }[] = [];
   if (source === "transcript" && meta?.agentChat) lines.push({ key: "err", text: `Couldn't load the agent tree's messages (${error ?? "unknown error"}); showing ${mainName}'s own.`, retry: true });
   else if (source === "transcript") lines.push({ key: "old", text: `Only ${mainName}'s own messages: this host runs a TeleFlock before 0.9.0. Update it to see the whole agent tree.` });
   else if (error) lines.push({ key: "err", text: `Couldn't refresh: ${error}`, retry: true });
   if (truncated) lines.push({ key: "cut", text: `Older messages are gone: the host keeps the newest ${MAX_MESSAGES.toLocaleString("en-US")}.` });
+  if (meshy) lines.push({ key: "mesh", text: `Agents of other omp instances on this host write here too, through omp's agent mesh.`, mesh: true });
+  if (own && own.mesh !== "joined" && own.mesh !== "unknown") {
+    const s = meshStateText(own);
+    lines.push({ key: "meshOff", text: `${mainName} can't message agents of other instances (${s.label})${s.why ? `: ${s.why}` : "."}`, mesh: !meshy });
+  }
   if (lines.length === 0) return null;
   return (
     <div className="flex shrink-0 flex-col gap-1 border-b border-line bg-ink/[0.025] px-3 py-1.5">
@@ -513,9 +527,24 @@ function Notices({ agentKey, source, error, truncated, mainName, onRetry }: { ag
               Retry
             </Button>
           )}
+          {l.mesh && (
+            <Button size="sm" variant="ghost" icon={<Network />} className="h-6 shrink-0 px-2" onClick={() => openMesh(hostId, { withAgent: agentId })}>
+              Agent mesh
+            </Button>
+          )}
         </div>
       ))}
     </div>
+  );
+}
+
+/** "agent on this host": an agent of another omp instance (omp's agent mesh), with where it runs. */
+function PeerMark({ who }: { who: ChatAgent }) {
+  if (!who.peer) return null;
+  return (
+    <Tooltip content={<span className="block max-w-72 whitespace-pre-line">{peerTip(who.peer)}</span>}>
+      <span className="shrink-0 self-center rounded-full bg-omp/12 px-1.5 py-px text-[10px] font-bold text-accent-hi">agent on this host</span>
+    </Tooltip>
   );
 }
 
@@ -541,8 +570,11 @@ function AgentName({ who, ctx, className }: { who: ChatAgent; ctx: RowCtx; class
 function Recipients({ m, ctx }: { m: BoardMessage; ctx: RowCtx }) {
   if (m.broadcast) {
     const names = m.to.map((id) => ctx.agentOf(id).label);
+    // A broadcast omp refused before delivery (a subagent's `agent://all`, which omp 19.4 refuses) reached no one.
+    const refused = names.length === 0 && m.receipts.some((r) => r.outcome === "failed");
+    const tip = names.length ? `To ${names.join(", ")}` : refused ? "Meant for every live agent (agent://all); nobody got it" : "Sent to every live agent (agent://all)";
     return (
-      <Tooltip content={names.length ? `To ${names.join(", ")}` : "Sent to every live agent (agent://all)"}>
+      <Tooltip content={tip}>
         <span className="flex shrink-0 items-center gap-1 font-extrabold text-ink">
           <Megaphone className="size-3 text-mute" aria-hidden />
           everyone
@@ -556,8 +588,9 @@ function Recipients({ m, ctx }: { m: BoardMessage; ctx: RowCtx }) {
   return (
     <>
       {shown.map((id, i) => (
-        <span key={id} className="flex min-w-0 items-center">
+        <span key={id} className="flex min-w-0 items-center gap-1">
           <AgentName who={ctx.agentOf(id)} ctx={ctx} />
+          <PeerMark who={ctx.agentOf(id)} />
           {i < shown.length - 1 && <span className="text-mute-2">,</span>}
         </span>
       ))}
@@ -584,16 +617,18 @@ function Receipts({ m, ctx }: { m: BoardMessage; ctx: RowCtx }) {
       </span>
     );
   } else if (d.kind === "failed") {
+    const failure = failureText(d.error);
     const tip = deliveryTip(m.receipts, d, ctx.watch, name);
     const line = (
       <span className="flex min-w-0 items-center gap-1 text-error">
         <CircleX className="size-3 shrink-0" />
-        <span className="min-w-0 truncate">not delivered{d.error ? `: ${d.error}` : ""}</span>
+        <span className="min-w-0 truncate">{failure.label}</span>
       </span>
     );
     body = tip ? <Tooltip content={<span className="block whitespace-pre-line">{tip}</span>}>{line}</Tooltip> : line;
   } else {
-    body = <DeliveryState d={d} tip={deliveryTip(m.receipts, d, ctx.watch, name)} name={name} />;
+    const note = d.kind === "queued" && d.queued.length === 1 ? queuedNote(name(d.queued[0] as string)) : undefined;
+    body = <DeliveryState d={d} tip={deliveryTip(m.receipts, d, ctx.watch, name)} name={name} note={note} />;
   }
   return <div className="mt-0.5 flex min-w-0 text-[10.5px] font-semibold text-mute-2">{body}</div>;
 }
@@ -635,7 +670,8 @@ function BoardRow({ m, compact, divider, ctx }: { m: BoardMessage; compact: bool
   const who = ctx.agentOf(m.from);
   const long = m.text.length > CLAMP_CHARS || m.text.split("\n").length > 14;
   const open = ctx.expanded.has(m.id);
-  const where = positionText(who);
+  // A peer is marked ("agent on this host"); a peer's subagent says whose it is ("in pool").
+  const where = who.kind === "peer" ? (who.under.length ? `in ${who.under.join(" › ")}` : "") : positionText(who);
   const itemId = m.itemId;
   return (
     <div data-msg={m.id}>
@@ -652,6 +688,7 @@ function BoardRow({ m, compact, divider, ctx }: { m: BoardMessage; compact: bool
           {!compact && (
             <div className="flex min-w-0 flex-wrap items-baseline gap-x-1.5 gap-y-0.5 text-[12.5px]">
               <AgentName who={who} ctx={ctx} className="max-w-[45%]" />
+              <PeerMark who={who} />
               {where && <span className="max-w-[40%] truncate text-[11px] font-semibold text-mute-2">{where}</span>}
               <span className="text-mute-2" aria-label="to">
                 →

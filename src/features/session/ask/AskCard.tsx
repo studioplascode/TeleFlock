@@ -6,8 +6,8 @@ import type { Answer, NeedsKind, NeedsOption, UiRequest } from "@/core/gen";
 import { cn, Elapsed, Spinner } from "@/design";
 import { useRamblerDictation } from "@/features/dictation/useRamblerDictation";
 import { AskCountdown } from "@/features/autoAnswer/AskCountdown";
-import { OptionTile, SkipButton, isTyping, optionFrame } from "@/features/inbox/AnswerParts";
-import { CONFIRM_OPTIONS, optionAnswer, otherAnswer, skipOffered } from "@/features/inbox/answers";
+import { FormActions, OptionTile, SkipButton, isTyping, optionFrame } from "@/features/inbox/AnswerParts";
+import { CONFIRM_OPTIONS, formControls, optionAnswer, otherAnswer, skipOffered, stepLabel } from "@/features/inbox/answers";
 import { askText } from "@/features/inbox/askText";
 import { haptic } from "@/features/shell/haptics";
 import { NEEDS_WORD } from "@/features/shell/vocab";
@@ -15,6 +15,7 @@ import { hostCall, usePending } from "../api";
 import { Markdown } from "../markdown/Markdown";
 import { AgentSaid } from "./AgentSaid";
 import { contextFromRows, withoutQuestion } from "./askContext";
+import { DeckCard } from "./DeckCard";
 import { Ticks } from "@/features/shell/Ticks";
 
 /** `inline code` on the sunset card: monospace on a darker wash of the card, in its own text colour, sized to the line. */
@@ -70,6 +71,12 @@ export function AskCard({ agentKey, request, compact = false, hotkeys = false, o
   const options: readonly NeedsOption[] = request.options.length > 0 || editor ? request.options : CONFIRM_OPTIONS;
   const kindKey: NeedsKind = request.kind === "planReview" ? "planReview" : (needs?.kind ?? (request.kind === "confirm" ? "confirm" : editor ? "input" : "ask"));
   const canBack = !!step?.canBack;
+  // An ask form's question (bridge ≥ 2.9.0): a `<booldeck>` card, Skip question, Send answers so far, Dismiss form.
+  const card = step?.card;
+  const controls = formControls(step);
+  // The pictures of the form's text: `![alt](media:<n>)` is the dialog's `media[n]`.
+  const media = request.media;
+  const imageSrc = media && media.length > 0 ? (src: string) => (src.startsWith("media:") ? media[Number(src.slice(6))] : src) : undefined;
   // A single-select's earlier answer shows picked; Enter / Send answer sends it again.
   const chosen = !multi && !editor && other == null ? options.find((o) => o.id === earlier[0]) : undefined;
   // What the agent wrote before asking: the host's (asks, hosts ≥ 0.8.0), else read from the rows held here.
@@ -78,9 +85,9 @@ export function AskCard({ agentKey, request, compact = false, hotkeys = false, o
     return se ? contextFromRows(se.itemIds, se.items, request.callId) : "";
   });
 
-  // Back ends this request; the previous question comes as a new one (a new card).
-  const answer = async (a: Partial<Answer>, label: string) => {
-    if (busy || done) return;
+  // Back ends this request; the previous question comes as a new one (a new card). True once delivered.
+  const answer = async (a: Partial<Answer>, label: string): Promise<boolean> => {
+    if (busy || done) return false;
     const full: Answer = { choices: [], cancel: false, chat: false, ...a };
     const res = await run(hostCall(hostId, "agent.answer", { agentId, requestId: request.id, answer: full }, { failure: a.back ? "Couldn't go back" : "Answer not delivered" }));
     if (res.ok) {
@@ -93,6 +100,7 @@ export function AskCard({ agentKey, request, compact = false, hotkeys = false, o
         onAnswered?.();
       }
     } else haptic("warning");
+    return res.ok;
   };
 
   const goBack = async () => {
@@ -122,7 +130,7 @@ export function AskCard({ agentKey, request, compact = false, hotkeys = false, o
 
   const canSubmit = editor ? true : (other != null && other.trim() !== "") || (multi && picked.length > 0) || chosen !== undefined;
 
-  // 1–9 pick, Enter sends (multi/other/an earlier pick), ← back, Esc in Other closes it.
+  // 1–9 pick, Enter sends (multi/other/an earlier pick), ← back, S skips a form's question, Esc in Other closes it.
   useEffect(() => {
     if (!hotkeys) return;
     const onKey = (e: KeyboardEvent) => {
@@ -132,9 +140,16 @@ export function AskCard({ agentKey, request, compact = false, hotkeys = false, o
       // must not answer this card, nor take it back.
       const overlaid = e.target instanceof Element && e.target.closest("[role='dialog'],[role='alertdialog'],[role='menu'],[role='listbox']") !== null;
       if (e.defaultPrevented || e.ctrlKey || e.metaKey || e.altKey || overlaid || (isTyping(e.target) && !fromEmptyComposer)) return;
+      // A deck card answers its own keys (omp's: arrows, Y / N / S / U), with its throw.
+      if (card) return;
       if (e.key === "ArrowLeft" && !e.shiftKey && canBack) {
         e.preventDefault();
         void goBack();
+        return;
+      }
+      if ((e.key === "s" || e.key === "S") && controls?.skip && !fromEmptyComposer && !busy && !done) {
+        e.preventDefault();
+        void answer({ skip: true }, "Skipped");
         return;
       }
       if (fromEmptyComposer && e.key === "Enter") {
@@ -189,20 +204,14 @@ export function AskCard({ agentKey, request, compact = false, hotkeys = false, o
             <span className="tf-loop absolute inset-0 animate-ping-soft rounded-full bg-white" />
             <span className="relative size-2 rounded-full bg-white" />
           </span>
-          {step ? (
-            <span className="tabular">
-              Question {step.index + 1} of {step.total}
-            </span>
-          ) : (
-            NEEDS_WORD[kindKey]
-          )}
+          {stepLabel(step) ? <span className="tabular">{stepLabel(step)}</span> : NEEDS_WORD[kindKey]}
           {needs?.since != null && (
             <span className="font-semibold opacity-80">
               · <Elapsed since={needs.since} />
             </span>
           )}
         </span>
-        {canBack && (
+        {canBack && !card && (
           <button
             type="button"
             onClick={() => void goBack()}
@@ -214,12 +223,12 @@ export function AskCard({ agentKey, request, compact = false, hotkeys = false, o
             Back
           </button>
         )}
-        {!editor && !compact && (
+        {!editor && !compact && !card && (
           <span className="ml-auto text-[11.5px] font-bold opacity-85">
             {multi ? "Pick any" : "Pick one"} · <span className="font-mono">1–{Math.min(n, 9)}</span>
           </span>
         )}
-        {(canSubmit || editor) && !compact && (
+        {(canSubmit || editor) && !compact && !card && (
           <button
             type="button"
             onClick={() => void submit()}
@@ -232,10 +241,12 @@ export function AskCard({ agentKey, request, compact = false, hotkeys = false, o
         )}
       </div>
 
-      {said && <AgentSaid text={said} variant="ask" lines={compact ? 3 : 4} className={compact ? "mt-2.5" : "mt-3"} />}
-      <h3 className={cn("relative mb-1 font-display font-bold tracking-[-0.03em] text-balance", compact ? "mt-2 text-lg leading-[1.2]" : "mt-2.5 text-[25px] leading-[1.15] short:text-[21px]")}>
-        <Ticks text={headline} className={SUNSET_CODE} />
-      </h3>
+      {said && <AgentSaid text={said} variant="ask" lines={compact ? 3 : 4} imageSrc={imageSrc} className={compact ? "mt-2.5" : "mt-3"} />}
+      {!card && (
+        <h3 className={cn("relative mb-1 font-display font-bold tracking-[-0.03em] text-balance", compact ? "mt-2 text-lg leading-[1.2]" : "mt-2.5 text-[25px] leading-[1.15] short:text-[21px]")}>
+          <Ticks text={headline} className={SUNSET_CODE} />
+        </h3>
+      )}
       {body && (
         <div className="relative mb-2 text-[13px] leading-[1.5] whitespace-pre-wrap text-on-sun/90">
           <Ticks text={body} className={SUNSET_CODE} />
@@ -282,7 +293,26 @@ export function AskCard({ agentKey, request, compact = false, hotkeys = false, o
         />
       )}
 
-      {options.length > 0 && (
+      {card && step && (
+        <DeckCard
+          request={request}
+          question={headline}
+          card={card}
+          step={step}
+          compact={compact}
+          hotkeys={hotkeys}
+          disabled={busy || done}
+          imageSrc={imageSrc}
+          onSide={(side) => {
+            const id = side === "yes" ? card.yes : card.no;
+            return answer(optionAnswer(id), options.find((o) => o.id === id)?.label ?? id);
+          }}
+          onSkip={() => void answer({ skip: true }, "Skipped")}
+          onUndo={() => void goBack()}
+        />
+      )}
+
+      {options.length > 0 && !card && (
         <div className={cn("relative mt-2 grid", compact ? "grid-cols-1 gap-1.5" : "grid-cols-1 gap-2 sm:grid-cols-2")} role="group" aria-label="Options">
           {options.map((o, i) => (
             <OptionTile
@@ -331,7 +361,7 @@ export function AskCard({ agentKey, request, compact = false, hotkeys = false, o
       )}
 
       {/* Phones: the send action sits under the options, full width, in the thumb zone. */}
-      {compact && (canSubmit || editor) && (
+      {compact && (canSubmit || editor) && !card && (
         <button
           type="button"
           onClick={() => void submit()}
@@ -357,8 +387,11 @@ export function AskCard({ agentKey, request, compact = false, hotkeys = false, o
               Chat about this
             </button>
           )}
-          {skipOffered(kindKey) && (request.options.length > 0 || editor) ? (
-            <SkipButton sunset className="ml-auto" disabled={busy || done} onClick={() => void answer({ cancel: true }, "Skipped")} />
+          {controls?.form || controls?.decline ? (
+            <FormActions step={step} sunset className="ml-auto justify-end" disabled={busy || done} onAnswer={(a, label) => void answer(a, label)} />
+          ) : null}
+          {!controls?.form && skipOffered(kindKey) && (request.options.length > 0 || editor) ? (
+            <SkipButton sunset className={controls?.decline ? undefined : "ml-auto"} disabled={busy || done} onClick={() => void answer({ cancel: true }, "Skipped")} />
           ) : null}
           {done && (
             <motion.span initial={{ opacity: 0, scale: 0.8 }} animate={{ opacity: 1, scale: 1 }} className="flex items-center gap-1 rounded-full bg-white/25 px-2.5 py-1">

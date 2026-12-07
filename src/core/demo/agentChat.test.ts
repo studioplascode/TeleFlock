@@ -1,5 +1,5 @@
 import { describe, expect, test } from "bun:test";
-import type { AgentChatLog, AgentChatMessage, SessionSnapshot } from "../gen";
+import type { AgentChatLog, AgentChatMessage, AgentMeshView, SessionSnapshot } from "../gen";
 import { ManualClock } from "./clock";
 import { DemoEngine } from "./engine";
 
@@ -130,6 +130,65 @@ describe("demo agent chat", () => {
       ["FcmScout", "Main"],
       ["Main", "FcmScout"],
       ["NtfyScout", "Main"],
+    ]);
+  });
+});
+
+describe("demo agent mesh", () => {
+  test("forge's instances write to each other: both ends' logs name the other, the host's view counts each message once", async () => {
+    const r = rig();
+    // The script runs from the host's first look: a minute on, all but the last message is said and settled.
+    r.clock.advance(60_000);
+    const view = await r.call<AgentMeshView>("host.agentMesh");
+    const inst = (agentId: string) => view.instances.find((i) => i.agentId === agentId);
+    const pool = inst("pool");
+    const limits = inst("limits");
+    const quota = inst("quota");
+    if (!pool?.pid || !limits?.pid || !quota?.pid) throw new Error("forge's instances are missing");
+    expect(view.messages).toHaveLength(8);
+    expect(new Set(view.messages.map((m) => m.id)).size).toBe(8);
+    // The release checklist runs outside herdr; reconnect has the mesh off, and says why.
+    const release = view.instances.find((i) => i.title === "Release checklist");
+    expect(release?.mesh).toBe("joined");
+    expect(release?.agentId).toBeUndefined();
+    expect(inst("reconnect")).toMatchObject({ mesh: "off", meshNote: expect.stringContaining("task.crossInstance") });
+
+    const limitsLog = await r.call<AgentChatLog>("session.agentChat", { agentId: "limits" });
+    const toPool = between(limitsLog.messages, "Main", String(pool.pid));
+    const fromPool = between(limitsLog.messages, String(pool.pid), "Main");
+    expect(toPool.map((m) => m.receipts[0]?.outcome)).toEqual(["woken", "injected"]);
+    expect(fromPool[0]?.replyTo).toBe(toPool[0]?.id);
+    expect(limitsLog.peers).toContainEqual(expect.objectContaining({ address: String(pool.pid), agentId: "pool", sessionId: pool.sessionId }));
+
+    // pool has limits' question and its own answer; the heads-up limits queued for it isn't there yet.
+    const poolLog = await r.call<AgentChatLog>("session.agentChat", { agentId: "pool" });
+    expect(between(poolLog.messages, String(limits.pid), "Main")).toHaveLength(1);
+    expect(between(poolLog.messages, "Main", String(limits.pid))[0]?.receipts).toEqual([{ to: String(limits.pid), outcome: "received" }]);
+
+    // quota spent omp's budget with limits: refused, and limits never saw it.
+    const quotaLog = await r.call<AgentChatLog>("session.agentChat", { agentId: "quota" });
+    const [, burst] = between(quotaLog.messages, "Main", String(limits.pid));
+    expect(burst?.receipts[0]).toMatchObject({ outcome: "failed", error: expect.stringContaining("accepts at most 20 messages per 10 minutes") });
+    expect(between(limitsLog.messages, String(quota.pid), "Main")).toHaveLength(1);
+
+    // pool takes the heads-up in when its step ends: limits' message reads received, the view moves on.
+    r.clock.advance(60_000);
+    const later = await r.call<AgentMeshView>("host.agentMesh");
+    expect(later.rev).toBeGreaterThan(view.rev);
+    expect(later.messages.map((m) => m.receipt.outcome)).not.toContain("injected");
+    const heads = between((await r.call<AgentChatLog>("session.agentChat", { agentId: "pool" })).messages, String(limits.pid), "Main");
+    expect(heads).toHaveLength(2);
+  });
+
+  test("each message shows in the transcripts of both ends, with the sender's title", async () => {
+    const r = rig();
+    r.clock.advance(60_000);
+    const view = await r.call<AgentMeshView>("host.agentMesh");
+    const limits = view.instances.find((i) => i.agentId === "limits");
+    const rows = (await r.call<SessionSnapshot>("session.open", { agentId: "pool" })).items.filter((i) => i.kind === "irc" && i.message.peer === String(limits?.pid));
+    expect(rows.map((i) => (i.kind === "irc" ? [i.message.direction, i.message.peerLabel] : []))).toEqual([
+      ["in", limits?.title],
+      ["out", limits?.title],
     ]);
   });
 });

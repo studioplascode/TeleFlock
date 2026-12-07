@@ -66,6 +66,9 @@ pub async fn handle(ctx: &Ctx, req: HostMethod, client: &ClientHandle) -> Result
         HostMethod::HostAutoResumeSet(p) => to_value(crate::recovery::set_config(p.enabled, p.bring_back)?),
         HostMethod::HostRefusalFallback(_) => to_value(crate::refusal::config()?),
         HostMethod::HostRefusalFallbackSet(p) => to_value(crate::refusal::set_config(p.rules)?),
+        HostMethod::HostAgentTools(_) => to_value(crate::agent_tools::config()?),
+        HostMethod::HostAgentToolsSet(p) => to_value(crate::agent_tools::set_config(&p)?),
+        HostMethod::HostAgentMesh(_) => to_value(crate::mesh::view(ctx).await?),
         HostMethod::HostHerdrRestart(_) | HostMethod::HostHerdrLoad(_) | HostMethod::HostHerdrConfig(_) => {
             crate::herdr_health::handle(ctx, req).await
         }
@@ -1307,6 +1310,8 @@ pub async fn probe_info(ctx: &Ctx) -> HostInfo {
         decisions: Vec::new(),
         // Kept by the state store (`set_info`): what runs above the agents' work.
         priority: None,
+        // Kept by the state store (`set_info`): omp's agent mesh on this host (`crate::mesh`).
+        agent_mesh: None,
     }
 }
 

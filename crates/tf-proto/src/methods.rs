@@ -16,6 +16,7 @@ use crate::accounts::{
 use crate::app::{DiagReport, HostProfile, HostSecrets, HostStatusEntry, Settings, TunnelInfo, UpdateCheckParams, UpdateStatus, WslDistro, AppCapabilities};
 use crate::autoanswer::{AutoAnswer, AutoAnswerPostponeParams, AutoAnswerRef, AutoAnswerReviewParams, AutoAnswerReviewed, SetAutoAnswerParams};
 use crate::artifacts::{ArtifactContent, ArtifactParams, LocalWriteParams, LocalWritten, SessionArtifacts};
+use crate::agenttools::{AgentToolsPolicy, AgentToolsSetParams};
 use crate::autoresume::{AutoResumeConfig, AutoResumeSetParams, RefusalFallback, RefusalFallbackSetParams, RefusalRetryParams, RetryParams, RetryResult, UseAccountParams};
 use crate::chats::{ChatDeleteParams, ChatDeletion, ChatFolders};
 use crate::cleanup::{
@@ -42,6 +43,7 @@ use crate::plugins::{
 use crate::model::{ActivityEvent, Answer, HostHealth, HostState, SetupStatus, ThinkingLevel, ToolUpdates};
 use crate::moves::{MoveCheck, MoveCheckParams, MoveChunk, MoveFinishParams, MoveProbe, MoveProbeParams, MoveReadParams, MoveReceiveParams, MoveRef, MoveStartParams, MoveStatus};
 use crate::notify::{NotifyConfig, NotifyPolicy, NotifyTestParams, NotifyTestResult, PushChannelRef, PushChannelSave, UiPresence};
+use crate::mesh::AgentMeshView;
 use crate::session::{AgentChatLog, ChangedFile, HistoryPage, SessionDigest, SessionSnapshot};
 use crate::term::{ScrollDirection, Split, TermMode};
 use crate::upload::{UploadBeginParams, UploadBegun, UploadChunkParams, UploadFinishParams, UploadFinished, UploadProgress, UploadRef};
@@ -59,6 +61,7 @@ use crate::recording::{
     RecordingAppendParams, RecordingAppended, RecordingBundle, RecordingBytes, RecordingDetail, RecordingFrameParams, RecordingInfo, RecordingList,
     RecordingReadParams, RecordingRef, RecordingReleaseParams, RecordingRenderParams, RecordingStartParams, RecordingUpdateParams,
 };
+use crate::secrets::{SecretList, SecretRef, SecretSendParams, SecretSent};
 use crate::{Empty, Millis};
 
 macro_rules! methods {
@@ -1546,6 +1549,11 @@ methods!(HostMethod, "HostMethods", {
     "agent.browserAttach" => AgentBrowserAttach(BrowserAttachParams) -> BrowserAttached;
     "agent.browserDetach" => AgentBrowserDetach(AgentRef) -> Empty;
     "agent.browserAnswer" => AgentBrowserAnswer(BrowserAnswerHostParams) -> Empty;
+    // Secrets for agents (secrets.rs, §3.38): a value stored owner-only on the host for the
+    // agent's omp session, never in its transcript; hosts before 0.9.8 answer `unknown_method`.
+    "agent.secretSend" => AgentSecretSend(SecretSendParams) -> SecretSent;
+    "agent.secrets" => AgentSecrets(AgentRef) -> SecretList;
+    "agent.secretDelete" => AgentSecretDelete(SecretRef) -> SecretList;
 
     // Chat tasks (chats.rs, §3.31): the folders TeleFlock made for agents started without one.
     "chat.list" => ChatListReq(Empty) -> ChatFolders;
@@ -1617,6 +1625,14 @@ methods!(HostMethod, "HostMethods", {
     "host.herdrRestart" => HostHerdrRestart(HerdrRestartParams) -> HerdrHealth;
     "host.herdrLoad" => HostHerdrLoad(Empty) -> HerdrHealth;
     "host.herdrConfig" => HostHerdrConfig(HerdrConfigParams) -> HerdrHealth;
+    // TeleFlock's agent tools (`agent_tools/`, §3.37): what omp agents on this host may do through
+    // the bridge's `teleflock_*` tools, per group (allow / ask / off); hosts before 0.9.8 answer
+    // `unknown_method`.
+    "host.agentTools" => HostAgentTools(Empty) -> AgentToolsPolicy;
+    "host.agentToolsSet" => HostAgentToolsSet(AgentToolsSetParams) -> AgentToolsPolicy;
+    // omp's agent mesh on this host (`mesh.rs`, §3.34): every top-level omp instance and every
+    // message between them, once; hosts before 0.9.8 answer `unknown_method`.
+    "host.agentMesh" => HostAgentMesh(Empty) -> AgentMeshView;
 
     "omp.settings" => OmpSettingsGet(OmpSettingsParams) -> OmpSettings;
     "omp.settingsSet" => OmpSettingsSet(OmpSettingsSetParams) -> OmpSettings;

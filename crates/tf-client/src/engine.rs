@@ -1308,7 +1308,7 @@ impl Engine {
                     "agent.answer",
                     serde_json::json!({
                         "agentId": n.agent_id, "requestId": req,
-                        "answer": Answer { choices: vec![], text: Some(text), cancel: false, chat: false, back: false },
+                        "answer": Answer { choices: vec![], text: Some(text), cancel: false, chat: false, back: false, skip: false, finish: false, decline: false },
                     }),
                 ),
                 _ => (
@@ -1714,7 +1714,7 @@ mod tests {
         let decided = n("a1", vec![action("open:decisions", None)]);
         assert_eq!(open_event("lab", &decided), AppEvent::OpenPage { host_id: "lab".into(), page: tf_proto::HostPage::Decisions, notification_id: Some("n1".into()) });
         assert_eq!(open_event("lab", &n("a1", vec![])), AppEvent::OpenAgent { host_id: "lab".into(), agent_id: "a1".into() });
-        let answer = Answer { choices: vec!["y".into()], text: None, cancel: false, chat: false, back: false };
+        let answer = Answer { choices: vec!["y".into()], text: None, cancel: false, chat: false, back: false, skip: false, finish: false, decline: false };
         assert_eq!(open_event("lab", &n("a1", vec![action("open:idleShells", Some(answer)), action("open:other", None)])), AppEvent::OpenAgent { host_id: "lab".into(), agent_id: "a1".into() });
         // A document the agent presented: its session, showing that version.
         let presented = n("a1", vec![tf_proto::NotifyAction::open_presented("presented/q3-report-v2.html")]);
@@ -1998,6 +1998,7 @@ mod tests {
             context: None,
             step: None,
             browser: false,
+            secret: None,
         });
         st.agents.push(a);
         st.agents.push(agent("a2", tf_proto::Column::Running));
@@ -2070,6 +2071,11 @@ mod tests {
         engine.call(None, "tunnel.close", serde_json::json!({"tunnelId": tun["tunnelId"]})).await.unwrap();
         let list = engine.call(None, "tunnel.list", serde_json::json!({})).await.unwrap();
         assert!(list["tunnels"].as_array().unwrap().is_empty());
+        // A sign-in's same-port tunnel to a host on this device would forward the port to itself (the
+        // browser's redirect then waits until it times out): refused, nothing left listening.
+        let looped = engine.call(None, "tunnel.open", serde_json::json!({"hostId": "lab", "port": port, "localPort": port})).await.unwrap_err();
+        assert_eq!(looped.code, "invalid_params", "{looped:?}");
+        assert!(engine.call(None, "tunnel.list", serde_json::json!({})).await.unwrap()["tunnels"].as_array().unwrap().is_empty());
 
         // Requests.
         let home_dir = engine.call(Some("lab"), "fs.home", serde_json::json!({})).await.unwrap();
@@ -2236,12 +2242,13 @@ mod tests {
             context: None,
             step: None,
             browser: false,
+            secret: None,
         });
         a
     }
 
     fn note(id: &str, kind: NotifyKind, agent: &str, request: Option<&str>) -> Notification {
-        let yes = Answer { choices: vec!["yes".into()], text: None, cancel: false, chat: false, back: false };
+        let yes = Answer { choices: vec!["yes".into()], text: None, cancel: false, chat: false, back: false, skip: false, finish: false, decline: false };
         Notification {
             id: id.into(),
             at: 1,

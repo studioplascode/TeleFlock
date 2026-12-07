@@ -1,0 +1,29 @@
+# Agent tools lab omp settings (isolated agent dir; setup.sh copies this in): every role on the
+# mock, no omp tool approvals (TeleFlock's own approval questions still ask), no setup wizard, no
+# update checks. drive.ts rewrites the `commands:` line before it starts each phase's agent:
+# `true` mounts the `teleflock_*` tools as bash tool commands (omp's default), `false` keeps them
+# top-level tools.
+modelRoles:
+  default: mock/lab-1
+  smol: mock/lab-1
+  slow: mock/lab-1
+  vision: mock/lab-1
+  plan: mock/lab-1
+  commit: mock/lab-1
+  tiny: mock/lab-1
+  memory: mock/lab-1
+  task: mock/lab-1
+  advisor: mock/lab-1
+  widget: mock/lab-1
+  judge: mock/lab-1
+disabledProviders: [ollama, lm-studio, llama.cpp, apple, web]
+tools:
+  approvalMode: yolo
+  commands: true
+setupVersion: 2
+startup:
+  setupWizard: false
+  checkUpdate: false
+  changelogMode: hidden
+dev:
+  autoqaConsent: denied

@@ -1,8 +1,9 @@
-// Tests for the bridge's 2.8.0 script view of bash calls (`caps.shellViz`, docs/bridge-protocol.md
-// "Script view"): omp's shell presentation compacted to tf-proto's `ShellScript`, the presenter
-// over omp's shell-viz functions, bash frames that carry `details.shellViz` and never the trace,
-// `shellPresent` and the present mode, and the whole extension against a fake hostd socket with a
-// fake omp whose root exports stand in for omp's `tools/shell-viz` and native `RunTrace`.
+// Tests for the bridge's script view of bash calls (2.8.0 `caps.shellViz`, docs/bridge-protocol.md
+// "Script view"; 2.9.0 "Script view on omp 19.4"): omp's shell presentation compacted to tf-proto's
+// `ShellScript`, the presenter over omp's shell-viz functions (omp 19.3's and omp 19.4.8's shapes),
+// bash frames that carry `details.shellViz` and never the trace, `shellPresent` and the present
+// mode, and the whole extension against a fake hostd socket with a fake omp whose root exports
+// stand in for omp's `tools/shell-viz` and its natives.
 import { afterEach, describe, expect, test } from "bun:test";
 import fs from "node:fs";
 import net from "node:net";
@@ -276,6 +277,157 @@ describe("omp's shell visualization (shellVizKit)", () => {
 	});
 });
 
+// ─── omp ≥ 19.4's shell-viz functions ─────────────────────────────────────────────────────────
+
+/** RUNNING as omp 19.4 presents the call's saved trace (`persistedShellTrace`): no values. */
+const SAVED: Json = { ...RUNNING, rows: (RUNNING.rows as Json[]).map(({ annotations: _values, ...r }) => r), watches: [] };
+const SAVED_SCRIPT: Json = { ...RUNNING_SCRIPT, rows: (RUNNING_SCRIPT.rows as Json[]).map(({ annotations: _values, ...r }) => r) };
+
+/** omp 19.4.8's `tools/shell-viz` and natives, shaped like their exports and recording calls: a
+ *  live run (`RunTrace`) presents `shown` and is bound to the traces it publishes through a real
+ *  WeakRef (`attachShellTrace`); `persistedShellTrace` keeps that binding and drops the values (its
+ *  trace presents as SAVED); a trace restored (`ShellVisualization`, sync or `restore`) presents
+ *  its own `shown`; `reject` traces the engine refuses, `boom` ones it cannot present. */
+function fakeShellViz194() {
+	const calls: string[] = [];
+	const kRun = Symbol("shellTrace.visualization");
+	const kRestored = Symbol("shellTrace.restoredVisualization");
+	const omits = (options: Json) => (options.omitOutput ? " omitOutput" : "");
+	class RunTrace {
+		shown: Json;
+		constructor(readonly script: string) {
+			calls.push(`RunTrace ${script}`);
+			this.shown = presentation(script.split(";").map(s => row({ role: "stmt", segments: [{ text: s.trim(), style: "cmd" }] })), { executing: true });
+		}
+		present(options: Json): string {
+			calls.push(`run.present${omits(options)}`);
+			return JSON.stringify(this.shown);
+		}
+	}
+	class ShellVisualization {
+		readonly trace: Json;
+		constructor(snapshot: string) {
+			this.trace = JSON.parse(snapshot) as Json;
+			calls.push(`restore ${String(this.trace.seq)}`);
+			if (this.trace.reject) throw new Error("invalid shell trace");
+		}
+		static restore(snapshot: string): Promise<ShellVisualization> {
+			calls.push("restore async");
+			return Promise.resolve().then(() => new ShellVisualization(snapshot));
+		}
+		present(options: Json): string {
+			calls.push(`restored.present${omits(options)}`);
+			if (this.trace.boom) throw new Error("native shell returned an invalid visualization presentation");
+			return JSON.stringify(this.trace.shown);
+		}
+		async presentAsync(options: Json): Promise<string> {
+			calls.push(`restored.presentAsync${omits(options)}`);
+			return JSON.stringify(this.trace.shown);
+		}
+	}
+	const shellPresentationOptions = (preferences: Json, _snapshot?: Json, omitOutput = false, streaming = false): Json => ({ ...preferences, cursorSeq: undefined, omitOutput, streaming });
+	const decodeShellPresentation = (json: string): Json => JSON.parse(json) as Json;
+	const core = {
+		attachShellTrace: (snapshot: Json, run: RunTrace) => {
+			(snapshot as Record<symbol, unknown>)[kRun] = new WeakRef(run);
+		},
+		attachedShellVisualization: (snapshot: Json): RunTrace | undefined => (snapshot as Record<symbol, WeakRef<RunTrace> | undefined>)[kRun]?.deref(),
+		restoreShellVisualization: (snapshot: Json): Promise<ShellVisualization | undefined> => {
+			const held = snapshot as Record<symbol, Promise<ShellVisualization | undefined> | undefined>;
+			let restored = held[kRestored];
+			if (!restored) {
+				restored = ShellVisualization.restore(JSON.stringify(snapshot)).catch(() => undefined);
+				Object.defineProperty(held, kRestored, { value: restored });
+			}
+			return restored;
+		},
+		persistedShellTrace: (snapshot: Json): Json => ({ ...snapshot, shown: SAVED }),
+		readShellPresentation: (source: { present(options: Json): string }, preferences: Json, snapshot?: Json, output?: string, streaming = false): Json => {
+			const presented = decodeShellPresentation(source.present(shellPresentationOptions(preferences, snapshot, output !== undefined, streaming)));
+			if (preferences.cursor === undefined && output !== undefined) presented.output = output;
+			return presented;
+		},
+		shellPresentationOptions,
+		decodeShellPresentation,
+		defaultShellVizPreferences: () => ({ ...PREFS }),
+	};
+	/** omp's executor publishing trace `seq` of a run that presents `shown`, bound to it: nothing
+	 *  but the binding (a WeakRef) holds the run once this returns. */
+	const publish = (seq: number, shown: Json = RUNNING): Json => {
+		const run = new RunTrace("sleep 3");
+		run.shown = shown;
+		const published = trace(seq, shown);
+		core.attachShellTrace(published, run);
+		return published;
+	};
+	return { core, natives: { RunTrace, ShellVisualization }, calls, publish };
+}
+
+/** Lets the platform collect what nothing holds. A WeakRef's target survives the job that made or
+ *  read it, so a macrotask boundary before each collection is the point; fake timers cannot stand in. */
+async function collect(): Promise<void> {
+	for (let i = 0; i < 3; i++) {
+		const { promise, resolve } = Promise.withResolvers<void>();
+		setTimeout(resolve, 0);
+		await promise;
+		Bun.gc(true);
+	}
+}
+
+describe("omp ≥ 19.4's shell visualization (shellVizKit, ShellPresenter)", () => {
+	test("the kit needs omp's attachedShellVisualization and the native ShellVisualization; commands present through a new RunTrace", () => {
+		const { core, natives, calls } = fakeShellViz194();
+		const kit = shellVizKit(core, natives)!;
+		expect(kit.run).toBeFunction();
+		expect((kit.script!("ls; pwd") as Json).rows).toHaveLength(2);
+		expect(calls).toEqual(["RunTrace ls; pwd", "run.present"]);
+		expect(shellVizKit(core, { RunTrace: natives.RunTrace })).toBeUndefined();
+		expect(shellVizKit({ ...core, attachedShellVisualization: undefined }, natives)).toBeUndefined();
+		expect(shellVizKit({ ...core, readShellPresentation: undefined }, natives)).toBeUndefined();
+	});
+
+	test("a call's run presents it to its end, values included, though omp binds it weakly; its result message reuses the end's", async () => {
+		const viz = fakeShellViz194();
+		const kit = shellVizKit(viz.core, viz.natives);
+		const shell = new ShellPresenter(() => kit);
+		const live = viz.publish(3);
+		expect(shell.trace(live, "c1", "live")).toEqual(RUNNING_SCRIPT);
+		// The run ended and omp's executor let it go: the end's saved trace is still bound to it,
+		// but has no values of its own.
+		const end = viz.core.persistedShellTrace({ ...live, seq: 9 });
+		await collect();
+		expect(shell.trace(end, "c1", "end")).toEqual(RUNNING_SCRIPT);
+		expect(shell.trace(end, "c1", "settled")).toEqual(RUNNING_SCRIPT);
+		expect(viz.calls).toEqual(["RunTrace sleep 3", "run.present omitOutput", "run.present omitOutput"]);
+	});
+
+	test("a trace without its run (read back from a file) is restored once, without the run's output; one the engine refuses is not restored again", () => {
+		const viz = fakeShellViz194();
+		const kit = shellVizKit(viz.core, viz.natives);
+		const logged: string[] = [];
+		const shell = new ShellPresenter(() => kit, () => true, msg => logged.push(msg));
+		const saved = JSON.parse(JSON.stringify(viz.core.persistedShellTrace(trace(5)))) as Json;
+		expect(shell.trace(saved, "c2", "settled")).toEqual(SAVED_SCRIPT);
+		expect(shell.trace(saved, "c3", "settled")).toEqual(SAVED_SCRIPT);
+		expect(viz.calls).toEqual(["restore 5", "restored.present omitOutput", "restored.present omitOutput"]);
+		viz.calls.length = 0;
+		const refused = trace(6, RUNNING, { reject: true });
+		expect(shell.trace(refused, "c4", "settled")).toBeUndefined();
+		expect(shell.trace(refused, "c4", "settled")).toBeUndefined();
+		expect(viz.calls).toEqual(["restore 6"]);
+		expect(logged).toEqual(["shell trace: Error: invalid shell trace"]);
+		expect(shell.trace(trace(7, RUNNING, { boom: true }), "c5")).toBeUndefined();
+	});
+
+	test("saved traces (shellPresent, the present mode) are restored and presented off omp's event loop", async () => {
+		const viz = fakeShellViz194();
+		const kit = shellVizKit(viz.core, viz.natives)!;
+		const scripts = await presentTraces(kit, [trace(1, SAVED), "junk", trace(2, RUNNING, { reject: true }), trace(3, SAVED)]);
+		expect(scripts).toEqual([SAVED_SCRIPT, null, null, SAVED_SCRIPT]);
+		expect(viz.calls).toEqual(["restore async", "restore 1", "restored.presentAsync omitOutput", "restore async", "restore 2", "restore async", "restore 3", "restored.presentAsync omitOutput"]);
+	});
+});
+
 describe("the bridge's presenter (ShellPresenter)", () => {
 	test("a result message reuses its end's script when it repeats the end's trace; a newer trace presents again", () => {
 		const { core, natives, calls } = fakeShellViz();
@@ -442,9 +594,10 @@ async function startHostd(): Promise<FakeHostd> {
 	};
 }
 
-/** A fake omp whose root exports carry omp's shell-viz functions (`shellViz: false`: an omp
- *  without them) and whose main AgentSession emits what the test makes it emit. */
-async function bridgedOmp(hostd: FakeHostd, opts: { shellViz?: boolean; onDisk?: boolean; entries?: Json[] } = {}) {
+/** A fake omp whose root exports carry omp's shell-viz functions (`viz`, omp 19.3's by default;
+ *  `shellViz: false`: an omp without them) and whose main AgentSession emits what the test makes
+ *  it emit. */
+async function bridgedOmp(hostd: FakeHostd, opts: { shellViz?: boolean; onDisk?: boolean; entries?: Json[]; viz?: { core: object; natives: object; calls: string[] }; version?: string } = {}) {
 	process.env.TF_BRIDGE_SOCK = hostd.sock;
 	const sm = {
 		getSessionId: () => "S1",
@@ -473,14 +626,14 @@ async function bridgedOmp(hostd: FakeHostd, opts: { shellViz?: boolean; onDisk?:
 	};
 	const main: Json = { id: "Main", kind: "main", status: "idle", session, sessionFile: "/tmp/S1.jsonl" };
 	const ns: Json = {
-		VERSION: "19.3.0",
+		VERSION: opts.version ?? "19.3.0",
 		AgentRegistry: class {
 			static global() {
 				return { get: (id: string) => (id === "Main" ? main : undefined), list: () => [main], onChange: () => () => {} };
 			}
 		},
 	};
-	const viz = fakeShellViz();
+	const viz = opts.viz ?? fakeShellViz();
 	if (opts.shellViz !== false) {
 		Object.assign(ns, viz.core, viz.natives, { cfgDisplayShellVisualization: { get: (scope: { settings: typeof settings }) => scope.settings.shellVisualization } });
 	}
@@ -541,7 +694,7 @@ describe("the script view against a fake hostd", () => {
 	test("hello announces caps.shellViz; a bash call goes out as scripts, never as its trace; a resync replays the running call's script", async () => {
 		const hostd = await startHostd();
 		const omp = await bridgedOmp(hostd);
-		expect(hostd.lines.find(l => l.t === "hello")).toMatchObject({ bridgeVersion: "2.8.0", caps: { shellViz: true } });
+		expect(hostd.lines.find(l => l.t === "hello")).toMatchObject({ bridgeVersion: "2.9.0", caps: { shellViz: true } });
 		await hostd.request("liveSubscribe");
 
 		omp.emit({ type: "agent_start" });
@@ -584,6 +737,39 @@ describe("the script view against a fake hostd", () => {
 		expect(hostd.events().find(e => e.toolCallId === "c2")).not.toHaveProperty("shellViz");
 	}, 20_000);
 
+	test("omp 19.4.8's modules: hello announces caps.shellViz; the end and its result message show what the run bound, which its saved trace drops", async () => {
+		const hostd = await startHostd();
+		const viz = fakeShellViz194();
+		const omp = await bridgedOmp(hostd, { viz, version: "19.4.8" });
+		expect(hostd.lines.find(l => l.t === "hello")).toMatchObject({ bridgeVersion: "2.9.0", ompVersion: "19.4.8", caps: { shellViz: true } });
+		await hostd.request("liveSubscribe");
+
+		omp.emit({ type: "agent_start" });
+		omp.emit({ type: "tool_execution_start", toolCallId: "c1", toolName: "bash", args: { command: "sleep 3; echo hi" } });
+		const live = viz.publish(4);
+		omp.emit({ type: "tool_execution_update", toolCallId: "c1", toolName: "bash", args: {}, partialResult: { content: [], details: { trace: live } } });
+		await until(() => hostd.events().some(e => e.type === "tool_execution_update"));
+		// The run ended and omp's executor let it go; the result's saved trace has no values.
+		const result = { content: [{ type: "text", text: "hi\n" }], details: { timeoutSeconds: 300, trace: viz.core.persistedShellTrace({ ...live, seq: 9 }) } };
+		await collect();
+		omp.emit({ type: "tool_execution_end", toolCallId: "c1", toolName: "bash", result, isError: false });
+		const message = { role: "toolResult", toolCallId: "c1", toolName: "bash", content: result.content, details: result.details, isError: false, timestamp: 5 };
+		omp.emit({ type: "message_start", message });
+		omp.emit({ type: "message_end", message });
+		omp.emit({ type: "agent_end" });
+		await until(() => hostd.events().some(e => e.type === "agent_end"));
+		const bash = hostd.events().filter(e => e.toolName === "bash" || (e.message as Json | undefined)?.toolName === "bash");
+		expect(bash.map(e => e.type)).toEqual(["tool_execution_start", "tool_execution_update", "tool_execution_end", "message_start", "message_end"]);
+		expect(bash[0]!.shellViz).toMatchObject({ traced: false, rows: [{ segments: [{ text: "sleep 3" }] }, { segments: [{ text: "echo hi" }] }] });
+		expect(details(bash[1]!)).toEqual({ shellViz: RUNNING_SCRIPT });
+		expect(details(bash[2]!)).toEqual({ timeoutSeconds: 300, shellViz: RUNNING_SCRIPT });
+		expect(details(bash[4]!)).toEqual({ timeoutSeconds: 300, shellViz: RUNNING_SCRIPT });
+		expect(JSON.stringify(hostd.lines)).not.toContain("RunStart");
+		// The same call read back from the session file: the saved trace's script, without values.
+		const saved = await hostd.request("shellPresent", { traces: [JSON.parse(JSON.stringify(result.details.trace))] });
+		expect(saved).toMatchObject({ ok: true, result: { scripts: [SAVED_SCRIPT] } });
+	}, 20_000);
+
 	test("shellPresent presents saved traces, bounded per request; an omp without shell visualization announces none and refuses it", async () => {
 		const hostd = await startHostd();
 		await bridgedOmp(hostd);
@@ -618,32 +804,37 @@ describe("the script view against a fake hostd", () => {
 });
 
 describe("present mode (TF_OMP_SHELLVIZ_IN / TF_OMP_SHELLVIZ_OUT)", () => {
-	test("reads and deletes its input, writes one script per trace atomically, then exits; nothing of the bridge starts", async () => {
-		const dir = fs.mkdtempSync(path.join(os.tmpdir(), "tf-shellviz-mode-"));
-		cleanups.push(() => fs.rmSync(dir, { recursive: true, force: true }));
-		const input = path.join(dir, "in.json");
-		const out = path.join(dir, "out.json");
-		fs.writeFileSync(input, JSON.stringify({ traces: [trace(1), 42, trace(2, RUNNING, { reject: true })] }));
-		process.env.TF_OMP_SHELLVIZ_IN = input;
-		process.env.TF_OMP_SHELLVIZ_OUT = out;
-		const { core, natives } = fakeShellViz();
-		const exits: unknown[] = [];
-		const exit = process.exit;
-		process.exit = ((code?: number) => {
-			exits.push(code);
-		}) as typeof process.exit;
-		cleanups.push(() => {
-			process.exit = exit;
+	for (const [omp, make, shown, script] of [
+		["19.3.0", fakeShellViz, RUNNING, RUNNING_SCRIPT],
+		["19.4.8", fakeShellViz194, SAVED, SAVED_SCRIPT],
+	] as const) {
+		test(`omp ${omp}: reads and deletes its input, writes one script per trace atomically, then exits; nothing of the bridge starts`, async () => {
+			const dir = fs.mkdtempSync(path.join(os.tmpdir(), "tf-shellviz-mode-"));
+			cleanups.push(() => fs.rmSync(dir, { recursive: true, force: true }));
+			const input = path.join(dir, "in.json");
+			const out = path.join(dir, "out.json");
+			fs.writeFileSync(input, JSON.stringify({ traces: [trace(1, shown), 42, trace(2, RUNNING, { reject: true })] }));
+			process.env.TF_OMP_SHELLVIZ_IN = input;
+			process.env.TF_OMP_SHELLVIZ_OUT = out;
+			const { core, natives } = make();
+			const exits: unknown[] = [];
+			const exit = process.exit;
+			process.exit = ((code?: number) => {
+				exits.push(code);
+			}) as typeof process.exit;
+			cleanups.push(() => {
+				process.exit = exit;
+			});
+			const handlers: string[] = [];
+			await teleflockBridge({ pi: { VERSION: omp, ...core, ...natives }, on: (name: string) => handlers.push(name), registerCommand() {}, registerTool() {} } as never);
+			await until(() => exits.length > 0);
+			expect(exits).toEqual([0]);
+			expect(fs.existsSync(input)).toBe(false);
+			expect(JSON.parse(fs.readFileSync(out, "utf8"))).toEqual({ bridgeVersion: "2.9.0", ompVersion: omp, scripts: [script, null, null] });
+			expect(fs.readdirSync(dir)).toEqual(["out.json"]);
+			expect(handlers).toEqual([]);
 		});
-		const handlers: string[] = [];
-		await teleflockBridge({ pi: { VERSION: "19.3.0", ...core, ...natives }, on: (name: string) => handlers.push(name), registerCommand() {}, registerTool() {} } as never);
-		await until(() => exits.length > 0);
-		expect(exits).toEqual([0]);
-		expect(fs.existsSync(input)).toBe(false);
-		expect(JSON.parse(fs.readFileSync(out, "utf8"))).toEqual({ bridgeVersion: "2.8.0", ompVersion: "19.3.0", scripts: [RUNNING_SCRIPT, null, null] });
-		expect(fs.readdirSync(dir)).toEqual(["out.json"]);
-		expect(handlers).toEqual([]);
-	});
+	}
 
 	test("an unreadable input or an omp without shell visualization says why", async () => {
 		const dir = fs.mkdtempSync(path.join(os.tmpdir(), "tf-shellviz-mode-"));

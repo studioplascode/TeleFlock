@@ -104,7 +104,9 @@ function TunnelChip({ tunnel, host }: { tunnel: RemoteAuthTunnel; host: string }
   const tone = tunnel.state === "open" || tunnel.state === "local" ? "ok" : tunnel.state === "opening" ? "busy" : "bad";
   const label =
     tunnel.state === "local"
-      ? `localhost:${tunnel.port} is on ${host} itself`
+      ? tunnel.wsl
+        ? `localhost:${tunnel.port} reaches ${host} through WSL`
+        : `localhost:${tunnel.port} is on ${host} itself`
       : tunnel.state === "open"
         ? `localhost:${tunnel.port} forwarded to ${host}`
         : tunnel.state === "opening"

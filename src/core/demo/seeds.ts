@@ -1,10 +1,11 @@
 import type { Subagent } from "@/core/gen";
 import { fileDiff } from "./codegen";
 import type { AgentDef } from "./data";
+import { ompReplySteps } from "./ompReplies";
 import { docsMediaSteps, migrationNotesSteps, q3ReportSteps } from "./presented";
 import { richContentSteps } from "./richContent";
 import { bash, codeCardSteps, edit, grep, QUOTA_ERROR, read, say, type Step, think, todo } from "./scripts";
-import { hostWritesStep } from "./shellTrace";
+import { hostWritesStep, remoteScriptStep } from "./shellTrace";
 
 const G = "\x1b[32m";
 const D = "\x1b[2m";
@@ -180,7 +181,7 @@ export function historyFor(def: AgentDef): Step[] {
       );
       break;
     case "flaky":
-      steps.push(say("The refresh test raced a 50 ms timer against the mock clock. Switched it to fake timers; 500/500 runs pass. Merged in #87."));
+      steps.push(...ompReplySteps());
       break;
     case "gobump":
       steps.push(
@@ -228,7 +229,8 @@ export function historyFor(def: AgentDef): Step[] {
         hostWritesStep(),
         say("A cold run writes about **2 GB in 30 s** across the host, nearly all of it the six runners filling `~/.bun/install/cache`. Caching that path should take most of it away."),
         bash("git push", [`To github.com:demo/infra.git`, `   8c1d2e0..4be91a7  ci/bun-cache -> ci/bun-cache`], 2500),
-        say("Pushed. Waiting for the warm CI run to confirm the cache hits."),
+        remoteScriptStep(),
+        say("Pushed. The runner host refused ssh (exit 255), so its Docker version stays unchecked from here; the cache change does not depend on it. Waiting for the warm CI run to confirm the cache hits."),
       );
       break;
     case "quota":

@@ -4,7 +4,8 @@ import type { IrcReceipt } from "./IrcReceipt";
 
 /**
  * One omp IRC (agent ↔ agent) message, seen from this agent: inbound from `peer`, or outbound
- * to `peer`. Peers are omp agent ids (`Main`, subagent ids; `all` = broadcast send).
+ * to `peer`. Peers are omp agent ids (`Main`, subagent ids; `all` = broadcast send), or omp's
+ * mesh addresses of agents in other omp instances (`<pid>`, `<pid>/<id>`).
  */
 export type IrcMessage = { direction: IrcDirection, peer: string, 
 /**
@@ -39,4 +40,9 @@ receipts: Array<IrcReceipt>,
  * When omp sent the message (inbound). A row carried by a `wait` call is stamped with the
  * call's start, so prefer this for display, ordering and unread.
  */
-sentAt?: number, };
+sentAt?: number, 
+/**
+ * omp's name of a peer in another omp instance: its session title (`fromLabel` of an
+ * inbound message, `toLabel` of a send's result). Absent for this session's own agents.
+ */
+peerLabel?: string, };

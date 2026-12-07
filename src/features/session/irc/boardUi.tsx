@@ -1,7 +1,10 @@
-import { lazy, Suspense } from "react";
+import { Network } from "lucide-react";
+import { lazy, Suspense, useMemo } from "react";
 import { create } from "zustand";
-import { useUi } from "@/core";
+import { useCore, useUi } from "@/core";
+import { type PaletteCommand, usePaletteCommands } from "@/features/palette/registry";
 import type { Pacing } from "./graph";
+import { openMesh, useMeshUi } from "./meshStore";
 
 /** The board's tabs: the messages, who is on the board, and who wrote to whom as a graph. */
 export type BoardTab = "board" | "members" | "graph";
@@ -64,16 +67,56 @@ export function takeReveal(agentKey: string): string | undefined {
   if (id) useBoardUi.setState((s) => ({ reveal: { ...s.reveal, [agentKey]: undefined } }));
   return id;
 }
-
 const AgentChatFull = lazy(() => import("./BoardFrames").then((m) => ({ default: m.AgentChatFull })));
+const MeshFull = lazy(() => import("./MeshView").then((m) => ({ default: m.MeshFull })));
 
-/** Mounted once by the app: the message board shown full screen, if any (the board loads on first use). */
+/** The palette's way into each host's agent mesh (hosts whose tf-hostd follows it, ≥ 0.9.8). */
+function MeshCommands() {
+  const hosts = useCore((s) =>
+    Object.keys(s.hosts)
+      .filter((id) => s.hosts[id]?.state.info.agentMesh)
+      .map((id) => `${id}\t${s.hosts[id]?.state.info.hostname ?? id}`)
+      .join("\n"),
+  );
+  const commands = useMemo(
+    () =>
+      hosts
+        ? hosts.split("\n").map((line): PaletteCommand => {
+            const [hostId = "", name = ""] = line.split("\t");
+            return {
+              id: `agentMesh.${hostId}`,
+              title: "Open agent mesh",
+              hint: name,
+              group: "Agents",
+              keywords: ["agent chat", "irc", "mesh", "instances", "omp", "messages between agents", "cross-instance"],
+              icon: <Network />,
+              run: () => openMesh(hostId),
+            };
+          })
+        : [],
+    [hosts],
+  );
+  usePaletteCommands(commands);
+  return null;
+}
+
+/** Mounted once by the app: the message board shown full screen, the host's agent mesh view, if any (each loads on first use). */
 export function AgentChatOverlay() {
   const key = useBoardUi((s) => s.full);
-  if (!key) return null;
+  const mesh = useMeshUi((s) => s.open);
   return (
-    <Suspense fallback={null}>
-      <AgentChatFull key={key} agentKey={key} />
-    </Suspense>
+    <>
+      <MeshCommands />
+      {key && (
+        <Suspense fallback={null}>
+          <AgentChatFull key={key} agentKey={key} />
+        </Suspense>
+      )}
+      {mesh && (
+        <Suspense fallback={null}>
+          <MeshFull key={mesh} hostId={mesh} />
+        </Suspense>
+      )}
+    </>
   );
 }

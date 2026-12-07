@@ -1,6 +1,7 @@
 //! TeleFlock host daemon (architecture §3). See README.md for the module contracts.
 
 pub mod agent_chat;
+pub mod agent_tools;
 pub mod agentcfg;
 pub mod artifacts;
 pub mod attach;
@@ -25,6 +26,7 @@ pub mod journal;
 pub mod lab;
 pub mod live_rows;
 pub mod model_access;
+pub mod mesh;
 pub mod logging;
 pub mod notes;
 pub mod notify;
@@ -36,6 +38,7 @@ pub mod priority;
 pub mod recovery;
 pub mod refusal;
 pub mod restart;
+pub mod secrets;
 pub mod secure;
 pub mod settle;
 pub mod shellviz;

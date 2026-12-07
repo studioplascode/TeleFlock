@@ -37,7 +37,7 @@ describe("demo engine", () => {
     expect(r.state.status.forge?.phase).toBe("online");
     const c = columns(r.state, "forge");
     for (const col of ["running", "needs", "review", "done"] as Column[]) expect(c[col].length).toBeGreaterThan(0);
-    expect(c.needs.sort()).toEqual(["cfg", "expenses", "flags", "limits", "push", "revert", "toolissue"]);
+    expect(c.needs.sort()).toEqual(["cfg", "expenses", "flags", "limits", "onboard", "push", "revert", "toolissue", "triage"]);
     expect(Object.values(r.state.agents).some((a) => a.kind !== "omp")).toBe(true);
   });
 
@@ -675,5 +675,86 @@ describe("demo: what the agent wrote before asking, and Back between questions",
       ],
     });
     expect(done.ui).toBeUndefined();
+  });
+});
+
+describe("demo: omp's ask forms (bridge 2.9.0)", () => {
+  const answer = (choices: string[], extra: Partial<Answer> = {}): Answer => ({ choices, cancel: false, chat: false, ...extra });
+  /** The session's open question and its ask row. */
+  const askOf = (s: SessionSnapshot) => {
+    const row = s.items.find((i) => i.kind === "tool" && i.tool === "ask");
+    return { ui: s.ui, view: row?.kind === "tool" ? row.view : undefined, status: row?.kind === "tool" ? row.status : undefined };
+  };
+
+  test("a skipped question stays unanswered, Back brings it up empty, Send answers so far ends the form with what was given", async () => {
+    const r = rig();
+    r.clock.advance(2000);
+    const key = agentKey("forge", "onboard");
+    const needs = () => r.state.agents[key]?.needs;
+    const reply = (a: Answer) => r.call("forge", "agent.answer", { agentId: "onboard", requestId: needs()?.requestId, answer: a });
+    const open = async () => askOf(await r.call<SessionSnapshot>("forge", "session.open", { agentId: "onboard" }));
+
+    // Nothing answered yet: Skip, but nothing to send so far
+    expect(needs()?.step).toEqual({ index: 0, total: 5, canBack: false, canSkip: true, canFinish: false, answered: 0 });
+    expect((await open()).ui?.media?.[0]).toMatch(/^data:image\/svg\+xml,/);
+    await expect(reply(answer([], { finish: true }))).rejects.toMatchObject({ code: "invalid_params" });
+    await reply(answer(["Rust"]));
+    await reply(answer(["Email", "Push"]));
+    await reply(answer(["Postgres"]));
+    expect(needs()?.step).toMatchObject({ index: 3, canFinish: true, answered: 3 });
+    await reply(answer([], { skip: true }));
+    expect(needs()?.step).toMatchObject({ index: 4, answered: 3 });
+    await reply(answer([], { back: true }));
+    expect(needs()?.step).toMatchObject({ index: 3, answered: 3 });
+    expect(needs()?.step?.choices).toBeUndefined();
+    await reply(answer([], { skip: true }));
+    await reply(answer([], { finish: true }));
+    r.clock.advance(300);
+
+    expect(r.state.agents[key]?.column).toBe("running");
+    const done = await open();
+    expect(done.status).toBe("ok");
+    expect(done.view).toMatchObject({ type: "ask", questions: [{ answer: "Rust" }, { answer: "Email, Push" }, { answer: "Postgres" }, { answer: undefined }, { answer: undefined }] });
+    expect(done.ui).toBeUndefined();
+  });
+
+  test("a deck's cards carry their sides and content; a skipped card comes back unanswered with Undo", async () => {
+    const r = rig();
+    r.clock.advance(2000);
+    const key = agentKey("forge", "triage");
+    const needs = () => r.state.agents[key]?.needs;
+    const reply = (a: Answer) => r.call("forge", "agent.answer", { agentId: "triage", requestId: needs()?.requestId, answer: a });
+
+    expect(needs()?.step).toMatchObject({ index: 0, total: 5, canSkip: true, card: { yes: "Fix", no: "Ignore" } });
+    expect(needs()?.step?.card?.content).toContain("versioning");
+    await reply(answer(["Fix"]));
+    await reply(answer([], { skip: true }));
+    await reply(answer([], { back: true }));
+    expect(needs()?.step).toMatchObject({ index: 1, answered: 1, card: { yes: "Fix", no: "Ignore" } });
+    expect(needs()?.step?.choices).toBeUndefined();
+    await reply(answer(["Ignore"]));
+    await reply(answer([], { finish: true }));
+    r.clock.advance(300);
+
+    const done = askOf(await r.call<SessionSnapshot>("forge", "session.open", { agentId: "triage" }));
+    expect(done.view).toMatchObject({ type: "ask", questions: [{ answer: "Fix" }, { answer: "Ignore" }, { answer: undefined }, { answer: undefined }, { answer: undefined }] });
+  });
+});
+
+describe("demo: secrets for agents (§3.38)", () => {
+  test("a request_secret answered in the app is stored by its size alone: no event carries the value", async () => {
+    const r = rig();
+    r.clock.advance(5000);
+    const value = "demo-token-7f3a91c2e8";
+    await r.call("forge", "session.open", { agentId: "scratch" });
+    await r.call("forge", "agent.prompt", { agentId: "scratch", text: "Push the image to the registry", images: [], delivery: "auto" });
+    for (let i = 0; i < 40 && !r.state.agents[agentKey("forge", "scratch")]?.needs?.secret; i++) r.clock.advance(1000);
+    const needs = r.state.agents[agentKey("forge", "scratch")]?.needs;
+    expect(needs).toMatchObject({ kind: "confirm", title: "Secret", question: "The agent asks for the secret REGISTRY_TOKEN", options: [], secret: { name: "REGISTRY_TOKEN" } });
+    await r.call("forge", "agent.answer", { agentId: "scratch", requestId: needs?.requestId, answer: { choices: [], text: value, cancel: false, chat: false } });
+    r.clock.advance(15_000);
+    const list = await r.call<{ secrets: unknown[] }>("forge", "agent.secrets", { agentId: "scratch" });
+    expect(list.secrets).toMatchObject([{ name: "REGISTRY_TOKEN", size: value.length, source: "requested" }]);
+    expect(JSON.stringify(r.events)).not.toContain(value);
   });
 });

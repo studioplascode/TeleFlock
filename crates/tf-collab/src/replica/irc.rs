@@ -31,13 +31,15 @@ const PARENT_OPEN: &str = "<irc from=\"parent\" agent=\"";
 /// The sender of what the user sent a subagent ([`IrcFileScan`]).
 pub const IRC_USER: &str = "user";
 
-/// Recipient of a `write` to `agent://<id>` (`all` for a broadcast); `None` for other paths and
-/// `agent://<id>/<json-path>` (a read target, never a message).
+/// Recipient of a `write` to `agent://<id>` (`all` for a broadcast; `<pid>/<id>`: a subagent of
+/// another omp instance, omp's agent mesh); `None` for other paths and `agent://<id>/<json-path>`
+/// (a read target, never a message).
 pub(crate) fn send_target(args: &Value) -> Option<&str> {
     let path = non_empty(args, "path").or_else(|| non_empty(args, "file_path"))?.trim();
     let rest = path.get(..AGENT_SCHEME.len()).filter(|p| p.eq_ignore_ascii_case(AGENT_SCHEME)).map(|_| &path[AGENT_SCHEME.len()..])?;
-    let to = rest.split(['?', '#']).next().unwrap_or("");
-    (!to.is_empty() && !to.contains('/')).then_some(to)
+    let to = rest.split(['?', '#']).next().unwrap_or("").trim_end_matches('/');
+    let mesh_subagent = to.split_once('/').is_some_and(|(pid, id)| !pid.is_empty() && pid.bytes().all(|b| b.is_ascii_digit()) && !id.is_empty() && !id.contains('/'));
+    (!to.is_empty() && (!to.contains('/') || mesh_subagent)).then_some(to)
 }
 
 /// Inbound message carried by a user/custom message (`irc:incoming`, or a parent's steer).
@@ -58,6 +60,7 @@ pub(crate) fn incoming(role: &str, custom_type: Option<&str>, msg: &Value) -> Op
                 from_parent: b(d, "fromParent"),
                 receipts: Vec::new(),
                 sent_at: ts(msg),
+                peer_label: non_empty(d, "fromLabel").map(str::to_owned),
             })
         }
         None if role == "user" => parent_steer(&content_text(msg.get("content"))).map(|m| IrcMessage { sent_at: ts(msg), ..m }),
@@ -83,6 +86,7 @@ fn parent_steer(text: &str) -> Option<IrcMessage> {
         from_parent: true,
         receipts: Vec::new(),
         sent_at: None,
+        peer_label: None,
     })
 }
 
@@ -124,6 +128,7 @@ pub(crate) fn tool_view(name: &str, args: &Value, details: Option<&Value>) -> Op
                 from_parent: false,
                 receipts,
                 sent_at: None,
+                peer_label: send.and_then(|m| non_empty(m, "toLabel")).map(str::to_owned),
             }))
         }
         "wait" => {
@@ -139,6 +144,7 @@ pub(crate) fn tool_view(name: &str, args: &Value, details: Option<&Value>) -> Op
                 from_parent: false,
                 receipts: Vec::new(),
                 sent_at: w.get("ts").and_then(Value::as_i64),
+                peer_label: non_empty(w, "fromLabel").map(str::to_owned),
             }))
         }
         _ => None,
@@ -172,6 +178,9 @@ pub struct IrcRecord {
     pub progress: bool,
     /// `Out`: omp's per-recipient delivery outcomes.
     pub receipts: Vec<IrcReceipt>,
+    /// omp's name of the peer when it is an agent of another omp instance (omp's agent mesh): the
+    /// sender's session title (`fromLabel`, inbound) or the recipient's (`toLabel`, outbound).
+    pub label: Option<String>,
 }
 
 /// Whether a session-file line can hold an IRC message at all (cheap, before parsing it).
@@ -239,6 +248,7 @@ impl IrcFileScan {
                     wake_relay: b(d, "wakeRelay"),
                     progress: b(d, "progress"),
                     receipts: Vec::new(),
+                    label: non_empty(d, "fromLabel").map(str::to_owned),
                 })
             }
             "message" => self.message(entry.get("message")?, entry, key),
@@ -267,6 +277,7 @@ impl IrcFileScan {
                         wake_relay: false,
                         progress: false,
                         receipts: Vec::new(),
+                        label: None,
                     });
                 }
                 // What the user sent this subagent, stamped with when it was sent.
@@ -287,6 +298,7 @@ impl IrcFileScan {
                     wake_relay: false,
                     progress: false,
                     receipts: Vec::new(),
+                    label: None,
                 })
             }
             "assistant" => {
@@ -310,8 +322,9 @@ impl IrcFileScan {
                         let PendingSend { to, text, at: called, progress } = self.sends.remove(call)?;
                         let send = d.and_then(|d| d.get("message")).filter(|m| s(m, "op") == Some("send"));
                         let mut receipts: Vec<IrcReceipt> = send.map(|m| arr(m, "receipts")).unwrap_or(&[]).iter().filter_map(receipt).collect();
-                        // Refused before any delivery (no such agent, itself, an empty message): no receipt.
-                        if receipts.is_empty() && b(msg, "isError") && to != "all" {
+                        // Refused before any delivery (no such agent, itself, an empty message, a
+                        // subagent's broadcast on omp ≥ 19): no receipt; a broadcast's names `all`.
+                        if receipts.is_empty() && b(msg, "isError") {
                             let why = content_text(msg.get("content"));
                             receipts.push(IrcReceipt { to: to.clone(), outcome: "failed".into(), error: (!why.trim().is_empty()).then(|| why.trim().to_owned()) });
                         }
@@ -329,6 +342,7 @@ impl IrcFileScan {
                             wake_relay: false,
                             progress,
                             receipts,
+                            label: send.and_then(|m| non_empty(m, "toLabel")).map(str::to_owned),
                         })
                     }
                     "wait" => {
@@ -347,6 +361,7 @@ impl IrcFileScan {
                             wake_relay: b(w, "wakeRelay"),
                             progress: b(w, "progress"),
                             receipts: Vec::new(),
+                            label: non_empty(w, "fromLabel").map(str::to_owned),
                         })
                     }
                     _ => None,
@@ -380,6 +395,11 @@ mod tests {
         assert_eq!(send_target(&json!({"path": "agent://Main/reports/0"})), None);
         assert_eq!(send_target(&json!({"path": "src/agent.ts"})), None);
         assert_eq!(send_target(&json!({"path": "agent://"})), None);
+        // omp's agent mesh: another instance's main agent, one of its subagents.
+        assert_eq!(send_target(&json!({"path": "agent://5894"})), Some("5894"));
+        assert_eq!(send_target(&json!({"path": "agent://5894/Scout?progress"})), Some("5894/Scout"));
+        assert_eq!(send_target(&json!({"path": "agent://5894/Scout/"})), Some("5894/Scout"));
+        assert_eq!(send_target(&json!({"path": "agent://5894/Scout/result"})), None);
     }
 
     #[test]
@@ -452,5 +472,38 @@ mod tests {
         assert!(may_hold_irc(&chat.to_string()));
         // In the main session's file the same line is one of the session's own prompts.
         assert!(IrcFileScan::new("Main", true).entry(&chat).is_none());
+    }
+
+    /// Messages between omp instances (omp 19.4's agent mesh; shapes from omp 19.4.8's
+    /// `agent-protocol.ts` and `irc-bridge.ts`): a send to another instance's main agent with the
+    /// recipient's title (`toLabel`) and its receipt from the other side, a refusal by omp's
+    /// per-peer budget, and a message from another instance's subagent with the sender's title.
+    #[test]
+    fn file_scan_reads_messages_between_omp_instances() {
+        let mut scan = IrcFileScan::new("Main", true);
+        let lines = [
+            json!({"type": "message", "id": "e1", "message": {"role": "assistant", "timestamp": 1793568124000u64, "content": [
+                {"type": "toolCall", "id": "c1", "name": "write", "arguments": {"path": "agent://5894", "content": "Which port does the UI use?"}},
+                {"type": "toolCall", "id": "c2", "name": "write", "arguments": {"path": "agent://5894/Scout", "content": "Still there?"}}
+            ]}}),
+            json!({"type": "message", "id": "e2", "message": {"role": "toolResult", "toolCallId": "c1", "toolName": "write", "timestamp": 1793568124100u64,
+                "details": {"message": {"op": "send", "from": "Main", "to": "5894", "receipts": [{"to": "5894", "outcome": "woken"}], "toLabel": "UI rework"}}}}),
+            json!({"type": "message", "id": "e3", "message": {"role": "toolResult", "toolCallId": "c2", "toolName": "write", "timestamp": 1793568124200u64, "isError": true,
+                "content": [{"type": "text", "text": "Failed: 5894/Scout is not running. Refused: instance 5894 accepts at most 20 messages per 10 minutes from one peer until its user types."}],
+                "details": {"message": {"op": "send", "from": "Main", "to": "5894/Scout", "receipts": [{"to": "5894/Scout", "outcome": "failed", "error": "Refused: instance 5894 accepts at most 20 messages per 10 minutes from one peer until its user types."}], "toLabel": "UI rework/Scout"}}}}),
+            json!({"type": "custom_message", "id": "e4", "customType": "irc:incoming", "timestamp": "2026-11-01T21:22:09.000Z",
+                "details": {"id": "15bd1", "from": "5894/Scout", "fromLabel": "UI rework/Scout", "message": "7420"}}),
+        ];
+        let got: Vec<IrcRecord> = lines.iter().filter_map(|l| scan.entry(l)).collect();
+        assert_eq!(got.len(), 3, "{got:#?}");
+        assert_eq!((got[0].to.as_str(), got[0].label.as_deref(), got[0].receipts[0].outcome.as_str()), ("5894", Some("UI rework"), "woken"));
+        assert_eq!((got[1].to.as_str(), got[1].receipts[0].outcome.as_str()), ("5894/Scout", "failed"));
+        assert!(got[1].receipts[0].error.as_deref().is_some_and(|e| e.starts_with("Refused: instance 5894")), "omp's reason, not the tool's text");
+        assert_eq!((got[2].direction, got[2].from.as_str(), got[2].to.as_str(), got[2].label.as_deref()), (IrcDirection::In, "5894/Scout", "Main", Some("UI rework/Scout")));
+        // The transcript row's view names the peer the same way.
+        let Some(ToolView::Irc(row)) = tool_view("write", &json!({"path": "agent://5894", "content": "hi"}), lines[1]["message"].get("details")) else { panic!("a send row") };
+        assert_eq!((row.peer.as_str(), row.peer_label.as_deref()), ("5894", Some("UI rework")));
+        let inbound = incoming("custom", Some("irc:incoming"), &json!({"details": {"id": "x", "from": "5894", "fromLabel": "UI rework", "message": "hi"}})).unwrap();
+        assert_eq!((inbound.peer.as_str(), inbound.peer_label.as_deref()), ("5894", Some("UI rework")));
     }
 }

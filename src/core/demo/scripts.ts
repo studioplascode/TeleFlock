@@ -1,4 +1,4 @@
-import type { Answer, ChangedFile, NeedsOption, PlanReview, PresentedArtifact, ShellScript, Subagent, ToolView, UiKind } from "@/core/gen";
+import type { Answer, ChangedFile, ImageRef, NeedsOption, PlanReview, PresentedArtifact, SecretAsk, ShellScript, Subagent, SwipeCard, ToolView, UiKind } from "@/core/gen";
 import { fileBody } from "./codegen";
 import type { Rng } from "./rng";
 import { lvWritesStep } from "./shellTrace";
@@ -94,6 +94,16 @@ export interface UiSpec {
    * option, Esc cancels. `needs` stays the answer's kind (an approval: allowed or denied).
    */
   terminal?: { initial: number; shows: string };
+  /** The agent asks for a secret (`request_secret`, §3.38): a confirm with no options whose answer is a masked text. */
+  secret?: SecretAsk;
+  /**
+   * omp's ask form (bridge ≥ 2.9.0) asked through `questions`: each question offers Skip, Send answers so
+   * far once one has an answer (`step.canSkip`, `canFinish`, `answered`), a question with a `card` is a
+   * `<booldeck>` card. `then` gets a skipped question's answer as `skip: true`.
+   */
+  form?: boolean;
+  /** The pictures the form's text shows (`![alt](media:<n>)`), as `data:` URLs (`UiRequest.media`). */
+  media?: string[];
 }
 
 /** One question of a multi-question ask. */
@@ -102,10 +112,14 @@ export interface AskQuestionSpec {
   message: string;
   options: NeedsOption[];
   allowOther?: boolean;
+  /** The form's text before the question, as Markdown (`about`), shown after what the agent wrote. */
+  about?: string;
+  /** A `<booldeck>` card: its two sides (option ids) and its content. */
+  card?: SwipeCard;
 }
 
 export type Step =
-  | { t: "user"; text: string; author?: string; steering?: boolean; synthetic?: boolean }
+  | { t: "user"; text: string; author?: string; steering?: boolean; synthetic?: boolean; images?: ImageRef[] }
   | { t: "think"; ms: number; text: string }
   | { t: "say"; text: string }
   | { t: "tool"; spec: ToolSpec }
@@ -774,15 +788,41 @@ function commitMessageTurn(ctx: { repo: string; title?: string; branch?: string;
   ];
 }
 
+/** A task that needs a credential the agent lacks: it asks with `request_secret` (§3.38), then logs in from the file. */
+function secretTurn(ctx: { repo: string; secrets?: string }): Step[] {
+  const name = "REGISTRY_TOKEN";
+  const reason = `To log in to ghcr.io and push the ${ctx.repo} image.`;
+  const image = `ghcr.io/demo/${ctx.repo}:dev`;
+  return [
+    bash(`docker build -t ${image} .`, [`${G}✓${X} built ${image} ${D}(14.2s)${X}`], 2500),
+    think("Pushing needs a registry token I don't have. I'll ask for it with request_secret instead of in the chat.", 1800),
+    {
+      t: "ui",
+      ui: { kind: "confirm", needs: "confirm", title: `The agent asks for the secret ${name}`, detail: reason, options: [], secret: { name, reason }, tool: { tool: "request_secret", title: name, args: { name, reason }, ms: 0 } },
+      then: (a) =>
+        a.cancel
+          ? [say(`No token, so the image stays local as \`${image}\`. Send ${name} when you want it pushed.`)]
+          : [
+              bash(`docker login ghcr.io -u demo --password-stdin < ${ctx.secrets ?? "~/.teleflock/secrets"}/${name}`, ["Login Succeeded"], 1500),
+              bash(`docker push ${image}`, ["dev: digest: sha256:5f1c09e2b7d4 size: 1784"], 3500),
+              say(`Pushed \`${image}\`. The token went from its file straight into \`docker login\`; I never saw it.`),
+            ],
+    },
+  ];
+}
+
 /** A scripted reply to a user prompt: keyword-aware, always streams and uses a few tools. */
 export function replyTurn(
   text: string,
-  ctx: { repo: string; files: string[]; rng: Rng; plan: boolean; title?: string; branch?: string; changed?: ChangedFile[] },
+  ctx: { repo: string; files: string[]; rng: Rng; plan: boolean; title?: string; branch?: string; changed?: ChangedFile[]; secrets?: string },
 ): Step[] {
   const t = text.toLowerCase();
   const file = ctx.rng.pick(ctx.files.length ? ctx.files : ["README.md"]);
   if (/commit message/i.test(text)) return commitMessageTurn(ctx);
   if (ctx.plan) return [think("Drafting a plan before touching code.", 3000), say("Here's how I'd approach it."), injectedAsk(0, ctx.repo)];
+  // tf-hostd's message for a secret the user sent: noted, used later from its file.
+  if (text.startsWith("TeleFlock: the user sent you a secret")) return [think("Noting where the secret is. I'll hand the file to the one command that needs it and never print it.", 1500), say("Got it. I'll read it from its file only inside the command that needs it, never in the chat.")];
+  if (/\b(secret|password|passphrase|token|credentials?|api[ -]?key|registry|log ?in)\b/.test(t)) return secretTurn(ctx);
   if (/\b(why|what|how|explain)\b|\?$/.test(t)) {
     return [
       think("Looking at the relevant code before answering.", 2600),

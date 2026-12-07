@@ -220,6 +220,12 @@ async fn end(ctx: &Ctx, a: &Agent) -> Result<(), ApiError> {
         warn!(agent = %a.id, "dropping a deleted chat's omp settings: {e}");
     }
     crate::autoanswer::forget(ctx, &a.id);
+    // Its secrets go with it (§3.38): deleting a chat is the user's "forget it".
+    if let Some(sid) = sid.as_deref().filter(|s| crate::secrets::valid_session_id(s)) {
+        if let Err(e) = crate::secrets::forget_session(&ctx.paths.home, sid) {
+            warn!(agent = %a.id, "removing a deleted chat's secrets: {e}");
+        }
+    }
     ctx.state.forget_chat(&a.id, sid.as_deref());
     drop(claim);
     info!(agent = %a.id, name = %a.name, "chat agent ended and forgotten");

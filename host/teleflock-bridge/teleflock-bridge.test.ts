@@ -1075,7 +1075,7 @@ describe("extension against a fake hostd", () => {
 		const hostd = await startHostd();
 		const omp = await bridged(hostd);
 		const hello = hostd.lines.find(l => l.t === "hello")!;
-		expect(hello.bridgeVersion).toBe("2.8.0");
+		expect(hello.bridgeVersion).toBe("2.9.0");
 		// The fake omp has no shell visualization: no `shellViz` (shellviz.test.ts has one).
 		expect(hello.caps).toMatchObject({ live: 1, dialogs: true, subagentCtl: false, prompt: true, shell: true, shellViz: false });
 

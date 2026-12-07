@@ -19,6 +19,7 @@ import { RefusalFallbackSettings } from "@/features/refusal/RefusalSettings";
 import { RecordingsSettings } from "@/features/recording/RecordingsSettings";
 import { BrowserSettings } from "@/features/browser/BrowserSettings";
 import { DictationSettings } from "@/features/dictation/DictationSettings";
+import { AgentToolsSettings } from "./AgentTools";
 import { Appearance } from "./Appearance";
 import { MutedAgents } from "./MutedAgents";
 import { AutoResumeSettings } from "./AutoResume";
@@ -303,6 +304,8 @@ export function SettingsView() {
         <AutoResumeSettings index={3} />
 
         <RefusalFallbackSettings index={3} />
+
+        <AgentToolsSettings index={3} />
 
         <AutoAnswerSettings index={3} />
 

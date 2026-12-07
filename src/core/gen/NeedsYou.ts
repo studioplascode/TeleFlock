@@ -2,6 +2,7 @@
 import type { AskStep } from "./AskStep";
 import type { NeedsKind } from "./NeedsKind";
 import type { NeedsOption } from "./NeedsOption";
+import type { SecretAsk } from "./SecretAsk";
 
 /**
  * Why an agent is in the Needs-you lane and how to answer it.
@@ -47,4 +48,10 @@ step?: AskStep,
  * core routes an `agent.answer` of it there itself); hostd takes only a deny through
  * `agent.answer`.
  */
-browser?: boolean, };
+browser?: boolean, 
+/**
+ * The agent asks for a secret (`request_secret`, hosts ≥ 0.9.8, §3.38): `kind` is `confirm`
+ * with no options (apps before 0.9.8 can only decline it); answer with `Answer.text` in a
+ * masked field, keep no draft of it. Decide for me never answers it.
+ */
+secret?: SecretAsk, };

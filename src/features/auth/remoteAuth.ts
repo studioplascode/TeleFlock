@@ -40,7 +40,9 @@ export type RemoteAuthStage = "starting" | "browser" | "device" | "paste" | "pro
 /**
  * The same-port tunnel of the flow's callback port.
  * * `none`: the flow has no loopback callback (or doesn't wait on it now).
- * * `local`: the host is this machine; the browser reaches its callback directly.
+ * * `local`: the host is this machine, or a WSL distro on it (WSL forwards `localhost` to the
+ *   distro by itself): the browser reaches its callback directly. A same-port tunnel there would
+ *   forward the port to itself, and the browser's redirect would hang until it times out.
  * * `opening` / `open`: forwarding `localhost:<port>` of this device to the host.
  * * `busy`: the port can't be bound on this device (another program, another tunnel).
  * * `failed`: no tunnel (an error, or this browser isn't on the machine that runs TeleFlock).
@@ -50,6 +52,8 @@ export type RemoteAuthTunnelState = "none" | "local" | "opening" | "open" | "bus
 export interface RemoteAuthTunnel {
   state: RemoteAuthTunnelState;
   port?: number;
+  /** `local`: WSL, not the host itself, carries `localhost` to the callback. */
+  wsl?: boolean;
   /** Why it is busy / failed. */
   message?: string;
   hint?: string;
@@ -86,8 +90,8 @@ export interface RemoteAuthDeps {
   externalOpen(): boolean;
   /** Opens a page in a plain browser; must run inside the click. */
   windowOpen(url: string): void;
-  /** How the device's browser reaches the host's loopback callback. */
-  reach(): "tunnel" | "local" | "unreachable";
+  /** How the device's browser reaches the host's loopback callback (`wsl`: through WSL's own forwarding). */
+  reach(): "tunnel" | "local" | "wsl" | "unreachable";
   /** Open the page by itself once it is known (no click needed in this build). */
   autoOpen: boolean;
   copy(text: string): Promise<void>;
@@ -403,6 +407,7 @@ export class RemoteAuthController {
     }
     const reach = this.deps.reach();
     if (reach === "local") return { state: "local", port: want };
+    if (reach === "wsl") return { state: "local", port: want, wsl: true };
     if (reach === "unreachable")
       return {
         state: "failed",
@@ -526,6 +531,7 @@ export function remoteAuthDeps(hostId: string, autoOpen: boolean): RemoteAuthDep
     },
     reach: () => {
       if (kind() === "local") return "local";
+      if (kind() === "wsl") return "wsl";
       if (demo() || inTauri()) return "tunnel";
       // A plain browser on a devserver: its tunnels listen on the devserver's machine.
       return LOOPBACK_NAMES[window.location.hostname] ? "tunnel" : "unreachable";

@@ -165,6 +165,10 @@ wire_struct! {
         /// its agent tree. Fetch the messages with `session.agentChat`; absent from older hosts
         /// (the app then shows the IRC rows of the session's own transcript).
         pub agent_chat: Option<AgentChatInfo>,
+        /// How many secrets are stored for this omp session (hosts ≥ 0.9.8, §3.38): list them with
+        /// `agent.secrets`, send one with `agent.secretSend`. Absent from older hosts, which have
+        /// neither.
+        pub secrets: Option<u32>,
     }
 }
 
@@ -273,6 +277,10 @@ wire_struct! {
         pub removed: u32,
         pub status: FileStatus,
         pub lang: Option<String>,
+        /// The file changed, but omp left its diff out (larger than its transcript preview; omp ≥
+        /// 19.4's `diffOmitted` on a bash or eval call's `details.changes`): `patch` is empty and
+        /// `added` / `removed` are 0. Apps before 0.9.8 show an empty diff.
+        pub omitted: Option<bool>,
     }
 }
 
@@ -297,6 +305,36 @@ wire_struct! {
         /// The call's deadline in seconds as omp ran it (`details.timeoutSeconds`, else the
         /// `timeout` argument); absent when unknown or disabled.
         pub timeout_s: Option<u32>,
+        /// Tools the run invoked as commands, in order (omp `details.toolCommands`: MCP tools,
+        /// extension tools omp mounts as commands, TeleFlock's `teleflock_*` tools): each drawn as
+        /// its tool's card inside the bash card. Apps before 0.9.8 ignore it.
+        pub tool_commands: Option<Vec<ToolCommand>>,
+        /// The most consequential work the run did through omp's shell filesystem
+        /// (`details.access`): `read`, `write` or `execute`.
+        pub access: Option<String>,
+        /// The background job the call became (`details.async` while it runs): its id.
+        pub job: Option<String>,
+    }
+}
+
+wire_struct! {
+    /// A tool the agent ran as a command inside a bash call (omp `ToolCommandDispatch`).
+    pub struct ToolCommand {
+        /// The command's name (`mcp__github_get_issue`, `teleflock_board`, …).
+        pub tool: String,
+        /// What omp calls it: `server/tool` for an MCP tool, else its name.
+        pub label: String,
+        /// `<tool> --help`: the tool's help, no call.
+        pub help: bool,
+        pub exit_code: i32,
+        /// The arguments the tool ran with (null for `--help`).
+        #[ts(type = "unknown")]
+        pub args: serde_json::Value,
+        /// The tool's own card for its arguments and the details it returned, where TeleFlock has one.
+        pub view: Option<ToolView>,
+        /// The whole call was this one command: the bash call's output is this command's, shown in
+        /// its card (the bash card then has no Output of its own).
+        pub sole: Option<bool>,
     }
 }
 
@@ -485,7 +523,8 @@ wire_struct! {
 
 wire_struct! {
     /// One omp IRC (agent ↔ agent) message, seen from this agent: inbound from `peer`, or outbound
-    /// to `peer`. Peers are omp agent ids (`Main`, subagent ids; `all` = broadcast send).
+    /// to `peer`. Peers are omp agent ids (`Main`, subagent ids; `all` = broadcast send), or omp's
+    /// mesh addresses of agents in other omp instances (`<pid>`, `<pid>/<id>`).
     pub struct IrcMessage {
         pub direction: IrcDirection,
         pub peer: String,
@@ -506,6 +545,9 @@ wire_struct! {
         /// When omp sent the message (inbound). A row carried by a `wait` call is stamped with the
         /// call's start, so prefer this for display, ordering and unread.
         pub sent_at: Option<Millis>,
+        /// omp's name of a peer in another omp instance: its session title (`fromLabel` of an
+        /// inbound message, `toLabel` of a send's result). Absent for this session's own agents.
+        pub peer_label: Option<String>,
     }
 }
 
@@ -528,16 +570,18 @@ wire_struct! {
 
 wire_struct! {
     /// One message of a session's agent chat: an omp IRC message between two agents of the
-    /// session's tree (the main agent, subagents at any depth), a broadcast, or what the user sent
-    /// an agent from the message board.
+    /// session's tree (the main agent, subagents at any depth), a broadcast, what the user sent
+    /// an agent from the message board, or a message between one of them and an agent of another
+    /// omp instance on the host (omp's agent mesh).
     pub struct AgentChatMessage {
         /// Stable within the log's epoch.
         pub id: String,
-        /// omp agent id of the sender (`Main`, subagent ids such as `Orchestrator.WorkerA`), or
-        /// `user`: the user, from TeleFlock.
+        /// omp agent id of the sender (`Main`, subagent ids such as `Orchestrator.WorkerA`),
+        /// `user`: the user, from TeleFlock, or omp's mesh address of an agent of another omp
+        /// instance (`5894`: its main agent, `5894/Scout`; [`AgentChatLog::peers`] says who).
         pub from: String,
-        /// Recipients by agent id. A broadcast (`agent://all`) lists the agents it went to as far
-        /// as known.
+        /// Recipients by agent id (or mesh address). A broadcast (`agent://all`) lists the agents
+        /// it went to as far as known.
         pub to: Vec<String>,
         pub broadcast: bool,
         /// Markdown body.
@@ -573,6 +617,12 @@ wire_struct! {
         pub truncated: bool,
         /// See [`AgentChatInfo::live`].
         pub live: bool,
+        /// Who the agents of other omp instances that the messages name are (`5894`,
+        /// `5894/Scout`), as tf-hostd knows them now: every such address of the log, whatever
+        /// page. Absent from hosts before 0.9.8 (and while there are none).
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        #[ts(as = "Option<Vec<crate::mesh::MeshPeer>>", optional)]
+        pub peers: Vec<crate::mesh::MeshPeer>,
     }
 }
 
@@ -746,6 +796,16 @@ wire_struct! {
         /// Multi-question asks (bridge ≥ 2.2.0): this question's place, Back, and the answer it
         /// already has. Absent for single questions, older bridges and collab-only sessions.
         pub step: Option<AskStep>,
+        /// The dialog asks for a secret (hosts ≥ 0.9.8 with bridge ≥ 2.9.0, §3.38): answer with
+        /// `Answer.text` in a masked field, keep no draft of it. Its `kind` is then `confirm` with
+        /// no options and `message` says where to answer, for apps that predate it.
+        pub secret: Option<crate::secrets::SecretAsk>,
+        /// Ask forms (bridge ≥ 2.9.0): the pictures `context` and `step.card.content` show, as
+        /// `data:image/…` URLs; the Markdown names the n-th as `![alt](media:<n>)`. Only here, never
+        /// in `NeedsYou` (surfaces without the session's dialog show the alt text).
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        #[ts(as = "Option<Vec<String>>", optional)]
+        pub media: Vec<String>,
     }
 }
 
@@ -764,6 +824,41 @@ wire_struct! {
         pub choices: Vec<String>,
         /// … and the "Other" text.
         pub text: Option<String>,
+        /// Ask forms (bridge ≥ 2.9.0): `Answer.skip` leaves this question unanswered (a required
+        /// one too) and goes on to the next; the form keeps its other answers.
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        #[ts(as = "Option<bool>", optional)]
+        pub can_skip: bool,
+        /// Ask forms (bridge ≥ 2.9.0), once a question has an answer: `Answer.finish` ends the form
+        /// now with the answers given (`answered` of them).
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        #[ts(as = "Option<bool>", optional)]
+        pub can_finish: bool,
+        /// Ask forms (bridge ≥ 2.9.0): how many of the form's questions have an answer now (this
+        /// one's, when it has one, included): what `Answer.finish` sends, and what a cancel would
+        /// throw away. Absent from older bridges (every question before `index` was answered then).
+        pub answered: Option<u32>,
+        /// A declinable form (an MCP server's elicitation, bridge ≥ 2.9.0): `Answer.decline`
+        /// refuses it; a cancel only closes it.
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        #[ts(as = "Option<bool>", optional)]
+        pub can_decline: bool,
+        /// A `<booldeck>` card of an ask form (omp ≥ 19.4, bridge ≥ 2.9.0): a yes / no question
+        /// to draw as a card, answered with one of its two sides; `Answer.skip` leaves it out.
+        pub card: Option<SwipeCard>,
+    }
+}
+
+wire_struct! {
+    /// A `<booldeck>` card ([`AskStep::card`], omp's `SwipeCard`): the option ids of its two sides and its content.
+    pub struct SwipeCard {
+        /// The option swiping right gives (`true`).
+        pub yes: String,
+        /// The option swiping left gives (`false`).
+        pub no: String,
+        /// The card's content besides its question (`title`), as Markdown: pictures (`media:<n>`,
+        /// [`UiRequest::media`]), Mermaid fences, lists, tables, code. Bounded like `context`.
+        pub content: Option<String>,
     }
 }
 

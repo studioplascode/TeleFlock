@@ -254,7 +254,7 @@ mod tests {
 
     #[test]
     fn answers() {
-        let ans = |choices: &[&str], cancel: bool| Answer { choices: choices.iter().map(|c| c.to_string()).collect(), text: None, cancel, chat: false, back: false };
+        let ans = |choices: &[&str], cancel: bool| Answer { choices: choices.iter().map(|c| c.to_string()).collect(), text: None, cancel, chat: false, back: false, skip: false, finish: false, decline: false };
         assert_eq!(answer_scope(&ans(&["session"], false)), Some(Some(BrowserScope::Session)));
         assert_eq!(answer_scope(&ans(&["turn"], false)), Some(Some(BrowserScope::Turn)));
         assert_eq!(answer_scope(&ans(&["deny"], false)), Some(None));
@@ -269,7 +269,7 @@ mod tests {
         let act = |id: &str, answer: bool| NotifyAction {
             id: id.into(),
             label: id.into(),
-            answer: answer.then(|| Answer { choices: vec![id.into()], text: None, cancel: false, chat: false, back: false }),
+            answer: answer.then(|| Answer { choices: vec![id.into()], text: None, cancel: false, chat: false, back: false, skip: false, finish: false, decline: false }),
         };
         let mut actions = vec![act(CHOICE_SESSION, true), act(CHOICE_TURN, true), act(CHOICE_DENY, true), act("open", false)];
         deny_only(&mut actions);

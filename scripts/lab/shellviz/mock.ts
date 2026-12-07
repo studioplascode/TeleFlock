@@ -15,6 +15,9 @@
  *   SVZ-SUB   one `task` call starting the subagent `SvzSub`, whose assignment ({@link SUB_TASK})
  *             holds `SVZ-RUN`: the subagent runs {@link RUN} and hands over through omp's `yield`
  *             (when offered one, else with its last text)
+ *   SVZ-SSH   one `bash` call running {@link SSH}, shaped like a call a user reported: statements,
+ *             a loop, then `ssh host '<script>'`, whose body omp ≥ 19.4 draws as a nested script;
+ *             the ssh fails (the lab's network namespace has nothing listening), the rows matter
  * Once the call's result is in the history the turn ends with `SVZ-LAB <kind> done`. Every other
  * request (session title, side calls) gets a short text.
  *
@@ -26,13 +29,16 @@ import { join } from "node:path";
 const HOST = "127.0.0.1";
 const PORT = Number(process.env.MOCK_PORT) || 18823;
 const LOG = process.env.MOCK_LOG || join(process.env.HOME || "/tmp", "shellviz-mock.log");
-const MARKER = /\bSVZ-(RUN|BIG|FORM|SUB)\b/;
+const MARKER = /\bSVZ-(RUN|BIG|FORM|SUB|SSH)\b/;
 /** SVZ-SUB: the subagent's assignment (its `SVZ-RUN` has it run {@link RUN}). */
 export const SUB_TASK = "SVZ-RUN: run the lab script once with bash, then finish.";
 /** SVZ-FORM: one `ask` call with an HTML form of two questions (the bridge offers it field by field). */
 export const FORM = `<form><p>Which colour?</p><label><input type="radio" name="colour" value="red"> Red</label><label><input type="radio" name="colour" value="blue"> Blue</label><p>Which size?</p><label><input type="radio" name="size" value="s"> Small</label><label><input type="radio" name="size" value="l"> Large</label></form>`;
 export const RUN = `cd /tmp && set +e; a=$(echo 1); d=$(false); sleep 3; echo "$a"`;
 export const BIG = `for i in $(seq 1 4000); do x=$((i * 2)); echo "line $i $x"; done; seq 1 150000 | tail -n 3`;
+export const SSH = `sleep 1; cd /tmp; umask 077; w=$(mktemp -d /dev/shm/x.XXXX); trap 'rm -rf "$w"' EXIT; for c in a b c; do printf '%s\\n' "$c"; done; ssh -o BatchMode=yes -o ConnectTimeout=2 root@127.0.0.9 'hostname
+docker --version
+for c in ci-1 ci-2; do printf "%s\\n" "$c"; done'`;
 const encoder = new TextEncoder();
 let seq = 0;
 
@@ -99,7 +105,7 @@ function decide(body: Json): Step {
 		return { kind, call: { tool: ask.name, input: { html: FORM }, intent: !!ask.input_schema?.properties?.i } };
 	}
 	if (!bash) return { kind: "side", text: "SVZ-LAB: no bash tool offered." };
-	const command = kind === "big" ? BIG : RUN;
+	const command = kind === "big" ? BIG : kind === "ssh" ? SSH : RUN;
 	return { kind, call: { tool: bash.name, input: { command, timeout: 60 }, intent: !!bash.input_schema?.properties?.i } };
 }
 

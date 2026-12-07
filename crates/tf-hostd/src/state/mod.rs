@@ -352,8 +352,9 @@ impl StateHandle {
     }
 
     /// Replaces the host facts; `tools` stays as [`set_tools`](Self::set_tools) left it,
-    /// `pruned` as the prune loop left it, `decisions` as decide for me published them and
-    /// `priority` as [`set_priority`](Self::set_priority) left it.
+    /// `pruned` as the prune loop left it, `decisions` as decide for me published them,
+    /// `priority` as [`set_priority`](Self::set_priority) left it and `agentMesh` as
+    /// [`set_agent_mesh`](Self::set_agent_mesh) did.
     pub fn set_info(&self, mut info: HostInfo) {
         let mut m = self.lock();
         info.tools = m.published.info.tools.clone();
@@ -363,6 +364,7 @@ impl StateHandle {
         info.idle_shells = m.published.info.idle_shells.clone();
         info.decisions = m.published.info.decisions.clone();
         info.priority = m.published.info.priority.clone();
+        info.agent_mesh = m.published.info.agent_mesh.clone();
         if m.published.info != info {
             m.published.info = info.clone();
             broadcast_patch(&mut m, vec![StatePatch::Info { info }]);
@@ -409,9 +411,20 @@ impl StateHandle {
         }
     }
 
+    /// Publishes what the host-wide view of omp's agent mesh holds (`HostInfo.agentMesh`,
+    /// `crate::mesh`).
+    pub fn set_agent_mesh(&self, mesh: Option<tf_proto::AgentMeshInfo>) {
+        let mut m = self.lock();
+        if m.published.info.agent_mesh != mesh {
+            m.published.info.agent_mesh = mesh;
+            let info = m.published.info.clone();
+            broadcast_patch(&mut m, vec![StatePatch::Info { info }]);
+        }
+    }
+
     /// The context's first host facts (`start`; no client yet, nothing is broadcast): what the
     /// workers published before them carries over (`tools`, `herdrHealth`, `idleShells`,
-    /// `decisions`, `priority`).
+    /// `decisions`, `priority`, `agentMesh`).
     pub(crate) fn adopt_first_info(&self, mut info: HostInfo) {
         let mut m = self.lock();
         info.tools = m.published.info.tools.take();
@@ -419,6 +432,7 @@ impl StateHandle {
         info.idle_shells = m.published.info.idle_shells.take();
         info.decisions = std::mem::take(&mut m.published.info.decisions);
         info.priority = m.published.info.priority.take();
+        info.agent_mesh = m.published.info.agent_mesh.take();
         m.published.info = info;
     }
 
@@ -1171,6 +1185,8 @@ fn initial_info(session: &str, relay_port: u16, relay: bool) -> HostInfo {
         pruned: Vec::new(),
         decisions: Vec::new(),
         priority: None,
+        // `set_agent_mesh`, by `crate::mesh`.
+        agent_mesh: None,
     }
 }
 
@@ -1207,6 +1223,8 @@ pub async fn start(ctx: &Arc<Ctx>) {
     tokio::spawn(pulse_ticker(ctx.arc()));
     tokio::spawn(omp_consumer(ctx.arc(), ctx.omp.subscribe()));
     tokio::spawn(bridge_consumer(ctx.arc(), ctx.bridge.subscribe()));
+    // omp's agent mesh on this host: `HostInfo.agentMesh` follows the logs and the bridges (§3.34).
+    tokio::spawn(crate::mesh::run(ctx.arc()));
     tokio::spawn(repo_loop(ctx.arc()));
     tokio::spawn(host_loop(ctx.arc()));
     tokio::spawn(parked::prune_loop(ctx.arc()));
@@ -1610,10 +1628,21 @@ async fn bridge_consumer(ctx: Arc<Ctx>, mut rx: broadcast::Receiver<BridgeEvent>
                     crate::ops::agent::push_meta_overlay(&ctx, &sid);
                 }
                 ctx.omp.repoll();
+                crate::mesh::on_bridge_change(&ctx);
+            }
+            // Where a session's omp stands in omp's agent mesh, and the other instances (§3.34).
+            BridgeEvent::Mesh { .. } => {
+                crate::mesh::on_bridge_change(&ctx);
+                continue;
             }
             // The session's agent chat log (any context may fold a leg in: it merges by its id).
             BridgeEvent::Irc { session_id, leg } => {
                 crate::agent_chat::on_leg(&ctx, session_id, leg.clone());
+                continue;
+            }
+            // A secret the agent asked for was stored (§3.38): the session's count.
+            BridgeEvent::SecretStored { session_id, .. } => {
+                crate::ops::secrets::refresh_count(&ctx, session_id);
                 continue;
             }
             _ => {}

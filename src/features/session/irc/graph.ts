@@ -5,7 +5,8 @@ import { type BoardMessage, type ChatAgent, MAIN } from "./chat";
 /**
  * The message board's Graph tab (architecture §6.17): the session's agent tree and who wrote to
  * whom, as of a point on the log's timeline. Pure: the tree, the aggregation, who was still running
- * at that point, the timeline's pacing and summary, and the layout.
+ * at that point, the timeline's pacing and summary, the layout, and the edges' curves (the agent
+ * mesh's graph draws its arrows with them too).
  */
 
 // ── the tree and the aggregation ──
@@ -427,4 +428,110 @@ export function layoutGraph(items: readonly LayoutItem[], hub: string, width: nu
     return { pos, height };
   }
   return { pos, height: bottom };
+}
+
+// ── edges ──
+
+/** A node's box on the canvas: its centre and size. */
+export interface Pill {
+  x: number;
+  y: number;
+  w: number;
+  h: number;
+}
+
+/** An edge as drawn: the curve between two pills (clear of both), its arrowhead and where its count goes. */
+export interface EdgeShape {
+  d: string;
+  arrow: string;
+  label: { x: number; y: number };
+  /** The quadratic's control point (it runs from `a`'s centre to `b`'s, `curveAt`). */
+  c: { x: number; y: number };
+  /** Where the curve leaves `a`, and where the arrowhead's tip touches `b`. */
+  t0: number;
+  t1: number;
+}
+
+/** Width of an edge carrying `n` messages: grows with the count, slower as it climbs, capped. */
+export function edgeWidth(n: number): number {
+  return Math.min(8, 1.4 + 1.6 * Math.log2(n));
+}
+
+/** The point at `t` of the quadratic from `a`'s centre (0) to `b`'s (1) through control point `c`. */
+export function curveAt(a: { x: number; y: number }, b: { x: number; y: number }, c: { x: number; y: number }, t: number): { x: number; y: number } {
+  const u = 1 - t;
+  return { x: u * u * a.x + 2 * u * t * c.x + t * t * b.x, y: u * u * a.y + 2 * u * t * c.y + t * t * b.y };
+}
+
+/**
+ * The curve from pill `a` to pill `b`: a quadratic bowed to the left of its direction, so A → B and
+ * B → A bow apart; `bend` scales the bow (an @all leg runs outside a direct edge the same way; a
+ * negative one bows right). It leaves `a` and stops short of `b` for the arrowhead. None when the
+ * pills overlap.
+ */
+export function edgeShape(a: Pill, b: Pill, width: number, bend: number): EdgeShape | undefined {
+  const dx = b.x - a.x;
+  const dy = b.y - a.y;
+  const len = Math.hypot(dx, dy);
+  if (len < 1) return undefined;
+  const off = Math.min(46, Math.max(14, len * 0.16)) * bend;
+  const c = { x: (a.x + b.x) / 2 + (dy / len) * off, y: (a.y + b.y) / 2 - (dx / len) * off };
+  const at = (t: number) => curveAt(a, b, c, t);
+  const inside = (t: number, p: Pill, margin: number) => {
+    const q = at(t);
+    return Math.abs(q.x - p.x) <= p.w / 2 + margin && Math.abs(q.y - p.y) <= p.h / 2 + margin;
+  };
+  if (inside(0.5, a, 2) || inside(0.5, b, 4)) return undefined;
+  let lo = 0;
+  let hi = 0.5;
+  for (let i = 0; i < 22; i++) {
+    const mid = (lo + hi) / 2;
+    if (inside(mid, a, 2)) lo = mid;
+    else hi = mid;
+  }
+  const t0 = hi;
+  lo = 0.5;
+  hi = 1;
+  for (let i = 0; i < 22; i++) {
+    const mid = (lo + hi) / 2;
+    if (inside(mid, b, 4)) hi = mid;
+    else lo = mid;
+  }
+  const t1 = lo;
+  const tip = at(t1);
+  const tx = 2 * (1 - t1) * (c.x - a.x) + 2 * t1 * (b.x - c.x);
+  const ty = 2 * (1 - t1) * (c.y - a.y) + 2 * t1 * (b.y - c.y);
+  const tl = Math.hypot(tx, ty) || 1;
+  const ux = tx / tl;
+  const uy = ty / tl;
+  const head = 6 + width * 1.15;
+  const half = 3.2 + width * 0.85;
+  // The stroke ends under the arrowhead, so its width never shows past the head's sides.
+  lo = t0;
+  hi = t1;
+  for (let i = 0; i < 22; i++) {
+    const mid = (lo + hi) / 2;
+    const q = at(mid);
+    if (Math.hypot(q.x - tip.x, q.y - tip.y) > head * 0.6) lo = mid;
+    else hi = mid;
+  }
+  const t2 = lo;
+  const s = at(t0);
+  const e = at(t2);
+  const k0 = (1 - t0) * (1 - t2);
+  const k1 = (1 - t0) * t2 + t0 * (1 - t2);
+  const k2 = t0 * t2;
+  const qx = k0 * a.x + k1 * c.x + k2 * b.x;
+  const qy = k0 * a.y + k1 * c.y + k2 * b.y;
+  const bx = tip.x - ux * head;
+  const by = tip.y - uy * head;
+  const r = (v: number) => Math.round(v * 10) / 10;
+  return {
+    d: t2 > t0 ? `M${r(s.x)},${r(s.y)} Q${r(qx)},${r(qy)} ${r(e.x)},${r(e.y)}` : "",
+    arrow: `M${r(tip.x)},${r(tip.y)} L${r(bx - uy * half)},${r(by + ux * half)} L${r(bx + uy * half)},${r(by - ux * half)} Z`,
+    label: at((t0 + t1) / 2),
+    c,
+    t0,
+    t1,
+  };
 }

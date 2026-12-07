@@ -417,7 +417,7 @@ fn s05_ask_ui_response() {
     let needs = r.replica.needs().unwrap();
     assert_eq!(needs.kind, NeedsKind::Ask);
     assert!(needs.allow_other && needs.allow_chat && !needs.multi);
-    let ans = Answer { choices: vec!["Blue".into()], text: None, cancel: false, chat: false, back: false };
+    let ans = Answer { choices: vec!["Blue".into()], text: None, cancel: false, chat: false, back: false, skip: false, finish: false, decline: false };
     assert_eq!(r.replica.answer("2", &ans).unwrap(), vec![super::UiReply { req_id: 2, value: Some("Blue".into()) }]);
     let wrong = Answer { choices: vec!["blue".into()], ..ans };
     assert_eq!(r.replica.answer("2", &wrong).unwrap_err().code, "invalid_params");
@@ -861,7 +861,7 @@ fn s16_tool_approval() {
     let n = r.replica.needs().unwrap();
     assert_eq!(n.kind, NeedsKind::Approval);
     assert_eq!(n.command.as_deref(), Some("echo approved-run"));
-    let ans = Answer { choices: vec!["Approve".into()], text: None, cancel: false, chat: false, back: false };
+    let ans = Answer { choices: vec!["Approve".into()], text: None, cancel: false, chat: false, back: false, skip: false, finish: false, decline: false };
     assert_eq!(r.replica.answer("1", &ans).unwrap()[0].value.as_deref(), Some("Approve"));
 }
 
@@ -1776,4 +1776,125 @@ fn s02c_bash_script_view() {
     assert_eq!(c2(&r).script.as_ref(), Some(&presented));
     assert_eq!(bash(&r).script.as_ref(), Some(&settled), "a row's own script stays");
     assert!(!r.replica.wants_script("c2"));
+}
+
+// ─── omp 19.4's transcript additions (TeleFlock 0.9.8) ───────────────────────────────────────────
+
+/// The join, then `events` as live frames, 100 ms apart.
+fn run_events(events: &[Value]) -> Run {
+    let base = load("00-join");
+    let (at0, snap) = snapshot_from(&base, false).unwrap();
+    let mut r = Run { replica: Replica::new("agent"), mirror: Mirror::default(), updates: Vec::new(), raw_h2g: 0, raw_update_bytes: 0, out_bytes: 0 };
+    let feed = |r: &mut Run, ev: GuestEvent, at: Millis| {
+        let up = r.replica.apply(&ev, at);
+        for e in &up.events {
+            r.mirror.apply(e);
+        }
+        r.updates.push(up);
+    };
+    feed(&mut r, GuestEvent::Snapshot(snap), at0);
+    for (i, ev) in events.iter().enumerate() {
+        let frame = serde_json::json!({ "t": "event", "event": ev });
+        feed(&mut r, GuestEvent::Frame(HostFrame::from_value(frame)), at0 + 100 * (i as Millis + 1));
+    }
+    r.check_mirror();
+    r
+}
+
+fn assistant_call(ts: Millis, call: Value, fin: bool) -> Value {
+    let message = serde_json::json!({ "role": "assistant", "content": [call], "timestamp": ts, "stopReason": "toolUse", "model": "lab-1" });
+    serde_json::json!({ "type": if fin { "message_end" } else { "message_update" }, "message": message })
+}
+
+fn result_events(call: &str, tool: &str, ts: Millis, result: Value, is_error: bool) -> [Value; 2] {
+    let message = serde_json::json!({ "role": "toolResult", "toolCallId": call, "toolName": tool, "content": result["content"], "details": result["details"], "isError": is_error, "timestamp": ts });
+    [serde_json::json!({ "type": "tool_execution_end", "toolCallId": call, "toolName": tool, "result": result, "isError": is_error }), serde_json::json!({ "type": "message_end", "message": message })]
+}
+
+#[test]
+fn s40_reply_write_streams_as_the_agents_prose() {
+    let write = |content: &str| serde_json::json!({ "type": "toolCall", "id": "c1", "name": "write", "arguments": { "path": "out://", "content": content } });
+    let undecided = serde_json::json!({ "type": "toolCall", "id": "c1", "name": "write", "arguments": { "path": "ou" } });
+    let mut events = vec![
+        serde_json::json!({ "type": "message_start", "message": { "role": "assistant", "content": [], "timestamp": 5_000 } }),
+        assistant_call(5_000, undecided, false),
+        assistant_call(5_000, write("Half way: the parser"), false),
+        assistant_call(5_000, write("Half way: the parser is done. Tests next."), false),
+        assistant_call(5_000, write("Half way: the parser is done. Tests next."), true),
+        serde_json::json!({ "type": "tool_execution_start", "toolCallId": "c1", "toolName": "write", "args": { "path": "out://", "content": "Half way: the parser is done. Tests next." } }),
+    ];
+    events.extend(result_events("c1", "write", 5_900, serde_json::json!({ "content": [{ "type": "text", "text": "Shown to the user." }], "details": {} }), false));
+    let r = run_events(&events);
+    let rows: Vec<&TranscriptItem> = r.replica.rows().filter(|i| i.id() == "t:c1").collect();
+    assert_eq!(rows.len(), 1);
+    let TranscriptItem::Assistant(a) = rows[0] else { panic!("a reply write is the agent's prose, not a tool row: {:?}", rows[0]) };
+    assert_eq!(a.text, "Half way: the parser is done. Tests next.");
+    assert!(!a.streaming && a.error.is_none());
+    // It streamed: appended as its arguments arrived, then settled.
+    let appended: Vec<&str> = r
+        .updates
+        .iter()
+        .flat_map(|u| &u.events)
+        .filter_map(|e| match e {
+            SessionEvent::Append { id, text, .. } if id == "t:c1" => Some(text.as_str()),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(appended, [" is done. Tests next."]);
+    assert!(r.replica.rows().all(|i| !matches!(i, TranscriptItem::Tool(t) if t.call_id == "c1")), "no tool row, not even while the path was undecided");
+}
+
+#[test]
+fn s41_bash_replies_tool_commands_access_and_changes() {
+    let call = serde_json::json!({ "type": "toolCall", "id": "c2", "name": "bash", "arguments": { "command": "mcp__github_get_issue --number 7" } });
+    let reply = "Found it: #7 is the flaky upload test.";
+    let commands = serde_json::json!([{ "tool": "mcp__github_get_issue", "mode": "execute", "exitCode": 0, "args": { "number": 7 }, "inner": {} }]);
+    let changes = serde_json::json!([
+        { "tool": "write", "mode": "execute", "exitCode": 0, "args": { "path": "/w/notes.md", "content": "a\nb\n" }, "inner": { "resolvedPath": "/w/notes.md" } },
+        { "tool": "sed", "mode": "execute", "exitCode": 0, "args": { "path": "/w/x" } },
+        // omp ≥ 19.4 leaves out a diff too large for its preview.
+        { "tool": "edit", "mode": "execute", "exitCode": 0, "args": { "path": "/w/big.json" }, "inner": { "diff": "", "diffOmitted": true, "path": "/w/big.json" } },
+    ]);
+    let mut events = vec![
+        serde_json::json!({ "type": "message_start", "message": { "role": "assistant", "content": [], "timestamp": 7_000 } }),
+        assistant_call(7_000, call.clone(), true),
+        serde_json::json!({ "type": "tool_execution_start", "toolCallId": "c2", "toolName": "bash", "args": call["arguments"] }),
+        serde_json::json!({ "type": "tool_execution_update", "toolCallId": "c2", "toolName": "bash", "partialResult": { "content": [], "details": { "replies": [reply] } } }),
+    ];
+    let details = serde_json::json!({ "replies": [reply], "toolCommands": commands, "access": "execute", "changes": changes, "wallTimeMs": 420 });
+    events.extend(result_events("c2", "bash", 7_900, serde_json::json!({ "content": [{ "type": "text", "text": "Upload test flakes on CI" }], "details": details }), false));
+    let r = run_events(&events);
+    let ids: Vec<&str> = r.replica.rows().map(TranscriptItem::id).filter(|id| id.starts_with("t:c2")).collect();
+    assert_eq!(ids, ["t:c2", "t:c2.reply0", "t:c2:change:0", "t:c2:change:2"], "the reply and the change cards follow the call; a change by no edit tool is left out");
+    let Some(TranscriptItem::Assistant(a)) = r.replica.item("t:c2.reply0") else { panic!("the reply is the agent's prose") };
+    assert_eq!(a.text, reply);
+    let Some(TranscriptItem::Tool(bash)) = r.replica.item("t:c2") else { panic!() };
+    let Some(ToolView::Bash(v)) = &bash.view else { panic!() };
+    assert_eq!(v.access.as_deref(), Some("execute"));
+    let cmds = v.tool_commands.as_ref().expect("tool commands");
+    assert_eq!((cmds[0].label.as_str(), cmds[0].help, cmds[0].exit_code, cmds[0].sole), ("github/get_issue", false, 0, Some(true)));
+    assert_eq!(cmds[0].args, serde_json::json!({ "number": 7 }));
+    let Some(TranscriptItem::Tool(change)) = r.replica.item("t:c2:change:0") else { panic!() };
+    assert_eq!((change.tool.as_str(), change.status), ("write", ToolStatus::Ok));
+    let Some(ToolView::Diff(d)) = &change.view else { panic!("a write change shows the new file: {:?}", change.view) };
+    assert_eq!((d.files[0].path.as_str(), d.files[0].added), ("/w/notes.md", 2));
+    assert!(r.replica.meta().files.iter().any(|f| f.path == "/w/notes.md"), "a change counts as a changed file");
+    let Some(TranscriptItem::Tool(big)) = r.replica.item("t:c2:change:2") else { panic!() };
+    let Some(ToolView::Diff(d)) = &big.view else { panic!("a change whose diff omp left out still names the file: {:?}", big.view) };
+    assert_eq!((d.files[0].path.as_str(), d.files[0].omitted, d.files[0].added, d.files[0].removed), ("/w/big.json", Some(true), 0, 0));
+}
+
+#[test]
+fn s42_backgrounded_bash_names_its_job_and_help_commands() {
+    let call = serde_json::json!({ "type": "toolCall", "id": "c3", "name": "bash", "arguments": { "command": "teleflock_board --help; sleep 60" } });
+    let commands = serde_json::json!([{ "tool": "teleflock_board", "mode": "help", "exitCode": 0 }]);
+    let mut events = vec![assistant_call(9_000, call.clone(), true), serde_json::json!({ "type": "tool_execution_start", "toolCallId": "c3", "toolName": "bash", "args": call["arguments"] })];
+    let details = serde_json::json!({ "async": { "state": "running", "jobId": "bg-3", "type": "bash" }, "toolCommands": commands });
+    events.extend(result_events("c3", "bash", 9_400, serde_json::json!({ "content": [{ "type": "text", "text": "[backgrounded as bg-3]" }], "details": details }), false));
+    let r = run_events(&events);
+    let Some(TranscriptItem::Tool(bash)) = r.replica.item("t:c3") else { panic!() };
+    let Some(ToolView::Bash(v)) = &bash.view else { panic!() };
+    assert_eq!(v.job.as_deref(), Some("bg-3"));
+    let cmd = &v.tool_commands.as_ref().unwrap()[0];
+    assert_eq!((cmd.label.as_str(), cmd.help, cmd.sole, cmd.view.is_none()), ("teleflock_board", true, None, true));
 }

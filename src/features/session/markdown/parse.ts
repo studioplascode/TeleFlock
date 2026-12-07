@@ -31,6 +31,9 @@ const LIST_ITEM = /^( {0,3})([-*+]|\d{1,9}[.)])\s+(.*)$/s;
 const MATH_OPEN = /^ {0,3}(\$\$|\\\[)(.*)$/;
 /** A line that is nothing but a display-math delimiter: it also ends a paragraph. */
 const MATH_DELIM = /^ {0,3}(\$\$|\\\[)\s*$/;
+/** What follows the `$$` of a line opening with omp's reference to an image (`$$IMG1$$ …`) or its
+ *  placeholder of a secret (`$$NAME_K3J9…:M$$ …`): prose, not math. */
+const REF_HEAD = /^(?:(?:IMG|VID|ATT|MDL|SEC)[1-9][0-9]{0,8}|(?:[A-Z0-9]+_)?[A-Z0-9]{4,}(?::[ULCM])?)\$\$/;
 
 /** JS's `\s` for a UTF-16 unit (a NaN, past the end of the text, is none). */
 const isSpace = (c: number): boolean => (c < 128 ? c === 32 || (c >= 9 && c <= 13) : /\s/.test(String.fromCharCode(c)));
@@ -131,6 +134,7 @@ function isBlockStart(line: string): boolean {
  */
 function parseMath(lines: string[], start: number, open: string, rest: string, noCloser: Record<string, number>): { block: Block; next: number } | null {
   const close = open === "$$" ? "$$" : "\\]";
+  if (open === "$$" && REF_HEAD.test(rest)) return null;
   const tail = rest.trimEnd();
   if (tail.endsWith(close)) {
     // `$$ x $$` on one line
@@ -328,14 +332,28 @@ export type Inline =
   | { t: "strong"; c: Inline[] }
   | { t: "em"; c: Inline[] }
   | { t: "del"; c: Inline[] }
+  /** `==text==`: a highlight (an ask form's `<mark>`). */
+  | { t: "mark"; c: Inline[] }
   | { t: "link"; href: string; c: Inline[] }
   | { t: "br" }
   /** `![alt](src)`: the renderer decides which sources it will show. */
   | { t: "image"; alt: string; src: string }
   /** `$x$`, `\(x\)` (inline) or `$$x$$` mid-paragraph (display). */
   | { t: "math"; tex: string; display: boolean }
+  /** `$$IMG1$$`, `$$VID1$$`, `$$ATT1$$`, `$$MDL1$$`, `$$SEC1$$`: omp's typed reference to an image, video, attachment, model or secret of the session (omp's `WireReference`). */
+  | { t: "ref"; kind: RefKind; n: number }
+  /** `$$GITHUBTOKEN_K3J9…:M$$`: omp's keyed placeholder of a secret (`secrets/placeholder.ts`), drawn as a chip as omp draws it;
+   *  `name` is the friendly name it carries, if any, `token` the placeholder as written (never the value). */
+  | { t: "secret"; token: string; name?: string }
   /** Streaming only: a just-arrived chunk of text that fades in (never produced by the parser). */
   | { t: "fresh"; key: number; v: string };
+
+/** What an omp reference (`$$IMG1$$`) names. */
+export type RefKind = "IMG" | "VID" | "ATT" | "MDL" | "SEC";
+/** An omp reference, matched where it starts (omp's `REFERENCE_RE`, sticky). */
+const REF_RE = /\$\$(IMG|VID|ATT|MDL|SEC)([1-9][0-9]{0,8})\$\$/y;
+/** omp's keyed secret placeholder (`PLACEHOLDER_RE`: an optional friendly name, a key of 4+ characters, a case hint), sticky. */
+const SECRET_RE = /\$\$(?:([A-Z0-9]+)_)?[A-Z0-9]{4,}(?::[ULCM])?\$\$/y;
 
 /*
  * Inline parsing takes time linear in the text, whatever it holds. An opener that never closes
@@ -356,9 +374,9 @@ const table = (chars: string): Uint8Array => {
   return t;
 };
 /** The ASCII characters `parseInline` has to look at; the rest of a text is passed over unread. */
-const MARKS = table("\\`*_~$[!<\nh");
+const MARKS = table("\\`*_~$[!<\nh=");
 /** What a backslash escapes. */
-const ESCAPABLE = table("\\`*_{}[]()#+-.!|~<>$");
+const ESCAPABLE = table("\\`*_{}[]()#+-.!|~<>$=");
 
 /** JS's `\w`. */
 const isWord = (c: number): boolean => (c >= 48 && c <= 57) || (c >= 65 && c <= 90) || (c >= 97 && c <= 122) || c === 95;
@@ -588,6 +606,22 @@ function inline(src: string, depth: number): Inline[] {
       case 36: // $
       case 92: {
         // `$…$` and `\(…\)` are math; a backslash before punctuation escapes it
+        if (code === 36) {
+          // `$$IMG1$$` is omp's reference to an image of the session, `$$NAME_K3J9…:M$$` its placeholder
+          // of a secret: neither is display math
+          REF_RE.lastIndex = i;
+          const ref = REF_RE.exec(src);
+          if (ref) {
+            emit({ t: "ref", kind: ref[1] as RefKind, n: Number(ref[2]) }, REF_RE.lastIndex);
+            continue;
+          }
+          SECRET_RE.lastIndex = i;
+          const secret = SECRET_RE.exec(src);
+          if (secret) {
+            emit(secret[1] ? { t: "secret", token: secret[0], name: secret[1] } : { t: "secret", token: secret[0] }, SECRET_RE.lastIndex);
+            continue;
+          }
+        }
         if (code === 36 || src.charCodeAt(i + 1) === 40) {
           const m = (scan ??= new Scan(src)).math(i);
           if (m) {
@@ -662,6 +696,18 @@ function inline(src: string, depth: number): Inline[] {
           const end = src.indexOf("~~", i + 2);
           if (end > i + 2) {
             emit({ t: "del", c: nested(src.slice(i + 2, end)) }, end + 2);
+            continue;
+          }
+        }
+        break;
+      }
+      case 61: {
+        // `==` is a highlight: opened before a non-blank (not a third `=`), closed after one
+        const after = src.charCodeAt(i + 2);
+        if (src.charCodeAt(i + 1) === 61 && i + 2 < n && after !== 61 && !isSpace(after)) {
+          const end = src.indexOf("==", i + 2);
+          if (end > i + 2 && !isSpace(src.charCodeAt(end - 1))) {
+            emit({ t: "mark", c: nested(src.slice(i + 2, end)) }, end + 2);
             continue;
           }
         }

@@ -39,6 +39,7 @@ import type {
   WorktreeList,
 } from "@/core/gen";
 import { apiError } from "../errors";
+import { demoSecrets, simSecrets, storeDemoSecret } from "./secrets";
 import { ircOf } from "../irc";
 import { OMP_COMMAND_NAMES, ompCommand, ompCommandName } from "../ompCommands";
 import { quickCommand } from "../quickCommand";
@@ -99,8 +100,10 @@ import { demoProgram, seedDemoShells, withPaneProcesses } from "./shells";
 import { DemoParking } from "./parking";
 import { DemoResume } from "./resume";
 import { DemoRefusal } from "./refusal";
+import { DemoAgentTools } from "./agentTools";
 import { DemoBrowserAgents } from "./browserAgents";
 import { DemoAgentChat } from "./agentChat";
+import { seedAskForms } from "./askForms";
 import { seedOmpPrompts } from "./ompPrompts";
 import { AUTO_ANSWER_OFF, AUTO_ANSWER_ON, DemoAutoAnswer } from "./autoAnswer";
 import { DemoSearch } from "./search";
@@ -329,7 +332,7 @@ export class DemoHost implements SimHost {
     metaChanged: (id) => this.metaChanged(id),
   });
   /** Each session's agent chat log (`./agentChat`, `session.agentChat`); studio-pc plays a tf-hostd before 0.9.0. */
-  private readonly agentChat = new DemoAgentChat({ supported: () => this.variant === "forge", now: () => this.now() });
+  private readonly agentChat = new DemoAgentChat({ supported: () => this.variant === "forge", now: () => this.now(), sims: () => this.sims.values() });
   /** Refusal fallback (`./refusal`): the host's rules, and `authbug`, refused by Opus, that Retry with takes over; studio-pc plays a tf-hostd before 0.9.0. */
   private readonly refusals = new DemoRefusal({
     now: () => this.now(),
@@ -340,6 +343,8 @@ export class DemoHost implements SimHost {
     metaChanged: (id) => this.metaChanged(id),
     activity: (id, title, detail) => this.activity(id, "modelChanged", title, detail),
   });
+  /** TeleFlock's agent tools (`./agentTools`): the host's policy per group; studio-pc plays a tf-hostd before 0.9.8. */
+  private readonly agentTools = new DemoAgentTools(() => this.variant === "forge");
   /** The TeleFlock Browser (`./browserAgents`): agents attached to a device's browser and their requests; the demo's app core (`./browser`) drives it. studio-pc plays a tf-hostd before 0.9.0. */
   readonly browser = new DemoBrowserAgents({
     supported: () => this.variant === "forge",
@@ -535,6 +540,9 @@ export class DemoHost implements SimHost {
     this.loadRng = new Rng(env.seed ^ hash(`${profile.id}:loads`));
     this.health = { ...this.health, agents: this.loads.next(this.agentsList(), this.health.cores, this.loadRng) };
     const idleShells = this.idleShells.status();
+    // omp's agent mesh on forge (tf-hostd ≥ 0.9.8): its revision goes out with the host's info.
+    const agentMesh = this.agentChat.tickMesh();
+    if (agentMesh) this.info = { ...this.info, agentMesh };
     if (idleShells) this.info = { ...this.info, idleShells };
   }
 
@@ -598,6 +606,7 @@ export class DemoHost implements SimHost {
       this.refusals.seed();
       this.decide.seed();
       seedOmpPrompts({ now: () => this.now(), seedSim: (def, wsId) => this.addAgent(def, wsId, this.addPane(wsId, null)) });
+      seedAskForms({ now: () => this.now(), seedSim: (def, wsId) => this.addAgent(def, wsId, this.addPane(wsId, null)) });
     } else {
       this.usageTotals = { costUsd: 1.31, tokens: 160_000, input: 140_000, output: 20_000 };
       this.sims.get("render")?.resume(renderTurn());
@@ -978,6 +987,15 @@ export class DemoHost implements SimHost {
     if (this.tickN % 2 === 0) this.flushPatch();
     // Session meta at 2.5 Hz.
     if (this.tickN % 4 === 0) {
+      // omp's agent mesh moves on its own: its new revision goes out with the host's info.
+      const agentMesh = this.agentChat.tickMesh();
+      if (agentMesh) {
+        this.info = { ...this.info, agentMesh };
+        if (this.online) {
+          this.rev += 1;
+          this.env.emit({ type: "hostPatch", hostId: this.id, rev: this.rev, ops: [{ op: "info", info: { ...this.info, setup: this.setup } }] });
+        }
+      }
       // The agent chat moves without a meta change of its own (tf-hostd announces every new revision).
       for (const id of this.subscribed) {
         const sim = this.sims.get(id);
@@ -1181,6 +1199,8 @@ export class DemoHost implements SimHost {
     if (resumed !== undefined) return resumed;
     const refused = this.refusals.call(method, p);
     if (refused !== undefined) return refused;
+    const toolPolicy = this.agentTools.call(method, p);
+    if (toolPolicy !== undefined) return toolPolicy;
     const decided = this.decide.call(method, p);
     if (decided !== undefined) return decided;
     const searched = this.searches.call(method, p);
@@ -1192,6 +1212,7 @@ export class DemoHost implements SimHost {
       return demoInsight(method, p, sim.agent, this.now(), HOME, sim.items);
     }
     if (method === "session.agentChat") return this.agentChat.page(this.ompSim(p.agentId), p);
+    if (method === "host.agentMesh") return this.agentChat.meshPage();
     if (method === "session.digest") {
       // studio-pc plays a tf-hostd before 0.9.1: Name it again names its agents from their latest task
       if (this.variant !== "forge") throw apiError("unknown_method", `unknown method \`${method}\``);
@@ -1246,11 +1267,32 @@ export class DemoHost implements SimHost {
       case "agent.abort":
         this.ompSim(p.agentId).abort();
         return {};
+      case "agent.secretSend":
+      case "agent.secrets":
+      case "agent.secretDelete":
+        return demoSecrets(this, { sim: (id) => simSecrets(this.ompSim(id)), prompt: (q) => this.prompt(q), metaChanged: (id) => this.metaChanged(id), now: () => this.now() }).call(method, p);
       case "agent.answer": {
-        // `back` (multi-question asks) is refused with `invalid_params` where the question has no `step.canBack`.
+        // `back` (multi-question asks) is refused with `invalid_params` where the question has no `step.canBack`,
+        // an ask form's `skip` / `finish` where it has no `step.canSkip` / `canFinish`.
         const sim = this.ompSim(p.agentId);
-        const answer = p.answer as { choices?: string[]; text?: string; cancel?: boolean; chat?: boolean; back?: boolean } | undefined;
-        const ok = sim.answer(this.str(p, "requestId"), { choices: answer?.choices ?? [], text: answer?.text, cancel: answer?.cancel ?? false, chat: answer?.chat ?? false, back: answer?.back === true });
+        const answer = p.answer as { choices?: string[]; text?: string; cancel?: boolean; chat?: boolean; back?: boolean; skip?: boolean; finish?: boolean } | undefined;
+        // A secret (§3.38): the value goes to the session's secrets as its size alone; the demo agent never sees it.
+        const secretAsk = sim.pendingSecret(this.str(p, "requestId"));
+        if (secretAsk && answer && !answer.cancel) {
+          if (!answer.text) throw apiError("invalid_params", "this dialog asks for a secret: send it as text, or decline");
+          storeDemoSecret(simSecrets(sim), secretAsk.name ?? "SECRET", new TextEncoder().encode(answer.text).length, "requested", secretAsk.reason, this.now());
+          answer.text = undefined;
+          this.metaChanged(sim.agent.id);
+        }
+        const ok = sim.answer(this.str(p, "requestId"), {
+          choices: answer?.choices ?? [],
+          text: answer?.text,
+          cancel: answer?.cancel ?? false,
+          chat: answer?.chat ?? false,
+          back: answer?.back === true,
+          skip: answer?.skip === true,
+          finish: answer?.finish === true,
+        });
         if (!ok) throw apiError("not_found", "That question was already answered", { hint: "Refresh the card" });
         return {};
       }

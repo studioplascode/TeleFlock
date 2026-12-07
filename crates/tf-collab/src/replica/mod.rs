@@ -455,6 +455,9 @@ pub struct Replica {
     scripts: HashMap<String, tf_proto::ShellScript>,
     /// The call ids in `scripts`, oldest first (at most [`MAX_SCRIPTS`]).
     script_order: VecDeque<String>,
+    /// `write` calls to omp's reply URL (`out://`, omp ≥ 19.4): drawn as the agent's prose under
+    /// the call's row id, never as tool rows.
+    reply_calls: HashSet<String>,
 }
 
 impl Replica {
@@ -518,6 +521,7 @@ impl Replica {
             completion: HashMap::new(),
             scripts: HashMap::new(),
             script_order: VecDeque::new(),
+            reply_calls: HashSet::new(),
         }
     }
 
@@ -898,6 +902,11 @@ impl Replica {
     /// Board "needs you" for the pending dialog.
     pub fn needs(&self) -> Option<NeedsYou> {
         self.ui.needs(!self.read_only)
+    }
+
+    /// Pending dialog `request_id` asks for a secret (bridge ≥ 2.9.0): what it says about it.
+    pub fn secret_of(&self, request_id: &str) -> Option<&tf_proto::SecretAsk> {
+        self.ui.secret_of(request_id)
     }
 
     /// Map a tf-proto [`tf_proto::Answer`] to ui-responses (exact labels).
@@ -1790,6 +1799,17 @@ impl Replica {
         let raw = blk.get("arguments").unwrap_or(&Value::Null);
         let intent = non_empty(blk, "intent").or_else(|| non_empty(raw, "i")).map(str::to_owned);
         let args = tool_args(raw);
+        match tools::reply_write(&name, &args) {
+            // omp ≥ 19.4's mid-turn reply (`write out://…`): the agent's prose, streamed as its
+            // arguments arrive, never a tool row.
+            Some(true) => {
+                self.reply_calls.insert(call_id.to_owned());
+                return self.reply_row(call_id, &args, at, !args_done, out);
+            }
+            // A write whose path could still become `out://`: no row until it can tell.
+            None if !args_done && !self.items.contains_key(&id) => return,
+            _ => {}
+        }
         let state = self.tools.entry(call_id.to_owned()).or_insert_with(|| ToolState::new(&name));
         state.block = true;
         state.completed_at = completed_at.or(state.completed_at);
@@ -1884,6 +1904,15 @@ impl Replica {
         let call_id = s(ev, "toolCallId").unwrap_or("").to_owned();
         let name = s(ev, "toolName").unwrap_or("").to_owned();
         let args = ev.get("args").filter(|a| !a.is_null());
+        if self.reply_calls.contains(&call_id) || args.is_some_and(|a| tools::reply_write(&name, a) == Some(true)) {
+            self.reply_calls.insert(call_id.clone());
+            if !self.items.contains_key(&tool_id(&call_id))
+                && let Some(a) = args
+            {
+                self.reply_row(&call_id, &tool_args(a), self.now, false, out);
+            }
+            return;
+        }
         let intent = non_empty(ev, "intent");
         let mut t = self.ensure_tool(&call_id, &name, args, intent);
         // The event carries omp's validated copy of the arguments: it stands in only until the
@@ -1922,6 +1951,12 @@ impl Replica {
         let call_id = s(ev, "toolCallId").unwrap_or("");
         let name = s(ev, "toolName").unwrap_or("").to_owned();
         let Some(partial) = ev.get("partialResult") else { return };
+        if self.reply_calls.contains(call_id) {
+            return;
+        }
+        if self.items.contains_key(&tool_id(call_id)) {
+            self.tool_replies(call_id, partial.get("details"), self.now, out);
+        }
         out.pulse(PulseKind::Tool, 1);
         let id = tool_id(call_id);
         let Some(TranscriptItem::Tool(current)) = self.items.get(&id).cloned() else {
@@ -1964,6 +1999,9 @@ impl Replica {
     #[expect(clippy::too_many_arguments, reason = "the end event and the result message each supply these from their own fields")]
     fn tool_finish(&mut self, call_id: &str, name: &str, result: &Value, is_error: bool, ended_at: Option<Millis>, effects: bool, out: &mut Update) {
         let name = if name.is_empty() { self.tools.get(call_id).map(|t| t.name.clone()).unwrap_or_default() } else { name.to_owned() };
+        if self.reply_calls.contains(call_id) {
+            return self.reply_finished(call_id, result, is_error, out);
+        }
         let mut t = self.ensure_tool(call_id, &name, None, None);
         let text = content_text(result.get("content"));
         let details = result.get("details");
@@ -2029,6 +2067,11 @@ impl Replica {
         }
         self.tools.entry(call_id.to_owned()).or_insert_with(|| ToolState::new(&name)).ended = true;
         self.upsert(TranscriptItem::Tool(t), out);
+        // omp draws what the call replied (`details.replies`) and the files it changed outside the
+        // edit tools (`details.changes`) after it.
+        let at = ended_at.unwrap_or(self.now);
+        self.tool_replies(call_id, details, at, out);
+        self.change_cards(call_id, &name, details, at, effects, out);
     }
 
     /// Folds a diff view into `SessionMeta.files` (paths relative to the session cwd; omp-internal paths such as `local://` are left out).
@@ -2086,6 +2129,97 @@ impl Replica {
         self.tool_finish(&call_id, &name, &result, b(msg, "isError"), ended_at, effects, out);
     }
 
+    /// A reply write's row (`write out://…`): its content as the agent's prose, streaming while its
+    /// arguments arrive; nothing until the content shows a character.
+    fn reply_row(&mut self, call_id: &str, args: &Value, at: Millis, streaming: bool, out: &mut Update) {
+        let id = tool_id(call_id);
+        let text = s(args, "content").unwrap_or("");
+        if text.trim().is_empty() && !self.items.contains_key(&id) {
+            return;
+        }
+        self.turn_output = true;
+        if let Some(frag) = last_sentence(text) {
+            self.last_line = Some(frag);
+        }
+        let done = !streaming && matches!(self.items.get(&id), Some(TranscriptItem::Assistant(a)) if a.streaming);
+        let item = AssistantItem { id, at, text: text.to_owned(), streaming, model: None, usage: None, stop_reason: None, error: None, error_status: None, refusal: None };
+        self.stream_text(TranscriptItem::Assistant(item), done, out);
+    }
+
+    /// A reply write's result: the row stops streaming; a refused write keeps its text with omp's
+    /// reason (`Write failed` without one).
+    fn reply_finished(&mut self, call_id: &str, result: &Value, is_error: bool, out: &mut Update) {
+        self.active_tools.retain(|(c, _)| c != call_id);
+        if let Some(st) = self.tools.get_mut(call_id) {
+            st.ended = true;
+        }
+        let Some(TranscriptItem::Assistant(mut a)) = self.items.get(&tool_id(call_id)).cloned() else { return };
+        a.streaming = false;
+        if is_error {
+            let text = content_text(result.get("content"));
+            a.error = Some(if text.trim().is_empty() { "Write failed".to_owned() } else { clip(first_line(&text), 300) });
+            a.stop_reason = Some("error".to_owned());
+        }
+        self.upsert(TranscriptItem::Assistant(a), out);
+    }
+
+    /// What a bash or eval call replied to the user through `out://` (`details.replies`, omp ≥ 19.4),
+    /// each as the agent's prose after the call (rows `t:<call>.reply<n>`), as its frames bring them.
+    fn tool_replies(&mut self, call_id: &str, details: Option<&Value>, at: Millis, out: &mut Update) {
+        let Some(replies) = details.and_then(|d| d.get("replies")).and_then(Value::as_array) else { return };
+        for (n, reply) in replies.iter().enumerate() {
+            let Some(text) = reply.as_str().filter(|t| !t.trim().is_empty()) else { continue };
+            let id = format!("{}.reply{n}", tool_id(call_id));
+            if self.items.contains_key(&id) {
+                continue;
+            }
+            self.turn_output = true;
+            if let Some(frag) = last_sentence(text) {
+                self.last_line = Some(frag);
+            }
+            let item = AssistantItem { id, at, text: text.to_owned(), streaming: false, model: None, usage: None, stop_reason: None, error: None, error_status: None, refusal: None };
+            self.upsert(TranscriptItem::Assistant(item), out);
+        }
+    }
+
+    /// The files a settled bash or eval call changed outside the edit tools (`details.changes`, omp
+    /// ≥ 19.4.2: `sed -i`, redirections, the Python it ran), each as the settled card of the edit or
+    /// write call that would have made the change (rows `t:<call>:change:<n>`), after the call.
+    fn change_cards(&mut self, call_id: &str, name: &str, details: Option<&Value>, at: Millis, effects: bool, out: &mut Update) {
+        if name != "bash" && name != "eval" {
+            return;
+        }
+        let Some(changes) = details.and_then(|d| d.get("changes")).and_then(Value::as_array) else { return };
+        for (n, change) in changes.iter().enumerate() {
+            let tool = s(change, "tool").unwrap_or("");
+            let Some(args) = change.get("args").filter(|a| a.is_object() && (tool == "edit" || tool == "write")) else { continue };
+            let id = format!("{}:change:{n}", tool_id(call_id));
+            let result = serde_json::json!({ "content": [], "details": change.get("inner").cloned().unwrap_or(Value::Null) });
+            let view = tools::view(tool, args, Some(&result), Some(false));
+            if effects {
+                self.record_file_edits(&id, view.as_ref());
+            }
+            let item = ToolItem {
+                id,
+                at,
+                call_id: format!("{call_id}:change:{n}"),
+                tool: tool.to_owned(),
+                title: tools::title(tool, args),
+                intent: None,
+                args: args.clone(),
+                status: ToolStatus::Ok,
+                duration_ms: None,
+                output: None,
+                truncated: false,
+                view,
+                error: None,
+                artifact: None,
+                user_run: None,
+            };
+            self.upsert(TranscriptItem::Tool(item), out);
+        }
+    }
+
     /// Which tool call a ui-request belongs to (ask tool / approval); for an ask question, the index
     /// of its ★ recommended option: the call's `questions[].recommended`, which omp's ask dialog
     /// only shows as the initially selected row (`initialIndex`, also 0 without one); and what the
@@ -2094,6 +2228,22 @@ impl Replica {
     /// form's ★ in its labels (omp's ` (Recommended)`).
     fn call_for_request(&self, req: &UiRequestFrame) -> ui::RequestCall {
         let title = req.title();
+        // A secret (bridge ≥ 2.9.0): the agent's open `request_secret` call and what it wrote before
+        // it; none for omp's own secret prompts.
+        if req.secret().is_some() {
+            return self
+                .order
+                .iter()
+                .rev()
+                .take(40)
+                .find_map(|id| match self.items.get(id) {
+                    Some(TranscriptItem::Tool(t)) if t.tool == "request_secret" && matches!(t.status, ToolStatus::Pending | ToolStatus::Running) => {
+                        Some(ui::RequestCall { call_id: Some(t.call_id.clone()), recommended: None, context: Some(ask_context::ask_context(&self.order, &self.items, &t.id)) })
+                    }
+                    _ => None,
+                })
+                .unwrap_or_default();
+        }
         if let Some(rest) = title.strip_prefix("Allow tool: ") {
             let tool = first_line(rest);
             let call = self
@@ -2777,6 +2927,7 @@ fn empty_meta() -> SessionMeta {
         },
         started_at: None,
         agent_chat: None,
+        secrets: None,
     }
 }
 

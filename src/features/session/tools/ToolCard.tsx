@@ -43,6 +43,8 @@ import { DiffStatText, FileDiffView } from "./DiffBody";
 import { TodoPhases, todoCounts } from "./TodoList";
 import { PresentedCard } from "../artifacts/PresentedCard";
 import { ShellScriptBody } from "./ShellScriptView";
+import { TELEFLOCK_TOOL_LABELS } from "./teleflockTools";
+import { bashFacts, commandItem, soleCommand } from "./toolCommands";
 
 type ViewType = ToolView["type"] | "generic";
 
@@ -114,6 +116,23 @@ function bashOutput(item: ToolItem, view: BashView): string {
   return b.length > a.length ? b : a;
 }
 
+/**
+ * The tools a bash call ran as commands (omp's `toolCommands`: MCP tools as `server/tool`, the
+ * tools omp mounts as commands), each as its own tool's card inside the bash card. A command that
+ * was the whole call shows the call's output in its card, where Find counts it as the bash row's
+ * output; the cards' own text is chrome to Find.
+ */
+function ToolCommandCards({ item, view, output }: { item: ToolItem; view: BashView; output: string }) {
+  const commands = view.toolCommands ?? [];
+  return (
+    <div className="flex flex-col gap-1.5 border-t border-line px-2 py-2">
+      {commands.map((c, i) => (
+        <ToolCallCard key={i} item={commandItem(item, c, i, commands.length)} openAtFirst={c.sole === true} nested={{ row: item.id, output: c.sole ? output : undefined }} />
+      ))}
+    </div>
+  );
+}
+
 /** Pending call: "awaiting you" when it's the call an approval is gating, else queued. */
 function PendingLabel() {
   const session = useContext(SessionCtx);
@@ -183,10 +202,12 @@ function summary(item: ToolItem): ReactNode {
     case "diff": {
       const a = v.files.reduce((s, f) => s + f.added, 0);
       const r = v.files.reduce((s, f) => s + f.removed, 0);
+      // A file whose diff omp left out counts nothing: its size is unknown, not +0 −0.
+      const counted = v.files.some((f) => !f.omitted);
       return (
         <>
           {v.files.length > 1 && <span>{v.files.length} files</span>}
-          <DiffStatText added={a} removed={r} />
+          {counted && <DiffStatText added={a} removed={r} />}
         </>
       );
     }
@@ -225,10 +246,10 @@ function summary(item: ToolItem): ReactNode {
   }
 }
 
-/** The card's label: the tool, or the prefix of a quick command the user ran (`!`, `!!`, `$`, `$$`). */
+/** The card's label: the tool (TeleFlock's own by the label omp shows), or the prefix of a quick command the user ran (`!`, `!!`, `$`, `$$`). */
 function label(item: ToolItem): string {
   const run = item.userRun;
-  if (!run) return item.tool;
+  if (!run) return TELEFLOCK_TOOL_LABELS[item.tool] ?? item.tool;
   const p = run.python ? "$" : "!";
   return run.excluded ? p + p : p;
 }
@@ -237,6 +258,8 @@ function headTitle(item: ToolItem): ReactNode {
   const v = item.view;
   if (v?.type === "bash") return <Highlighted code={v.command.split("\n")[0] ?? ""} lang={item.userRun?.python ? "python" : "sh"} />;
   if (v?.type === "task") return <span className="font-sans">{v.agents.length} subagent{v.agents.length === 1 ? "" : "s"}</span>;
+  // A call without arguments is titled with the tool's name, which a TeleFlock tool's label replaced.
+  if (item.title === item.tool && TELEFLOCK_TOOL_LABELS[item.tool]) return null;
   return item.title;
 }
 
@@ -264,8 +287,13 @@ export function ToolCard({ item }: { item: ToolItem }) {
   return item.artifact ? <PresentedCard item={item} artifact={item.artifact} /> : <ToolCallCard item={item} />;
 }
 
-/** Rich card for one tool call. Every `ToolView` has a renderer; anything else gets args/output. */
-function ToolCallCard({ item }: { item: ToolItem }) {
+/**
+ * Rich card for one tool call. Every `ToolView` has a renderer; anything else gets args/output.
+ * `nested`: a tool run as a command inside the call of row `row`, chrome to Find; the call's
+ * `output` when the command was the whole call, after its body, is that row's text, and Find's
+ * current match in it opens the card.
+ */
+function ToolCallCard({ item, openAtFirst = false, nested }: { item: ToolItem; openAtFirst?: boolean; nested?: { row: string; output?: string } }) {
   const type: ViewType = item.view?.type ?? "generic";
   // The rich view often lands only when the call finishes: pick the icon from the tool name meanwhile.
   const kind: ViewType = type !== "generic" ? type : (TOOL_KIND.find(([re]) => re.test(item.tool))?.[1] ?? "generic");
@@ -280,10 +308,10 @@ function ToolCallCard({ item }: { item: ToolItem }) {
     if (!live) setSettled(true);
   }
   // Find's current match is in this call: open it (it stays open afterwards, like any card opened).
-  useOpenOnFind(item.id, () => setOpen(true));
+  useOpenOnFind(nested ? (nested.output ? nested.row : "") : item.id, () => setOpen(true), nested?.output);
   // An eval call opens on its code (`EvalBody`), as a bash call opens on its output.
   const evalCall = item.tool === "eval" && (type === "generic" || type === "image");
-  const open = openState ?? (OPEN_BY_DEFAULT[type] || failed || evalCall);
+  const open = openState ?? (openAtFirst || OPEN_BY_DEFAULT[type] || failed || evalCall);
   // A one-line command the header cuts off shows whole in the body, where Find then counts it; a
   // traced call's body shows its script instead, so its header keeps counting.
   const head = useRef<HTMLSpanElement>(null);
@@ -337,6 +365,7 @@ function ToolCallCard({ item }: { item: ToolItem }) {
       )}
       <button
         type="button"
+        data-find-skip={nested ? true : undefined}
         onClick={() => hasBody && setOpen(!open)}
         aria-expanded={hasBody ? open : undefined}
         className={cn("focus-ring flex w-full min-w-0 items-center gap-2.5 px-3 py-2 text-left max-md:gap-2 max-md:px-2.5 max-md:py-1.5", hasBody ? "hover:bg-ink/[0.025]" : "cursor-default")}
@@ -359,8 +388,18 @@ function ToolCallCard({ item }: { item: ToolItem }) {
       {item.intent && open && <div className="-mt-1 px-3 pb-1.5 pl-[46px] text-xs text-mute italic max-md:-mt-0.5 max-md:pl-10">{item.intent}</div>}
       {open && hasBody && (
         <div className="border-t border-line">
-          <ToolBody item={item} clipped={clipped} />
-          {item.error && <div className="border-t border-error/20 bg-error/[0.06] px-3 py-2 font-mono text-[11.5px] whitespace-pre-wrap text-error-ink">{item.error}</div>}
+          <div data-find-skip={nested ? true : undefined}>
+            <ToolBody item={item} clipped={clipped} />
+            {item.error && <div className="border-t border-error/20 bg-error/[0.06] px-3 py-2 font-mono text-[11.5px] whitespace-pre-wrap text-error-ink">{item.error}</div>}
+          </div>
+          {nested?.output && (
+            <div className="border-t border-line">
+              <div data-find-skip className="kicker px-3 pt-2">
+                output
+              </div>
+              <AnsiText text={nested.output} follow={live} />
+            </div>
+          )}
           {item.truncated && <div data-find-skip className="border-t border-line px-3 py-1 text-2xs font-semibold text-mute-2">Output truncated by omp</div>}
         </div>
       )}
@@ -387,7 +426,8 @@ function ToolBody({ item, clipped }: { item: ToolItem; clipped: boolean }) {
       );
     case "bash": {
       const out = bashOutput(item, v);
-      if (v.script?.rows?.length) return <ShellScriptBody item={item} view={v} script={v.script} output={out} />;
+      const commands = v.toolCommands?.length ? <ToolCommandCards item={item} view={v} output={out} /> : null;
+      if (v.script?.rows?.length) return <ShellScriptBody item={item} view={v} script={v.script} output={out} commands={commands} />;
       // The command shows whole when the header shows only its first line or cuts it off.
       const whole = v.command.includes("\n") || clipped;
       const cwd = v.cwd ? (
@@ -396,6 +436,7 @@ function ToolBody({ item, clipped }: { item: ToolItem; clipped: boolean }) {
           {v.cwd}
         </>
       ) : null;
+      const facts = bashFacts(v);
       return (
         <div>
           {whole ? (
@@ -403,13 +444,17 @@ function ToolBody({ item, clipped }: { item: ToolItem; clipped: boolean }) {
           ) : (
             cwd && <div className="border-b border-line px-3 py-1.5 font-mono text-2xs text-mute-2">{cwd}</div>
           )}
-          <div className={cn(whole && "border-t border-line")}>
-            {out ? (
-              <AnsiText text={out} follow={live} />
-            ) : (
-              <div className="px-3 py-2 font-mono text-[11px] text-mute-2">{live ? <Shimmer>waiting for output…</Shimmer> : "(no output)"}</div>
-            )}
-          </div>
+          {commands}
+          {!soleCommand(v) && (
+            <div className={cn(whole && "border-t border-line")}>
+              {out ? (
+                <AnsiText text={out} follow={live} />
+              ) : (
+                <div className="px-3 py-2 font-mono text-[11px] text-mute-2">{live ? <Shimmer>waiting for output…</Shimmer> : "(no output)"}</div>
+              )}
+            </div>
+          )}
+          {facts.length > 0 && <div data-find-skip className="border-t border-line px-3 py-1 text-2xs text-mute-2 max-md:px-2.5">{facts.join(" · ")}</div>}
         </div>
       );
     }

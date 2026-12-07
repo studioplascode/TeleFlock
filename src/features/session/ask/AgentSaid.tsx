@@ -29,6 +29,8 @@ const ON_SUN = {
   "--color-accent": "var(--color-on-sun)",
   "--color-accent-hi": "var(--color-on-sun)",
   "--color-accent-ink": "var(--color-on-sun)",
+  // `==highlight==` (an ask form's `<mark>`): amber is lost on the sunset
+  "--md-mark": "rgb(255 255 255 / 0.3)",
 } as CSSProperties;
 
 /**
@@ -36,7 +38,7 @@ const ON_SUN = {
  * more" / "Show less" when it runs longer (measured; short text gets no toggle). The toggle and links
  * keep their clicks, presses and keys to themselves, so a card or swipe row around it never opens.
  */
-export function AgentSaid({ text, variant, sunset = false, lines, className }: { text: string; variant: AgentSaidVariant; sunset?: boolean; lines?: number; className?: string }) {
+export function AgentSaid({ text, variant, sunset = false, lines, imageSrc, className }: { text: string; variant: AgentSaidVariant; sunset?: boolean; lines?: number; imageSrc?: (src: string) => string | undefined; className?: string }) {
   const v = VARIANT[variant];
   const ref = useRef<HTMLDivElement>(null);
   const [open, setOpen] = useState(false);
@@ -66,7 +68,7 @@ export function AgentSaid({ text, variant, sunset = false, lines, className }: {
         className={cn(v.text, v.kicker && "mt-0.5", !open && "overflow-hidden", !open && overflows && "[mask-image:linear-gradient(to_bottom,#000_50%,transparent)]")}
         style={open ? undefined : { maxHeight: `${lines ?? v.lines}lh` }}
       >
-        <Markdown text={text} className={cn(v.text, "max-md:leading-[inherit] [&_[role=heading]]:text-[1.08em] [&_[role=heading]:not(:first-child)]:mt-2")} />
+        <Markdown text={text} imageSrc={imageSrc} className={cn(v.text, "max-md:leading-[inherit] [&_[role=heading]]:text-[1.08em] [&_[role=heading]:not(:first-child)]:mt-2")} />
       </div>
       {(overflows || open) && (
         <button

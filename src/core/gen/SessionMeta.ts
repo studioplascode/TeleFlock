@@ -19,4 +19,10 @@ export type SessionMeta = { sessionId?: string, sessionFile?: string, title?: st
  * its agent tree. Fetch the messages with `session.agentChat`; absent from older hosts
  * (the app then shows the IRC rows of the session's own transcript).
  */
-agentChat?: AgentChatInfo, };
+agentChat?: AgentChatInfo, 
+/**
+ * How many secrets are stored for this omp session (hosts ≥ 0.9.8, §3.38): list them with
+ * `agent.secrets`, send one with `agent.secretSend`. Absent from older hosts, which have
+ * neither.
+ */
+secrets?: number, };

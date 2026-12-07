@@ -40,7 +40,13 @@ describe("slash catalog", () => {
     expect(mode("model")).toBe("native");
     expect(mode("model", "roles")).toBe("terminal");
     expect(mode("fast", "on")).toBe("native");
-    expect(mode("slow", "status")).toBe("report");
+    // omp ≥ 19.4.2: `/slow` toggles, its status is in /session info.
+    expect(mode("slow", "on")).toBe("direct");
+    expect(mode("sampling")).toBe("report");
+    expect(mode("schedule")).toBe("report");
+    expect(mode("schedule", "2h30m rerun the suite")).toBe("direct");
+    expect(mode("secrets", "add")).toBe("terminal");
+    expect(findCommand("cd")?.modeFor("/srv/app")).toBe("direct");
     expect(mode("goal", "show")).toBe("report");
     expect(mode("compact", "remote focus")).toBe("direct");
     expect(mode("resume")).toBe("terminal");
@@ -56,11 +62,12 @@ describe("slash catalog", () => {
   });
 
   test("custom commands and skills come from the session", () => {
-    const custom = [{ name: "review", description: "Review", source: "prompt" }];
-    expect(findCommand("review", custom)?.source).toBe("prompt");
-    expect(findCommand("review")).toBeUndefined();
+    // `/review` became a catalog builtin (omp's bundled custom command): a custom one has another name.
+    const custom = [{ name: "deploy-preview", description: "Deploy a preview", source: "prompt" }];
+    expect(findCommand("deploy-preview", custom)?.source).toBe("prompt");
+    expect(findCommand("deploy-preview")).toBeUndefined();
     expect(findCommand("skill:x")?.source).toBe("skill");
-    expect(matchCommands("rev", custom).some((c) => c.name === "review")).toBe(true);
+    expect(matchCommands("deploy", custom).some((c) => c.name === "deploy-preview")).toBe(true);
   });
 
   test("subcommands filter by prefix", () => {

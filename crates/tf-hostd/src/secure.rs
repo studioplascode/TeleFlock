@@ -24,16 +24,63 @@ pub fn new_secret() -> io::Result<String> {
 /// Writes `secret` to `path` readable by the current user only (unix: mode 0600; windows: DACL
 /// current user + SYSTEM). Atomic: a reader sees the old or the new secret, never a partial one.
 pub fn write_secret_file(path: &Path, secret: &str) -> io::Result<()> {
-    let tmp = path.with_extension("secret.tmp");
-    match std::fs::remove_file(&tmp) {
+    write_private_atomic(path, &path.with_extension("secret.tmp"), secret.as_bytes())
+}
+
+/// Writes `bytes` to `path` owner-only (as [`write_secret_file`]) through `tmp`, a name of the same
+/// folder no one else uses: a file left there is replaced, never reused, and removed when the write
+/// fails. Atomic: a reader sees the old or the new content, never a partial one.
+pub fn write_private_atomic(path: &Path, tmp: &Path, bytes: &[u8]) -> io::Result<()> {
+    match std::fs::remove_file(tmp) {
         Err(e) if e.kind() != io::ErrorKind::NotFound => return Err(e),
         _ => {}
     }
-    let mut file = create_private_new(&tmp)?;
-    file.write_all(secret.as_bytes())?;
-    file.sync_all()?;
+    let mut file = create_private_new(tmp)?;
+    let written = file.write_all(bytes).and_then(|()| file.sync_all());
     drop(file);
-    std::fs::rename(&tmp, path)
+    if let Err(e) = written.and_then(|()| std::fs::rename(tmp, path)) {
+        let _ = std::fs::remove_file(tmp);
+        return Err(e);
+    }
+    Ok(())
+}
+
+/// Creates folder `path` readable by the current user only (unix: mode 0700; windows: DACL current
+/// user + SYSTEM), or makes an existing one so on unix. Its parent must exist.
+pub fn ensure_private_dir(path: &Path) -> io::Result<()> {
+    match create_private_dir(path) {
+        Err(e) if e.kind() == io::ErrorKind::AlreadyExists && path.is_dir() => {}
+        other => return other,
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        if std::fs::metadata(path)?.permissions().mode() & 0o777 != 0o700 {
+            std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o700))?;
+        }
+    }
+    Ok(())
+}
+
+#[cfg(unix)]
+fn create_private_dir(path: &Path) -> io::Result<()> {
+    use std::os::unix::fs::DirBuilderExt;
+    std::fs::DirBuilder::new().mode(0o700).create(path)
+}
+
+#[cfg(windows)]
+fn create_private_dir(path: &Path) -> io::Result<()> {
+    use std::os::windows::ffi::OsStrExt;
+    use windows_sys::Win32::Storage::FileSystem::CreateDirectoryW;
+
+    let sd = win::PrivateSd::new()?;
+    let sa = sd.attributes();
+    let wide: Vec<u16> = path.as_os_str().encode_wide().chain(std::iter::once(0)).collect();
+    // SAFETY: `wide` is NUL-terminated, `sa` points at a descriptor that outlives the call.
+    if unsafe { CreateDirectoryW(wide.as_ptr(), &sa) } == 0 {
+        return Err(io::Error::last_os_error());
+    }
+    Ok(())
 }
 
 #[cfg(unix)]

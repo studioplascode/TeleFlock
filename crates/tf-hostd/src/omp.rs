@@ -410,16 +410,22 @@ impl OmpSession {
         self.lock().replica.ui().cloned()
     }
 
+    /// Pending dialog `request_id` asks for a secret (§3.38): what it says about it.
+    pub fn secret_of(&self, request_id: &str) -> Option<tf_proto::SecretAsk> {
+        self.lock().replica.secret_of(request_id).cloned()
+    }
+
     pub fn is_streaming(&self) -> bool {
         self.lock().replica.is_streaming()
     }
 
-    /// Replaces the bridge overlay (its `data_plane` and `agent_chat` stay the session's);
-    /// subscribers get a `meta` event when it changed.
+    /// Replaces the bridge overlay (its `data_plane`, `agent_chat` and `secrets` stay the
+    /// session's); subscribers get a `meta` event when it changed.
     pub fn set_overlay(self: &Arc<Self>, mut overlay: MetaOverlay) {
         let mut st = self.lock();
         overlay.data_plane = st.overlay.data_plane;
         overlay.agent_chat = st.overlay.agent_chat.clone();
+        overlay.secrets = st.overlay.secrets;
         if st.overlay == overlay {
             return;
         }
@@ -435,6 +441,17 @@ impl OmpSession {
             return;
         }
         st.overlay.agent_chat = Some(info);
+        emit_meta(self, &mut st);
+    }
+
+    /// How many secrets the session has (`SessionMeta::secrets`, §3.38); subscribers get a `meta`
+    /// event when it changed.
+    pub fn set_secrets(self: &Arc<Self>, count: u32) {
+        let mut st = self.lock();
+        if st.overlay.secrets == Some(count) {
+            return;
+        }
+        st.overlay.secrets = Some(count);
         emit_meta(self, &mut st);
     }
 
@@ -755,6 +772,9 @@ pub struct MetaOverlay {
     /// What the session's agent chat log holds (`crate::agent_chat`). Kept by the session itself,
     /// not by [`OmpSession::set_overlay`].
     pub agent_chat: Option<tf_proto::session::AgentChatInfo>,
+    /// How many secrets the session has (`crate::secrets`). Kept by the session itself, not by
+    /// [`OmpSession::set_overlay`].
+    pub secrets: Option<u32>,
 }
 
 impl MetaOverlay {
@@ -786,6 +806,9 @@ impl MetaOverlay {
         }
         if let Some(v) = &self.agent_chat {
             meta.agent_chat = Some(v.clone());
+        }
+        if let Some(v) = self.secrets {
+            meta.secrets = Some(v);
         }
     }
 

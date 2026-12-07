@@ -199,12 +199,33 @@ fn max_opt(a: Option<Millis>, b: Option<Millis>) -> Option<Millis> {
     }
 }
 
-/// omp puts a spinner glyph in its OSC title (`π ⠧ repo`); drop it.
+/// The label of omp's OSC title. omp before 19.4 puts a spinner glyph in it (`π ⠧ repo`); omp 19.4
+/// writes `[prefix ]π <state> repo`: `>` waiting for the user, `!` attention, `:` working where the
+/// spinner stays still, else a frame of its `tui.titleSpinner` (braille, `○◔◑◕●`, `- \ | /`), and
+/// `π: repo` with the state turned off. Another title loses only its braille words.
 pub fn strip_spinner(t: &str) -> String {
-    t.split_whitespace()
-        .filter(|w| !w.chars().all(|c| ('\u{2800}'..='\u{28ff}').contains(&c) || c == 'π'))
-        .collect::<Vec<_>>()
-        .join(" ")
+    let words: Vec<&str> = t.split_whitespace().collect();
+    if let Some(at) = words.iter().position(|w| *w == "π" || *w == "π:") {
+        let mut rest = &words[at + 1..];
+        if words[at] == "π" && rest.first().is_some_and(|w| is_title_state(w)) {
+            rest = &rest[1..];
+        }
+        return rest.join(" ");
+    }
+    words.into_iter().filter(|w| !w.chars().all(is_braille)).collect::<Vec<_>>().join(" ")
+}
+
+fn is_braille(c: char) -> bool {
+    ('\u{2800}'..='\u{28ff}').contains(&c)
+}
+
+/// One of the state marks omp 19.4 puts between `π` and the title's label.
+fn is_title_state(w: &str) -> bool {
+    let mut cs = w.chars();
+    match (cs.next(), cs.next()) {
+        (Some(c), None) => is_braille(c) || matches!(c, '>' | '!' | ':' | '-' | '\\' | '|' | '/' | '○' | '◔' | '◑' | '◕' | '●'),
+        _ => false,
+    }
 }
 
 /// Todo progress on a card: done of total, and the task in progress.
@@ -368,6 +389,7 @@ fn needs_for(i: &AgentInputs<'_>, state: HerdrState, provider: Option<ProviderWa
             context: None,
             step: None,
             browser: false,
+            secret: None,
         });
     }
     None
@@ -399,6 +421,7 @@ pub fn user_wait_needs(wait: &crate::bridge::UserWaitInfo, since: Millis) -> Nee
         context: Some(String::new()),
         step: None,
         browser: false,
+        secret: None,
     }
 }
 
@@ -492,6 +515,7 @@ pub fn cfg_wait_needs(w: &CfgWrite, bridge_version: &str, since: Millis) -> Need
         context: Some(String::new()),
         step: None,
         browser: false,
+        secret: None,
     }
 }
 
@@ -551,6 +575,7 @@ pub fn browser_needs(req: &crate::bridge::BrowserReq, since: Millis) -> NeedsYou
         context: None,
         step: None,
         browser: true,
+        secret: None,
     }
 }
 
@@ -571,6 +596,7 @@ pub fn plan_review_needs(review: &PlanReviewInfo, since: Millis) -> NeedsYou {
         context: None,
         step: None,
         browser: false,
+        secret: None,
     }
 }
 
@@ -589,6 +615,8 @@ pub fn plan_review_ui(review: &PlanReviewInfo) -> UiRequest {
         call_id: None,
         context: None,
         step: None,
+        secret: None,
+        media: Vec::new(),
     }
 }
 
@@ -740,7 +768,7 @@ pub fn needs_notification(agent: &Agent, at: Millis) -> Option<Notification> {
             .map(|o| NotifyAction {
                 id: o.id.clone(),
                 label: o.label.clone(),
-                answer: Some(Answer { choices: vec![o.id.clone()], text: None, cancel: false, chat: false, back: false }),
+                answer: Some(Answer { choices: vec![o.id.clone()], text: None, cancel: false, chat: false, back: false, skip: false, finish: false, decline: false }),
             })
             .collect()
     } else {
@@ -871,6 +899,13 @@ mod tests {
     fn spinner_is_stripped() {
         assert_eq!(strip_spinner("π ⠧ tmp"), "tmp");
         assert_eq!(strip_spinner("omp: fix bug"), "omp: fix bug");
+        // omp 19.4: brand, state, label; a user's `tui.titlePrefix` before the brand.
+        assert_eq!(strip_spinner("π > Dialogs lab"), "Dialogs lab");
+        assert_eq!(strip_spinner("π ! fix: the build"), "fix: the build");
+        assert_eq!(strip_spinner("🔵 π ◑ repo"), "repo");
+        assert_eq!(strip_spinner("π / repo"), "repo");
+        assert_eq!(strip_spinner("π: repo"), "repo");
+        assert_eq!(strip_spinner("π >"), "");
     }
 
     fn herdr_agent(status: AgentStatus) -> AgentInfo {
@@ -978,6 +1013,7 @@ mod tests {
             caps: Default::default(),
             jobs: None,
             browser_request: None,
+            mesh: None,
             conn: 0,
         }
     }
@@ -1090,6 +1126,7 @@ mod tests {
             context: None,
             step: None,
             browser: false,
+            secret: None,
         };
         OmpView {
             session_id: "s1".into(),

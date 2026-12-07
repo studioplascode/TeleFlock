@@ -33,6 +33,9 @@ use tracing::{debug, info, warn};
 /// Bridge wire protocol version (`v` of `auth`, `hello` and `welcome`): 1 is the control plane,
 /// 2 adds the data plane (`hello.caps`, the live feed, bridge ≥ 2.0.0). hostd serves both.
 pub const BRIDGE_PROTOCOL: u32 = 2;
+/// Version of the agent-tool methods hostd serves through `call` (`welcome.caps.agentTools`,
+/// `crate::agent_tools`): 1 is TeleFlock 0.9.8's set.
+pub const AGENT_TOOLS: u32 = 1;
 /// Longest accepted line (plan contents and trees can be large).
 const MAX_LINE: usize = 64 * 1024 * 1024;
 /// Quick ops (state reads, model/thinking/rename, queue, plan answers).
@@ -103,6 +106,10 @@ pub struct CtlState {
     /// Times are the omp process's clock (epoch ms, this host).
     #[serde(default, deserialize_with = "lenient")]
     pub progress: Option<tf_proto::AgentProgress>,
+    /// Whether omp masks the session's secrets now (bridge ≥ 2.9.0, `caps.secrets`; §3.38): omp's
+    /// named secrets and its `secrets.enabled`. Absent from older bridges.
+    #[serde(default, deserialize_with = "lenient")]
+    pub secret_masking: Option<tf_proto::SecretMasking>,
 }
 
 impl Default for CtlState {
@@ -122,6 +129,7 @@ impl Default for CtlState {
             attached: false,
             user_wait: None,
             progress: None,
+            secret_masking: None,
         }
     }
 }
@@ -301,6 +309,20 @@ pub struct BridgeCaps {
     /// ([`BridgeHandle::shell_present`], `crate::shellviz`).
     #[serde(default)]
     pub shell_viz: bool,
+    /// TeleFlock's agent tools (2.9.0): the `teleflock_*` tools are registered in the session, and
+    /// the bridge sends their `call`s to a hostd whose `welcome` says `caps.agentTools`
+    /// (`crate::agent_tools`, §3.37).
+    #[serde(default)]
+    pub agent_tools: bool,
+    /// Secrets for agents (2.9.0, §3.38): `secretRegister` registers a stored secret with omp's
+    /// masking ([`BridgeHandle::secret_register`]), the `request_secret` tool stores the ones the
+    /// agent asks for (`secret_stored`), and `state.secretMasking` says whether omp masks them.
+    #[serde(default)]
+    pub secrets: bool,
+    /// omp's agent mesh (2.9.0, §3.34): `mesh` events say whether the omp is in the mesh and list
+    /// the other instances in the room ([`BridgeSession::mesh`], `crate::mesh`).
+    #[serde(default)]
+    pub mesh: bool,
 }
 
 impl BridgeCaps {
@@ -329,6 +351,9 @@ pub struct BridgeSession {
     pub jobs: Option<tf_proto::JobsSummary>,
     /// The agent's pending `use_user_browser` call (`caps.browser`); it goes with the session.
     pub browser_request: Option<BrowserReq>,
+    /// Where the omp stands in omp's agent mesh, with the other instances (the latest `mesh`
+    /// event, `caps.mesh`).
+    pub mesh: Option<crate::mesh::MeshReport>,
     /// The connection serving it (a reconnect is a new connection).
     #[serde(skip)]
     pub conn: u64,
@@ -435,6 +460,12 @@ pub enum BridgeEvent {
     BrowserReleased { session_id: String, reason: String },
     /// One delivery leg of omp's IRC bus started or settled (bridge ≥ 2.3.0, `caps.agentChat`).
     Irc { session_id: String, leg: crate::agent_chat::IrcLeg },
+    /// The bridge stored a secret the agent asked for (`request_secret`, 2.9.0 `caps.secrets`):
+    /// the session's count changed. It carries the name only, never the value.
+    SecretStored { session_id: String, name: String },
+    /// The session's omp reported its place in omp's agent mesh (bridge ≥ 2.9.0, `caps.mesh`);
+    /// the report is in [`BridgeSession::mesh`].
+    Mesh { session_id: String },
 }
 
 impl BridgeEvent {
@@ -454,7 +485,9 @@ impl BridgeEvent {
             | Self::BrowserRequest { session_id, .. }
             | Self::BrowserRequestEnd { session_id, .. }
             | Self::BrowserReleased { session_id, .. }
-            | Self::Irc { session_id, .. } => session_id,
+            | Self::Irc { session_id, .. }
+            | Self::SecretStored { session_id, .. }
+            | Self::Mesh { session_id } => session_id,
         }
     }
 }
@@ -640,6 +673,30 @@ struct Shared {
     next_req: AtomicU64,
     /// Handshake secret sent as the first frame of every connection (see [`BridgeHandle::start`]).
     secret: String,
+    /// Where the extensions' `call`s go ([`BridgeHandle::serve_calls`]); `None`: this hostd serves
+    /// none, and its `welcome` does not offer them.
+    calls: Mutex<Option<mpsc::UnboundedSender<BridgeCall>>>,
+}
+
+/// One request an extension made of hostd (`call`, bridge ≥ 2.9.0, sent only to a hostd whose
+/// `welcome` says `caps.agentTools`): `{"t":"call","id","method","params","agent"?,"approve"?}`, answered with
+/// one `ret` through [`BridgeHandle::answer`] on the connection it came on.
+#[derive(Debug, Clone)]
+pub struct BridgeCall {
+    /// The connection it came on.
+    pub conn: u64,
+    /// The extension's id for it, echoed in the `ret`.
+    pub id: Value,
+    /// The connection's session when the call arrived: calls are attributed to it, as events are.
+    pub session: BridgeSession,
+    pub method: String,
+    /// An object (`{}` when the frame had none).
+    pub params: Value,
+    /// Which agent of the session's omp process made it: `{kind: "main"|"sub", id, name}`
+    /// (absent: the main agent).
+    pub agent: Option<Value>,
+    /// The user's answer when this call repeats one that needed it (`once`, `session`, `deny`).
+    pub approve: Option<String>,
 }
 
 struct Inner {
@@ -689,6 +746,7 @@ impl BridgeHandle {
             next_conn: AtomicU64::new(1),
             next_req: AtomicU64::new(1),
             secret,
+            calls: Mutex::new(None),
         });
         let accept = listen(&endpoint, shared.clone())?;
         info!("bridge listening on {endpoint}");
@@ -707,6 +765,21 @@ impl BridgeHandle {
 
     pub fn subscribe(&self) -> broadcast::Receiver<BridgeEvent> {
         self.inner.shared.events.subscribe()
+    }
+
+    /// Makes this hostd serve the extensions' `call`s: from now on `welcome` offers them
+    /// (`caps.agentTools`) and each call arrives on the returned channel, to be answered with
+    /// [`Self::answer`]. Calls made while no receiver serves them are refused with `unsupported`.
+    pub fn serve_calls(&self) -> mpsc::UnboundedReceiver<BridgeCall> {
+        let (tx, rx) = mpsc::unbounded_channel();
+        *lock(&self.inner.shared.calls) = Some(tx);
+        rx
+    }
+
+    /// Answers call `id` on connection `conn` (`ret`): `Ok(result)`, or `Err(error)` with the
+    /// error object (`{code, message, hint?, …}`). A connection that closed meanwhile takes nothing.
+    pub fn answer(&self, conn: u64, id: &Value, reply: Result<Value, Value>) {
+        answer_on(&self.inner.shared, conn, id, reply);
     }
 
     /// All sessions that completed `hello`.
@@ -1215,6 +1288,25 @@ impl BridgeHandle {
     }
 }
 
+impl BridgeHandle {
+    /// `secretRegister` (2.9.0, `caps.secrets`, §3.38): the bridge reads secret `name` of omp
+    /// session `session_id` from `<home>/secrets/` itself (the value never crosses the socket) and
+    /// registers it with omp's secret masking, in the main session and its live subagents. Refused
+    /// (`session_changed`) when the bridge follows another session by now.
+    pub async fn secret_register(&self, session_id: &str, name: &str) -> Result<SecretRegistered, BridgeError> {
+        self.typed(session_id, "secretRegister", json!({ "sessionId": session_id, "name": name }), QUICK).await
+    }
+}
+
+/// What `secretRegister` did: omp's placeholder for the value when omp masks it.
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SecretRegistered {
+    pub masking: tf_proto::SecretMasking,
+    #[serde(default)]
+    pub placeholder: Option<String>,
+}
+
 /// How a `use_user_browser` request ends (`browserAnswer`).
 #[derive(Debug, Clone, PartialEq, Serialize)]
 #[serde(rename_all = "camelCase")]
@@ -1561,7 +1653,48 @@ fn on_line(shared: &Shared, conn_id: u64, line: &str) {
             debug!(conn_id, "bridge bye");
             to_feed(shared, conn_id, LiveMsg::Bye);
         }
+        "call" => on_call(shared, conn_id, msg),
         other => debug!(conn_id, "bridge: ignoring frame {other:?}"),
+    }
+}
+
+/// `{"t":"call","id","method","params"?,"agent"?,"approve"?}` (bridge ≥ 2.9.0): handed to the call server
+/// ([`BridgeHandle::serve_calls`]) with the connection's session, or refused at once: before
+/// `hello`, from a connection that serves no session, or while this hostd serves no calls.
+fn on_call(shared: &Shared, conn_id: u64, mut msg: Value) {
+    let id = msg.get("id").cloned().unwrap_or(Value::Null);
+    if !(id.is_u64() || id.is_string()) {
+        warn!(conn_id, "bridge: call without an id");
+        return;
+    }
+    let method = msg.get("method").and_then(Value::as_str).unwrap_or_default().to_owned();
+    let params = match msg.get_mut("params").map(Value::take) {
+        Some(p @ Value::Object(_)) => p,
+        _ => json!({}),
+    };
+    let agent = msg.get_mut("agent").map(Value::take).filter(Value::is_object);
+    let approve = msg.get("approve").and_then(Value::as_str).map(str::to_owned);
+    let session = lock(&shared.reg).conns.get(&conn_id).and_then(|c| c.session.clone());
+    let refusal = |code: &str, message: &str| json!({ "code": code, "message": message });
+    let Some(session) = session else {
+        answer_on(shared, conn_id, &id, Err(refusal("not_ready", "this connection serves no omp session yet")));
+        return;
+    };
+    let call = BridgeCall { conn: conn_id, id: id.clone(), session, method, params, agent, approve };
+    let sent = lock(&shared.calls).as_ref().is_some_and(|tx| tx.send(call).is_ok());
+    if !sent {
+        answer_on(shared, conn_id, &id, Err(refusal("unsupported", "this tf-hostd serves no agent tools")));
+    }
+}
+
+/// Writes call `id`'s `ret` to connection `conn`, when it is still open.
+fn answer_on(shared: &Shared, conn: u64, id: &Value, reply: Result<Value, Value>) {
+    let frame = match reply {
+        Ok(result) => json!({ "t": "ret", "id": id, "ok": true, "result": result }),
+        Err(error) => json!({ "t": "ret", "id": id, "ok": false, "error": error }),
+    };
+    if let Some(c) = lock(&shared.reg).conns.get(&conn) {
+        let _ = c.tx.send(frame.to_string());
     }
 }
 
@@ -1613,6 +1746,7 @@ fn on_hello(shared: &Shared, conn_id: u64, h: Hello) {
         caps: h.caps,
         jobs: None,
         browser_request: None,
+        mesh: None,
         conn: conn_id,
     };
     let event = {
@@ -1702,13 +1836,19 @@ fn on_hello(shared: &Shared, conn_id: u64, h: Hello) {
     if let Some(event) = event {
         let _ = shared.events.send(event);
     }
+    // `caps.agentTools` (bridge ≥ 2.9.0 sends `call`s only to a hostd that offers them): the version
+    // of the agent-tool methods this hostd serves, while something serves them.
+    let agent_tools = lock(&shared.calls).is_some().then_some(AGENT_TOOLS);
     if let Some(conn) = lock(&shared.reg).conns.get(&conn_id) {
         // `caps`: what this hostd reads that costs the extension something to produce (bridge ≥
-        // 2.6.0 asks the main agent its progress only for a hostd with `progress`).
-        let _ = conn.tx.send(
-            json!({ "t": "welcome", "v": BRIDGE_PROTOCOL, "hostd": crate::HOSTD_VERSION, "caps": { "progress": true } })
-                .to_string(),
-        );
+        // 2.6.0 asks the main agent its progress only for a hostd with `progress`), and what it can
+        // be trusted with: `secretDialogs` (bridge ≥ 2.9.0 offers an input with `secret: true` only
+        // to a hostd that masks it and never keeps its answer, §3.38).
+        let caps = match agent_tools {
+            Some(v) => json!({ "progress": true, "secretDialogs": true, "agentTools": v }),
+            None => json!({ "progress": true, "secretDialogs": true }),
+        };
+        let _ = conn.tx.send(json!({ "t": "welcome", "v": BRIDGE_PROTOCOL, "hostd": crate::HOSTD_VERSION, "caps": caps }).to_string());
     }
 }
 
@@ -1886,6 +2026,23 @@ fn on_event(shared: &Shared, conn_id: u64, msg: Value) {
             }
             Err(e) => {
                 warn!("bridge: bad irc: {e}");
+                None
+            }
+        },
+        "secret_stored" => match data.get("name").and_then(Value::as_str).filter(|n| tf_proto::valid_secret_name(n)) {
+            Some(name) => Some(BridgeEvent::SecretStored { session_id, name: name.to_owned() }),
+            None => {
+                warn!("bridge: secret_stored without a secret name");
+                None
+            }
+        },
+        "mesh" => match serde_json::from_value::<crate::mesh::MeshReport>(data) {
+            Ok(report) => {
+                session.mesh = Some(report);
+                Some(BridgeEvent::Mesh { session_id })
+            }
+            Err(e) => {
+                warn!("bridge: bad mesh: {e}");
                 None
             }
         },

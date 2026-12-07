@@ -1,5 +1,6 @@
 import { ArrowUpRight, Bot, ChevronRight, Cpu, FileCode2, FileText, GitBranch, GitFork, GitMerge, Gauge, ListTodo, MessageCircleQuestion, MessagesSquare, Navigation, Reply, Send, Square, Workflow, X } from "lucide-react";
 import { JobsPanel } from "../jobs/JobsPanel";
+import { SecretsPanel } from "../secrets/SecretsPanel";
 import { ArtifactsPanel, ArtifactsTab } from "../artifacts/ArtifactsPanel";
 import { type ReactNode, useEffect, useMemo, useRef, useState } from "react";
 import { type BtwEntry, type BtwTurnView, core, draftKey, drafts, navigate, parseAgentKey, useAgent, useBtw, useCore, useDraft, useSession } from "@/core";
@@ -688,6 +689,7 @@ export function Inspector({ agentKey, className }: { agentKey: string; className
           <TodosPanel agentKey={agentKey} />
           <SubagentsPanel agentKey={agentKey} />
           <JobsPanel agentKey={agentKey} />
+          <SecretsPanel agentKey={agentKey} />
           <ArtifactsPanel agentKey={agentKey} />
           <FilesPanel agentKey={agentKey} />
           <ChatPanel agentKey={agentKey} />
@@ -756,6 +758,7 @@ export function InspectorTabs({ agentKey }: { agentKey: string }) {
         })}
       </div>
       {tab === "overview" && <OverviewPanel agentKey={agentKey} />}
+      {tab === "overview" && <SecretsPanel agentKey={agentKey} />}
       {tab === "todos" && <TodosPanel agentKey={agentKey} />}
       {tab === "agents" && <SubagentsPanel agentKey={agentKey} />}
       {tab === "jobs" && <JobsPanel agentKey={agentKey} always />}

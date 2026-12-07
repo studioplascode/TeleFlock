@@ -1,4 +1,4 @@
-import type { NeedsKind, NeedsOption, NeedsYou } from "@/core/gen";
+import type { AskStep, NeedsKind, NeedsOption, NeedsYou } from "@/core/gen";
 
 /** Ids of the two synthetic options an option-less confirm gets. */
 const CONFIRM_ID = "__confirm";
@@ -13,9 +13,11 @@ export const CONFIRM_OPTIONS: readonly NeedsOption[] = [
  * The options to draw for a needs-you request: its own, or Confirm / Cancel for a bare confirm. An
  * agent's request for the user's browser offers Deny only where this device can't allow it
  * (`hostsBrowser` false: a phone, an app core without the browser); allowing belongs to a computer
- * with the browser.
+ * with the browser. A secret request has none: it is answered with the secret (`SecretQuickAnswer`),
+ * and the host refuses a Confirm without it.
  */
-export function needsOptions(needs: Pick<NeedsYou, "kind" | "options" | "browser">, hostsBrowser = true): readonly NeedsOption[] {
+export function needsOptions(needs: Pick<NeedsYou, "kind" | "options" | "browser" | "secret">, hostsBrowser = true): readonly NeedsOption[] {
+  if (needs.secret) return [];
   if (needs.browser && !hostsBrowser) return needs.options.filter((o) => o.id === "deny");
   return needs.options.length === 0 && needs.kind === "confirm" ? CONFIRM_OPTIONS : needs.options;
 }
@@ -42,4 +44,46 @@ export function optionAnswer(id: string): { choices: string[]; cancel: boolean }
  */
 export function otherAnswer(text: string): { choices: string[]; text: string; cancel: boolean } {
   return { choices: [], text: text.trim(), cancel: false };
+}
+
+/**
+ * What a question of an ask form offers beside its options (`step`, hosts ≥ 0.9.8 with bridge 2.9.0):
+ * Skip question, Send answers so far, a declinable form's Decline; and what a dismiss (cancel, omp's
+ * Esc for the whole form) would throw away. An older bridge sends no count: it had no Skip, so every
+ * question before this one has its answer.
+ */
+export interface FormControls {
+  /** `Answer.skip`: this question stays unanswered, the form goes on. */
+  skip: boolean;
+  /** `Answer.finish`: the form ends now with the `answered` answers. */
+  finish: boolean;
+  /** `Answer.decline`: a declinable form (an MCP server's) is refused. */
+  decline: boolean;
+  answered: number;
+  /** One question of several: a cancel dismisses the whole form, answers and all. */
+  form: boolean;
+  /** A `<booldeck>` card. */
+  card: boolean;
+}
+
+export function formControls(step: AskStep | undefined): FormControls | undefined {
+  if (!step) return undefined;
+  const answered = step.answered ?? step.index;
+  return { skip: !!step.canSkip, finish: !!step.canFinish && answered > 0, decline: !!step.canDecline, answered, form: step.total > 1, card: !!step.card };
+}
+
+/** Whether dismissing asks first: it would throw answers away. Never one tap or key for that. */
+export function dismissAsks(c: FormControls | undefined): boolean {
+  return !!c && c.form && c.answered > 0;
+}
+
+/** `1 answer`, `18 answers`. */
+export function answersText(n: number): string {
+  return `${n} ${n === 1 ? "answer" : "answers"}`;
+}
+
+/** `Question 3 of 18`, a deck's `Card 2 of 5`; nothing for a lone question. */
+export function stepLabel(step: AskStep | undefined): string | undefined {
+  if (!step || step.total < 2) return undefined;
+  return `${step.card ? "Card" : "Question"} ${step.index + 1} of ${step.total}`;
 }

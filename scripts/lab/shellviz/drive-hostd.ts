@@ -1,33 +1,39 @@
 #!/usr/bin/env bun
 /**
- * Shell visualization lab driver, hostd half (bridge 2.8.0 `caps.shellViz`, docs/bridge-protocol.md
- * "Script view"): plays the TeleFlock app against the lab tf-hostd (setup-hostd.sh) through
- * `tf-hostd attach`, with agents hostd starts on the real omp and the working tree's bridge, the
- * keyless mock provider answering `SVZ-RUN` with one bash call (mock.ts).
+ * Shell visualization lab driver, hostd half (bridge ≥ 2.8.0 `caps.shellViz`, docs/bridge-protocol.md
+ * "Script view", "Script view on omp 19.4"): plays the TeleFlock app against the lab tf-hostd
+ * (setup-hostd.sh) through `tf-hostd attach`, with agents hostd starts on the real omp and the
+ * working tree's bridge, the keyless mock provider answering `SVZ-RUN` and `SVZ-SSH` with one bash
+ * call each (mock.ts).
  *
- *   1 bridge    an agent hostd starts connects its bridge: 2.8.0 on omp 19.3 (hostd.log), its hello
+ *   1 bridge    an agent hostd starts connects its bridge: 2.9.0 on omp 19.4 (hostd.log), its hello
  *               says `caps.shellViz: true` (captured by host/teleflock-bridge/probe.ts on the lab's
  *               bridge socket while step 3 has tf-hostd down), and omp's logs have no "Failed to load
  *               extension"
  *   2 live      the session as the app holds it (`session.open`): the bash row runs as omp's script
  *               (`running`, an active `sleep` row), then settles (no running/active flags), with
  *               `timeoutS` (the call's `timeout`, then `details.timeoutSeconds`) and `cwd` /tmp (omp
- *               19.3 hoists the command's leading `cd /tmp && ` into `details.cwd`)
+ *               ≥ 19.3 hoists the command's leading `cd /tmp && ` into `details.cwd`)
+ *   2 ssh       `SVZ-SSH`, a call shaped like one a user reported: the ssh's script argument shows as
+ *               omp's nested script (`┌ remote/untraced: …`, its statements one level in, `└`) while
+ *               it runs and once it ended, with the values the run bound (`w`, `c`)
  *   2 sub       a subagent of the agent (`SVZ-SUB`: omp's task tool; the subagent runs the same bash
  *               call): its transcript as the app's subagent viewer polls it (`session.subagentTranscript`,
  *               rows read from the subagent's file) shows the call plain while it runs and with its
  *               settled script from the first read after it finished (presented through the
  *               session's own bridge, once; later reads have it from the cache)
  *   3 restart   tf-hostd stopped by pid (its /proc cmdline and environment checked first) and started
- *               again: the finished bash row comes back from the resync and gets its script through
+ *               again: the finished bash rows come back from the resync and get their scripts through
  *               the feed → `shellviz::enrich` → the bridge's `shellPresent` (hostd.log "bash scripts
- *               presented", "bridge request … shellPresent")
+ *               presented", "bridge request … shellPresent"): the scripts they had live, without the
+ *               values omp ≥ 19.4 leaves out of saved traces
  *   4 past      agents marked done the way the app does (`agent.archive` with `close`; omp exits),
  *               read as past sessions (`search.read`) and parked (`session.open`, `session.history`):
- *               with another 2.8.0 bridge connected the first read has the script; with none, the
- *               one-shot omp in the bridge's present mode may miss the first read, the next has it;
- *               after a presentation that fails (the deployed extension away for one read) the
- *               file's reads answer from the cache at once for 60 s, then a read asks again
+ *               with another ≥ 2.8.0 bridge connected the first read has the script (the ssh call's
+ *               nested one too); with none, the one-shot omp in the bridge's present mode may miss
+ *               the first read, the next has it; after a presentation that fails (the deployed
+ *               extension away for one read) the file's reads answer from the cache at once for 60 s,
+ *               then a read asks again
  *   5 settings  `omp.settings` (the schema dump of a throwaway omp) and one `omp.settingsSet` of a
  *               credential (the settings-write mode) into the lab's omp agent dir
  *
@@ -260,6 +266,20 @@ const settled = (s: Json | undefined): boolean => !!s && (s.rows ?? []).length >
 const brief = (s: Json | undefined): string =>
 	s ? `${s.traced ? "traced" : "parsed"}${s.running ? " running" : ""}${s.executing ? " executing" : ""} rows=[${(s.rows ?? []).map((r: Json) => `${r.active ? "▶" : ""}${rowText(r)}${r.state ? `:${r.state}` : ""}`).join(" | ")}]` : "none";
 const finished = (item: Json | undefined): boolean => ["ok", "error", "aborted", "denied"].includes(item?.status);
+/** The rows of the ssh call's nested script as `depth:text` (the rows after the `ssh` row, up to its `└`). */
+function sshBody(s: Json | undefined): string[] {
+	const rows: Json[] = s?.rows ?? [];
+	const at = rows.findIndex((r) => /^ssh /.test(rowText(r)));
+	if (at < 0) return [];
+	const end = rows.findIndex((r, i) => i > at && r.depth === rows[at]!.depth + 1 && rowText(r) === "└");
+	return rows.slice(at + 1, end < 0 ? rows.length : end + 1).map((r) => `${r.depth}:${rowText(r)}`);
+}
+/** What omp 19.4 draws for SVZ-SSH's `ssh … '<script>'` body once it ran (lab, real omp's pane). */
+const SSH_BODY = ["1:┌ remote/untraced: no per-command remote outcomes", "1:hostname", "1:docker --version", '1:for c in ["ci-1", "ci-2"]:', '2:print("%s\\\\n", f"{c}")', "1:└"];
+/** The values a script's rows show (`name=value`). */
+const valuesOf = (s: Json | undefined): string[] => (s?.rows ?? []).flatMap((r: Json) => (r.annotations ?? []).map((w: Json) => `${w.name}=${w.value}`));
+/** A script without the values its rows show (what omp ≥ 19.4's saved traces leave out). */
+const withoutValues = (s: Json | undefined): Json | undefined => s && { ...s, rows: (s.rows ?? []).map(({ annotations: _values, ...r }: Json) => r) };
 /** Where two JSON values differ (`path: a → b`), the first 20 places. */
 function jsonDiff(a: unknown, b: unknown, path = "$", out: string[] = []): string[] {
 	if (out.length >= 20) return out;
@@ -333,12 +353,14 @@ async function startAgent(link: Link, name: string): Promise<Agent> {
 	note("agent", `${name}: ${id}, omp ${omp.version ?? "?"} pid ${omp.pid}, session ${omp.sessionId}, file ${omp.sessionFile}`);
 	return { id, sid: omp.sessionId, file: omp.sessionFile, pid: omp.pid };
 }
-/** Runs `SVZ-RUN` in the agent and waits for the turn's end (the mock answered the result). */
-async function runBash(link: Link, a: Agent, session?: Session): Promise<void> {
-	const before = mockSteps().filter((l) => / → run-done/.test(l)).length;
-	await link.call("agent.prompt", { agentId: a.id, text: "SVZ-RUN please", images: [], delivery: "auto" });
-	note("PROMPT", `${a.id}: SVZ-RUN please`);
-	await until("the mock to answer the bash result", 120_000, () => mockSteps().filter((l) => / → run-done/.test(l)).length > before);
+/** Runs `SVZ-<KIND>` in the agent and waits for the turn's end (the mock answered the result). */
+async function runBash(link: Link, a: Agent, session?: Session, kind = "run"): Promise<void> {
+	const done = new RegExp(` → ${kind}-done`);
+	const prompt = `SVZ-${kind.toUpperCase()} please`;
+	const before = mockSteps().filter((l) => done.test(l)).length;
+	await link.call("agent.prompt", { agentId: a.id, text: prompt, images: [], delivery: "auto" });
+	note("PROMPT", `${a.id}: ${prompt}`);
+	await until("the mock to answer the bash result", 120_000, () => mockSteps().filter((l) => done.test(l)).length > before);
 	await until("the turn to end", 60_000, () => (["idle", "done"].includes(link.agent(a.id).state) || link.agent(a.id).column === "review") && (!session || session.bashRows().every((r) => finished(r))));
 }
 /** Mark done as the app does (`agent.archive` with `close`): after the undo window hostd parks the
@@ -432,8 +454,8 @@ async function main(): Promise<number> {
 	const a = await startAgent(link, "svl-a");
 	const connected = await soft(until("hostd.log to say the bridge connected", 15_000, () => hostdLog(0, new RegExp(`bridge connected.*session_id=${esc(a.sid)}`)).at(-1)));
 	note("hostd", connected ?? "no \"bridge connected\" line");
-	check(!!connected && /version=2\.8\.0/.test(connected), "1 bridge: hostd.log says the agent's bridge 2.8.0 connected", connected);
-	check(link.agent(a.id).omp?.version?.startsWith("19.3") === true, "1 bridge: the agent runs omp 19.3", link.agent(a.id).omp?.version);
+	check(!!connected && /version=2\.9\.0/.test(connected), "1 bridge: hostd.log says the agent's bridge 2.9.0 connected", connected);
+	check(link.agent(a.id).omp?.version?.startsWith("19.4") === true, "1 bridge: the agent runs omp 19.4", link.agent(a.id).omp?.version);
 
 	// 2 live
 	const live = await link.open(a.id);
@@ -451,6 +473,18 @@ async function main(): Promise<number> {
 	note("file", `call args ${JSON.stringify(saved.args)}; result details: timeoutSeconds=${saved.details?.timeoutSeconds} cwd=${saved.details?.cwd} trace=${saved.details?.trace ? `${JSON.stringify(saved.details.trace).length} B` : "none"} shellViz=${saved.details?.shellViz ? "yes" : "no"}`);
 	check(final?.view?.timeoutS === 60 && saved.details?.timeoutSeconds === 60, "2 live: the finished row has timeoutS 60 (details.timeoutSeconds)", { timeoutS: final?.view?.timeoutS, timeoutSeconds: saved.details?.timeoutSeconds });
 	check(final?.view?.cwd === "/tmp" && saved.details?.cwd === "/tmp", "2 live: cwd /tmp (omp hoisted `cd /tmp && ` into details.cwd)", { cwd: final?.view?.cwd, detailsCwd: saved.details?.cwd, command: final?.view?.command });
+
+	// 2 ssh: a call shaped like one a user reported; omp draws the ssh's script argument as a nested script
+	await runBash(link, a, live.session, "ssh");
+	const sshId: string = await until("the ssh bash row", 10_000, () => live.session.bashRows().find((r) => r.callId !== callId)?.callId);
+	const sshVersions = live.session.bash.get(sshId) ?? [];
+	for (const v of sshVersions) note("row", `${v.via} ${v.item.status} script: ${brief(scriptOf(v.item))}`);
+	const sshRunning = sshVersions.find((v) => scriptOf(v.item)?.running === true && sshBody(scriptOf(v.item)).length > 0);
+	check(!!sshRunning && jsonDiff(sshBody(scriptOf(sshRunning.item)), SSH_BODY).length === 0, "2 ssh: while it runs, the ssh's script shows as omp's nested script", sshRunning && sshBody(scriptOf(sshRunning.item)));
+	const sshFinal = scriptOf(live.session.items.get(`t:${sshId}`) ?? sshVersions.at(-1)?.item);
+	note("row", `ssh settled body: ${JSON.stringify(sshBody(sshFinal))}; values: ${JSON.stringify(valuesOf(sshFinal))}`);
+	check(settled(sshFinal) && jsonDiff(sshBody(sshFinal), SSH_BODY).length === 0, "2 ssh: once it ended, the nested script is still there (settled)", sshBody(sshFinal));
+	check(valuesOf(sshFinal).some((v) => /^w=\/dev\/shm\/x\./.test(v)) && valuesOf(sshFinal).includes("c=c"), "2 ssh: the ended script shows the values the run bound (omp 19.4 binds the run weakly; the bridge holds it)", valuesOf(sshFinal));
 
 	// 2 sub: a subagent of the agent runs the same bash call; the app's subagent viewer polls its
 	// transcript (`session.subagentTranscript`, rows read from the subagent's file)
@@ -496,7 +530,7 @@ async function main(): Promise<number> {
 	const oldPid = await stopHostd();
 	const hello = await captureHello(a.sid);
 	if (hello) note("hello", `pid ${hello.pid} session ${hello.sessionId} bridge ${hello.bridgeVersion} omp ${hello.ompVersion} caps ${JSON.stringify(hello.caps)}`);
-	check(hello?.bridgeVersion === "2.8.0" && hello?.caps?.shellViz === true && hello?.pid === a.pid, "1 bridge: the agent's bridge says hello 2.8.0 with caps.shellViz: true (probe.ts)", hello && { bridgeVersion: hello.bridgeVersion, pid: hello.pid, caps: hello.caps });
+	check(hello?.bridgeVersion === "2.9.0" && hello?.caps?.shellViz === true && hello?.pid === a.pid, "1 bridge: the agent's bridge says hello 2.9.0 with caps.shellViz: true (probe.ts)", hello && { bridgeVersion: hello.bridgeVersion, pid: hello.pid, caps: hello.caps });
 	const newPid = await startHostd();
 	check(newPid !== oldPid, "3 restart: a new tf-hostd runs", { oldPid, newPid });
 	link = new Link("attach-2");
@@ -515,12 +549,15 @@ async function main(): Promise<number> {
 	const seen = reopened.session.bash.get(callId) ?? [];
 	for (const v of seen) note("row", `${v.via} ${v.item.status} script: ${brief(scriptOf(v.item))}`);
 	check(seen.length > 0 && finished(seen.at(-1)?.item), "3 restart: the finished bash row came back from the session file", seen.map((v) => [v.via, v.item.status]));
-	const differs = jsonDiff(back, finalScript);
-	for (const d of differs) note("diff", `restart vs live: ${d}`);
-	check(!!back && settled(back) && differs.length === 0, "3 restart: it got its script again (the settled one it had live)", { back: brief(back), live: brief(finalScript) });
+	// omp ≥ 19.4 saves a result's trace without the values the run bound (`persistedShellTrace`).
+	const differs = jsonDiff(back, withoutValues(finalScript));
+	for (const d of differs) note("diff", `restart vs live (values left out): ${d}`);
+	check(!!back && settled(back) && differs.length === 0 && valuesOf(back).length === 0, "3 restart: it got its script again (the settled one it had live, without the values omp 19.4 leaves out of saved traces)", { back: brief(back), live: brief(finalScript), values: valuesOf(back) });
+	const sshBack = await soft(until("the ssh row to come back with its script", 30_000, () => scriptOf(reopened.session.items.get(`t:${sshId}`))));
+	check(settled(sshBack) && jsonDiff(sshBody(sshBack), SSH_BODY).length === 0 && valuesOf(sshBack).length === 0, "3 restart: the ssh row came back with its nested script, without values", { body: sshBody(sshBack), values: valuesOf(sshBack) });
 	if (seen.length && !scriptOf(seen[0]!.item)) note("row", `first shown without a script (${seen[0]!.via}), the script came in a later ${seen.find((v) => scriptOf(v.item))?.via ?? "-"}`);
 	else note("row", "the app's first view after the reconnect already had the script (the presentation beat the subscription)");
-	const presented = await soft(until("hostd.log \"bash scripts presented\" for the session", 15_000, () => hostdLog(mark, new RegExp(`bash scripts presented.*owner="?${esc(a.sid)}"?.*scripts=1`)).at(-1)));
+	const presented = await soft(until("hostd.log \"bash scripts presented\" for the session", 15_000, () => hostdLog(mark, new RegExp(`bash scripts presented.*owner="?${esc(a.sid)}"?.*scripts=[1-9]`)).at(-1)));
 	const asked = hostdLog(mark, new RegExp(`bridge request.*session_id="?${esc(a.sid)}"?.*op="?shellPresent`)).at(-1);
 	// In order: the bridge back, the resync's file read (rows without scripts), the trace sent to it, the scripts in.
 	for (const l of hostdLog(mark, new RegExp(`(bridge connected|session file read|bridge request.*shellPresent|bash scripts presented).*${esc(a.sid)}`))) note("hostd", l);
@@ -538,6 +575,8 @@ async function main(): Promise<number> {
 	const parkedRow = (parkedA.items as Json[]).find((i) => i.callId === callId);
 	note("read", `parked session.open ${a.id}: ${parkedAMs} ms, script: ${brief(scriptOf(parkedRow))}`);
 	check(settled(scriptOf(parkedRow)), "4 past: with another bridge connected, the parked session's first read has the script", brief(scriptOf(parkedRow)));
+	const parkedSsh = scriptOf((parkedA.items as Json[]).find((i) => i.callId === sshId));
+	check(settled(parkedSsh) && jsonDiff(sshBody(parkedSsh), SSH_BODY).length === 0, "4 past: the parked session's ssh call has its nested script", sshBody(parkedSsh));
 	t = Date.now();
 	const readA = await link.call("search.read", { file: a.file });
 	const readAMs = Date.now() - t;
@@ -622,7 +661,7 @@ async function main(): Promise<number> {
 	t = Date.now();
 	const settings = await link.call("omp.settings", { refresh: true });
 	note("settings", `omp.settings: ${Date.now() - t} ms, source ${settings.source}, omp ${settings.version}, ${settings.settings?.length} settings, config ${settings.configPath}`);
-	check(settings.source === "schema" && String(settings.version).startsWith("19.3") && settings.settings?.length > 100, "5 settings: omp.settings reads omp 19.3's schema (dump mode)", { source: settings.source, version: settings.version, n: settings.settings?.length });
+	check(settings.source === "schema" && String(settings.version).startsWith("19.4") && settings.settings?.length > 100, "5 settings: omp.settings reads omp 19.4's schema (dump mode)", { source: settings.source, version: settings.version, n: settings.settings?.length });
 	const creds = (settings.settings as Json[]).filter((s) => s.credential && s.type === "string");
 	const key = (["searxng.token", "hindsight.apiToken"].find((k) => creds.some((s) => s.id === k)) ?? creds[0]?.id) as string | undefined;
 	const secret = `svl-lab-secret-${crypto.randomUUID()}`;

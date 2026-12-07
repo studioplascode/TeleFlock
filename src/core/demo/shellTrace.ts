@@ -1,9 +1,10 @@
 /**
  * Bash calls omp's shell engine traced (`BashView.script`, bridge ≥ 2.8.0): ci measures how much a
- * CI run writes to disk. Its history has a finished run with the values it read and its timings;
- * its live turn opens mid-run on a second one, where two statements failed and `sleep 30` executes.
- * The rows are omp 19.3's own pseudo view of these commands (its tokens, ⟨…⟩ substitutions, idiom
- * badges, effect glyphs), as the bridge sends them.
+ * CI run writes to disk. Its history has a finished run with the values it read and its timings,
+ * and a call shaped like one a user reported, whose `ssh host '<script>'` body omp 19.4 draws as a
+ * nested script; its live turn opens mid-run on a second measurement, where two statements failed
+ * and `sleep 30` executes. The rows are omp's own pseudo view of these commands (its tokens, ⟨…⟩
+ * substitutions, idiom badges, effect glyphs, frames), as the bridge sends them.
  */
 import type { ShellRow, ShellScript, ShellSegment } from "../gen";
 import type { ScriptFrame, Step } from "./scripts";
@@ -55,6 +56,72 @@ export function hostWritesStep(): Step {
       ms: 30_140,
       output: ["written in 30 s: 1988 MiB", "      6 gh-runner", "      2 buildkit", "      1 turbo-cache", "      1 registry-mirror"],
       view: { type: "bash", command: HOST_COMMAND, output: "", exitCode: 0, background: false, timedOut: false, timeoutS: 90, script: { rows: HOST_ROWS, traced: true } },
+    },
+  };
+}
+
+// ------------------------------------------------------------------ a remote script (history)
+
+const REMOTE_COMMAND = `sleep 1; cd /tmp; umask 077; w=$(mktemp -d /dev/shm/x.XXXX); trap 'rm -rf "$w"' EXIT; for c in a b c; do printf '%s\\n' "$c"; done; ssh -o BatchMode=yes -o ConnectTimeout=2 root@127.0.0.9 'hostname
+docker --version
+for c in ci-1 ci-2; do printf "%s\\n" "$c"; done'`;
+
+const remoteLoop = (...items: string[]): ShellSegment[] => [
+  seg("for ", "kw"),
+  seg("c", "var def"),
+  seg(" in ", "kw"),
+  seg("[", "op"),
+  ...items.flatMap((s, i) => (i ? [seg(", ", "op"), seg(s, "str")] : [seg(s, "str")])),
+];
+const printC: ShellSegment[] = [seg("print(", "fn"), seg('"%s\\\\n"', "str"), seg(", ", "op"), seg('f"{c}"', "str"), seg(")", "op")];
+const frame = (text: string, depth: number): ShellRow => ({ depth, segments: [seg(text, "frame")] });
+
+/** omp 19.4.8's script of REMOTE_COMMAND once it ran (lab `svd`, the bridge's end frame verbatim). */
+const REMOTE_ROWS: ShellRow[] = [
+  ok(row(seg("sleep", "cmd"), seg(" "), seg("1", "arg")), { meta: "1.00s" }),
+  ok(row(seg("cd", "cmd"), seg(" "), seg("/tmp", "arg"))),
+  ok(row(seg("umask", "cmd"), seg(" "), seg("077", "arg"))),
+  ok(row(seg('w = ⟨mktemp "-d" "/dev/shm/x.XXXX"⟩', "var def")), { annotations: [{ name: "w", value: "/dev/shm/x.iMiy" }] }),
+  ok(row(seg("trap", "cmd"), seg(" "), seg('rm -rf "$w"', "arg"), seg(" "), seg("EXIT", "arg"))),
+  {
+    depth: 0,
+    segments: [...remoteLoop('"a"', '"b"').map((s) => (s.style === "str" ? { ...s, state: "ok" as const } : s)), seg(", ", "op"), { text: "+1 more", style: "chip", tip: "a\nb\nc" }, seg("]", "op"), seg(":", "op")],
+    meta: "↻ 3",
+    annotations: [{ name: "c", value: "c" }],
+  },
+  { depth: 1, state: "ok", segments: printC },
+  {
+    depth: 0,
+    state: "fail",
+    segments: [{ text: "ssh", style: "cmd", state: "fail" }, ...[" ", "-o", " ", "BatchMode=yes", " ", "-o", " ", "ConnectTimeout=2", " ", "root@127.0.0.9", " "].map((t) => seg(t, t === " " ? undefined : "arg")), seg("⟦script ↓⟧", "chip emb")],
+    effects: [{ kind: "network", glyph: "⇅", label: "ssh → remote (heuristic, not a safety guarantee)" }],
+    meta: "exit 255 · 31ms",
+  },
+  frame("┌ remote/untraced: no per-command remote outcomes", 1),
+  { depth: 1, segments: [seg("hostname", "cmd")] },
+  { depth: 1, segments: [seg("docker", "cmd"), seg(" "), seg("--version", "arg")] },
+  { depth: 1, segments: [...remoteLoop('"ci-1"', '"ci-2"'), seg("]", "op"), seg(":", "op")] },
+  { depth: 2, segments: printC },
+  frame("└", 1),
+  frame("┌ read at runtime · not in the command text", 0),
+  ok(row(seg("rm", "cmd"), seg(" "), seg("-rf", "arg"), seg(" "), seg('f"{w}"', "arg")), { effects: [{ kind: "destructive", glyph: "×", label: "rm -rf (heuristic, not a safety guarantee)" }] }),
+  frame("└", 0),
+];
+
+/** ci's history: a remote check over ssh, its script argument drawn as omp's nested script. */
+export function remoteScriptStep(): Step {
+  return {
+    t: "tool",
+    spec: {
+      tool: "bash",
+      title: REMOTE_COMMAND.split("\n")[0] ?? "",
+      intent: "Checking the runner host over ssh",
+      args: { command: REMOTE_COMMAND, timeout: 60 },
+      ms: 1_110,
+      output: ["a", "b", "c", "ssh: connect to host 127.0.0.9 port 22: Connection refused"],
+      exitCode: 255,
+      error: "exit code 255",
+      view: { type: "bash", command: REMOTE_COMMAND, output: "", exitCode: 255, background: false, timedOut: false, timeoutS: 60, script: { rows: REMOTE_ROWS, traced: true } },
     },
   };
 }

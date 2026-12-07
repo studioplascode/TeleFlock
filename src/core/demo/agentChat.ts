@@ -1,7 +1,8 @@
-import type { AgentChatInfo, AgentChatLog, AgentChatMessage, IrcReceipt, Subagent, TranscriptItem } from "@/core/gen";
+import type { AgentChatInfo, AgentChatLog, AgentChatMessage, AgentMeshInfo, AgentMeshView, IrcReceipt, MeshInstance, MeshMessage, MeshPeer, MeshState, Subagent, TranscriptItem } from "@/core/gen";
 import { apiError } from "../errors";
 import { ircOf } from "../irc";
 import type { AgentSim } from "./agent";
+import { HOME } from "./data";
 import { poolTurn, type SubagentSpec } from "./scripts";
 
 /**
@@ -16,12 +17,19 @@ import { poolTurn, type SubagentSpec } from "./scripts";
  * What omp queued for a busy recipient (`injected`) is `received` once the recipient takes it in,
  * when its current step ends (QueryScout takes Main's answer in only after a long run).
  * Messages get ids in the order they appear and a log revision on every change, like tf-hostd's.
+ * forge's omp instances also write to each other across instances (omp's agent mesh, `mesh.rs`):
+ * limits asks pool about its connection cap and pool answers while limits is busy (queued, then
+ * delivered), quota and limits settle a column, ci answers an omp outside herdr (the release
+ * checklist), and quota's last ask is refused because it spent omp's budget with limits. Each
+ * message shows in both ends' logs and transcripts, and once in `host.agentMesh`.
  */
 
 export interface AgentChatDeps {
   /** forge plays a tf-hostd ≥ 0.9.0; studio-pc one before (no log: the app shows transcript rows). */
   supported(): boolean;
   now(): number;
+  /** The host's agents (the mesh's ends). */
+  sims(): Iterable<AgentSim>;
 }
 
 const MAIN = "Main";
@@ -210,7 +218,8 @@ function transcriptDrafts(items: readonly TranscriptItem[], now: number, tree: T
   const out: Draft[] = [];
   for (const row of items) {
     const e = ircOf(row);
-    if (!e || e.at >= before) continue;
+    // The mesh's rows are its script's (`meshDrafts`).
+    if (!e || e.at >= before || row.id.startsWith(MESH_ROW)) continue;
     const m = e.message;
     const key = `row:${row.id}`;
     if (m.messageId) keyOf.set(m.messageId, key);
@@ -227,6 +236,82 @@ function transcriptDrafts(items: readonly TranscriptItem[], now: number, tree: T
     out.push({ key, from: MAIN, to, broadcast: m.broadcast || m.peer === "all", text: m.text, at: e.at, replyTo, wakeRelay: m.wakeRelay, progress: false, receipts });
   }
   return out;
+}
+
+// ── omp's agent mesh ──
+
+/** An omp instance on forge that isn't a TeleFlock agent (started outside herdr). */
+const RELEASE = { id: "release", pid: 51_234, sessionId: "01JRELEASEXX7K", title: "Release checklist", cwd: `${HOME}/code/infra` };
+/** Transcript rows of the mesh start so (`meshTranscripts`). */
+const MESH_ROW = "mesh-";
+
+/**
+ * What forge's instances say to each other, ms after the demo's first look at the mesh: agents by
+ * id. `outcome`: omp's for the sender (`injected`: the recipient was busy and takes it in
+ * `takeIn` later; `refused`: the sender spent omp's budget with the recipient).
+ */
+interface MeshLine {
+  key: string;
+  at: number;
+  from: string;
+  to: string;
+  text: string;
+  replyTo?: string;
+  outcome: "woken" | "injected" | "refused";
+  takeIn?: number;
+}
+
+const MESH: MeshLine[] = [
+  { key: "cap", at: 4_000, from: "limits", to: "pool", text: "Is the pool still capped at 16 connections? My sliding window does one `UPDATE` per request on `tenant_limits`.", outcome: "woken" },
+  { key: "cap-yes", at: 11_000, from: "pool", to: "limits", replyTo: "cap", text: "Yes, 16, and the p99 knee sits right there (`bench/size16.json`). Batch the counter writes or they queue behind the pool.", outcome: "injected", takeIn: 6_000 },
+  { key: "column", at: 17_000, from: "quota", to: "limits", text: "Which column holds the per-tenant limit? The backfill needs it.", outcome: "injected", takeIn: 3_000 },
+  { key: "column-is", at: 24_000, from: "limits", to: "quota", replyTo: "column", text: "`tenant_limits.rpm` (int, per minute). Migration `0042` adds it; it's on my branch.", outcome: "woken" },
+  { key: "ship", at: 30_000, from: RELEASE.id, to: "ci", text: "Is the bun cache change safe to ship today?", outcome: "injected", takeIn: 4_000 },
+  { key: "ship-yes", at: 37_000, from: "ci", to: RELEASE.id, replyTo: "ship", text: "Yes: 96% cache hits over the last 20 runs, and the key includes `bun.lock`.", outcome: "woken" },
+  { key: "burst", at: 44_000, from: "quota", to: "limits", text: "Could you also add a `burst` column while you're in there?", outcome: "refused" },
+  { key: "heads-up", at: 50_000, from: "limits", to: "pool", text: "Heads-up: `burst` adds a second write per request. Still fine at 16?", outcome: "injected", takeIn: 45_000 },
+];
+
+/** Where forge's instances stand in the mesh, by agent (the rest joined). */
+const MESH_STATE: Record<string, { mesh: MeshState; note?: string }> = {
+  reconnect: { mesh: "off", note: "omp's task.crossInstance setting is off for this agent." },
+  hero: { mesh: "unavailable", note: "Not connected to the agent mesh. omp's daemon has no agents room (an older omp started it) or none runs. Restart the agent to try again." },
+  deps: { mesh: "unknown", note: "TeleFlock reaches this omp without its bridge." },
+  flaky: { mesh: "unknown", note: "TeleFlock reaches this omp without its bridge." },
+};
+
+/** An end of a mesh line: a forge agent's omp, or the release checklist. */
+interface MeshEnd {
+  id: string;
+  pid: number;
+  sessionId: string;
+  title: string;
+  cwd?: string;
+  sim?: AgentSim;
+}
+
+/** The sender's receipt as of `now`: pending until omp settles it, then omp's outcome; what it queued is `received` once the recipient takes it in. */
+function meshReceipt(l: MeshLine, at: number, now: number, to: number): IrcReceipt {
+  const address = String(to);
+  if (now < at + SETTLE_MS) return { to: address, outcome: "pending" };
+  if (l.outcome === "refused") return { to: address, outcome: "failed", error: `Refused: instance ${to} accepts at most 20 messages per 10 minutes from one peer until its user types.` };
+  if (l.outcome === "injected") return { to: address, outcome: now >= at + SETTLE_MS + (l.takeIn ?? TAKE_IN_MS) ? "received" : "injected" };
+  return { to: address, outcome: l.outcome };
+}
+
+/** When the recipient's transcript has it (never: refused). */
+function meshTakenAt(l: MeshLine, at: number): number | undefined {
+  if (l.outcome === "refused") return undefined;
+  return at + SETTLE_MS + (l.outcome === "injected" ? (l.takeIn ?? TAKE_IN_MS) : 0);
+}
+
+/** The host's mesh view as last exported, for its revisions. */
+interface MeshLog {
+  epoch: string;
+  rev: number;
+  shapes: Map<string, string>;
+  revs: Map<string, number>;
+  announced: number;
 }
 
 /** What the user sent from the app (`agent.subagent` chat): one message per text, a broadcast's requests together. */
@@ -254,6 +339,11 @@ interface Log {
 
 export class DemoAgentChat {
   private readonly logs = new WeakMap<AgentSim, Log>();
+  /** When the mesh's script starts (the demo's first look at it). */
+  private meshBase: number | undefined;
+  /** The mesh rows put into transcripts, by row id: their shape. */
+  private readonly meshRows = new Map<string, string>();
+  private mesh: MeshLog | undefined;
 
   constructor(private readonly deps: AgentChatDeps) {}
 
@@ -270,10 +360,11 @@ export class DemoAgentChat {
   private sync(sim: AgentSim): Log {
     const log = this.logOf(sim);
     const now = this.deps.now();
+    this.meshTranscripts(now);
     // pool's own rows from its task on are the script's; any before it (and other sessions') are as the transcript has them.
     const tree = treeOf(sim.subagents);
     const pool = poolDrafts(sim.subagents, now, tree);
-    const drafts = [...transcriptDrafts(sim.items, now, tree, pool?.t0), ...(pool?.drafts ?? [])];
+    const drafts = [...transcriptDrafts(sim.items, now, tree, pool?.t0), ...(pool?.drafts ?? []), ...this.meshDrafts(sim, now)];
     for (const u of log.user) {
       const receipts = u.to.map((t) => ({ to: t, outcome: now >= takenAt(t, u.at, TAKE_IN_MS, tree.ended) ? "received" : "injected" }));
       drafts.push({ key: `user:${u.n}`, from: USER, to: u.to, broadcast: u.broadcast, text: u.text, at: u.at, wakeRelay: false, progress: false, receipts });
@@ -291,6 +382,133 @@ export class DemoAgentChat {
       log.messages.set(id, { ...msg, rev: log.rev });
     }
     return log;
+  }
+
+  // ── omp's agent mesh ──
+
+  /** The ends of the mesh: forge's live omp agents (by agent id) and the release checklist. */
+  private meshEnds(): Map<string, MeshEnd> {
+    const ends = new Map<string, MeshEnd>([[RELEASE.id, { ...RELEASE }]]);
+    for (const sim of this.deps.sims()) {
+      const omp = sim.agent.omp;
+      if (!sim.omp || !omp?.pid || !omp.sessionId || sim.agent.archived) continue;
+      ends.set(sim.agent.id, { id: sim.agent.id, pid: omp.pid, sessionId: omp.sessionId, title: sim.agent.title, cwd: sim.agent.cwd, sim });
+    }
+    return ends;
+  }
+
+  /** The script's lines said by `now`, with both ends. */
+  private meshLines(now: number): { line: MeshLine; at: number; from: MeshEnd; to: MeshEnd }[] {
+    if (!this.deps.supported()) return [];
+    this.meshBase ??= now;
+    const ends = this.meshEnds();
+    const out: { line: MeshLine; at: number; from: MeshEnd; to: MeshEnd }[] = [];
+    for (const line of MESH) {
+      const at = this.meshBase + line.at;
+      const from = ends.get(line.from);
+      const to = ends.get(line.to);
+      if (at <= now && from && to) out.push({ line, at, from, to });
+    }
+    return out;
+  }
+
+  /** A session's end of the mesh: what its omp sent (with omp's receipt), and what reached it. */
+  private meshDrafts(sim: AgentSim, now: number): Draft[] {
+    const out: Draft[] = [];
+    for (const { line, at, from, to } of this.meshLines(now)) {
+      const key = `mesh:${line.key}`;
+      const replyTo = line.replyTo ? `mesh:${line.replyTo}` : undefined;
+      const base = { key, broadcast: false, text: line.text, at, replyTo, wakeRelay: false, progress: false };
+      if (from.sim === sim) out.push({ ...base, from: MAIN, to: [String(to.pid)], receipts: [meshReceipt(line, at, now, to.pid)] });
+      const taken = meshTakenAt(line, at);
+      if (to.sim === sim && taken !== undefined && now >= taken) out.push({ ...base, from: String(from.pid), to: [MAIN], receipts: [{ to: MAIN, outcome: "received" }] });
+    }
+    return out;
+  }
+
+  /** The mesh's rows in the transcripts of the agents it involves: a send as omp's tool row shows it, what reached an agent once it took it in. */
+  private meshTranscripts(now: number): void {
+    for (const { line, at, from, to } of this.meshLines(now)) {
+      const replyTo = line.replyTo ? `${MESH_ROW}${line.replyTo}` : undefined;
+      if (from.sim) {
+        const receipt = meshReceipt(line, at, now, to.pid);
+        this.meshRow(from.sim, { kind: "irc", id: `${MESH_ROW}${line.key}`, at, message: { direction: "out", peer: String(to.pid), text: line.text, replyTo, broadcast: false, wakeRelay: false, fromParent: false, receipts: [receipt], sentAt: at, peerLabel: to.title } });
+      }
+      const taken = meshTakenAt(line, at);
+      if (to.sim && taken !== undefined && now >= taken) {
+        this.meshRow(to.sim, { kind: "irc", id: `${MESH_ROW}${line.key}-in`, at: taken, message: { direction: "in", peer: String(from.pid), text: line.text, messageId: `${MESH_ROW}${line.key}`, replyTo, broadcast: false, wakeRelay: false, fromParent: false, receipts: [], sentAt: at, peerLabel: from.title } });
+      }
+    }
+  }
+
+  private meshRow(sim: AgentSim, item: TranscriptItem): void {
+    const shape = JSON.stringify(item);
+    if (this.meshRows.get(item.id) === shape) return;
+    this.meshRows.set(item.id, shape);
+    sim.addRow(item);
+  }
+
+  /** Who the log's addresses of other instances are (`AgentChatLog.peers`). */
+  private meshPeers(log: Log): MeshPeer[] {
+    const byPid = new Map([...this.meshEnds().values()].map((e) => [String(e.pid), e]));
+    const peers: MeshPeer[] = [];
+    const seen = new Set<string>();
+    for (const m of log.messages.values()) {
+      for (const address of [m.from, ...m.to]) {
+        const end = byPid.get(address);
+        if (!end || seen.has(address)) continue;
+        seen.add(address);
+        peers.push({ address, pid: end.pid, ...(end.sim ? { agentId: end.id } : {}), sessionId: end.sessionId, title: end.title, cwd: end.cwd });
+      }
+    }
+    return peers;
+  }
+
+  /** The host's view (`host.agentMesh`): forge's instances and their place in the mesh, each message once. */
+  private meshView(now: number): AgentMeshView {
+    const mesh = (this.mesh ??= { epoch: `mesh-${Math.round(now).toString(36)}`, rev: 0, shapes: new Map(), revs: new Map(), announced: -1 });
+    const lines = this.meshLines(now);
+    const instances: MeshInstance[] = [...this.meshEnds().values()].map((e) => {
+      const state = MESH_STATE[e.id];
+      return { key: e.sessionId, pid: e.pid, ...(e.sim ? { agentId: e.id, status: e.sim.agent.state } : {}), sessionId: e.sessionId, title: e.title, cwd: e.cwd, mesh: state?.mesh ?? "joined", ...(state?.note ? { meshNote: state.note } : {}) };
+    });
+    const ids = new Map(MESH.map((l, i) => [l.key, `x${i + 1}`]));
+    const messages: MeshMessage[] = lines.map(({ line, at, from, to }) => {
+      const id = ids.get(line.key) as string;
+      const replyTo = line.replyTo ? ids.get(line.replyTo) : undefined;
+      const msg = { id, from: { instance: from.sessionId, agent: MAIN }, to: { instance: to.sessionId, agent: MAIN }, text: line.text, at, ...(replyTo ? { replyTo } : {}), progress: false, wakeRelay: false, receipt: meshReceipt(line, at, now, to.pid) };
+      const shape = JSON.stringify(msg);
+      if (mesh.shapes.get(id) !== shape) {
+        mesh.shapes.set(id, shape);
+        mesh.rev += 1;
+        mesh.revs.set(id, mesh.rev);
+      }
+      return { ...msg, rev: mesh.revs.get(id) ?? mesh.rev };
+    });
+    const shape = JSON.stringify(instances);
+    if (mesh.shapes.get("instances") !== shape) {
+      mesh.shapes.set("instances", shape);
+      mesh.rev += 1;
+    }
+    return { epoch: mesh.epoch, rev: mesh.rev, instances, messages, truncated: false };
+  }
+
+  /** `host.agentMesh` (tf-hostd ≥ 0.9.8; studio-pc plays an older one). */
+  meshPage(): AgentMeshView {
+    if (!this.deps.supported()) throw apiError("unknown_method", "unknown method: host.agentMesh");
+    return this.meshView(this.deps.now());
+  }
+
+  /** Moves the mesh on (its rows into transcripts); `HostInfo.agentMesh` when it changed since last asked (none on studio-pc). */
+  tickMesh(): AgentMeshInfo | undefined {
+    if (!this.deps.supported()) return undefined;
+    const now = this.deps.now();
+    this.meshTranscripts(now);
+    const view = this.meshView(now);
+    const mesh = this.mesh as MeshLog;
+    if (mesh.announced === view.rev) return undefined;
+    mesh.announced = view.rev;
+    return { epoch: view.epoch, rev: view.rev, count: view.messages.length, joined: view.instances.filter((i) => i.mesh === "joined").length };
   }
 
   /** `SessionMeta.agentChat` (none from a host before 0.9.0). */
@@ -316,7 +534,8 @@ export class DemoAgentChat {
     const after = p.epoch === log.epoch && typeof p.after === "number" ? p.after : undefined;
     const seq = (id: string) => Number(id.slice(1));
     const messages = [...log.messages.values()].filter((m) => after === undefined || m.rev > after).sort((a, b) => a.at - b.at || seq(a.id) - seq(b.id));
-    return { epoch: log.epoch, rev: log.rev, messages, reset: after === undefined, truncated: false, live: true };
+    const peers = this.meshPeers(log);
+    return { epoch: log.epoch, rev: log.rev, messages, reset: after === undefined, truncated: false, live: true, ...(peers.length ? { peers } : {}) };
   }
 
   /** Subagent `to` took in Main's message sent at `at`, so its own transcript shows it (as omp writes it when the subagent takes it in). */
