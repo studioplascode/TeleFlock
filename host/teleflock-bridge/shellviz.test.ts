@@ -694,7 +694,7 @@ describe("the script view against a fake hostd", () => {
 	test("hello announces caps.shellViz; a bash call goes out as scripts, never as its trace; a resync replays the running call's script", async () => {
 		const hostd = await startHostd();
 		const omp = await bridgedOmp(hostd);
-		expect(hostd.lines.find(l => l.t === "hello")).toMatchObject({ bridgeVersion: "2.9.0", caps: { shellViz: true } });
+		expect(hostd.lines.find(l => l.t === "hello")).toMatchObject({ bridgeVersion: "2.9.1", caps: { shellViz: true } });
 		await hostd.request("liveSubscribe");
 
 		omp.emit({ type: "agent_start" });
@@ -741,7 +741,7 @@ describe("the script view against a fake hostd", () => {
 		const hostd = await startHostd();
 		const viz = fakeShellViz194();
 		const omp = await bridgedOmp(hostd, { viz, version: "19.4.8" });
-		expect(hostd.lines.find(l => l.t === "hello")).toMatchObject({ bridgeVersion: "2.9.0", ompVersion: "19.4.8", caps: { shellViz: true } });
+		expect(hostd.lines.find(l => l.t === "hello")).toMatchObject({ bridgeVersion: "2.9.1", ompVersion: "19.4.8", caps: { shellViz: true } });
 		await hostd.request("liveSubscribe");
 
 		omp.emit({ type: "agent_start" });
@@ -830,7 +830,7 @@ describe("present mode (TF_OMP_SHELLVIZ_IN / TF_OMP_SHELLVIZ_OUT)", () => {
 			await until(() => exits.length > 0);
 			expect(exits).toEqual([0]);
 			expect(fs.existsSync(input)).toBe(false);
-			expect(JSON.parse(fs.readFileSync(out, "utf8"))).toEqual({ bridgeVersion: "2.9.0", ompVersion: omp, scripts: [script, null, null] });
+			expect(JSON.parse(fs.readFileSync(out, "utf8"))).toEqual({ bridgeVersion: "2.9.1", ompVersion: omp, scripts: [script, null, null] });
 			expect(fs.readdirSync(dir)).toEqual(["out.json"]);
 			expect(handlers).toEqual([]);
 		});

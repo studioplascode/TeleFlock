@@ -29,7 +29,6 @@ const MAX_SESSIONS: usize = 256;
 pub enum Group {
     Read,
     Dispatch,
-    Message,
     Automations,
     Notify,
 }
@@ -39,7 +38,6 @@ impl Group {
         match self {
             Self::Read => p.read,
             Self::Dispatch => p.dispatch,
-            Self::Message => p.message,
             Self::Automations => p.automations,
             Self::Notify => p.notify,
         }
@@ -50,7 +48,6 @@ impl Group {
         match self {
             Self::Read => "read",
             Self::Dispatch => "dispatch",
-            Self::Message => "message",
             Self::Automations => "automations",
             Self::Notify => "notify",
         }
@@ -61,7 +58,6 @@ impl Group {
         match self {
             Self::Read => "Reading TeleFlock (board, usage, activity, automations)",
             Self::Dispatch => "Starting agents",
-            Self::Message => "Messaging other agents",
             Self::Automations => "Changing automations",
             Self::Notify => "Notifying the user",
         }
@@ -221,7 +217,7 @@ fn load(file: &Path) -> AgentToolsPolicy {
         Err(e) => error!(file = %file.display(), "the agent tools policy is unreadable ({why}) and could not be kept aside ({e}); every group asks until it is saved again"),
     }
     let ask = AgentToolMode::Ask;
-    AgentToolsPolicy { read: ask, dispatch: ask, message: ask, automations: ask, notify: ask }
+    AgentToolsPolicy { read: ask, dispatch: ask, automations: ask, notify: ask }
 }
 
 #[cfg(test)]
@@ -250,7 +246,7 @@ mod tests {
         let p = Policy::open(dir.path());
         p.grant("s1", "main", Group::Dispatch);
         assert!(p.granted("s1", "main", Group::Dispatch));
-        assert!(!p.granted("s1", "main", Group::Message), "another group");
+        assert!(!p.granted("s1", "main", Group::Notify), "another group");
         assert!(!p.granted("s1", "sub-1", Group::Dispatch), "a subagent of the session");
         assert!(!p.granted("s2", "main", Group::Dispatch), "another session");
         for i in 0..MAX_SESSIONS {
@@ -265,14 +261,14 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let p = Policy::open(dir.path());
         assert_eq!(p.get(), AgentToolsPolicy::default());
-        let set = AgentToolsSetParams { dispatch: Some(Allow), notify: Some(Off), read: None, message: None, automations: None };
+        let set = AgentToolsSetParams { dispatch: Some(Allow), notify: Some(Off), read: None, automations: None };
         p.set(&set).unwrap();
         let again = Policy::open(dir.path()).get();
-        assert_eq!((again.read, again.dispatch, again.message, again.notify), (Allow, Allow, Ask, Off));
+        assert_eq!((again.read, again.dispatch, again.automations, again.notify), (Allow, Allow, Ask, Off));
 
         std::fs::write(dir.path().join(FILE), b"{ not json").unwrap();
         let closed = Policy::open(dir.path()).get();
-        assert_eq!((closed.read, closed.dispatch, closed.message, closed.automations, closed.notify), (Ask, Ask, Ask, Ask, Ask));
+        assert_eq!((closed.read, closed.dispatch, closed.automations, closed.notify), (Ask, Ask, Ask, Ask));
         let kept: Vec<_> = std::fs::read_dir(dir.path()).unwrap().filter_map(|e| e.ok()).filter(|e| e.file_name().to_string_lossy().starts_with("agent-tools.json.bad-")).collect();
         assert_eq!(kept.len(), 1, "the damaged bytes are kept aside");
     }

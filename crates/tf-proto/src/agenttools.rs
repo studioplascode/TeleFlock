@@ -1,8 +1,8 @@
 //! TeleFlock's agent tools (`teleflock_*`, bridge 2.9.0, hosts ≥ 0.9.8; architecture §3.37): what an
 //! omp agent on a host may do through TeleFlock (read the board, usage, activity and automations;
-//! start agents; message other agents; change automations; notify the user) and the host's policy
-//! for each group of them (`host.agentTools`, `host.agentToolsSet`). Hosts before 0.9.8 answer
-//! `unknown_method`.
+//! start agents; change automations; notify the user) and the host's policy for each group of them
+//! (`host.agentTools`, `host.agentToolsSet`). Hosts before 0.9.8 answer `unknown_method`. Messages
+//! between agents are omp's own (`agent://`): 0.9.9 dropped `teleflock_message` and its group.
 
 wire_enum! {
     /// What agents on a host may do with one group of TeleFlock's agent tools.
@@ -28,8 +28,6 @@ wire_struct! {
         pub read: AgentToolMode,
         /// `teleflock_dispatch`: start a new agent in a new worktree, a folder or a chat. Default `ask`.
         pub dispatch: AgentToolMode,
-        /// `teleflock_message`: steer another agent or queue it a message. Default `ask`.
-        pub message: AgentToolMode,
         /// `teleflock_automation`: create, change, turn on or off, run now and delete automations.
         /// Default `ask`.
         pub automations: AgentToolMode,
@@ -43,7 +41,6 @@ impl Default for AgentToolsPolicy {
         Self {
             read: AgentToolMode::Allow,
             dispatch: AgentToolMode::Ask,
-            message: AgentToolMode::Ask,
             automations: AgentToolMode::Ask,
             notify: AgentToolMode::Ask,
         }
@@ -55,7 +52,6 @@ wire_struct! {
     pub struct AgentToolsSetParams {
         pub read: Option<AgentToolMode>,
         pub dispatch: Option<AgentToolMode>,
-        pub message: Option<AgentToolMode>,
         pub automations: Option<AgentToolMode>,
         pub notify: Option<AgentToolMode>,
     }
@@ -67,7 +63,6 @@ impl AgentToolsPolicy {
         for (slot, set) in [
             (&mut self.read, p.read),
             (&mut self.dispatch, p.dispatch),
-            (&mut self.message, p.message),
             (&mut self.automations, p.automations),
             (&mut self.notify, p.notify),
         ] {
@@ -84,18 +79,21 @@ mod tests {
     use super::*;
 
     /// Reads are allowed and every action asks until the user says otherwise; a stored policy that
-    /// lacks a group (one added later) takes that group's default, not a parse error.
+    /// lacks a group (one added later) takes that group's default, and one that names a group no
+    /// longer there (`message`, hosts ≤ 0.9.8) still loads, not a parse error.
     #[test]
     fn defaults_and_missing_groups() {
         let p: AgentToolsPolicy = serde_json::from_value(serde_json::json!({ "dispatch": "off" })).unwrap();
         assert_eq!(p, AgentToolsPolicy { dispatch: AgentToolMode::Off, ..AgentToolsPolicy::default() });
-        assert_eq!(serde_json::to_value(AgentToolsPolicy::default()).unwrap(), serde_json::json!({ "read": "allow", "dispatch": "ask", "message": "ask", "automations": "ask", "notify": "ask" }));
+        let old: AgentToolsPolicy = serde_json::from_value(serde_json::json!({ "message": "allow", "notify": "off" })).unwrap();
+        assert_eq!(old, AgentToolsPolicy { notify: AgentToolMode::Off, ..AgentToolsPolicy::default() });
+        assert_eq!(serde_json::to_value(AgentToolsPolicy::default()).unwrap(), serde_json::json!({ "read": "allow", "dispatch": "ask", "automations": "ask", "notify": "ask" }));
     }
 
     #[test]
     fn set_changes_only_the_named_groups() {
-        let set = AgentToolsSetParams { notify: Some(AgentToolMode::Allow), read: Some(AgentToolMode::Off), dispatch: None, message: None, automations: None };
+        let set = AgentToolsSetParams { notify: Some(AgentToolMode::Allow), read: Some(AgentToolMode::Off), dispatch: None, automations: None };
         let p = AgentToolsPolicy::default().with(&set);
-        assert_eq!((p.read, p.dispatch, p.message, p.automations, p.notify), (AgentToolMode::Off, AgentToolMode::Ask, AgentToolMode::Ask, AgentToolMode::Ask, AgentToolMode::Allow));
+        assert_eq!((p.read, p.dispatch, p.automations, p.notify), (AgentToolMode::Off, AgentToolMode::Ask, AgentToolMode::Ask, AgentToolMode::Allow));
     }
 }

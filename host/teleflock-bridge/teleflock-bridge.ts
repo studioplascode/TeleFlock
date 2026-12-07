@@ -173,8 +173,11 @@ import type {
  *           owner copy (subagents' too), with timeouts, failed when the connection goes. A call hostd
  *           answers `approval_required` asks the user (the main session's select, raced against
  *           TeleFlock: Allow once, Allow for this session, Deny) and goes again with the answer.
+ *  2.9.1: TeleFlock 0.9.9: `teleflock_message` is gone. Agents message each other through omp's own
+ *         agent messages (`agent://<pid>`, the `mesh` above), which wake the recipient and bring its
+ *         reply back; hostd ≥ 0.9.9 answers a `message` call `unknown_method`.
  */
-const BRIDGE_VERSION = "2.9.0";
+const BRIDGE_VERSION = "2.9.1";
 const PROTOCOL = 1;
 const RETRY_MS = 5_000;
 const TICK_MS = 1_000;
@@ -7716,23 +7719,6 @@ export const AGENT_TOOLS: readonly AgentToolSpec[] = [
 		parameters: z => ({
 			agent: z.string().optional().describe("An agent's name or id: show that agent in full. Leave out for the whole board."),
 			state: z.enum(["needs", "working", "idle", "done"]).optional().describe("Only agents in this state: needs (waits for the user), working, idle (finished a turn), done."),
-		}),
-	},
-	{
-		name: "teleflock_message",
-		label: "Message an agent",
-		method: "message",
-		summary: "Send another agent on this host a message: a working one reads it at its next step (or after its turn with follow_up), an idle or done one starts on it.",
-		description: [
-			"Send another agent on this host's TeleFlock board a message, as if the user typed it into that agent's session: a working agent reads it at its next step (with `follow_up`, once its current turn ends), an idle one starts a turn on it, a done one resumes with it. It arrives with a first line naming you and saying how to answer; the user sees it in that agent's transcript.",
-			"Its reply does not come back to you: check on it with teleflock_agents, or ask it to answer with teleflock_message. For a back-and-forth with an agent of another omp process on this machine, omp's own agent messages are the better path when they are on (`write agent://<pid>`, peers listed by `read agent://peers`): they wake the agent and bring its reply back to you. teleflock_message reaches any agent on the board by its TeleFlock name, idle and done ones included.",
-			ASKS_FIRST,
-		].join("\n"),
-		approval: "read",
-		parameters: z => ({
-			agent: z.string().describe("The agent's name or id on the board (teleflock_agents lists them)."),
-			text: z.string().describe("The message: what you need from it, self-contained."),
-			follow_up: z.boolean().optional().describe("Wait until its current turn ends instead of steering it now."),
 		}),
 	},
 	{

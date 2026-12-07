@@ -8,11 +8,11 @@ import { apiError } from "../errors";
  */
 
 const METHODS: Record<string, true> = { "host.agentTools": true, "host.agentToolsSet": true };
-const GROUPS = ["read", "dispatch", "message", "automations", "notify"] as const;
+const GROUPS = ["read", "dispatch", "automations", "notify"] as const;
 const MODES: Record<string, true> = { allow: true, ask: true, off: true };
 
 export class DemoAgentTools {
-  private policy: AgentToolsPolicy = { read: "allow", dispatch: "ask", message: "ask", automations: "ask", notify: "ask" };
+  private policy: AgentToolsPolicy = { read: "allow", dispatch: "ask", automations: "ask", notify: "ask" };
 
   constructor(private readonly supported: () => boolean) {}
 

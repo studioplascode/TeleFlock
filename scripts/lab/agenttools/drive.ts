@@ -16,12 +16,11 @@
  *   top  `tools.commands` off: the tools are top-level tools with their whole descriptions
  * In each: the board (`teleflock_agents`), usage; an automation created (Allow once: it is in
  * `automation.list`); the automations; an agent dispatched (Allow once: a new agent in a new
- * worktree, which answers its task); a message to it (Allow once: it arrives with the sender named,
- * and it answers); a notification denied (the model reads that the user declined), one allowed for
- * the session (it reaches the app), then one more without a question; the activity feed; every
- * group set to off (`host.agentToolsSet`): a dispatch and a read are refused without a question;
- * the activity feed's entries; how the calls read in the transcript (bash cards' tool commands, or
- * top-level tool rows).
+ * worktree, which answers its task); a notification denied (the model reads that the user
+ * declined), one allowed for the session (it reaches the app), then one more without a question;
+ * the activity feed; every group set to off (`host.agentToolsSet`): a dispatch and a read are
+ * refused without a question; the activity feed's entries; how the calls read in the transcript
+ * (bash cards' tool commands, or top-level tool rows).
  * Log: <LOGS>/drive-<time>.log. Exit 0 when every check held, 1 otherwise.
  */
 import { appendFileSync, existsSync, readFileSync, writeFileSync } from "node:fs";
@@ -58,7 +57,7 @@ for (const s of order) if (!PHASES.includes(s)) throw new Error(`unknown phase $
 const CHOICES = ["Allow once", "Allow for this session", "Deny"];
 /** This run's mark on the mock's step names: the mock records each step once, so a second run on the same lab gets steps of its own. */
 const RID = Date.now().toString(36).slice(-5);
-const DEFAULTS = { read: "allow", dispatch: "ask", message: "ask", automations: "ask", notify: "ask" };
+const DEFAULTS = { read: "allow", dispatch: "ask", automations: "ask", notify: "ask" };
 /** The same mode for every group, whatever order the host's JSON has them in. */
 const samePolicy = (p: Json, q: Json) => Object.keys(DEFAULTS).every(k => p[k] === q[k]);
 const logFile = `${env.LOGS}/drive-${new Date().toISOString().replace(/[:.]/g, "-")}.log`;
@@ -329,7 +328,7 @@ async function phase(p: Phase): Promise<void> {
 	check(`${p}: teleflock_automations lists it`, !!autos && !autos.isError && autos.text.includes(auto), autos?.text.slice(0, 300));
 
 	// An agent dispatched into a new worktree, allowed once.
-	const task = "ATL-WORKER: say you are ready, then wait for a message.";
+	const task = "ATL-WORKER: say you are ready.";
 	const branchesBefore = git("branch", "--list").split("\n").map(s => s.replace(/^[*+ ]+/, "").trim());
 	const dispatched = await run(boss, { step: `${p}:dispatch`, tool: "teleflock_dispatch", args: { task, name: worker }, argv: `teleflock_dispatch '${task}' --name ${worker}`, answer: "Allow once" });
 	check(`${p}: the dispatch question names the place and the task`, !!dispatched?.needs && dispatched.needs.question.includes("new worktree") && dispatched.needs.question.includes(task), dispatched?.needs?.question);
@@ -343,16 +342,6 @@ async function phase(p: Phase): Promise<void> {
 		const w = await rows(card.id, `${worker} never answered its task`, items => items.some(r => r.kind === "assistant" && String(r.text).includes("ATL-WORKER ready."))).catch(() => [] as Json[]);
 		check(`${p}: ${worker} got the task as its first prompt and answered`, w.some(r => r.kind === "user" && String(r.text).includes(task)) && w.some(r => r.kind === "assistant" && String(r.text).includes("ATL-WORKER ready.")));
 		await settled(card.id).catch(e => say(String(e)));
-	}
-
-	// A message to it, allowed once.
-	const ping = `ATL-PING from boss-${p}: are you there?`;
-	const sent = await run(boss, { step: `${p}:message`, tool: "teleflock_message", args: { agent: worker, text: ping }, argv: `teleflock_message ${worker} '${ping}'`, answer: "Allow once" });
-	check(`${p}: teleflock_message, allowed once: sent`, !!sent && !sent.isError && sent.text.startsWith(`Sent to ${worker}: it was idle and starts a turn on your message`), sent?.text.slice(0, 300));
-	if (card) {
-		const w = await rows(card.id, `${worker} never answered the message`, items => items.some(r => r.kind === "assistant" && String(r.text).includes("ATL-WORKER got the message."))).catch(() => [] as Json[]);
-		const row = w.find(r => r.kind === "user" && String(r.text).includes(ping));
-		check(`${p}: the message reached ${worker} naming the sender, and it answered`, !!row && row.author === `boss-${p} (agent)` && String(row.text).startsWith(`[Message from agent boss-${p} through TeleFlock. To answer, use teleflock_message boss-${p}.]`) && w.some(r => r.kind === "assistant" && String(r.text).includes("ATL-WORKER got the message.")), row && { author: row.author, text: one(row.text).slice(0, 160) });
 	}
 
 	// Notifications: denied, allowed for the session, then again without a question.
@@ -373,7 +362,7 @@ async function phase(p: Phase): Promise<void> {
 	check(`${p}: teleflock_activity shows the agent's own actions`, !!feed && !feed.isError && feed.text.includes(`Started agent ${worker}`) && feed.text.includes(`Created automation ${auto}`), feed?.text.slice(0, 500));
 
 	// Every group off: refused without a question.
-	const off = await call("host.agentToolsSet", { read: "off", dispatch: "off", message: "off", automations: "off", notify: "off" });
+	const off = await call("host.agentToolsSet", { read: "off", dispatch: "off", automations: "off", notify: "off" });
 	check(`${p}: host.agentToolsSet turns every group off`, Object.values(off).every(v => v === "off"), off);
 	const refused = await run(boss, { step: `${p}:off-dispatch`, tool: "teleflock_dispatch", args: { task: "ATL-WORKER: never started.", name: `atl-${p}-never` }, argv: `teleflock_dispatch 'ATL-WORKER: never started.' --name atl-${p}-never` });
 	check(`${p}: with dispatch off the call is refused, the model reads why (no error, no question)`, !!refused && !refused.isError && !refused.needs && refused.text.startsWith("Starting agents is turned off for agents on this host (TeleFlock → Settings → Agent tools). Tell the user what you wanted to do, or do it another way; do not try again."), refused?.text);
@@ -390,7 +379,6 @@ async function phase(p: Phase): Promise<void> {
 	const has = (kind: string, title: string, detail: string) => events.some(e => e.kind === kind && String(e.title).startsWith(title) && String(e.detail ?? "").includes(detail));
 	check(`${p}: activity: the automation created, allowed once`, has("started", `Created automation ${auto}`, "you allowed it once"));
 	check(`${p}: activity: the agent started, where, allowed once`, has("started", `Started agent ${worker}: ATL-WORKER`, "in a new worktree") && has("started", `Started agent ${worker}`, "you allowed it once"));
-	check(`${p}: activity: the message`, has("prompted", `Messaged ${worker}: ATL-PING`, "teleflock_message · you allowed it once"));
 	check(`${p}: activity: the denied notification`, has("denied", "Denied: notify you:", "you said no"));
 	check(`${p}: activity: both notifications sent, allowed for the session`, has("prompted", `Notified you: ${title}`, "you allowed it for the session") && has("prompted", `Notified you: ${title2}`, "you allowed it for the session"));
 	check(`${p}: activity: the dispatch refused while off`, has("denied", "Refused: start an agent", "is off on this host"));

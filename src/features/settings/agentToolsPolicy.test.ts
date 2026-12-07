@@ -15,10 +15,10 @@ describe("agent tools settings", () => {
   });
 
   test("the host row says in words what agents may do", () => {
-    expect(agentToolsSummary(DEFAULT_AGENT_TOOLS)).toBe("Read TeleFlock without asking; asks first to start agents, message other agents, change automations and notify you.");
-    expect(agentToolsSummary({ read: "allow", dispatch: "allow", message: "allow", automations: "allow", notify: "allow" })).toBe("Agents may do all of it without asking.");
-    expect(agentToolsSummary({ read: "off", dispatch: "off", message: "off", automations: "off", notify: "off" })).toBe("Agents can't use TeleFlock's tools on this host.");
-    expect(agentToolsSummary({ read: "ask", dispatch: "off", message: "ask", automations: "ask", notify: "off" })).toBe("Asks first to read TeleFlock, message other agents and change automations; off: start agents and notify you.");
+    expect(agentToolsSummary(DEFAULT_AGENT_TOOLS)).toBe("Read TeleFlock without asking; asks first to start agents, change automations and notify you.");
+    expect(agentToolsSummary({ read: "allow", dispatch: "allow", automations: "allow", notify: "allow" })).toBe("Agents may do all of it without asking.");
+    expect(agentToolsSummary({ read: "off", dispatch: "off", automations: "off", notify: "off" })).toBe("Agents can't use TeleFlock's tools on this host.");
+    expect(agentToolsSummary({ read: "ask", dispatch: "off", automations: "ask", notify: "off" })).toBe("Asks first to read TeleFlock and change automations; off: start agents and notify you.");
   });
 });
 

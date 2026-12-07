@@ -6,7 +6,6 @@
  */
 export const TELEFLOCK_TOOL_LABELS: Readonly<Record<string, string>> = {
   teleflock_agents: "TeleFlock agents",
-  teleflock_message: "Message an agent",
   teleflock_dispatch: "Dispatch an agent",
   teleflock_automations: "TeleFlock automations",
   teleflock_automation: "Change an automation",

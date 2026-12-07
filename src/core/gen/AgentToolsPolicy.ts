@@ -17,10 +17,6 @@ read: AgentToolMode,
  */
 dispatch: AgentToolMode, 
 /**
- * `teleflock_message`: steer another agent or queue it a message. Default `ask`.
- */
-message: AgentToolMode, 
-/**
  * `teleflock_automation`: create, change, turn on or off, run now and delete automations.
  * Default `ask`.
  */

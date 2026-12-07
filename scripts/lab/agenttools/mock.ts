@@ -13,7 +13,6 @@
  *   `ATL-CALL {"step":"…","dump":true}`
  *       no call: what the request offers is written to MOCK_DIR/dump-<step>.json (the system prompt,
  *       the tools with their descriptions and schemas), then `ATL-DONE <step> (dump)`.
- *   `ATL-PING …` (a message from another agent)  `ATL-WORKER got the message.`
  *   `ATL-WORKER …` (a dispatched agent's task)     `ATL-WORKER ready.`
  *   `ATL-AUTO …` (an automation run's prompt)       `ATL-AUTO done.`
  * Every result the model saw goes to MOCK_DIR/results.jsonl (`{at, step, mode, tool, input,
@@ -137,7 +136,6 @@ function decide(body: Json): Step {
 		}
 		return { kind: `${step}:none`, text: `ATL-DONE ${step} (none): neither ${tool} nor bash is offered.` };
 	}
-	if (latest.includes("ATL-PING")) return { kind: "worker-ping", text: "ATL-WORKER got the message." };
 	if (latest.includes("ATL-WORKER")) return { kind: "worker", text: "ATL-WORKER ready." };
 	if (latest.includes("ATL-AUTO")) return { kind: "auto", text: "ATL-AUTO done." };
 	return { kind: "side", text: "Agent tools lab" };

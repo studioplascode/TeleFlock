@@ -12,7 +12,6 @@ export type AgentToolGroup = keyof AgentToolsPolicy;
 export const AGENT_TOOL_GROUPS: readonly { key: AgentToolGroup; label: string; description: string }[] = [
   { key: "read", label: "Read TeleFlock", description: "See the board, usage and limits, the activity feed and automations." },
   { key: "dispatch", label: "Start agents", description: "Start a new agent in a worktree, a folder or a chat." },
-  { key: "message", label: "Message other agents", description: "Steer another agent or queue it a message." },
   { key: "automations", label: "Change automations", description: "Create, change, run, turn on or off and delete automations." },
   { key: "notify", label: "Notify you", description: "Send your devices a notification." },
 ];
@@ -24,7 +23,7 @@ export const AGENT_TOOL_MODES: readonly { value: AgentToolMode; label: string }[
 ];
 
 /** What the host sends when nothing was changed: reads allowed, every action asks. */
-export const DEFAULT_AGENT_TOOLS: AgentToolsPolicy = { read: "allow", dispatch: "ask", message: "ask", automations: "ask", notify: "ask" };
+export const DEFAULT_AGENT_TOOLS: AgentToolsPolicy = { read: "allow", dispatch: "ask", automations: "ask", notify: "ask" };
 
 /** The change of one group, as `host.agentToolsSet` takes it (the other groups stay as they are). */
 export function agentToolsPatch(group: AgentToolGroup, mode: AgentToolMode): AgentToolsSetParams {

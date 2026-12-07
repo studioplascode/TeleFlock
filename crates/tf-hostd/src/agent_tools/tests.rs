@@ -1,8 +1,7 @@
 //! Agent tools against a board with two omp agents (ana, bob) whose bridges are scripted
 //! extensions: the bridge's call path (`welcome` offers it, a call reaches the server with its
 //! session, its `ret` goes back), and [`AgentTools::answer`]: reads run, actions ask, "Allow once"
-//! and "Allow for this session", off, deny, a message delivered through bob's bridge, and what the
-//! activity feed and the apps get.
+//! and "Allow for this session", off, deny, and what the activity feed and the apps get.
 
 use std::time::Duration;
 
@@ -28,7 +27,7 @@ struct Lab {
     tools: AgentTools,
     state: StateHandle,
     ana: Caller,
-    bob_ext: FakeExt,
+    _bob_ext: FakeExt,
     _ana_ext: FakeExt,
     app: ClientHandle,
     _dirs: (tempfile::TempDir, std::path::PathBuf),
@@ -71,7 +70,12 @@ impl Lab {
         state.attach_client(&app);
         let ana = Caller { ctx, agent: state.agent(ANA).expect("ana on the board"), session: ANA_SID.into(), sub: None };
         let tools = AgentTools::open(td.path());
-        Lab { tools, state, ana, bob_ext, _ana_ext: ana_ext, app, _dirs: (td, bridge_dir) }
+        Lab { tools, state, ana, _bob_ext: bob_ext, _ana_ext: ana_ext, app, _dirs: (td, bridge_dir) }
+    }
+
+    /// A folder on this host for a dispatch that never runs (it is only asked about or denied).
+    fn folder(&self) -> String {
+        self._dirs.0.path().display().to_string()
     }
 
     async fn call(&self, method: &str, params: Value, approve: Option<Approve>) -> Result<Value, Value> {
@@ -146,8 +150,8 @@ async fn allow_for_this_session_covers_the_group_for_that_agent_only() {
     lab.call("notify", json!({ "message": "one" }), Some(Approve::Session)).await.unwrap();
     lab.call("notify", json!({ "message": "two" }), None).await.expect("the grant covers later calls");
     assert_eq!(lab.notifications().len(), 2);
-    let msg = lab.call("message", json!({ "agent": "bob", "text": "hi" }), None).await.unwrap_err();
-    assert_eq!(code(&msg), "approval_required", "another group still asks");
+    let start = lab.call("dispatch", json!({ "task": "tidy up", "repo": lab.folder(), "place": "folder" }), None).await.unwrap_err();
+    assert_eq!(code(&start), "approval_required", "another group still asks");
     // A subagent of the same session has its own grants.
     lab.ana.sub = Some(("sub-7".into(), "Explorer".into()));
     let sub = lab.call("notify", json!({ "message": "three" }), None).await.unwrap_err();
@@ -157,16 +161,17 @@ async fn allow_for_this_session_covers_the_group_for_that_agent_only() {
 #[tokio::test(flavor = "multi_thread")]
 async fn off_refuses_and_a_denial_is_logged() {
     let lab = Lab::new().await;
-    let set = AgentToolsSetParams { notify: Some(AgentToolMode::Off), read: None, dispatch: None, message: None, automations: None };
+    let set = AgentToolsSetParams { notify: Some(AgentToolMode::Off), read: None, dispatch: None, automations: None };
     lab.tools.policy.set(&set).unwrap();
     // Off wins over whatever the user answered (a question asked before it was turned off).
     let off = lab.call("notify", json!({ "message": "hello" }), Some(Approve::Once)).await.unwrap_err();
     assert_eq!(code(&off), "off");
     assert!(off["message"].as_str().unwrap().starts_with("Notifying the user is turned off"), "{off}");
-    let denied = lab.call("message", json!({ "agent": "bob", "text": "rebase please" }), Some(Approve::Deny)).await.unwrap_err();
+    let denied = lab.call("dispatch", json!({ "task": "rebase please", "repo": lab.folder(), "place": "folder" }), Some(Approve::Deny)).await.unwrap_err();
     assert_eq!(code(&denied), "denied");
     let log: Vec<(ActivityKind, String)> = lab.activity().into_iter().map(|(k, t, _)| (k, t)).collect();
-    assert_eq!(log, [(ActivityKind::Denied, "Refused: notify you: “ana: hello”".to_string()), (ActivityKind::Denied, "Denied: message bob: “rebase please”".to_string())]);
+    let started = format!("Denied: start an agent in {} itself (no worktree): “rebase please”", lab.folder());
+    assert_eq!(log, [(ActivityKind::Denied, "Refused: notify you: “ana: hello”".to_string()), (ActivityKind::Denied, started)]);
     assert!(lab.notifications().is_empty());
     // Reads off: the board too.
     lab.tools.policy.set(&AgentToolsSetParams { read: Some(AgentToolMode::Off), ..set }).unwrap();
@@ -177,9 +182,6 @@ async fn off_refuses_and_a_denial_is_logged() {
 async fn bad_calls_fail_before_anyone_is_asked() {
     let lab = Lab::new().await;
     for (method, params, want) in [
-        ("message", json!({ "agent": "bob" }), "invalid_params"),
-        ("message", json!({ "agent": "ana", "text": "me?" }), "invalid_params"),
-        ("message", json!({ "agent": "nobody", "text": "hi" }), "not_found"),
         ("dispatch", json!({ "task": "x", "place": "moon" }), "invalid_params"),
         ("dispatch", json!({ "task": "x", "name": "Bad Name" }), "invalid_params"),
         ("usage", json!({ "period": "fortnight" }), "invalid_params"),
@@ -190,31 +192,6 @@ async fn bad_calls_fail_before_anyone_is_asked() {
         assert_eq!(code(&e), want, "{method} {params}: {e}");
     }
     assert!(lab.activity().is_empty());
-}
-
-#[tokio::test(flavor = "multi_thread")]
-async fn a_message_reaches_the_other_agent_through_its_bridge_and_names_the_sender() {
-    let mut lab = Lab::new().await;
-    let set = AgentToolsSetParams { message: Some(AgentToolMode::Allow), read: None, dispatch: None, automations: None, notify: None };
-    lab.tools.policy.set(&set).unwrap();
-    let params = json!({ "agent": "bob", "text": "Please rebase on main." });
-    let Lab { tools, ana, bob_ext, .. } = &mut lab;
-    let fut = tools.answer(ana, "message", &params, None);
-    let serve = async {
-        let req = bob_ext.recv_req().await;
-        bob_ext.ok(&req, json!({ "steering": [], "followUp": [] })).await;
-        req
-    };
-    let (reply, req) = tokio::join!(fut, serve);
-    let reply = reply.unwrap();
-    let text = req["params"]["text"].as_str().unwrap();
-    assert!(text.starts_with("[Message from agent ana through TeleFlock. To answer, use teleflock_message ana.]"), "{text}");
-    assert!(text.ends_with("Please rebase on main."), "{text}");
-    assert!(reply["text"].as_str().unwrap().starts_with("Sent to bob:"), "{reply}");
-    let (kind, title, detail) = lab.activity().pop().unwrap();
-    assert_eq!((kind, title.as_str()), (ActivityKind::Prompted, "Messaged bob: Please rebase on main."));
-    assert!(detail.ends_with("teleflock_message · allowed on this host"), "{detail}");
-    assert!(lab.notifications().is_empty(), "messages do not notify");
 }
 
 /// The call path in `crate::bridge`: offered in `welcome` only while something serves it; a call

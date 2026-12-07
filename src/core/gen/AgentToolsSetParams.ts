@@ -4,4 +4,4 @@ import type { AgentToolMode } from "./AgentToolMode";
 /**
  * `host.agentToolsSet`: the groups to change; the others keep their mode.
  */
-export type AgentToolsSetParams = { read?: AgentToolMode, dispatch?: AgentToolMode, message?: AgentToolMode, automations?: AgentToolMode, notify?: AgentToolMode, };
+export type AgentToolsSetParams = { read?: AgentToolMode, dispatch?: AgentToolMode, automations?: AgentToolMode, notify?: AgentToolMode, };

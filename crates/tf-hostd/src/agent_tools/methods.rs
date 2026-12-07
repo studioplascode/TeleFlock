@@ -11,14 +11,12 @@ use serde::Deserialize;
 use serde_json::{json, Value};
 use tf_proto::model::{ActivityKind, Agent, Column};
 use tf_proto::{
-    AgentSpec, ApiError, Automation, AutomationDraft, AutomationWorktreeMode, ClientInfo, Delivery, HostMethod, Millis, PromptParams, StartTarget, ThinkingLevel,
-    UsageParams, UsageView, WorktreeCreateParams,
+    AgentSpec, ApiError, Automation, AutomationDraft, AutomationWorktreeMode, Millis, StartTarget, ThinkingLevel, UsageParams, UsageView, WorktreeCreateParams,
 };
 
 use super::policy::{Allowed, Group};
 use super::{text, Caller};
 use crate::automations::cron;
-use crate::clients::ClientHandle;
 use crate::util::{clip, now_ms};
 
 /// What a call answers, and what it leaves behind.
@@ -40,7 +38,6 @@ impl Reply {
 /// One prepared call.
 pub enum Call {
     Agents { agent: Option<Agent>, state: Option<Column> },
-    Message { target: Agent, text: String, follow_up: bool },
     Dispatch(Box<Dispatch>),
     Automations { only: Option<String> },
     Automation(Box<Change>),
@@ -147,14 +144,6 @@ fn required(v: Option<String>, what: &str) -> Result<String, ApiError> {
 struct AgentsArgs {
     agent: Option<String>,
     state: Option<String>,
-}
-
-#[derive(Deserialize, Default)]
-#[serde(default)]
-struct MessageArgs {
-    agent: Option<String>,
-    text: Option<String>,
-    follow_up: Option<bool>,
 }
 
 #[derive(Deserialize, Default)]
@@ -343,21 +332,6 @@ impl Call {
                 };
                 Ok(Call::Agents { agent, state })
             }
-            "message" => {
-                let a: MessageArgs = args(p)?;
-                let target = find_agent(c, &required(a.agent, "agent")?)?;
-                let text = required(a.text, "text")?;
-                if text.chars().count() > 20_000 {
-                    return Err(invalid("a message is at most 20 000 characters"));
-                }
-                if target.id == c.agent.id {
-                    return Err(invalid(format!("{} is your own session", target.name)).with_hint("Message another agent; to reach one of your own subagents use omp's agent:// messages"));
-                }
-                if target.kind != "omp" {
-                    return Err(ApiError::new("unsupported", format!("{} is a {} agent; TeleFlock messages omp agents only", target.name, target.kind)));
-                }
-                Ok(Call::Message { target, text, follow_up: a.follow_up.unwrap_or(false) })
-            }
             "dispatch" => {
                 let a: DispatchArgs = args(p)?;
                 let task = required(a.task, "task")?;
@@ -494,7 +468,6 @@ impl Call {
     pub fn group(&self) -> Group {
         match self {
             Self::Agents { .. } | Self::Automations { .. } | Self::Usage { .. } | Self::Activity { .. } => Group::Read,
-            Self::Message { .. } => Group::Message,
             Self::Dispatch(_) => Group::Dispatch,
             Self::Automation(_) => Group::Automations,
             Self::Notify { .. } => Group::Notify,
@@ -504,7 +477,6 @@ impl Call {
     pub fn tool(&self) -> &'static str {
         match self {
             Self::Agents { .. } => "teleflock_agents",
-            Self::Message { .. } => "teleflock_message",
             Self::Dispatch(_) => "teleflock_dispatch",
             Self::Automations { .. } => "teleflock_automations",
             Self::Automation(_) => "teleflock_automation",
@@ -517,7 +489,6 @@ impl Call {
     /// The action, for the activity feed (`start an agent in …`); `None` for reads.
     pub fn action(&self) -> Option<String> {
         match self {
-            Self::Message { target, text, .. } => Some(format!("message {}: “{}”", target.name, clip(text, 100))),
             Self::Dispatch(d) => Some(format!("start an agent {}: “{}”", d.where_words(), clip(&d.task, 100))),
             Self::Automation(ch) => Some(ch.words()),
             Self::Notify { title, .. } => Some(format!("notify you: “{}”", clip(title, 100))),
@@ -528,9 +499,6 @@ impl Call {
     /// The approval question the user answers.
     pub fn question(&self, who: &str) -> String {
         match self {
-            Self::Message { target, text, follow_up } => {
-                format!("Allow {who} to message {}{}: “{}”?", target.name, if *follow_up { " (after its current turn)" } else { "" }, clip(text, 240))
-            }
             Self::Dispatch(d) => format!("Allow {who} to start a new agent {}: “{}”?", d.where_words(), clip(&d.task, 240)),
             Self::Automation(ch) => {
                 let mut q = format!("Allow {who} to {}", ch.words());
@@ -563,7 +531,6 @@ impl Call {
         let now = now_ms();
         match self {
             Self::Agents { agent, state } => Ok(agents(c, agent, state, now, &tz)),
-            Self::Message { target, text, follow_up } => message(c, target, text, follow_up, how).await,
             Self::Dispatch(d) => dispatch(c, *d, how).await,
             Self::Automations { only } => {
                 let list = automations()?.list(&c.ctx.herdr_session);
@@ -698,36 +665,6 @@ fn agents(c: &Caller, agent: Option<Agent>, state: Option<Column>, now: Millis, 
     Reply::read(text, json!({ "you": c.agent.id, "agents": shown.iter().map(|a| card(a)).collect::<Vec<_>>() }))
 }
 
-async fn message(c: &Caller, target: Agent, text: String, follow_up: bool, how: String) -> Result<Reply, ApiError> {
-    let fresh = c.ctx.state.agent(&target.id).unwrap_or(target);
-    let what = if fresh.parked.is_some() {
-        "it was done, so it resumes with your message"
-    } else if fresh.state == tf_proto::model::HerdrState::Working {
-        if follow_up { "it is working: your message waits until its current turn ends" } else { "it is working: it reads your message at its next step" }
-    } else {
-        "it was idle and starts a turn on your message"
-    };
-    // As the user's prompts go, from a device of its own: the transcript says who sent it.
-    let info = ClientInfo { app: "teleflock-agent-tools".into(), version: crate::HOSTD_VERSION.into(), platform: "agent".into(), device: format!("{} (agent)", c.who()), features: None };
-    let client = ClientHandle::new(format!("agent-tools-{}", c.session), info);
-    let body = format!("[Message from agent {} through TeleFlock. To answer, use teleflock_message {}.]\n\n{text}", c.who(), c.agent.name);
-    let delivery = if follow_up { Delivery::FollowUp } else { Delivery::Auto };
-    let p = PromptParams { agent_id: fresh.id.clone(), text: body, images: vec![], delivery };
-    crate::ops::agent::handle(&c.ctx, HostMethod::AgentPrompt(p), &client).await.map_err(|e| {
-        if e.code == "agent_blocked" {
-            ApiError::new("agent_blocked", format!("{} waits for the user to answer a question; it takes no messages until then", fresh.name))
-        } else {
-            e
-        }
-    })?;
-    Ok(Reply {
-        text: format!("Sent to {}: {what}. Its answer does not come back here; check on it with teleflock_agents {}.", fresh.name, fresh.name),
-        details: json!({ "agent": fresh.id, "name": fresh.name, "followUp": follow_up, "parked": fresh.parked.is_some(), "working": fresh.state == tf_proto::model::HerdrState::Working }),
-        activity: Some((ActivityKind::Prompted, format!("Messaged {}: {}", fresh.name, clip(&text, 100)), how)),
-        notify: None,
-    })
-}
-
 /// herdr refused the agent name (another start took it meanwhile).
 fn name_taken(e: &ApiError) -> bool {
     e.message.starts_with(tf_herdr::code::AGENT_NAME_TAKEN)
@@ -795,7 +732,7 @@ async fn dispatch(c: &Caller, d: Dispatch, how: String) -> Result<Reply, ApiErro
         };
         return Ok(Reply {
             text: format!(
-                "Started agent {shown} {where_}. It works on: “{}”. It does not report back to you: follow it with teleflock_agents {shown}, send it more with teleflock_message {shown}.",
+                "Started agent {shown} {where_}. It works on: “{}”. It does not report back to you: follow it with teleflock_agents {shown}; once it runs, omp's agent messages reach it (`read agent://peers?all` lists omp's instances on this host).",
                 clip(&d.task, 300)
             ),
             details: json!({ "agentId": s.agent_id, "name": shown, "workspaceId": s.workspace_id, "paneId": s.pane_id, "place": match d.place { Place::Worktree => "worktree", Place::Folder => "folder", Place::Chat => "chat" }, "branch": branch, "path": path }),

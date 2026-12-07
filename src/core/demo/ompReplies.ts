@@ -17,7 +17,7 @@ const SHOT_SVG = `<svg xmlns="http://www.w3.org/2000/svg" width="480" height="20
 export const CI_SHOT: ImageRef = { mime: "image/svg+xml", data: btoa(SHOT_SVG), width: 480, height: 200 };
 
 const SEARCH = 'mcp__github_search_issues --query "token refresh flaky" --state open';
-const BOARD = "teleflock_agents --state working && teleflock_message --help | head -3";
+const BOARD = "teleflock_agents --state working && teleflock_dispatch --help | head -3";
 const REPRO = "bun test test/auth/refresh.test.ts --rerun-each 200";
 const FIX = "sed -i 's/useRealTimers()/useFakeTimers()/' test/auth/refresh.test.ts && bun test test/auth/refresh.test.ts --rerun-each 500";
 const SOAK = "bun test test/auth/ --rerun-each 2000";
@@ -62,9 +62,9 @@ export function ompReplySteps(): Step[] {
           "- flaky (you) [working, 1m] Fix flaky auth token refresh test · api-gateway@main · openai-codex/gpt-6-luna",
           "- ci [working, 6m] Cache bun install + turbo artifacts in CI · infra@ci/bun-cache · anthropic/claude-sonnet-5 · 62% verifying a warm run",
           "More about one: teleflock_agents <name>.",
-          "teleflock_message — Send another agent on this host's TeleFlock board a message, as if the user typed it into that agent's session: a working agent reads it at its next step (with `follow_up`, once its current turn ends), an idle one starts a turn on it, a done one resumes with it. It arrives with a first line naming you and saying how to answer; the user sees it in that agent's transcript.",
-          "Its reply does not come back to you: check on it with teleflock_agents, or ask it to answer with teleflock_message. For a back-and-forth with an agent of another omp process on this machine, omp's own agent messages are the better path when they are on (`write agent://<pid>`, peers listed by `read agent://peers`): they wake the agent and bring its reply back to you. teleflock_message reaches any agent on the board by its TeleFlock name, idle and done ones included.",
-          "The user may be asked to allow it first: the call waits for their answer.",
+          "teleflock_dispatch — Start a new omp agent on this host to work on a task in parallel, as TeleFlock's Dispatch does: by default in a new git worktree of the repository (its branch named like the agent, from the repository's default base); with `place: folder` in the folder itself (shared with whoever works there); with `place: chat` in a new empty folder of its own. The task is its first prompt: write it so it stands on its own, the new agent sees nothing of your conversation.",
+          "`repo` (a path on this host) defaults to your own repository. Optional: `name` (the agent's and its branch's name; else made from the task), `base` (the branch a new worktree starts from), `model` (`provider/id` or `@<role>`), `thinking`, `plan` (start in plan mode).",
+          "Returns the new agent's name, branch and folder. It does not report back to you: follow it with teleflock_agents. The user may be asked to allow it first: the call waits for their answer.",
         ],
         view: {
           type: "bash",
@@ -76,7 +76,7 @@ export function ompReplySteps(): Step[] {
           access: "read",
           toolCommands: [
             { tool: "teleflock_agents", label: "teleflock_agents", help: false, exitCode: 0, args: { state: "working" } },
-            { tool: "teleflock_message", label: "teleflock_message", help: true, exitCode: 0, args: null },
+            { tool: "teleflock_dispatch", label: "teleflock_dispatch", help: true, exitCode: 0, args: null },
           ],
         },
       },

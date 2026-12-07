@@ -29,7 +29,7 @@
 # Prompts the mock understands (see mock.ts): `ATL-CALL {"step":…,"tool":…,"args":{…}}` makes one
 # call of that tool (a top-level tool call when omp offers the tool, else a bash tool command) and
 # ends the turn with `ATL-DONE <step> …` once the result is in; `ATL-WORKER` (a dispatched agent's
-# task) and `ATL-PING` (a message to it) get a one-line answer.
+# task) gets a one-line answer.
 # Scripted run with every check, both `tools.commands` modes: bun scripts/lab/agenttools/drive.ts <lab>
 # Logs: /tmp/tf-lab-<lab>/logs (mock.log, devserver.log, vite.log, drive-*.log; hostd:
 # teleflock/hostd.log). Stop with scripts/lab/stop <lab> [--purge].
