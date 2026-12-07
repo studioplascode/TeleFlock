@@ -46,6 +46,9 @@ import { appendFileSync, copyFileSync, existsSync, readdirSync, readFileSync, re
 import { dirname } from "node:path";
 import { sleep } from "bun";
 
+/** The working tree's bridge version: the bridge this lab's agents load. */
+const BRIDGE_VERSION = /const BRIDGE_VERSION = "([^"]+)"/.exec(readFileSync(`${import.meta.dir}/../../../host/teleflock-bridge/teleflock-bridge.ts`, "utf8"))?.[1] ?? "?";
+
 type Json = Record<string, any>;
 
 const argv = process.argv.slice(2);
@@ -454,7 +457,7 @@ async function main(): Promise<number> {
 	const a = await startAgent(link, "svl-a");
 	const connected = await soft(until("hostd.log to say the bridge connected", 15_000, () => hostdLog(0, new RegExp(`bridge connected.*session_id=${esc(a.sid)}`)).at(-1)));
 	note("hostd", connected ?? "no \"bridge connected\" line");
-	check(!!connected && /version=2\.9\.0/.test(connected), "1 bridge: hostd.log says the agent's bridge 2.9.0 connected", connected);
+	check(!!connected && connected.split(/\s+/).includes(`version=${BRIDGE_VERSION}`), `1 bridge: hostd.log says the agent's bridge ${BRIDGE_VERSION} connected`, connected);
 	check(link.agent(a.id).omp?.version?.startsWith("19.4") === true, "1 bridge: the agent runs omp 19.4", link.agent(a.id).omp?.version);
 
 	// 2 live
@@ -530,7 +533,7 @@ async function main(): Promise<number> {
 	const oldPid = await stopHostd();
 	const hello = await captureHello(a.sid);
 	if (hello) note("hello", `pid ${hello.pid} session ${hello.sessionId} bridge ${hello.bridgeVersion} omp ${hello.ompVersion} caps ${JSON.stringify(hello.caps)}`);
-	check(hello?.bridgeVersion === "2.9.0" && hello?.caps?.shellViz === true && hello?.pid === a.pid, "1 bridge: the agent's bridge says hello 2.9.0 with caps.shellViz: true (probe.ts)", hello && { bridgeVersion: hello.bridgeVersion, pid: hello.pid, caps: hello.caps });
+	check(hello?.bridgeVersion === BRIDGE_VERSION && hello?.caps?.shellViz === true && hello?.pid === a.pid, `1 bridge: the agent's bridge says hello ${BRIDGE_VERSION} with caps.shellViz: true (probe.ts)`, hello && { bridgeVersion: hello.bridgeVersion, pid: hello.pid, caps: hello.caps });
 	const newPid = await startHostd();
 	check(newPid !== oldPid, "3 restart: a new tf-hostd runs", { oldPid, newPid });
 	link = new Link("attach-2");

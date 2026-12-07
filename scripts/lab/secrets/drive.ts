@@ -42,6 +42,9 @@ import { appendFileSync, copyFileSync, existsSync, lstatSync, mkdirSync, readdir
 import { join } from "node:path";
 import { sleep } from "bun";
 
+/** The working tree's bridge version: the bridge this lab's agents load. */
+const BRIDGE_VERSION = /const BRIDGE_VERSION = "([^"]+)"/.exec(readFileSync(`${import.meta.dir}/../../../host/teleflock-bridge/teleflock-bridge.ts`, "utf8"))?.[1] ?? "?";
+
 type Json = Record<string, any>;
 
 const argv = process.argv.slice(2);
@@ -358,7 +361,7 @@ async function main(): Promise<number> {
 	const connected = await until("hostd.log to say the agent's bridge connected", 15_000, () =>
 		(existsSync(`${HOSTD_HOME}/hostd.log`) ? readFileSync(`${HOSTD_HOME}/hostd.log`, "utf8") : "").split("\n").findLast((l) => l.includes("bridge connected") && l.includes(String(first.omp.sessionId))),
 	).catch(() => "");
-	check(first.omp.bridge === true && /version=2\.9\.0/.test(connected), "its bridge 2.9.0 connected (hostd.log)", connected);
+	check(first.omp.bridge === true && connected.split(/\s+/).includes(`version=${BRIDGE_VERSION}`), `its bridge ${BRIDGE_VERSION} connected (hostd.log)`, connected);
 	const { session } = await link.open(agentId);
 	const sid: string = session.meta.sessionId;
 	const dir = `${HOSTD_HOME}/secrets/${sid}`;

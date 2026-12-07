@@ -45,6 +45,9 @@
 import { appendFileSync, copyFileSync, existsSync, mkdirSync, readFileSync, readlinkSync } from "node:fs";
 import { sleep } from "bun";
 
+/** The working tree's bridge version: the bridge this lab's agents load. */
+const BRIDGE_VERSION = /const BRIDGE_VERSION = "([^"]+)"/.exec(readFileSync(`${import.meta.dir}/../../../host/teleflock-bridge/teleflock-bridge.ts`, "utf8"))?.[1] ?? "?";
+
 type Json = Record<string, any>;
 
 const argv = process.argv.slice(2);
@@ -423,7 +426,7 @@ async function main(): Promise<number> {
 				.split("\n")
 				.findLast((l) => l.includes("bridge connected") && l.includes(String(a.omp.sessionId))),
 		).catch(() => "");
-		check(exe === OMP && String(a.omp.version).includes("19.4.8") && /version=2\.9\.0/.test(connected), `${name} runs the lab's omp 19.4.8 with bridge 2.9.0`, { exe, version: a.omp.version, connected });
+		check(exe === OMP && String(a.omp.version).includes("19.4.8") && connected.split(/\s+/).includes(`version=${BRIDGE_VERSION}`), `${name} runs the lab's omp 19.4.8 with the tree's bridge ${BRIDGE_VERSION}`, { exe, version: a.omp.version, connected });
 		const title = `Mesh ${name}`;
 		await link.call("agent.rename", { agentId: id, title });
 		const session = await link.open(id);
@@ -673,7 +676,7 @@ async function main(): Promise<number> {
 	{
 		for (const a of agents) {
 			const hello = frames.find((f) => f.t === "hello" && f.sessionId === a.sessionId);
-			check(hello?.caps?.mesh === true && hello?.bridgeVersion === "2.9.0", `${a.name}'s bridge says caps.mesh in its hello (bridge 2.9.0)`, hello && { bridgeVersion: hello.bridgeVersion, mesh: hello.caps?.mesh });
+			check(hello?.caps?.mesh === true && hello?.bridgeVersion === BRIDGE_VERSION, `${a.name}'s bridge says caps.mesh in its hello (bridge ${BRIDGE_VERSION})`, hello && { bridgeVersion: hello.bridgeVersion, mesh: hello.caps?.mesh });
 		}
 		const reports = reportsOf(frames);
 		for (const a of agents) note("probe", `${a.name}'s mesh event: ${JSON.stringify(reports.get(a.sessionId))}`);

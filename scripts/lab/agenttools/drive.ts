@@ -26,6 +26,9 @@
 import { appendFileSync, existsSync, readFileSync, writeFileSync } from "node:fs";
 import { AGENT_TOOLS } from "../../../host/teleflock-bridge/teleflock-bridge";
 
+/** The working tree's bridge version: the bridge this lab's agents load. */
+const BRIDGE_VERSION = /const BRIDGE_VERSION = "([^"]+)"/.exec(readFileSync(`${import.meta.dir}/../../../host/teleflock-bridge/teleflock-bridge.ts`, "utf8"))?.[1] ?? "?";
+
 type Json = Record<string, any>;
 
 const args = process.argv.slice(2);
@@ -283,7 +286,7 @@ async function phase(p: Phase): Promise<void> {
 	const exe = Bun.spawnSync(["readlink", "-f", `/proc/${boss.omp.pid}/exe`]).stdout.toString().trim();
 	check(`${p}: the agent runs the lab's pinned omp 19.4.8`, exe === env.OMP && String(boss.omp.version).includes("19.4.8"), `${exe}, ${boss.omp.version}`);
 	const hello = await until("hostd never logged the agent's bridge", 30, () => readFileSync(`${env.HOSTD_HOME}/hostd.log`, "utf8").split("\n").find(l => l.includes("bridge connected") && l.includes(`pid=${boss.omp.pid}`))).catch(() => "");
-	check(`${p}: its bridge is 2.9.0`, hello.includes("version=2.9.0"), hello.replace(/^.*bridge connected/, "bridge connected"));
+	check(`${p}: its bridge is the tree's ${BRIDGE_VERSION}`, hello.split(/\s+/).includes(`version=${BRIDGE_VERSION}`), hello.replace(/^.*bridge connected/, "bridge connected"));
 	const mode = p;
 	const worker = `atl-${p}-worker`;
 	const auto = `Lab nightly ${p}`;
