@@ -216,6 +216,34 @@ function extensionTypesFile(agent: string): string | undefined {
   return isFile(src) ? src : undefined;
 }
 
+/**
+ * The extension API's declarations (`file`), each interface with the members it inherits from the
+ * interfaces of the files it imports (omp 19.4 moved `ExtensionCommandContext`'s session controls into
+ * `SessionControlContext` of `../session-handler-types`), so a move between files reads as no change.
+ */
+function extensionDecls(agent: string, file: string): W.Decl[] {
+  const text = readFileSync(file, "utf8");
+  const bases: W.Decl[] = [];
+  for (const spec of W.relativeImports(text)) {
+    const stem = join(dirname(file), spec).replace(/\.js$/, "");
+    const path = [`${stem}.d.ts`, `${stem}.ts`, join(stem, "index.d.ts"), join(stem, "index.ts")].find(isFile);
+    if (path && path !== file) bases.push(...W.extractDecls(readFileSync(path, "utf8"), relative(agent, path).split(sep).join("/")));
+  }
+  return W.withInheritedMembers(W.extractDecls(text, relative(agent, file).split(sep).join("/")), bases);
+}
+
+/**
+ * Without `node_modules`, Bun installs the newest `@babel/parser` on the fly, whose AST (Babel 8:
+ * `TSMethodSignature.params`, …) the extractors do not read: refuse it with what to run instead.
+ */
+function requireBabel7(): void {
+  const pkg = join(ROOT, "node_modules/@babel/parser/package.json");
+  const version = existsSync(pkg) ? String(JSON.parse(readFileSync(pkg, "utf8")).version ?? "") : "";
+  if (version.startsWith("7.")) return;
+  log(version ? `@babel/parser ${version} in node_modules: omp-watch reads Babel 7's AST; run \`bun install\`` : "no node_modules: run `bun install` first (omp-watch parses with the repository's @babel/parser 7)");
+  process.exit(1);
+}
+
 function structureOf(version: string, dirs: Map<string, string | undefined>): W.Structure {
   const agent = dirs.get(MAIN)!;
   const src = readTree(join(agent, "src"), agent, isSource);
@@ -253,7 +281,7 @@ function structureOf(version: string, dirs: Map<string, string | undefined>): W.
     settings: W.extractSettings(src),
     tools: W.extractTools(src),
     details: [...details.values()],
-    extension: extFile ? W.extractDecls(readFileSync(extFile, "utf8"), relative(agent, extFile).split(sep).join("/")) : [],
+    extension: extFile ? extensionDecls(agent, extFile) : [],
     wire: wire ? readTree(join(wire, "src"), wire, isSource).flatMap((f) => W.extractDecls(f.text, `pi-wire/${f.path}`)) : [],
     natives: natives ? readTree(natives, natives, (n) => n.endsWith(".d.ts")).flatMap((f) => W.extractDecls(f.text, `pi-natives/${f.path}`)) : [],
     rpc: isFile(schema) ? W.summarizeRpcSchema(JSON.parse(readFileSync(schema, "utf8"))) : undefined,
@@ -487,6 +515,7 @@ async function main(): Promise<void> {
 
   // npm answers while TeleFlock is read (fetch runs off the JS thread).
   const asking = args.offline ? undefined : Promise.all(PACKAGES.map(async (u) => [u.name, await packument(u.name)] as const));
+  requireBabel7();
   const teleflock = readTeleFlock();
   const importedNames = new Set(teleflock.imports.map((i) => i.specifier.split("/")[1] ?? "").filter(Boolean));
   const imported = [...importedNames].filter((n) => !PACKAGES.some((p) => p.name === n));
