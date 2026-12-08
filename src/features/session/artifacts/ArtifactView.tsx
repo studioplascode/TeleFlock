@@ -56,7 +56,7 @@ export interface FileActions {
   name: string;
   /** The path the agent presented it from. */
   source?: string;
-  /** Absent: this device saves no files (the Android app), or the file can't be read (`blocked`). */
+  /** Absent: the file can't be read (`blocked`). */
   save?: () => void;
   /** Absent: no Open in browser here, or not for this type (it would run, or open as text). */
   open?: () => void;
@@ -190,8 +190,8 @@ function Reading({ progress }: { progress?: ReadProgress }) {
 }
 
 /**
- * A file to save rather than read: its name, type and size, where the agent had it, Save and Open
- * (the Android app has neither: its path on the host is in the menu).
+ * A file to save rather than read: its name, type and size, where the agent had it, Save (the
+ * Android app's through the system's save dialog) and Open (the desktop app).
  */
 function FileCard({ doc, file, note }: { doc: LoadedDoc; file?: FileActions; note?: string }) {
   const name = file?.name ?? doc.content.name.slice(doc.content.name.lastIndexOf("/") + 1);
@@ -217,7 +217,7 @@ function FileCard({ doc, file, note }: { doc: LoadedDoc; file?: FileActions; not
           )}
         </div>
         {(note || file?.blocked) && <p className="text-xs text-mute">{[note, file?.blocked].filter(Boolean).join(" ")}</p>}
-        {file?.save || file?.open ? (
+        {(file?.save || file?.open) && (
           <div className="flex flex-wrap justify-center gap-2">
             {file.save && (
               <Button variant="primary" size="sm" icon={<Download />} loading={!!reading} onClick={file.save}>
@@ -230,8 +230,6 @@ function FileCard({ doc, file, note }: { doc: LoadedDoc; file?: FileActions; not
               </Button>
             )}
           </div>
-        ) : (
-          !file?.blocked && <p className="text-xs text-mute">This device can't save files. Copy its path on the host from the menu, or save it from TeleFlock on a computer.</p>
         )}
         {reading && reading.size > 0 && <ReadBar progress={reading} />}
       </div>

@@ -1,12 +1,10 @@
 import { Check, Copy, Download, Maximize2 } from "lucide-react";
 import { type ReactNode, useEffect, useMemo, useState } from "react";
-import { cn, isAndroid, isTauri, Lightbox, LightboxTrigger, saveBlob, Shimmer, useThemeVersion } from "@/design";
+import { toApiError } from "@/core";
+import { cn, Lightbox, LightboxTrigger, saveBlob, savesThroughDialog, Shimmer, toast, useThemeVersion } from "@/design";
 import { CodeBlock, HEADER_BUTTON, useCopy } from "./CodeBlock";
 import { type Diagram, figureBackground, type Katex, loadedKatex, loadKatex, peekDiagram, renderDiagram, typesetTex } from "./diagrams";
 import { type PreparedSvg, prepareSvg, svgDataUrl } from "./svg";
-
-/** The Android app's WebView has no downloads. */
-const canDownload = !(isTauri() && isAndroid);
 
 interface FigureProps {
   /** Header label (`mermaid`, `svg`). */
@@ -47,12 +45,21 @@ function Figure({ label, source, image, file, alt }: FigureProps) {
           <Maximize2 className="size-3" />
           Expand
         </button>
-        {canDownload && (
-          <button type="button" onClick={() => saveBlob(new Blob([image.svg], { type: "image/svg+xml" }), file)} className={HEADER_BUTTON} aria-label={`Download ${label} as SVG`}>
-            <Download className="size-3" />
-            SVG
-          </button>
-        )}
+        <button
+          type="button"
+          onClick={() =>
+            void saveBlob(new Blob([image.svg], { type: "image/svg+xml" }), file).then(
+              // The Android app saves through the system's dialog, after which nothing else says it worked.
+              (saved) => saved && savesThroughDialog() && toast({ title: `Saved ${file}`, status: "done" }),
+              (e: unknown) => toast({ title: `Couldn't save ${file}`, description: toApiError(e).message, status: "error" }),
+            )
+          }
+          className={HEADER_BUTTON}
+          aria-label={`Download ${label} as SVG`}
+        >
+          <Download className="size-3" />
+          SVG
+        </button>
       </div>
       <button type="button" onClick={() => setExpanded(true)} aria-label={`Expand ${label}`} className="focus-ring block w-full cursor-zoom-in p-3 max-md:p-2">
         <img src={src} alt={alt} width={image.width} height={image.height} draggable={false} className="mx-auto block h-auto max-h-[520px] w-auto max-w-full" />

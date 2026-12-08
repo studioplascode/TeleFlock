@@ -1,7 +1,7 @@
 "$schema" = "schemas/schema.json"
 
 [default]
-description = "Webview access to haptics, the notification permission flow, battery-optimisation status, dictation (microphone permission flow, system speech recognizer), the share sheet for images, items shared to TeleFlock and the preview window for tunnels."
+description = "Webview access to haptics, the notification permission flow, battery-optimisation status, dictation (microphone permission flow, system speech recognizer), the share sheet for images, saving files through the system's save dialog, items shared to TeleFlock and the preview window for tunnels."
 permissions = [
   "allow-haptic",
   "allow-notification-permission",
@@ -18,4 +18,6 @@ permissions = [
   "allow-share-image",
   "allow-take-shares",
   "allow-open-preview",
+  "allow-stage-file",
+  "allow-save-file",
 ]
