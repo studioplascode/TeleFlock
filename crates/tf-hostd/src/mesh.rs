@@ -104,6 +104,15 @@ impl MeshReport {
             _ => MeshState::Unknown,
         }
     }
+
+    /// Whether `other` says the same as this report apart from what the view never shows and omp
+    /// restates all the time: each instance's status, last activity and subagents.
+    pub(crate) fn same_shown(&self, other: &MeshReport) -> bool {
+        let same = |a: &RosterPeer, b: &RosterPeer| {
+            a.pid == b.pid && a.title == b.title && a.session_id == b.session_id && a.session_file == b.session_file && a.cwd == b.cwd && a.project == b.project
+        };
+        self.state == other.state && self.note == other.note && self.peers.len() == other.peers.len() && self.peers.iter().zip(&other.peers).all(|(a, b)| same(a, b))
+    }
 }
 
 /// One instance of omp's roster (`agent://peers?json`).
@@ -515,12 +524,14 @@ pub(crate) fn build(ctx: &Ctx) -> AgentMeshView {
 }
 
 /// Stamps each message with the revision of its last change; the view's revision moves when any
-/// message or instance changed.
+/// message or instance changed. An instance's status and last activity do not count: omp restates
+/// them on every step of every agent, the app shows neither, and each move of the revision is a
+/// `HostInfo` patch to every app.
 fn revise(context: &str, messages: &mut [MeshMessage], instances: &[MeshInstance]) -> (String, u64) {
     let mut all = lock(&REVS);
     let revs = all.entry(context.to_owned()).or_insert_with(|| Revs { epoch: format!("{:x}", now_ms()), ..Revs::default() });
     let shape = |m: &MeshMessage| hash_of(&(&m.from.instance, &m.from.agent, &m.to.instance, &m.to.agent, &m.text, m.at, &m.reply_to, m.progress, m.wake_relay, &m.receipt.outcome, &m.receipt.error));
-    let inst = |i: &MeshInstance| hash_of(&(&i.key, i.pid, &i.agent_id, &i.title, &i.cwd, &i.status, i.last_activity, i.mesh as u8, &i.mesh_note));
+    let inst = |i: &MeshInstance| hash_of(&(&i.key, i.pid, &i.agent_id, &i.title, &i.cwd, i.mesh as u8, &i.mesh_note));
     let fingerprint = hash_of(&(messages.iter().map(|m| (&m.id, shape(m))).collect::<Vec<_>>(), instances.iter().map(inst).collect::<Vec<_>>()));
     if fingerprint != revs.fingerprint {
         revs.fingerprint = fingerprint;
@@ -692,5 +703,36 @@ mod tests {
         for (s, want) in [("off", MeshState::Off), ("unavailable", MeshState::Unavailable), ("unsupported", MeshState::Unsupported), ("weird", MeshState::Unknown)] {
             assert_eq!(MeshReport { state: s.into(), ..MeshReport::default() }.mesh_state(), want);
         }
+    }
+
+    /// omp restates every instance's status and last activity whenever any of its agents moves:
+    /// neither the bridge's report nor the view's revision (a `HostInfo` patch to every app) moves
+    /// for them alone.
+    #[test]
+    fn activity_alone_moves_nothing() {
+        let report = |status: &str, at: Millis, title: &str| -> MeshReport {
+            serde_json::from_value(serde_json::json!({"state": "joined", "peers": [{"pid": 5894, "title": title, "sessionId": "S2", "status": status, "lastActivity": at, "subagents": [{"id": "Scout", "status": status}]}]})).unwrap()
+        };
+        let running = report("running", 1, "UI rework");
+        assert!(running.same_shown(&report("idle", 2, "UI rework")));
+        assert!(!running.same_shown(&report("running", 1, "API split")));
+        assert!(!running.same_shown(&MeshReport { state: "off".into(), ..running.clone() }));
+        assert!(!running.same_shown(&MeshReport { peers: Vec::new(), ..running.clone() }));
+        let instance = |status: &str, at: Millis| MeshInstance {
+            key: "S2".into(),
+            pid: Some(5894),
+            agent_id: None,
+            session_id: Some("S2".into()),
+            title: Some("UI rework".into()),
+            cwd: None,
+            status: Some(status.into()),
+            last_activity: Some(at),
+            mesh: MeshState::Joined,
+            mesh_note: None,
+        };
+        let (_, rev) = revise("test-activity", &mut [], &[instance("running", 1)]);
+        assert_eq!(revise("test-activity", &mut [], &[instance("idle", 2)]).1, rev);
+        let renamed = MeshInstance { title: Some("API split".into()), ..instance("idle", 2) };
+        assert_eq!(revise("test-activity", &mut [], &[renamed]).1, rev + 1);
     }
 }

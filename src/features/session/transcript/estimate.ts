@@ -1,5 +1,6 @@
 import type { ImageView, ShellRow, ToolItem, TranscriptItem } from "@/core/gen";
 import { shownEvalCells } from "../tools/evalArgs";
+import { diffOpensAtFirst } from "../tools/diffCard";
 import { OUTPUT_TAIL_ROWS, rowText } from "../tools/shellScript";
 
 /*
@@ -157,7 +158,8 @@ function toolHeight(item: ToolItem, m: Metrics): number {
       return head + 35 + card + (out ? Math.min(OUTPUT_MAX, lineCount(out) * m.codeLine + 16) : 20);
     }
     case "diff": {
-      // DiffBody opens up to three files, each showing its first DIFF_LINES lines
+      // DiffBody opens up to three files, each showing its first DIFF_LINES lines; a card of many files starts collapsed
+      if (!diffOpensAtFirst(v)) return head;
       const files = v.files ?? [];
       return files.reduce((sum, f, i) => {
         if (files.length > 3) return sum + 36;

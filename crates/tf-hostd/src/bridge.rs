@@ -2038,8 +2038,12 @@ fn on_event(shared: &Shared, conn_id: u64, msg: Value) {
         },
         "mesh" => match serde_json::from_value::<crate::mesh::MeshReport>(data) {
             Ok(report) => {
+                // omp's roster restates each instance's status and last activity whenever an agent
+                // of any instance moves (every 2 s while agents work); the view shows neither, so
+                // only another change moves it.
+                let moved = session.mesh.as_ref().is_none_or(|before| !before.same_shown(&report));
                 session.mesh = Some(report);
-                Some(BridgeEvent::Mesh { session_id })
+                moved.then_some(BridgeEvent::Mesh { session_id })
             }
             Err(e) => {
                 warn!("bridge: bad mesh: {e}");

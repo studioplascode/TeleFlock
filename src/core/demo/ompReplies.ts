@@ -1,4 +1,4 @@
-import type { ImageRef } from "@/core/gen";
+import type { FileDiff, ImageRef } from "@/core/gen";
 import { fileDiff } from "./codegen";
 import { say, type Step } from "./scripts";
 
@@ -6,8 +6,9 @@ import { say, type Step } from "./scripts";
  * omp 19.4's transcript additions, in the `flaky` agent's history: tools run as commands inside a
  * bash call (an MCP tool that was the whole call, TeleFlock's own `teleflock_agents` next to a
  * `--help`), what a bash call replied to the user while it ran (`details.replies`, drawn as the
- * agent's prose after it), the file it changed with `sed -i` as its edit card, a backgrounded run's
- * job, and omp's references to what the user attached (`$$IMG1$$`, `$$ATT1$$`, `$$SEC1$$`) as chips.
+ * agent's prose after it), the file it changed with `sed -i` as its edit card, the 214 files a
+ * worktree checkout wrote as one collapsed `changes` card, a backgrounded run's job, and omp's
+ * references to what the user attached (`$$IMG1$$`, `$$ATT1$$`, `$$SEC1$$`) as chips.
  */
 
 // Character references, not the characters: `btoa` takes Latin-1 only. A size, so a thumbnail has one.
@@ -20,7 +21,18 @@ const SEARCH = 'mcp__github_search_issues --query "token refresh flaky" --state 
 const BOARD = "teleflock_agents --state working && teleflock_dispatch --help | head -3";
 const REPRO = "bun test test/auth/refresh.test.ts --rerun-each 200";
 const FIX = "sed -i 's/useRealTimers()/useFakeTimers()/' test/auth/refresh.test.ts && bun test test/auth/refresh.test.ts --rerun-each 500";
-const SOAK = "bun test test/auth/ --rerun-each 2000";
+const WORKTREE = "git worktree add -q ../auth-soak HEAD";
+const SOAK = "cd ../auth-soak && bun test test/auth/ --rerun-each 2000";
+
+/** The files a worktree checkout wrote, as hostd's one card for a call that changed more than 20 (diffs within its budget, the rest counted only). */
+function checkout(): FileDiff[] {
+  const dirs = ["src/auth", "src/api", "src/db", "src/ui", "test/auth", "test/api", "scripts"];
+  return Array.from({ length: 214 }, (_, i) => {
+    const path = `/repo/auth-soak/${dirs[i % dirs.length]}/${["session", "token", "routes", "pool", "button", "spec", "seed"][i % 7]}-${Math.floor(i / 7)}.ts`;
+    const added = 18 + ((i * 37) % 160);
+    return i < 12 ? fileDiff({ path, added, removed: 0, status: "added" }) : { path, patch: "", added, removed: 0, status: "added", omitted: true };
+  });
+}
 
 /** The investigation after the user's screenshot, up to the agent's last word. */
 export function ompReplySteps(): Step[] {
@@ -111,6 +123,18 @@ export function ompReplySteps(): Step[] {
     },
     // The file `sed -i` changed, as the edit card omp draws after the call (`details.changes`).
     { t: "tool", spec: { tool: "edit", title: "test/auth/refresh.test.ts", args: { path: "test/auth/refresh.test.ts" }, ms: 0, view: { type: "diff", files: [fileDiff({ path: "test/auth/refresh.test.ts", added: 1, removed: 1, status: "modified" })] } } },
+    {
+      t: "tool",
+      spec: {
+        tool: "bash",
+        title: WORKTREE,
+        intent: "A worktree for the soak run",
+        args: { command: WORKTREE },
+        ms: 1_400,
+        view: { type: "bash", command: WORKTREE, output: "", exitCode: 0, background: false, timedOut: false, access: "execute" },
+      },
+    },
+    { t: "tool", spec: { tool: "changes", title: "214 new", args: {}, ms: 0, view: { type: "diff", files: checkout() } } },
     {
       t: "tool",
       spec: {

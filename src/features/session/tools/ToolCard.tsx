@@ -44,6 +44,7 @@ import { TodoPhases, todoCounts } from "./TodoList";
 import { PresentedCard } from "../artifacts/PresentedCard";
 import { ShellScriptBody } from "./ShellScriptView";
 import { TELEFLOCK_TOOL_LABELS } from "./teleflockTools";
+import { diffOpensAtFirst } from "./diffCard";
 import { bashFacts, commandItem, soleCommand } from "./toolCommands";
 
 type ViewType = ToolView["type"] | "generic";
@@ -202,8 +203,8 @@ function summary(item: ToolItem): ReactNode {
     case "diff": {
       const a = v.files.reduce((s, f) => s + f.added, 0);
       const r = v.files.reduce((s, f) => s + f.removed, 0);
-      // A file whose diff omp left out counts nothing: its size is unknown, not +0 −0.
-      const counted = v.files.some((f) => !f.omitted);
+      // A file whose diff omp left out counts nothing (omp gives no counts for it): its size is unknown, not +0 −0.
+      const counted = v.files.some((f) => !f.omitted || f.added + f.removed > 0);
       return (
         <>
           {v.files.length > 1 && <span>{v.files.length} files</span>}
@@ -311,7 +312,9 @@ function ToolCallCard({ item, openAtFirst = false, nested }: { item: ToolItem; o
   useOpenOnFind(nested ? (nested.output ? nested.row : "") : item.id, () => setOpen(true), nested?.output);
   // An eval call opens on its code (`EvalBody`), as a bash call opens on its output.
   const evalCall = item.tool === "eval" && (type === "generic" || type === "image");
-  const open = openState ?? (openAtFirst || OPEN_BY_DEFAULT[type] || failed || evalCall);
+  // A diff of many files (a command's checkout or copy, one `changes` card) waits to be opened.
+  const byDefault = OPEN_BY_DEFAULT[type] && (item.view?.type !== "diff" || diffOpensAtFirst(item.view));
+  const open = openState ?? (openAtFirst || byDefault || failed || evalCall);
   // A one-line command the header cuts off shows whole in the body, where Find then counts it; a
   // traced call's body shows its script instead, so its header keeps counting.
   const head = useRef<HTMLSpanElement>(null);

@@ -148,7 +148,8 @@ export function FileDiffView({ file, defaultOpen = true, findRow }: { file: File
           {file.path}
         </span>
         {file.status !== "modified" && <span data-find-skip className="rounded-full bg-ink/6 px-1.5 text-[9.5px] font-bold tracking-wider text-mute uppercase">{file.status}</span>}
-        {file.omitted ? <span className="text-2xs whitespace-nowrap text-mute">changed</span> : <DiffStatText added={file.added} removed={file.removed} />}
+        {/* omp gives no counts for a diff it left out; TeleFlock keeps them where it left one out itself */}
+        {file.omitted && file.added + file.removed === 0 ? <span className="text-2xs whitespace-nowrap text-mute">changed</span> : <DiffStatText added={file.added} removed={file.removed} />}
         <ChevronDown className={cn("size-3.5 shrink-0 text-mute-2 transition-transform", !open && "-rotate-90")} />
       </button>
       {open && preview && (
@@ -167,7 +168,7 @@ export function FileDiffView({ file, defaultOpen = true, findRow }: { file: File
         </div>
       )}
       {open && preview && mode === "preview" && <FilePreview path={file.path} kind={preview.kind} content={preview.content} />}
-      {open && mode === "diff" && file.omitted && <div className="px-3 pb-2 text-2xs text-mute">The file changed; omp left the diff out because it is too large to show.</div>}
+      {open && mode === "diff" && file.omitted && <div className="px-3 pb-2 text-2xs text-mute">The file changed; its diff is left out, too large to show here.</div>}
       {open && mode === "diff" && lines.length > 0 && (
         <div className="overflow-x-auto pb-1.5 font-mono text-[11px] leading-[1.65]">
           <table className="w-full border-collapse">

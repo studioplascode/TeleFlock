@@ -77,6 +77,14 @@ const ENTRY_MEMORY: usize = 256;
 /// `customType` of omp's hidden companion to a TUI-pasted image (`details: {index, path}`, sharing
 /// the user row's timestamp): `path` is the file as pasted, before omp downscaled it.
 const IMAGE_ATTACHMENT: &str = "image-attachment";
+/// A bash or eval call that changed more files than this outside the edit tools (a checkout, a
+/// worktree added or removed, a copy, a generator: omp lists every file, each with up to 64 KiB of
+/// it) shows them in one card instead of one card each ([`Replica::change_cards`]).
+const MAX_CHANGE_CARDS: usize = 20;
+/// Diff text that one card keeps in all; a later file, or one whose diff is larger than
+/// [`CHANGES_FILE_DIFF_MAX`], is listed without it (`FileDiff.omitted`).
+const CHANGES_DIFF_BUDGET: usize = 256 * 1024;
+const CHANGES_FILE_DIFF_MAX: usize = 16 * 1024;
 
 /// A full-resolution copy tf-hostd kept of an image it sent ([`Replica::expect_originals`]).
 #[derive(Debug, Clone, PartialEq)]
@@ -465,6 +473,9 @@ pub struct Replica {
     /// `write` calls to omp's reply URL (`out://`, omp ≥ 19.4): drawn as the agent's prose under
     /// the call's row id, never as tool rows.
     reply_calls: HashSet<String>,
+    /// The rows each settled bash or eval call drew for the files it changed ([`Self::change_cards`]):
+    /// a call settled again with other changes keeps only the rows it draws then.
+    change_rows: HashMap<String, Vec<String>>,
 }
 
 impl Replica {
@@ -532,6 +543,7 @@ impl Replica {
             scripts: HashMap::new(),
             script_order: VecDeque::new(),
             reply_calls: HashSet::new(),
+            change_rows: HashMap::new(),
         }
     }
 
@@ -2201,40 +2213,131 @@ impl Replica {
     }
 
     /// The files a settled bash or eval call changed outside the edit tools (`details.changes`, omp
-    /// ≥ 19.4.2: `sed -i`, redirections, the Python it ran), each as the settled card of the edit or
-    /// write call that would have made the change (rows `t:<call>:change:<n>`), after the call.
+    /// ≥ 19.4.2: `sed -i`, redirections, the Python it ran, whatever else its shell saw change),
+    /// drawn after the call. Up to [`MAX_CHANGE_CARDS`] each as the settled card of the edit or
+    /// write call that would have made the change (rows `t:<call>:change:<n>`), counted in the
+    /// session's changed files like an edit's. More (a checkout, a worktree added or removed, a
+    /// copy: thousands of files with their contents) as one card listing them (`t:<call>:changes`,
+    /// [`Self::changes_card`]), which the session's changed files leave out. A call settled again
+    /// with other changes keeps only the rows it draws then.
     fn change_cards(&mut self, call_id: &str, name: &str, details: Option<&Value>, at: Millis, effects: bool, out: &mut Update) {
         if name != "bash" && name != "eval" {
             return;
         }
         let Some(changes) = details.and_then(|d| d.get("changes")).and_then(Value::as_array) else { return };
-        for (n, change) in changes.iter().enumerate() {
-            let tool = s(change, "tool").unwrap_or("");
-            let Some(args) = change.get("args").filter(|a| a.is_object() && (tool == "edit" || tool == "write")) else { continue };
-            let id = format!("{}:change:{n}", tool_id(call_id));
-            let result = serde_json::json!({ "content": [], "details": change.get("inner").cloned().unwrap_or(Value::Null) });
-            let view = tools::view(tool, args, Some(&result), Some(false));
-            if effects {
-                self.record_file_edits(&id, view.as_ref());
+        // omp draws the changes of the edit and write tools only.
+        let drawn: Vec<(usize, &str, &Value, &Value)> = changes
+            .iter()
+            .enumerate()
+            .filter_map(|(n, change)| {
+                let tool = s(change, "tool").filter(|t| *t == "edit" || *t == "write")?;
+                let args = change.get("args").filter(|a| a.is_object())?;
+                Some((n, tool, args, change))
+            })
+            .collect();
+        let rows: Vec<String> = if drawn.len() <= MAX_CHANGE_CARDS {
+            drawn.into_iter().map(|(n, tool, args, change)| self.change_card(call_id, n, tool, args, change, at, effects, out)).collect()
+        } else {
+            vec![self.changes_card(call_id, &drawn, at, out)]
+        };
+        if let Some(before) = self.change_rows.insert(call_id.to_owned(), rows.clone()) {
+            for id in before.iter().filter(|id| !rows.contains(id)) {
+                self.forget_file_edits(id);
+                self.remove(id, out);
             }
-            let item = ToolItem {
-                id,
-                at,
-                call_id: format!("{call_id}:change:{n}"),
-                tool: tool.to_owned(),
-                title: tools::title(tool, args),
-                intent: None,
-                args: args.clone(),
-                status: ToolStatus::Ok,
-                duration_ms: None,
-                output: None,
-                truncated: false,
-                view,
-                error: None,
-                artifact: None,
-                user_run: None,
-            };
-            self.upsert(TranscriptItem::Tool(item), out);
+        }
+    }
+
+    /// Change `n` of call `call_id` as the settled card of the edit or write call that would have
+    /// made it; its id.
+    #[expect(clippy::too_many_arguments, reason = "one change of the call, and how its call settled")]
+    fn change_card(&mut self, call_id: &str, n: usize, tool: &str, args: &Value, change: &Value, at: Millis, effects: bool, out: &mut Update) -> String {
+        let id = format!("{}:change:{n}", tool_id(call_id));
+        let view = change_view(tool, args, change);
+        if effects {
+            self.record_file_edits(&id, view.as_ref());
+        }
+        let item = ToolItem {
+            id: id.clone(),
+            at,
+            call_id: format!("{call_id}:change:{n}"),
+            tool: tool.to_owned(),
+            title: tools::title(tool, args),
+            intent: None,
+            args: args.clone(),
+            status: ToolStatus::Ok,
+            duration_ms: None,
+            output: None,
+            truncated: false,
+            view,
+            error: None,
+            artifact: None,
+            user_run: None,
+        };
+        self.upsert(TranscriptItem::Tool(item), out);
+        id
+    }
+
+    /// The one card of a call that changed more than [`MAX_CHANGE_CARDS`] files (tool `changes`,
+    /// a diff view of every file): each file with its line counts, with its diff while the card's
+    /// diffs stay within [`CHANGES_DIFF_BUDGET`], else `omitted`. Titled by what became of the
+    /// files (`1022 new`, `3 changed · 1 deleted`); its id.
+    fn changes_card(&mut self, call_id: &str, drawn: &[(usize, &str, &Value, &Value)], at: Millis, out: &mut Update) -> String {
+        let id = format!("{}:changes", tool_id(call_id));
+        let mut files = Vec::with_capacity(drawn.len());
+        let mut budget = CHANGES_DIFF_BUDGET;
+        for (_, tool, args, change) in drawn {
+            let Some(tf_proto::ToolView::Diff(d)) = change_view(tool, args, change) else { continue };
+            for mut f in d.files {
+                if f.patch.len() > CHANGES_FILE_DIFF_MAX.min(budget) {
+                    f.patch = String::new();
+                    f.omitted = Some(true);
+                } else {
+                    budget -= f.patch.len();
+                }
+                files.push(f);
+            }
+        }
+        let count = |pick: fn(FileStatus) -> bool| files.iter().filter(|f| pick(f.status)).count();
+        let title = [
+            (count(|s| matches!(s, FileStatus::Added | FileStatus::Untracked)), "new"),
+            (count(|s| matches!(s, FileStatus::Modified | FileStatus::Renamed)), "changed"),
+            (count(|s| s == FileStatus::Deleted), "deleted"),
+        ]
+        .into_iter()
+        .filter(|(n, _)| *n > 0)
+        .map(|(n, what)| format!("{n} {what}"))
+        .collect::<Vec<_>>()
+        .join(" · ");
+        let item = ToolItem {
+            id: id.clone(),
+            at,
+            call_id: format!("{call_id}:changes"),
+            tool: "changes".to_owned(),
+            title,
+            intent: None,
+            args: Value::Object(serde_json::Map::new()),
+            status: ToolStatus::Ok,
+            duration_ms: None,
+            output: None,
+            truncated: false,
+            view: Some(tf_proto::ToolView::Diff(tf_proto::DiffView { files })),
+            error: None,
+            artifact: None,
+            user_run: None,
+        };
+        self.upsert(TranscriptItem::Tool(item), out);
+        id
+    }
+
+    /// Row `id` no longer stands for files it counted in `SessionMeta.files`: they are folded anew
+    /// without it ([`Self::refresh_meta`]).
+    fn forget_file_edits(&mut self, id: &str) {
+        if let Some(&at) = self.file_edit_at.get(id)
+            && !self.file_edits[at].1.is_empty()
+        {
+            self.file_edits[at].1.clear();
+            self.changed_files_stale = true;
         }
     }
 
@@ -2704,6 +2807,22 @@ fn fold_changed_file(files: &mut Vec<ChangedFile>, at: &mut HashMap<String, usiz
             files.push(f.clone());
         }
     }
+}
+
+/// One of a call's `details.changes` through the view of the tool that would have made it: its
+/// `args`, with its `inner` details as that tool's result. omp lists a file that did not exist
+/// before the call as a `write` (`tools/file-changes.ts`): it is new.
+fn change_view(tool: &str, args: &Value, change: &Value) -> Option<tf_proto::ToolView> {
+    let result = serde_json::json!({ "content": [], "details": change.get("inner").cloned().unwrap_or(Value::Null) });
+    let mut view = tools::view(tool, args, Some(&result), Some(false));
+    if tool == "write"
+        && let Some(tf_proto::ToolView::Diff(d)) = &mut view
+    {
+        for f in &mut d.files {
+            f.status = FileStatus::Added;
+        }
+    }
+    view
 }
 
 /// Images collab cut (no payload, url or blob left) take the journal's copy of the same row

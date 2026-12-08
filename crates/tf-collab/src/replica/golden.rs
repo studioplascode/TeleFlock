@@ -1884,26 +1884,40 @@ fn s41_bash_replies_tool_commands_access_and_changes() {
     assert_eq!((d.files[0].path.as_str(), d.files[0].omitted, d.files[0].added, d.files[0].removed), ("/w/big.json", Some(true), 0, 0));
 }
 
-/// One bash call can bring thousands of change cards (omp caps `details.changes` at 4096 a call):
-/// each folds into the session's changed files once. Every path once, where it first changed,
-/// with its lines summed; the result message settling the call again counts nothing twice.
+/// One bash call can change thousands of files (omp lists up to 4096 a call: `git worktree add`,
+/// `rm -rf`, `cp -a`), each with its content: they are one `changes` card listing every file with
+/// its line counts, their diffs kept within a budget (later files `omitted`, their counts kept),
+/// and they stay out of the session's changed files. The result message settling the call again
+/// keeps that one card.
 #[test]
-fn s41_thousands_of_change_cards_fold_each_file_once() {
+fn s41_thousands_of_changes_are_one_card() {
     const PATHS: usize = 1_500;
-    let call = serde_json::json!({ "type": "toolCall", "id": "c5", "name": "bash", "arguments": { "command": "./regen.sh" } });
-    let write = |i: usize, content: &str| {
-        let path = format!("/w/gen/f{i}.txt");
+    let call = serde_json::json!({ "type": "toolCall", "id": "c5", "name": "bash", "arguments": { "command": "git worktree add ../wt topic" } });
+    // A checkout's files: 32 lines, 2 KiB each, 3 MiB together.
+    let content = format!("{}\n", "x".repeat(63)).repeat(32);
+    let write = |i: usize| {
+        let path = format!("/wt/src/f{i}.rs");
         serde_json::json!({ "tool": "write", "mode": "execute", "exitCode": 0, "args": { "path": path, "content": content }, "inner": { "resolvedPath": path } })
     };
-    // Every path written twice: two lines, then one.
-    let changes: Vec<Value> = (0..PATHS).map(|i| write(i, "a\nb\n")).chain((0..PATHS).map(|i| write(i, "c\n"))).collect();
+    let changes: Vec<Value> = (0..PATHS).map(write).collect();
     let mut events = vec![assistant_call(9_000, call.clone(), true), serde_json::json!({ "type": "tool_execution_start", "toolCallId": "c5", "toolName": "bash", "args": call["arguments"] })];
-    let result = serde_json::json!({ "content": [{ "type": "text", "text": "regenerated" }], "details": { "changes": changes, "wallTimeMs": 900 } });
+    let result = serde_json::json!({ "content": [], "details": { "changes": changes, "wallTimeMs": 900 } });
     events.extend(result_events("c5", "bash", 9_900, result, false));
     let r = run_events(&events);
-    let files = &r.replica.meta().files;
-    assert_eq!(files.len(), PATHS);
-    assert!(files.iter().enumerate().all(|(i, f)| f.path == format!("/w/gen/f{i}.txt") && f.added == 3), "{:?}", &files[..3]);
+    let ids: Vec<&str> = r.replica.rows().map(TranscriptItem::id).filter(|id| id.starts_with("t:c5")).collect();
+    assert_eq!(ids, ["t:c5", "t:c5:changes"], "one card for the call's files, not one each");
+    let Some(TranscriptItem::Tool(card)) = r.replica.item("t:c5:changes") else { panic!() };
+    assert_eq!((card.tool.as_str(), card.title.as_str(), card.status), ("changes", "1500 new", ToolStatus::Ok));
+    let Some(ToolView::Diff(d)) = &card.view else { panic!("{:?}", card.view) };
+    assert_eq!(d.files.len(), PATHS);
+    assert!(d.files.iter().enumerate().all(|(i, f)| f.path == format!("/wt/src/f{i}.rs") && f.added == 32 && f.status == FileStatus::Added));
+    let kept: usize = d.files.iter().map(|f| f.patch.len()).sum();
+    assert!(kept > 0 && kept <= super::CHANGES_DIFF_BUDGET, "{kept}");
+    let last = &d.files[PATHS - 1];
+    assert!(d.files[0].omitted.is_none() && last.omitted == Some(true) && last.patch.is_empty(), "{last:?}");
+    let size = serde_json::to_vec(card).unwrap().len();
+    assert!(size < 3 * super::CHANGES_DIFF_BUDGET, "apps get one row of bounded size, not 3 MiB of files: {size}");
+    assert!(r.replica.meta().files.is_empty(), "a checkout's files are no changes of the session: {:?}", &r.replica.meta().files[..1]);
 }
 
 /// A call settled again with other changes (its result message unlike its end event) replaces
@@ -1921,6 +1935,28 @@ fn s41_a_call_settled_again_with_other_changes_counts_the_last() {
     let r = run_events(&[assistant_call(9_000, call, true), start, end, message]);
     let files: Vec<(&str, u32)> = r.replica.meta().files.iter().map(|f| (f.path.as_str(), f.added)).collect();
     assert_eq!(files, [("/w/a.txt", 1)]);
+}
+
+/// A call settled again with many more changes than before (its result message unlike its end
+/// event) keeps only the rows it draws then: its cards go, and so do the files they counted.
+#[test]
+fn s41_a_call_settled_again_with_many_changes_keeps_one_card() {
+    let call = serde_json::json!({ "type": "toolCall", "id": "c7", "name": "bash", "arguments": { "command": "./regen.sh" } });
+    let result = |n: usize| {
+        let changes: Vec<Value> = (0..n).map(|i| serde_json::json!({ "tool": "write", "mode": "execute", "exitCode": 0, "args": { "path": format!("/w/f{i}.txt"), "content": "a\n" }, "inner": {} })).collect();
+        serde_json::json!({ "content": [], "details": { "changes": changes } })
+    };
+    let start = serde_json::json!({ "type": "tool_execution_start", "toolCallId": "c7", "toolName": "bash", "args": call["arguments"] });
+    let [end, _] = result_events("c7", "bash", 9_900, result(2), false);
+    let r = run_events(&[assistant_call(9_000, call.clone(), true), start.clone(), end.clone()]);
+    let ids: Vec<&str> = r.replica.rows().map(TranscriptItem::id).filter(|id| id.starts_with("t:c7")).collect();
+    assert_eq!(ids, ["t:c7", "t:c7:change:0", "t:c7:change:1"]);
+    assert_eq!(r.replica.meta().files.len(), 2);
+    let [_, message] = result_events("c7", "bash", 9_900, result(30), false);
+    let r = run_events(&[assistant_call(9_000, call, true), start, end, message]);
+    let ids: Vec<&str> = r.replica.rows().map(TranscriptItem::id).filter(|id| id.starts_with("t:c7")).collect();
+    assert_eq!(ids, ["t:c7", "t:c7:changes"]);
+    assert!(r.replica.meta().files.is_empty(), "{:?}", r.replica.meta().files);
 }
 
 #[test]

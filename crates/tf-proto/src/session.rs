@@ -277,9 +277,11 @@ wire_struct! {
         pub removed: u32,
         pub status: FileStatus,
         pub lang: Option<String>,
-        /// The file changed, but omp left its diff out (larger than its transcript preview; omp ≥
-        /// 19.4's `diffOmitted` on a bash or eval call's `details.changes`): `patch` is empty and
-        /// `added` / `removed` are 0. Apps before 0.9.8 show an empty diff.
+        /// The file changed, but its diff is left out (`patch` is empty): omp ≥ 19.4 leaves out one
+        /// larger than its transcript preview (`diffOmitted` on a bash or eval call's
+        /// `details.changes`; `added` / `removed` are 0), and the one card of a call that changed
+        /// many files keeps their diffs within a budget (hosts after 0.9.9; the counts stay). Apps
+        /// before 0.9.8 show an empty diff.
         pub omitted: Option<bool>,
     }
 }
