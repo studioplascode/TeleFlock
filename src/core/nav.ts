@@ -6,7 +6,8 @@ export type Route =
   | { name: "dispatch" }
   | { name: "agent"; hostId: string; agentId: string }
   | { name: "terminal"; hostId: string; paneId?: string; agentId?: string }
-  | { name: "review"; hostId: string; workspaceId: string }
+  /** Review of a workspace's diff; `file` (`?file=<path>`) opens it at that file: a path on the host, or one in the repository. */
+  | { name: "review"; hostId: string; workspaceId: string; file?: string }
   | { name: "inbox" }
   | { name: "activity" }
   | { name: "usage" }
@@ -76,7 +77,7 @@ export function routeToHash(route: Route): string {
       if (route.paneId) return `#/terminal/${enc(route.hostId)}/p/${enc(route.paneId)}`;
       return `#/terminal/${enc(route.hostId)}`;
     case "review":
-      return `#/review/${enc(route.hostId)}/${enc(route.workspaceId)}`;
+      return `#/review/${enc(route.hostId)}/${enc(route.workspaceId)}${route.file ? `?file=${enc(route.file)}` : ""}`;
     case "automations":
     case "omp":
     case "mcp":
@@ -103,7 +104,9 @@ function dec(s: string | undefined): string | undefined {
 
 /** `#/…` (or `/…`) → Route. Unknown paths map to the board. */
 export function parseHash(hash: string): Route {
-  const path = hash.replace(/^#/, "").replace(/^\//, "").split("?")[0] ?? "";
+  const raw = hash.replace(/^#/, "").replace(/^\//, "");
+  const q = raw.indexOf("?");
+  const path = q < 0 ? raw : raw.slice(0, q);
   const parts = path.split("/");
   const head = parts[0] ?? "";
   if (head === "" ) return SIMPLE.board as Route;
@@ -113,7 +116,10 @@ export function parseHash(hash: string): Route {
   const b = dec(parts[2]);
   const c = dec(parts[3]);
   if (head === "agent" && a && b) return { name: "agent", hostId: a, agentId: b };
-  if (head === "review" && a && b) return { name: "review", hostId: a, workspaceId: b };
+  if (head === "review" && a && b) {
+    const file = q < 0 ? null : new URLSearchParams(raw.slice(q + 1)).get("file");
+    return file ? { name: "review", hostId: a, workspaceId: b, file } : { name: "review", hostId: a, workspaceId: b };
+  }
   if (head === "automations" || head === "omp" || head === "mcp" || head === "plugins" || head === "cleanup") return a ? { name: head, hostId: a } : { name: head };
   if (head === "accounts") {
     if (!a) return { name: "accounts" };

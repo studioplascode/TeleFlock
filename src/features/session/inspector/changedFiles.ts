@@ -1,4 +1,5 @@
 import type { ChangedFile } from "@/core/gen";
+import { joinPath } from "@/features/workspace/shared/paths";
 
 /**
  * A path omp keeps for itself, not a file of the repository: a URL-style internal path
@@ -15,4 +16,12 @@ export function isSessionInternalPath(path: string): boolean {
 /** The session's changed files without omp-internal ones. */
 export function repoFiles(files: readonly ChangedFile[]): ChangedFile[] {
   return files.some((f) => isSessionInternalPath(f.path)) ? files.filter((f) => !isSessionInternalPath(f.path)) : [...files];
+}
+
+/**
+ * Where a changed file is on the host, for Review to open at it: the path as the session lists it
+ * when absolute (a file outside the session's folder), else under that folder (`cwd`).
+ */
+export function changedFileOnHost(path: string, cwd: string | undefined): string {
+  return cwd && !/^([A-Za-z]:)?[\\/]/.test(path) ? joinPath(cwd, path) : path;
 }

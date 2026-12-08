@@ -25,7 +25,7 @@ import { type ReactNode, useCallback, useEffect, useLayoutEffect, useMemo, useRe
 import { core, draftKey, navigate, useHostState, useUi, useWorkspaces } from "@/core";
 import { isChat } from "@/core/chats";
 import type { Agent } from "@/core/gen";
-import { BottomSheet, Button, Chip, EmptyState, IconButton, SegmentedControl, Shimmer, Skeleton, StatusOrb, Tooltip, cn, spring, useIsMobile } from "@/design";
+import { BottomSheet, Button, Chip, EmptyState, IconButton, SegmentedControl, Shimmer, Skeleton, StatusOrb, Tooltip, cn, spring, toast, useIsMobile } from "@/design";
 import { rememberShip } from "@/features/board/shipMemo";
 import { inChatsDir } from "@/features/chats/model";
 import { MobileHeader } from "@/features/shell/MobileHeader";
@@ -41,6 +41,7 @@ import { useRenderedDocs } from "./diff/useRenderedDocs";
 import { type DiffFile, mergeFiles, parsePatch } from "./diff/parse";
 import { FileTree } from "./FileTree";
 import { SHIP_STAGES, ShipPanel, ShipStepper, ShipStrip, shipState, usePrStatus } from "./ShipPanel";
+import { diffPathOf } from "./openAt";
 
 /** Generated/lock files start collapsed; they're noise in review. */
 const NOISY = /(^|\/)(package-lock\.json|bun\.lockb?|yarn\.lock|pnpm-lock\.yaml|Cargo\.lock|poetry\.lock|go\.sum|composer\.lock)$|\.min\.(js|css)$|\.snap$/;
@@ -183,7 +184,7 @@ function isTyping(t: EventTarget | null): boolean {
   return t instanceof HTMLElement && (t.isContentEditable || t.tagName === "INPUT" || t.tagName === "TEXTAREA" || t.tagName === "SELECT");
 }
 
-export function ReviewView({ hostId, workspaceId }: { hostId: string; workspaceId: string }) {
+export function ReviewView({ hostId, workspaceId, file }: { hostId: string; workspaceId: string; file?: string }) {
   const mobile = useIsMobile();
   const workspaces = useWorkspaces(hostId);
   const host = useHostState(hostId);
@@ -324,6 +325,16 @@ export function ReviewView({ hostId, workspaceId }: { hostId: string; workspaceI
     // GitHub-style: a viewed file folds away (desktop); un-viewing unfolds it.
     if (!mobile && marking !== collapsed.has(path)) toggle(path);
   };
+
+  // ---- the file the route opens at (one the session changed), once the diff and the repository's root are known
+  const opened = useRef<string | undefined>(undefined);
+  useEffect(() => {
+    if (!file || opened.current === file || !diff.data || !(status.data || status.error)) return;
+    opened.current = file;
+    const path = diffPathOf(file, files.map((f) => f.path), status.data?.root);
+    if (path) jump(path);
+    else if (files.length) toast({ title: "Not in this diff", description: tildify(file, host?.info.home) });
+  }, [file, diff.data, status.data, status.error, files, jump, host?.info.home]);
 
   // ---- desktop keyboard map (spec §6 style: single keys, ignored while typing or under a modal)
   const live = useRef({ files, topFile, jump, toggle, toggleViewed, reload, filesRail, shipRail, setRail, viewed });

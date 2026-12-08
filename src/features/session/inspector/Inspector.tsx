@@ -21,7 +21,7 @@ import { SubagentList } from "../subagents/SubagentList";
 import { DiffStatText } from "../tools/DiffBody";
 import { TodoPhases, todoCounts } from "../tools/TodoList";
 import { formatTps, sharesOf, SPENDERS, SpenderRow, SpendTile } from "../spend";
-import { repoFiles } from "./changedFiles";
+import { changedFileOnHost, repoFiles } from "./changedFiles";
 import { type CardId, marksOf, sessionScope, useInspectorCards, visibleBtw } from "./cards";
 import { CollapsibleTile, InspectorCard } from "./InspectorCard";
 import { LimitsMeter, Meter, useSessionLimits } from "./LimitsTile";
@@ -194,7 +194,9 @@ export function FilesPanel({ agentKey }: { agentKey: string }) {
   const files = useMemo(() => repoFiles(meta?.files ?? []), [meta?.files]);
   if (files.length === 0) return null;
   const { added, removed, count } = filesSummary(files);
-  const review = isChat(agent) ? undefined : () => agent && navigate({ name: "review", hostId, workspaceId: agent.workspaceId });
+  // A file opens Review at it; the button below opens Review at its top.
+  const review = isChat(agent) ? undefined : (file?: string) => agent && navigate({ name: "review", hostId, workspaceId: agent.workspaceId, file });
+  const cwd = meta?.cwd ?? agent?.cwd;
   return (
     <Pane
       id="files"
@@ -220,7 +222,7 @@ export function FilesPanel({ agentKey }: { agentKey: string }) {
             </>
           );
           return review ? (
-            <button key={f.path} type="button" onClick={review} title={title} className="focus-ring pressable flex items-center gap-2 rounded-[10px] px-1.5 py-1 text-left hover:bg-ink/[0.04]">
+            <button key={f.path} type="button" onClick={() => review(changedFileOnHost(f.path, cwd))} title={title} className="focus-ring pressable flex items-center gap-2 rounded-[10px] px-1.5 py-1 text-left hover:bg-ink/[0.04]">
               {row}
             </button>
           ) : (
@@ -231,7 +233,7 @@ export function FilesPanel({ agentKey }: { agentKey: string }) {
         })}
       </div>
       {review && (
-        <button type="button" onClick={review} className="pressable focus-ring mt-2.5 flex w-full items-center justify-center gap-1.5 rounded-md bg-ink/[0.05] py-2 text-xs font-bold text-ink-2 shadow-hairline hover:bg-ink/[0.09]">
+        <button type="button" onClick={() => review()} className="pressable focus-ring mt-2.5 flex w-full items-center justify-center gap-1.5 rounded-md bg-ink/[0.05] py-2 text-xs font-bold text-ink-2 shadow-hairline hover:bg-ink/[0.09]">
           <GitMerge className="size-3.5" /> {ACTIONS.review.label}
         </button>
       )}

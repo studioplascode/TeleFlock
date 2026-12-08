@@ -75,8 +75,8 @@ export function parseFanOutBranch(branch?: string): { slug: string; variant: str
 //   promptText({ suggest?, prefill? }) in shared/overlays.tsx carries the last two.
 // Review shows a "Compare" sibling switcher (review/FanOutSiblings.tsx) for fanout/* branches.
 
-// @/features/review/ReviewView           route #/review/:hostId/:workspaceId
-export function ReviewView(props: { hostId: string; workspaceId: string }): JSX.Element;
+// @/features/review/ReviewView           route #/review/:hostId/:workspaceId[?file=<path>]
+export function ReviewView(props: { hostId: string; workspaceId: string; file?: string }): JSX.Element;
 
 // @/features/preview
 export function PreviewButton(props: { hostId: string; port: number; label?: string; size?: "sm" | "md"; className?: string }): JSX.Element;

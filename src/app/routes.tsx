@@ -61,7 +61,7 @@ export function RouteView({ route, mobile }: { route: Route; mobile: boolean }) 
     case "terminal":
       return <TerminalView hostId={route.hostId} paneId={route.paneId} agentId={route.agentId} />;
     case "review":
-      return <ReviewView hostId={route.hostId} workspaceId={route.workspaceId} />;
+      return <ReviewView hostId={route.hostId} workspaceId={route.workspaceId} file={route.file} />;
     case "inbox":
       return <InboxView />;
     case "activity":
