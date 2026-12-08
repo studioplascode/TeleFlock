@@ -1,4 +1,5 @@
 import { describe, expect, test } from "bun:test";
+import { changedFileOnHost } from "@/features/session/inspector/changedFiles";
 import { diffPathOf } from "./openAt";
 
 const paths = ["Cargo.lock", "a.ts", "crates/x/src/a.ts", "src/a.ts", "src/b.ts"];
@@ -22,5 +23,13 @@ describe("opening Review at a file the session listed", () => {
   test("a path in the repository is matched as it is", () => {
     expect(diffPathOf("src/a.ts", paths, "/w/repo")).toBe("src/a.ts");
     expect(diffPathOf("docs/a.ts", paths, "/w/repo")).toBeUndefined();
+  });
+
+  test("a file the agent named with `.` or `..` in its path is still the diff's file", () => {
+    expect(diffPathOf(changedFileOnHost("./src/a.ts", "/w/repo"), paths, "/w/repo")).toBe("src/a.ts");
+    expect(diffPathOf(changedFileOnHost("lib/../src/b.ts", "/w/repo/"), paths, "/w/repo")).toBe("src/b.ts");
+    expect(diffPathOf("/w/repo/crates/x/./src/../src/a.ts", paths, "/w/repo/.")).toBe("crates/x/src/a.ts");
+    expect(diffPathOf("./src/a.ts", paths, "/w/repo")).toBe("src/a.ts");
+    expect(diffPathOf(changedFileOnHost("../repo-old/src/a.ts", "/w/repo"), paths, "/w/repo")).toBeUndefined();
   });
 });
