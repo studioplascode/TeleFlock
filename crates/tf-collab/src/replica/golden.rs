@@ -1959,6 +1959,25 @@ fn s41_a_call_settled_again_with_many_changes_keeps_one_card() {
     assert!(r.replica.meta().files.is_empty(), "{:?}", r.replica.meta().files);
 }
 
+/// A call settled again with details that list no changes (omp leaves `changes` out when no file
+/// changed) draws no change cards: its earlier ones go, with the files they counted. A result
+/// without details says nothing of the files and leaves them.
+#[test]
+fn s41_a_call_settled_again_without_changes_keeps_no_cards() {
+    let call = serde_json::json!({ "type": "toolCall", "id": "c8", "name": "bash", "arguments": { "command": "./regen.sh" } });
+    let start = serde_json::json!({ "type": "tool_execution_start", "toolCallId": "c8", "toolName": "bash", "args": call["arguments"] });
+    let changes: Vec<Value> = (0..2).map(|i| serde_json::json!({ "tool": "write", "mode": "execute", "exitCode": 0, "args": { "path": format!("/w/f{i}.txt"), "content": "a\n" }, "inner": {} })).collect();
+    let [end, _] = result_events("c8", "bash", 9_900, serde_json::json!({ "content": [], "details": { "exitCode": 0, "changes": changes } }), false);
+    let settled_again = |result: Value| {
+        let [_, message] = result_events("c8", "bash", 9_900, result, false);
+        let r = run_events(&[assistant_call(9_000, call.clone(), true), start.clone(), end.clone(), message]);
+        let ids: Vec<String> = r.replica.rows().map(TranscriptItem::id).filter(|id| id.starts_with("t:c8")).map(str::to_owned).collect();
+        (ids, r.replica.meta().files.len())
+    };
+    assert_eq!(settled_again(serde_json::json!({ "content": [], "details": { "exitCode": 0 } })), (vec!["t:c8".to_owned()], 0));
+    assert_eq!(settled_again(serde_json::json!({ "content": [] })), (vec!["t:c8".to_owned(), "t:c8:change:0".to_owned(), "t:c8:change:1".to_owned()], 2));
+}
+
 #[test]
 fn s42_backgrounded_bash_names_its_job_and_help_commands() {
     let call = serde_json::json!({ "type": "toolCall", "id": "c3", "name": "bash", "arguments": { "command": "teleflock_board --help; sleep 60" } });

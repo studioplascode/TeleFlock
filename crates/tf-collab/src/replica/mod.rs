@@ -2219,12 +2219,14 @@ impl Replica {
     /// session's changed files like an edit's. More (a checkout, a worktree added or removed, a
     /// copy: thousands of files with their contents) as one card listing them (`t:<call>:changes`,
     /// [`Self::changes_card`]), which the session's changed files leave out. A call settled again
-    /// with other changes keeps only the rows it draws then.
+    /// keeps only the rows it draws then: none when its details list no changes (omp leaves
+    /// `changes` out when no file changed), while a result without details leaves them as they are.
     fn change_cards(&mut self, call_id: &str, name: &str, details: Option<&Value>, at: Millis, effects: bool, out: &mut Update) {
         if name != "bash" && name != "eval" {
             return;
         }
-        let Some(changes) = details.and_then(|d| d.get("changes")).and_then(Value::as_array) else { return };
+        let Some(details) = details.filter(|d| d.is_object()) else { return };
+        let changes = details.get("changes").and_then(Value::as_array).map_or(&[][..], Vec::as_slice);
         // omp draws the changes of the edit and write tools only.
         let drawn: Vec<(usize, &str, &Value, &Value)> = changes
             .iter()
@@ -2240,11 +2242,12 @@ impl Replica {
         } else {
             vec![self.changes_card(call_id, &drawn, at, out)]
         };
-        if let Some(before) = self.change_rows.insert(call_id.to_owned(), rows.clone()) {
-            for id in before.iter().filter(|id| !rows.contains(id)) {
-                self.forget_file_edits(id);
-                self.remove(id, out);
-            }
+        for id in self.change_rows.remove(call_id).iter().flatten().filter(|id| !rows.contains(id)) {
+            self.forget_file_edits(id);
+            self.remove(id, out);
+        }
+        if !rows.is_empty() {
+            self.change_rows.insert(call_id.to_owned(), rows);
         }
     }
 
