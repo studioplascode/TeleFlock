@@ -1,8 +1,8 @@
 # Agent chat lab omp settings (isolated agent dir; setup.sh copies this in): every role on the mock
 # (subagents run on `task`), no tool approvals, no setup wizard, no update checks. Subagents start
 # when the model's `task` call is complete (no speculative launch) and finish when they say so (no
-# completion probe), so the mock's script decides every step; omp's default recursion depth (2)
-# lets the Orchestrator spawn its workers.
+# completion probe), so the mock's script decides every step; a recursion depth of 2 (omp's default
+# before 19.4, which made it 1) lets the Orchestrator spawn its workers.
 modelRoles:
   default: mock/lab-1
   smol: mock/lab-1
@@ -22,6 +22,7 @@ tools:
 task:
   speculativeLaunch: false
   completionProbe: false
+  maxRecursionDepth: 2
 setupVersion: 2
 startup:
   setupWizard: false

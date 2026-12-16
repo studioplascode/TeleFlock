@@ -15,6 +15,8 @@ const COMMANDS: &[&str] = &[
     "cancel_dictation",
     "take_shares",
     "share_image",
+    "stage_file",
+    "save_file",
     "open_preview",
 ];
 

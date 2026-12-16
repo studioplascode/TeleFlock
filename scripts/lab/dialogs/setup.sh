@@ -173,7 +173,7 @@ LOGS=$logs
 WS=ws://127.0.0.1:$dev_port/ws?token=$token
 URL=$url
 EOF
-echo "lab $lab ready ($("$hostd" --version); $("$root/bin/omp" --version))"
+echo "lab $lab ready ($("$run" "$lab" -- "$hostd" --version); $("$run" "$lab" -- "$root/bin/omp" --version))"
 printf '  %-9s %s\n' \
   herdr "pid $(cat "$logs/herdr.pid"), session $session, log $logs/herdr.log" \
   mock "pid $(cat "$logs/mock.pid"), 127.0.0.1:$mock_port, log $logs/mock.log" \

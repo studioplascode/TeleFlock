@@ -325,7 +325,9 @@ async fn async_main(paths: Paths, relay_port: u16, bound: crate::ipc::Bound) -> 
     });
 
     crate::automations::start(&daemon);
-    // Fan-out best-ofs: their judges start when the variants are done, with no app connected (§3.37).
+    // TeleFlock's agent tools: the bridges' `call`s, under the host's policy (§3.37).
+    crate::agent_tools::start(&daemon);
+    // Fan-out best-ofs: their judges start when the variants are done, with no app connected (§3.39).
     crate::bestof::start(&daemon);
     // Auto-resume tickets (limits, restarts): due ones resume with no app connected.
     crate::recovery::start(&daemon);

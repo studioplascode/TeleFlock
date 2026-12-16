@@ -18,10 +18,12 @@ import android.os.PowerManager
 import android.provider.Settings
 import android.view.HapticFeedbackConstants
 import android.webkit.WebView
+import androidx.activity.result.ActivityResult
 import androidx.appcompat.app.AppCompatActivity
 import androidx.core.app.NotificationManagerCompat
 import androidx.core.content.FileProvider
 import app.tauri.PermissionState
+import app.tauri.annotation.ActivityCallback
 import app.tauri.annotation.Command
 import app.tauri.annotation.InvokeArg
 import app.tauri.annotation.Permission
@@ -101,6 +103,24 @@ class ShareImageArgs {
     /** The PNG, base64. */
     lateinit var data: String
     var text: String? = null
+}
+
+@InvokeArg
+class StageFileArgs {
+    /** The file's name, as Save offers it (`q3-report.pdf`). */
+    lateinit var name: String
+    /** The next piece of its bytes, base64. */
+    lateinit var data: String
+    /** The first piece: the file starts over. */
+    var first: Boolean = false
+}
+
+@InvokeArg
+class SaveFileArgs {
+    /** A file staged with `stage_file`. */
+    lateinit var name: String
+    /** Its type, for the picker (`application/pdf`). */
+    var mime: String = "application/octet-stream"
 }
 
 @InvokeArg
@@ -475,6 +495,65 @@ class TeleFlockPlugin(private val firstActivity: Activity) : Plugin(firstActivit
             invoke.resolve()
         } catch (e: Exception) { // bad base64, IllegalArgumentException (path outside the provider), ActivityNotFoundException
             invoke.reject(e.message ?: "couldn't share the image", "SHARE_FAILED", e)
+        }
+    }
+
+    /** One piece of a file the page saves ([Saving]: Android's WebView has no downloads); `{ size }` staged so far. */
+    @Command
+    fun stageFile(invoke: Invoke) {
+        val a = invoke.parseArgs(StageFileArgs::class.java)
+        try {
+            val size = Saving.stage(activity.cacheDir, a.name, android.util.Base64.decode(a.data, android.util.Base64.DEFAULT), a.first)
+            val r = JSObject()
+            r.put("size", size)
+            invoke.resolve(r)
+        } catch (e: Exception) { // bad base64, a full disk, a piece without its first
+            invoke.reject(e.message ?: "couldn't keep the file", "SAVE_FAILED", e)
+        }
+    }
+
+    /**
+     * The system's "save as" for a staged file: the user picks where it goes, then it is written
+     * there. `{ saved: true }` once written, `{ saved: false }` when the user backed out.
+     */
+    @Command
+    fun saveFile(invoke: Invoke) {
+        val a = invoke.parseArgs(SaveFileArgs::class.java)
+        if (!Saving.staged(activity.cacheDir, a.name).isFile) {
+            invoke.reject("${a.name} was not staged", "SAVE_FAILED")
+            return
+        }
+        val pick = Intent(Intent.ACTION_CREATE_DOCUMENT)
+            .addCategory(Intent.CATEGORY_OPENABLE)
+            .setType(a.mime.ifBlank { "application/octet-stream" })
+            .putExtra(Intent.EXTRA_TITLE, Saving.safeName(a.name))
+        try {
+            startActivityForResult(invoke, pick, "savePicked")
+        } catch (e: ActivityNotFoundException) {
+            invoke.reject("no app on this device saves files", "NO_HANDLER", e)
+        }
+    }
+
+    @ActivityCallback
+    fun savePicked(invoke: Invoke, result: ActivityResult) {
+        val a = invoke.parseArgs(SaveFileArgs::class.java)
+        val staged = Saving.staged(activity.cacheDir, a.name)
+        val to = result.data?.data
+        if (result.resultCode != Activity.RESULT_OK || to == null) {
+            staged.delete()
+            val r = JSObject()
+            r.put("saved", false)
+            invoke.resolve(r)
+            return
+        }
+        Saving.write(activity.contentResolver, staged, to) { failure ->
+            if (failure == null) {
+                val r = JSObject()
+                r.put("saved", true)
+                invoke.resolve(r)
+            } else {
+                invoke.reject(failure.message ?: "couldn't save the file", "SAVE_FAILED", Exception(failure))
+            }
         }
     }
 

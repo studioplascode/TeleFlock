@@ -4,7 +4,7 @@ import type { GithubEvent } from "./GithubEvent";
 import type { GithubFilter } from "./GithubFilter";
 
 /**
- * One way an automation starts by itself (`Automation.triggers`, hosts ≥ 0.9.8). An automation
+ * One way an automation starts by itself (`Automation.triggers`, hosts ≥ 0.9.11). An automation
  * combines any number of them; while it is off none of them starts it.
  */
 export type AutomationTriggerSpec = { "kind": "schedule", cron: string, } | { "kind": "once", at: number, } | { "kind": "github", 

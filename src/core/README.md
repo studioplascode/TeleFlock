@@ -163,13 +163,13 @@ events / 15 s) and replays them on the first subscribe, so the initial frame is 
 
 ```ts
 type Route = { name: "board" } | { name: "agent"; hostId; agentId } | { name: "terminal"; hostId; paneId?; agentId? }
-  | { name: "review"; hostId; workspaceId } | { name: "dispatch" | "inbox" | "activity" | "usage" | "hosts" | "settings" | "more" | "design" };
+  | { name: "review"; hostId; workspaceId; file? } | { name: "dispatch" | "inbox" | "activity" | "usage" | "hosts" | "settings" | "more" | "design" };
 navigate(route, { replace? }); useRoute(); getRoute(); routeToHash(route); parseHash(hash);
 parentRoute(route): Route | undefined; // the page a sub-page opens from (Flock Wrapped → Usage)
 ```
 
 Hashes: `#/board`, `#/dispatch`, `#/agent/:h/:a`, `#/terminal/:h`, `#/terminal/:h/p/:paneId`,
-`#/terminal/:h/a/:agentId`, `#/review/:h/:ws`, `#/inbox`, `#/activity`, `#/usage`, `#/hosts`,
+`#/terminal/:h/a/:agentId`, `#/review/:h/:ws` (`?file=<path>`: opened at that file), `#/inbox`, `#/activity`, `#/usage`, `#/hosts`,
 `#/settings`, `#/more`, `#/design`. An unknown hash (an old link to a removed page) is the board.
 `parentRoute` tells the shell which page a sub-page belongs to: back lands there when there is no page to go
 back to, the desktop sidebar lights it, and phones slide between the two as a push and a pop.

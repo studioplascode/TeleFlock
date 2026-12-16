@@ -7,6 +7,7 @@ import { ConnStatusCard } from "@/features/hosts/ConnStatusCard";
 import { PHASE_LABEL, PHASE_STATUS, phaseBusy } from "@/features/shell/status";
 import { hostCall } from "./api";
 import { AskCard } from "./ask/AskCard";
+import { SecretAskCard } from "./secrets/SecretAnswer";
 import { terminalWait, TerminalWaitCard } from "./ask/TerminalWait";
 import { Composer } from "./composer/Composer";
 import { SessionCtx } from "./context";
@@ -187,7 +188,11 @@ function SessionBody({ agentKey, hotkeys, mobile, compact, focus, ready, dock, c
               />
             )}
             <div className="min-h-0 overflow-y-auto rounded-tile">
-              <AskCard agentKey={agentKey} request={ui} hotkeys={hotkeys} compact={mobile || compact} />
+              {ui.secret ? (
+                <SecretAskCard key={ui.id} agentKey={agentKey} request={ui} compact={mobile || compact} />
+              ) : (
+                <AskCard agentKey={agentKey} request={ui} hotkeys={hotkeys} compact={mobile || compact} />
+              )}
             </div>
           </motion.div>
         )}

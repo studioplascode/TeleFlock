@@ -3,8 +3,9 @@ import type { IrcReceipt } from "./IrcReceipt";
 
 /**
  * One message of a session's agent chat: an omp IRC message between two agents of the
- * session's tree (the main agent, subagents at any depth), a broadcast, or what the user sent
- * an agent from the message board.
+ * session's tree (the main agent, subagents at any depth), a broadcast, what the user sent
+ * an agent from the message board, or a message between one of them and an agent of another
+ * omp instance on the host (omp's agent mesh).
  */
 export type AgentChatMessage = { 
 /**
@@ -12,13 +13,14 @@ export type AgentChatMessage = {
  */
 id: string, 
 /**
- * omp agent id of the sender (`Main`, subagent ids such as `Orchestrator.WorkerA`), or
- * `user`: the user, from TeleFlock.
+ * omp agent id of the sender (`Main`, subagent ids such as `Orchestrator.WorkerA`),
+ * `user`: the user, from TeleFlock, or omp's mesh address of an agent of another omp
+ * instance (`5894`: its main agent, `5894/Scout`; [`AgentChatLog::peers`] says who).
  */
 from: string, 
 /**
- * Recipients by agent id. A broadcast (`agent://all`) lists the agents it went to as far
- * as known.
+ * Recipients by agent id (or mesh address). A broadcast (`agent://all`) lists the agents
+ * it went to as far as known.
  */
 to: Array<string>, broadcast: boolean, 
 /**

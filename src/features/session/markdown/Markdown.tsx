@@ -7,6 +7,7 @@ import { lruMemo } from "../lib/lru";
 import { CodeBlock } from "./CodeBlock";
 import { DisplayMath, InlineImage, InlineMath, MermaidFigure, SvgFigure } from "./Figures";
 import { type Block, type Inline, localhostPort, parseBlocks, parseInline } from "./parse";
+import { RefChip, SecretChip } from "./RefChip";
 
 const parseBlocksCached = lruMemo(300, parseBlocks);
 
@@ -82,11 +83,11 @@ function markFresh(nodes: Inline[], chunks: FreshChunk[]): Inline[] {
         }
         if (rest) parts.unshift({ t: "text", v: rest });
         out.unshift(...parts);
-      } else if (n.t === "strong" || n.t === "em" || n.t === "del" || n.t === "link") {
+      } else if (n.t === "strong" || n.t === "em" || n.t === "del" || n.t === "mark" || n.t === "link") {
         out.unshift({ ...n, c: walk(n.c) });
       } else {
-        // Inline code and breaks are atomic: consume their width without splitting them.
-        let w = n.t === "code" ? n.v.length : 1;
+        // Inline code, references (`$$IMG1$$`), secret placeholders and breaks are atomic: consume their width without splitting them.
+        let w = n.t === "code" ? n.v.length : n.t === "ref" ? String(n.n).length + 7 : n.t === "secret" ? n.token.length : 1;
         while (w > 0 && queue.length > 0) {
           const c = queue[0]!;
           const take = Math.min(c.len, w);
@@ -273,6 +274,12 @@ export function Inlines({ nodes }: { nodes: Inline[] }) {
                 <Inlines nodes={n.c} />
               </del>
             );
+          case "mark":
+            return (
+              <mark key={i} className="rounded-[4px] bg-[var(--md-mark,color-mix(in_srgb,var(--color-warn)_32%,transparent))] px-0.5 text-current [box-decoration-break:clone]">
+                <Inlines nodes={n.c} />
+              </mark>
+            );
           case "link": {
             const link = linkProps(n.href);
             // Non-http(s) targets (javascript:, file:, custom handlers, relative paths) stay inert text.
@@ -293,6 +300,10 @@ export function Inlines({ nodes }: { nodes: Inline[] }) {
             return n.display ? <DisplayMath key={i} tex={n.tex} /> : <InlineMath key={i} tex={n.tex} />;
           case "image":
             return <MarkdownImage key={i} alt={n.alt} src={n.src} />;
+          case "ref":
+            return <RefChip key={i} kind={n.kind} n={n.n} />;
+          case "secret":
+            return <SecretChip key={i} token={n.token} name={n.name} />;
         }
       })}
     </>

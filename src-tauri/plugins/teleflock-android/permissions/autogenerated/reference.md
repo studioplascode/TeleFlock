@@ -1,6 +1,6 @@
 ## Default Permission
 
-Webview access to haptics, the notification permission flow, battery-optimisation status, dictation (microphone permission flow, system speech recognizer), the share sheet for images, items shared to TeleFlock and the preview window for tunnels.
+Webview access to haptics, the notification permission flow, battery-optimisation status, dictation (microphone permission flow, system speech recognizer), the share sheet for images, saving files through the system's save dialog, items shared to TeleFlock and the preview window for tunnels.
 
 #### This default permission set includes the following:
 
@@ -19,6 +19,8 @@ Webview access to haptics, the notification permission flow, battery-optimisatio
 - `allow-share-image`
 - `allow-take-shares`
 - `allow-open-preview`
+- `allow-stage-file`
+- `allow-save-file`
 
 ## Permission Table
 
@@ -318,6 +320,32 @@ Denies the request_notification_permission command without any pre-configured sc
 <tr>
 <td>
 
+`teleflock-android:allow-save-file`
+
+</td>
+<td>
+
+Enables the save_file command without any pre-configured scope.
+
+</td>
+</tr>
+
+<tr>
+<td>
+
+`teleflock-android:deny-save-file`
+
+</td>
+<td>
+
+Denies the save_file command without any pre-configured scope.
+
+</td>
+</tr>
+
+<tr>
+<td>
+
 `teleflock-android:allow-share-image`
 
 </td>
@@ -337,6 +365,32 @@ Enables the share_image command without any pre-configured scope.
 <td>
 
 Denies the share_image command without any pre-configured scope.
+
+</td>
+</tr>
+
+<tr>
+<td>
+
+`teleflock-android:allow-stage-file`
+
+</td>
+<td>
+
+Enables the stage_file command without any pre-configured scope.
+
+</td>
+</tr>
+
+<tr>
+<td>
+
+`teleflock-android:deny-stage-file`
+
+</td>
+<td>
+
+Denies the stage_file command without any pre-configured scope.
 
 </td>
 </tr>

@@ -16,6 +16,7 @@ import {
   Target,
   X,
   Zap,
+  Lock,
 } from "lucide-react";
 import type { ReactNode } from "react";
 import { agentKey, core, navigate, useUi } from "@/core";
@@ -28,6 +29,7 @@ import { errorHint, errorMessage } from "@/features/shell/errors";
 import { GLOSSARY } from "@/features/shell/glossary";
 import { haptic } from "@/features/shell/haptics";
 import { ACTIONS } from "@/features/shell/vocab";
+import { useSessionUi } from "@/features/session/state";
 
 /** A palette sub-page that collects an argument. */
 export type PalettePage =
@@ -178,6 +180,14 @@ export function sessionCommands(hostId: string, agent: Agent): SessionCommand[] 
       icon: <FileDown />,
       hint: ACTIONS.exportHtml.description,
       run: () => hostCall("Exported", h.call("agent.export", { agentId }), (r) => `Exported to ${r.path}`),
+    },
+    {
+      id: "secret",
+      title: "Send a secret…",
+      keywords: ["secret", "password", "token", "api key", "credential", "key file"],
+      icon: <Lock />,
+      hint: "Stored in a file only you can read; the agent gets its path",
+      run: async () => useSessionUi.getState().openDialog(agentKey(hostId, agentId), "secret"),
     },
     {
       id: "btw",

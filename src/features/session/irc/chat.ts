@@ -1,6 +1,7 @@
 import type { IrcEntry } from "@/core";
-import type { AgentChatLog, AgentChatMessage, IrcReceipt, Subagent } from "@/core/gen";
+import type { AgentChatLog, AgentChatMessage, IrcReceipt, MeshPeer, Subagent } from "@/core/gen";
 import { groupSubagents, type SubagentNode, treeOrder } from "../subagents/grouping";
+import { failureText, parseMeshAddress, type PeerWho } from "./mesh";
 
 /**
  * The message board's model (architecture §6.17, host side §3.34): a session's agent chat log as the host keeps it
@@ -29,6 +30,8 @@ export interface ChatLog {
   truncated: boolean;
   /** The host learns each message as it is sent (else it reads the session's files on each fetch). */
   live: boolean;
+  /** Who the log's addresses of other omp instances are (`5894`, `5894/Scout`), as the host knows them. */
+  peers: readonly MeshPeer[];
 }
 
 /** Stable by time: equal times keep their order (the host's, then arrival). */
@@ -47,7 +50,10 @@ function byTime(list: BoardMessage[]): BoardMessage[] {
 export function mergeChatPage(prev: ChatLog | undefined, page: AgentChatLog): ChatLog {
   const whole = !prev || page.reset || prev.epoch !== page.epoch;
   const rev = whole ? page.rev : Math.max(prev.rev, page.rev);
-  if (!whole && page.messages.length === 0 && rev === prev.rev && prev.truncated === page.truncated && prev.live === page.live) return prev;
+  // A page names the peers of the whole log, or none when the log has no address of another instance.
+  const peers = page.peers ?? (whole ? [] : prev.peers);
+  const samePeers = !!prev && JSON.stringify(peers) === JSON.stringify(prev.peers);
+  if (!whole && page.messages.length === 0 && rev === prev.rev && prev.truncated === page.truncated && prev.live === page.live && samePeers) return prev;
   let messages: BoardMessage[];
   if (whole) messages = byTime([...page.messages]);
   else {
@@ -58,7 +64,7 @@ export function mergeChatPage(prev: ChatLog | undefined, page: AgentChatLog): Ch
     messages = byTime(messages);
   }
   if (messages.length > MAX_MESSAGES) messages = messages.slice(messages.length - MAX_MESSAGES);
-  return { epoch: page.epoch, rev, messages, truncated: page.truncated, live: page.live };
+  return { epoch: page.epoch, rev, messages, truncated: page.truncated, live: page.live, peers: samePeers && prev ? prev.peers : peers };
 }
 
 /**
@@ -101,27 +107,36 @@ export function fromTranscript(entries: readonly IrcEntry[]): BoardMessage[] {
 /** A sender or recipient as the board names it. */
 export interface ChatAgent {
   id: string;
-  kind: "main" | "subagent" | "user";
-  /** Short name: a nested subagent's without the names of those it runs under ("Sweep"), "You", the session's name. */
+  /** `peer`: an agent of another omp instance on the host (omp's agent mesh, `5894`, `5894/Scout`). */
+  kind: "main" | "subagent" | "user" | "peer";
+  /** Short name: a nested subagent's without the names of those it runs under ("Sweep"), "You", the session's name, a peer instance's name. */
   label: string;
-  /** The subagents it runs under, outermost first (their short names); empty for the main agent's own. */
+  /** The subagents it runs under, outermost first (their short names); empty for the main agent's own. A peer's subagent: its instance's name. */
   under: string[];
   /** Its row in the session's roster, when listed. */
   sub?: Subagent;
+  /** Who a peer is. */
+  peer?: PeerWho;
 }
 
 /**
  * Names the agents of a session's tree: by the roster (`Subagent.parentId`, else omp's dotted ids,
  * `A.B` under `A`; ids, else names), `Main` as the session, `user` as You; an agent the roster
- * doesn't list by its dotted id.
+ * doesn't list by its dotted id. Addresses of other omp instances (`5894`, `5894/Scout`) are
+ * peers, named by `peerOf` (else "omp 5894").
  */
-export function agentNamer(subs: readonly Subagent[], mainName: string): (id: string) => ChatAgent {
+export function agentNamer(subs: readonly Subagent[], mainName: string, peerOf?: (address: string) => PeerWho | undefined): (id: string) => ChatAgent {
   const { nodes } = groupSubagents(subs);
   const byName = new Map<string, SubagentNode>();
   for (const n of nodes.values()) if (!byName.has(n.sub.name)) byName.set(n.sub.name, n);
   const known = new Map<string, ChatAgent>();
   const resolve = (id: string): ChatAgent => {
     if (id === USER) return { id, kind: "user", label: "You", under: [] };
+    const address = parseMeshAddress(id);
+    if (address) {
+      const peer = peerOf?.(id) ?? { address: id, pid: address.pid, agent: address.agent, name: `omp ${address.pid}` };
+      return address.agent ? { id, kind: "peer", label: address.agent, under: [peer.name], peer } : { id, kind: "peer", label: peer.name, under: [], peer };
+    }
     const node = nodes.get(id) ?? byName.get(id);
     if (node?.parent) {
       const under: string[] = [];
@@ -145,8 +160,9 @@ export function positionText(a: ChatAgent): string {
   return a.under.length ? `under ${a.under.join(" › ")}` : "";
 }
 
-/** Where an agent sits, or what it is: "under PoolBench › Sweep", "main agent", "from TeleFlock", "subagent". */
+/** Where an agent sits, or what it is: "under PoolBench › Sweep", "main agent", "from TeleFlock", "subagent", "agent on this host". */
 export function roleText(a: ChatAgent): string {
+  if (a.kind === "peer") return a.under.length ? `subagent of ${a.under.join(" › ")} · agent on this host` : "agent on this host";
   return positionText(a) || (a.kind === "main" ? "main agent" : a.kind === "user" ? "from TeleFlock" : "subagent");
 }
 
@@ -158,7 +174,8 @@ export interface Participant {
 
 /**
  * The board's agents: the main agent first, then the subagents in the Subagents panel's tree order
- * (each one's own right after it), agents the roster doesn't list by first appearance, You last.
+ * (each one's own right after it), agents the roster doesn't list by first appearance, agents of
+ * other instances, You last.
  */
 export function participants(messages: readonly BoardMessage[], subs: readonly Subagent[], agentOf: (id: string) => ChatAgent): Participant[] {
   const count = new Map<string, number>();
@@ -167,7 +184,7 @@ export function participants(messages: readonly BoardMessage[], subs: readonly S
   const ranked = [...count].map(([id, n], seen) => {
     const agent = agentOf(id);
     const listed = agent.sub && order.get(agent.sub.id);
-    const rank = agent.kind === "main" ? -1 : agent.kind === "user" ? Number.MAX_SAFE_INTEGER : (listed ?? MAX_MESSAGES * 4 + seen);
+    const rank = agent.kind === "main" ? -1 : agent.kind === "user" ? Number.MAX_SAFE_INTEGER : agent.kind === "peer" ? MAX_MESSAGES * 8 + seen : (listed ?? MAX_MESSAGES * 4 + seen);
     return { agent, count: n, rank };
   });
   return ranked.sort((a, b) => a.rank - b.rank).map(({ agent, count: n }) => ({ agent, count: n }));
@@ -278,9 +295,9 @@ export function deliveryNotes(d: Extract<Delivery, { label: string }>, name: (id
   return notes;
 }
 
-/** One recipient's state in words ("delivered", "queued", "not delivered: …"). */
+/** One recipient's state in words ("delivered", "queued", "not delivered: …", "refused: …"). */
 export function receiptText(r: IrcReceipt): string {
-  if (r.outcome === "failed") return r.error ? `not delivered: ${r.error}` : "not delivered";
+  if (r.outcome === "failed") return failureText(r.error).label;
   if (r.outcome === "pending") return "sending";
   return STATE[r.outcome] ?? r.outcome;
 }
@@ -315,7 +332,7 @@ export function deliveryTip(receipts: readonly IrcReceipt[], d: Delivery, w: Que
     if (d.kind !== "failed" && d.queued.length > 0) lines.push("", queuedText(d.queued.map(name), w));
     return lines.join("\n");
   }
-  if (d.kind === "failed") return d.error;
+  if (d.kind === "failed") return failureText(d.error).tip;
   const r = receipts[0] as IrcReceipt;
   const who = name(r.to);
   if (r.outcome === "injected") return queuedText([who], w);

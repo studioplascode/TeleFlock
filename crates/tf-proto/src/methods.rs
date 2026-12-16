@@ -16,6 +16,7 @@ use crate::accounts::{
 use crate::app::{DiagReport, HostProfile, HostSecrets, HostStatusEntry, Settings, TunnelInfo, UpdateCheckParams, UpdateStatus, WslDistro, AppCapabilities};
 use crate::autoanswer::{AutoAnswer, AutoAnswerPostponeParams, AutoAnswerRef, AutoAnswerReviewParams, AutoAnswerReviewed, SetAutoAnswerParams};
 use crate::artifacts::{ArtifactContent, ArtifactParams, LocalWriteParams, LocalWritten, SessionArtifacts};
+use crate::agenttools::{AgentToolsPolicy, AgentToolsSetParams};
 use crate::autoresume::{AutoResumeConfig, AutoResumeSetParams, RefusalFallback, RefusalFallbackSetParams, RefusalRetryParams, RetryParams, RetryResult, UseAccountParams};
 use crate::chats::{ChatDeleteParams, ChatDeletion, ChatFolders};
 use crate::cleanup::{
@@ -42,6 +43,7 @@ use crate::plugins::{
 use crate::model::{ActivityEvent, Answer, HostHealth, HostState, SetupStatus, ThinkingLevel, ToolUpdates};
 use crate::moves::{MoveCheck, MoveCheckParams, MoveChunk, MoveFinishParams, MoveProbe, MoveProbeParams, MoveReadParams, MoveReceiveParams, MoveRef, MoveStartParams, MoveStatus};
 use crate::notify::{NotifyConfig, NotifyPolicy, NotifyTestParams, NotifyTestResult, PushChannelRef, PushChannelSave, UiPresence};
+use crate::mesh::AgentMeshView;
 use crate::session::{AgentChatLog, ChangedFile, HistoryPage, SessionDigest, SessionSnapshot};
 use crate::term::{ScrollDirection, Split, TermMode};
 use crate::upload::{UploadBeginParams, UploadBegun, UploadChunkParams, UploadFinishParams, UploadFinished, UploadProgress, UploadRef};
@@ -59,6 +61,7 @@ use crate::recording::{
     RecordingAppendParams, RecordingAppended, RecordingBundle, RecordingBytes, RecordingDetail, RecordingFrameParams, RecordingInfo, RecordingList,
     RecordingReadParams, RecordingRef, RecordingReleaseParams, RecordingRenderParams, RecordingStartParams, RecordingUpdateParams,
 };
+use crate::secrets::{SecretList, SecretRef, SecretSendParams, SecretSent};
 use crate::{Empty, Millis};
 
 macro_rules! methods {
@@ -1313,15 +1316,15 @@ wire_struct! {
         pub enabled: bool,
         /// 5-field cron expression (minute hour day-of-month month day-of-week) in the host's
         /// local time, e.g. `0 9 * * 1-5`: the cron of its first `schedule` trigger, `""` when it
-        /// has none (hosts ≥ 0.9.8; apps before them know only this).
+        /// has none (hosts ≥ 0.9.11; apps before them know only this).
         pub schedule: String,
-        /// What starts it by itself (hosts ≥ 0.9.8, which list `AutomationList.triggerKinds`;
+        /// What starts it by itself (hosts ≥ 0.9.11, which list `AutomationList.triggerKinds`;
         /// older hosts: `schedule` alone). Empty: only Run now.
         #[serde(default, skip_serializing_if = "Vec::is_empty")]
         #[ts(as = "Option<Vec<AutomationTriggerSpec>>", optional)]
         pub triggers: Vec<AutomationTriggerSpec>,
         /// The GitHub repositories its GitHub triggers watch and how the host's last check of each
-        /// went (hosts ≥ 0.9.8; computed by `automation.list`, never stored).
+        /// went (hosts ≥ 0.9.11; computed by `automation.list`, never stored).
         #[serde(default, skip_serializing_if = "Vec::is_empty")]
         #[ts(as = "Option<Vec<GithubWatch>>", optional)]
         pub watches: Vec<GithubWatch>,
@@ -1363,7 +1366,7 @@ wire_struct! {
     }
 }
 
-/// One way an automation starts by itself (`Automation.triggers`, hosts ≥ 0.9.8). An automation
+/// One way an automation starts by itself (`Automation.triggers`, hosts ≥ 0.9.11). An automation
 /// combines any number of them; while it is off none of them starts it.
 #[derive(Debug, Clone, PartialEq, serde::Serialize, serde::Deserialize, ts_rs::TS)]
 #[serde(tag = "kind", rename_all = "camelCase", rename_all_fields = "camelCase")]
@@ -1512,7 +1515,7 @@ wire_struct! {
 
 wire_enum! {
     /// Why a run started: a schedule tick, Run now, a missed tick or event run when the host came
-    /// back (`catchUp`), a one-time trigger, a GitHub event, `tf-hostd fire` (hosts ≥ 0.9.8 for
+    /// back (`catchUp`), a one-time trigger, a GitHub event, `tf-hostd fire` (hosts ≥ 0.9.11 for
     /// the last three).
     pub enum AutomationTrigger { Schedule, Manual, CatchUp, Once, Github, Api }
 }
@@ -1571,7 +1574,7 @@ wire_struct! {
         pub worktree_mode: Option<AutomationWorktreeMode>,
         /// Why it failed or was skipped.
         pub error: Option<String>,
-        /// The GitHub event or the text that started it (hosts ≥ 0.9.8).
+        /// The GitHub event or the text that started it (hosts ≥ 0.9.11).
         pub event: Option<AutomationEvent>,
     }
 }
@@ -1604,7 +1607,7 @@ wire_struct! {
         /// hosts know only `worktree` (a fresh worktree per run, or in place): apps offer
         /// `dedicated` only where it is listed.
         pub worktree_modes: Option<Vec<AutomationWorktreeMode>>,
-        /// The trigger kinds this host offers (hosts ≥ 0.9.8: all four). Older hosts run
+        /// The trigger kinds this host offers (hosts ≥ 0.9.11: all four). Older hosts run
         /// automations on `schedule` alone: apps edit `triggers` only where this is listed.
         pub trigger_kinds: Option<Vec<AutomationTriggerKind>>,
         /// How to fire an automation with an API trigger on this host, ready to append
@@ -1620,10 +1623,10 @@ wire_struct! {
         pub id: Option<String>,
         pub name: String,
         pub enabled: bool,
-        /// Without `triggers` (apps before 0.9.8): its schedule trigger (`""`: none); its other
+        /// Without `triggers` (apps before 0.9.11): its schedule trigger (`""`: none); its other
         /// triggers stay as saved.
         pub schedule: String,
-        /// Its triggers (apps ≥ 0.9.8, to hosts whose `AutomationList.triggerKinds` lists them);
+        /// Its triggers (apps ≥ 0.9.11, to hosts whose `AutomationList.triggerKinds` lists them);
         /// they decide over `schedule`.
         pub triggers: Option<Vec<AutomationTriggerSpec>>,
         pub cwd: String,
@@ -1654,7 +1657,7 @@ wire_struct! {
     /// `automation.run`: run it now.
     pub struct AutomationRunParams {
         pub id: String,
-        /// Context for this run, which reaches the agent as data after the prompt (hosts ≥ 0.9.8;
+        /// Context for this run, which reaches the agent as data after the prompt (hosts ≥ 0.9.11;
         /// older ones ignore it).
         pub text: Option<String>,
     }
@@ -1819,6 +1822,11 @@ methods!(HostMethod, "HostMethods", {
     "agent.browserAttach" => AgentBrowserAttach(BrowserAttachParams) -> BrowserAttached;
     "agent.browserDetach" => AgentBrowserDetach(AgentRef) -> Empty;
     "agent.browserAnswer" => AgentBrowserAnswer(BrowserAnswerHostParams) -> Empty;
+    // Secrets for agents (secrets.rs, §3.38): a value stored owner-only on the host for the
+    // agent's omp session, never in its transcript; hosts before 0.9.8 answer `unknown_method`.
+    "agent.secretSend" => AgentSecretSend(SecretSendParams) -> SecretSent;
+    "agent.secrets" => AgentSecrets(AgentRef) -> SecretList;
+    "agent.secretDelete" => AgentSecretDelete(SecretRef) -> SecretList;
 
     // Chat tasks (chats.rs, §3.31): the folders TeleFlock made for agents started without one.
     "chat.list" => ChatListReq(Empty) -> ChatFolders;
@@ -1890,6 +1898,14 @@ methods!(HostMethod, "HostMethods", {
     "host.herdrRestart" => HostHerdrRestart(HerdrRestartParams) -> HerdrHealth;
     "host.herdrLoad" => HostHerdrLoad(Empty) -> HerdrHealth;
     "host.herdrConfig" => HostHerdrConfig(HerdrConfigParams) -> HerdrHealth;
+    // TeleFlock's agent tools (`agent_tools/`, §3.37): what omp agents on this host may do through
+    // the bridge's `teleflock_*` tools, per group (allow / ask / off); hosts before 0.9.8 answer
+    // `unknown_method`.
+    "host.agentTools" => HostAgentTools(Empty) -> AgentToolsPolicy;
+    "host.agentToolsSet" => HostAgentToolsSet(AgentToolsSetParams) -> AgentToolsPolicy;
+    // omp's agent mesh on this host (`mesh.rs`, §3.34): every top-level omp instance and every
+    // message between them, once; hosts before 0.9.8 answer `unknown_method`.
+    "host.agentMesh" => HostAgentMesh(Empty) -> AgentMeshView;
 
     "omp.settings" => OmpSettingsGet(OmpSettingsParams) -> OmpSettings;
     "omp.settingsSet" => OmpSettingsSet(OmpSettingsSetParams) -> OmpSettings;
@@ -1901,7 +1917,7 @@ methods!(HostMethod, "HostMethods", {
     "automation.run" => AutomationRunNow(AutomationRunParams) -> AutomationRun;
     "automation.preview" => AutomationPreview(SchedulePreviewParams) -> SchedulePreview;
 
-    // Best of a fan-out (bestof.rs, hosts ≥ 0.9.8): a judge agent once every variant is done.
+    // Best of a fan-out (bestof.rs, hosts ≥ 0.9.11): a judge agent once every variant is done.
     "fanout.bestOf" => FanoutBestOf(BestOfParams) -> BestOf;
     "fanout.bestOfList" => FanoutBestOfList(Empty) -> BestOfList;
     "fanout.bestOfCancel" => FanoutBestOfCancel(BestOfRef) -> BestOf;
@@ -2248,7 +2264,7 @@ mod tests {
         assert_eq!(serde_json::to_value(AutomationWorktreeKind::Run).unwrap(), "run");
     }
 
-    /// Triggers on the wire: tagged by `kind`; a draft from an app before 0.9.8 has none (its
+    /// Triggers on the wire: tagged by `kind`; a draft from an app before 0.9.11 has none (its
     /// `schedule` is its schedule trigger); runs and lists from older hosts lack the new fields.
     #[test]
     fn automation_triggers_parse() {
@@ -2287,7 +2303,7 @@ mod tests {
             "event": { "summary": "#12 Fix login · ready for review", "url": "https://github.com/o/r/pull/12", "repo": "o/r", "number": 12, "actions": ["readyForReview"] } }))
         .unwrap();
         assert_eq!((run.trigger, run.event.unwrap().number), (AutomationTrigger::Github, Some(12)));
-        // Run now from an app before 0.9.8: no text.
+        // Run now from an app before 0.9.11: no text.
         assert!(matches!(HostMethod::parse("automation.run", serde_json::json!({ "id": "au1" })).unwrap(), HostMethod::AutomationRunNow(AutomationRunParams { text: None, .. })));
     }
 }

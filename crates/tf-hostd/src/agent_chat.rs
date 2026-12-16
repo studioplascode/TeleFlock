@@ -85,10 +85,15 @@ const FOLLOW_EVERY: Duration = Duration::from_secs(2);
 /// A queued message is waited for this long after it was sent at most (its recipient ended
 /// without taking it in).
 const FOLLOW_FOR: Millis = 60 * 60_000;
+/// omp's names of mesh addresses a log keeps (one per pid and agent its messages name).
+const MAX_LABELS: usize = 256;
 /// The sender of what the user sent an agent from TeleFlock (or from omp's agent hub).
 pub const USER: &str = IRC_USER;
 /// omp's id of the main agent (`MAIN_AGENT_ID`).
 pub const MAIN_AGENT: &str = "Main";
+/// omp's recipient of a broadcast (`agent://all`): a broadcast omp refused before any delivery
+/// (only the main agent may broadcast, omp ≥ 19) has one receipt, to it.
+const ALL: &str = "all";
 
 /// One delivery leg of omp's IRC bus as the bridge reports it (`irc` event, bridge ≥ 2.3.0): when
 /// the send starts (no `outcome`) and again when it settled. A broadcast is one leg per peer.
@@ -107,6 +112,9 @@ pub struct IrcLeg {
     pub broadcast: bool,
     pub wake_relay: bool,
     pub progress: bool,
+    /// omp's name of a sender in another omp instance (bridge ≥ 2.9.0): its session title;
+    /// `from` is its mesh address (`<pid>`, `<pid>/<id>`).
+    pub from_label: Option<String>,
     /// Once settled: `injected`, `woken`, `revived` or `failed`.
     pub outcome: Option<String>,
     pub error: Option<String>,
@@ -143,6 +151,10 @@ pub(crate) struct Obs {
     pub wake_relay: bool,
     pub progress: bool,
     pub receipts: Vec<IrcReceipt>,
+    /// omp's name of the mesh address it names (the sender's `fromLabel`, a send's `toLabel`).
+    pub label: Option<String>,
+    /// It only adds to a message the log has: alone, it is no message of the log.
+    pub update_only: bool,
 }
 
 impl Obs {
@@ -162,6 +174,8 @@ impl Obs {
             wake_relay: leg.wake_relay,
             progress: leg.progress,
             receipts,
+            label: leg.from_label,
+            update_only: false,
         }
     }
 
@@ -169,7 +183,7 @@ impl Obs {
     pub(crate) fn from_record(file_agent: &str, r: IrcRecord) -> Option<Obs> {
         let at = r.at?;
         let (side, to, lo, hi) = match r.direction {
-            IrcDirection::Out if r.to == "all" => (Side::Out, r.receipts.iter().map(|x| x.to.clone()).collect(), at, r.until.unwrap_or(at).max(at)),
+            IrcDirection::Out if r.to == ALL => (Side::Out, r.receipts.iter().map(|x| x.to.clone()).collect(), at, r.until.unwrap_or(at).max(at)),
             IrcDirection::Out => (Side::Out, vec![r.to], at, r.until.unwrap_or(at).max(at)),
             // omp stamps a prompt with when it was sent, whenever the subagent takes it in.
             IrcDirection::In if r.from == USER => (Side::In, vec![r.to], at, at),
@@ -190,6 +204,8 @@ impl Obs {
             wake_relay: r.wake_relay,
             progress: r.progress,
             receipts: r.receipts,
+            label: r.label,
+            update_only: false,
         })
     }
 
@@ -212,8 +228,57 @@ impl Obs {
             wake_relay: false,
             progress: false,
             receipts: vec![IrcReceipt { to: to.to_owned(), outcome: outcome.into(), error: error.map(str::to_owned) }],
+            label: None,
+            update_only: false,
         }
     }
+
+    /// The recipient's end of `sent`, a message of this log to an agent of another omp instance:
+    /// `got`, the same message in the log of session `recipient`, whose transcript has it (see
+    /// `crate::mesh::sync_receipts`). It reached its recipient; alone it is no message of this log.
+    pub(crate) fn received_elsewhere(recipient: &str, got: &Half, sent: &Half) -> Obs {
+        Obs {
+            side: Side::In,
+            key: format!("mesh:{recipient}:{}", got.id),
+            from: sent.local.clone(),
+            to: vec![sent.remote.clone()],
+            broadcast: false,
+            text: sent.text.clone(),
+            lo: got.lo,
+            hi: got.hi,
+            omp_id: None,
+            reply_to: None,
+            wake_relay: false,
+            progress: sent.progress,
+            receipts: Vec::new(),
+            label: None,
+            update_only: true,
+        }
+    }
+}
+
+/// One end of a message between an agent of this session and one of another omp instance, as
+/// this session's log has it (`crate::mesh`).
+#[derive(Debug, Clone, PartialEq)]
+pub(crate) struct Half {
+    /// The log's id of the message.
+    pub id: String,
+    /// Sent by the agent of this session (`local`) to `remote`; else from `remote` to it.
+    pub out: bool,
+    /// The agent of this session: its omp id.
+    pub local: String,
+    /// The agent of the other instance: omp's mesh address (`<pid>`, `<pid>/<id>`).
+    pub remote: String,
+    pub text: String,
+    pub at: Millis,
+    pub lo: Millis,
+    pub hi: Millis,
+    pub progress: bool,
+    pub wake_relay: bool,
+    /// The log's id of the message it answers.
+    pub reply_to: Option<String>,
+    /// The recipient's.
+    pub receipt: IrcReceipt,
 }
 
 #[derive(Debug, Clone, Default)]
@@ -232,8 +297,9 @@ impl Leg {
     }
 
     /// omp queued it for its busy recipient (`injected`), whose transcript does not have it yet.
+    /// A recipient in another omp instance is not: its own session's log says when it got it.
     fn queued(&self) -> bool {
-        self.outcome.as_deref() == Some("injected") && !self.seen[Side::In as usize]
+        self.outcome.as_deref() == Some("injected") && !self.seen[Side::In as usize] && !crate::mesh::is_address(&self.to)
     }
 
     fn receipt(&self) -> IrcReceipt {
@@ -281,16 +347,20 @@ impl Msg {
         }
         // A subagent's prompt from the user does not tell whether the user sent every running
         // subagent the same message at once: it joins either. The request hostd saw tells, so a
-        // message sent to one subagent alone takes no other recipient.
+        // message sent to one subagent alone takes no other recipient, and a request to every
+        // subagent joins (and makes a broadcast) a message only prompts made: the bridge answers
+        // once the subagent's turn is under way, so its prompt can be read first.
         let user_row = obs.side == Side::In && obs.from == USER;
-        if self.broadcast != obs.broadcast && !user_row {
+        let requested = self.legs.iter().any(|l| l.seen[Side::User as usize]);
+        let user_broadcast = obs.side == Side::User && obs.broadcast && !requested;
+        if self.broadcast != obs.broadcast && !user_row && !user_broadcast {
             return false;
         }
         let slack = if self.broadcast || obs.broadcast || user_row { BROADCAST_SLACK } else { SLACK };
         if obs.lo > self.hi + slack || obs.hi + slack < self.lo {
             return false;
         }
-        let one_recipient = !self.broadcast && (!user_row || self.legs.iter().any(|l| l.seen[Side::User as usize]));
+        let one_recipient = !self.broadcast && !user_broadcast && (!user_row || requested);
         if one_recipient {
             return match (self.legs.first(), obs.to.first()) {
                 (Some(leg), Some(to)) => leg.to == *to && leg.takes(obs),
@@ -351,8 +421,9 @@ impl Msg {
                 changed = true;
             }
         }
-        // What the user sent several subagents, rebuilt from their prompts, is one message to all.
-        if self.from == USER && !self.broadcast && self.legs.len() > 1 {
+        // What the user sent several subagents, rebuilt from their prompts or as its request says,
+        // is one message to all.
+        if self.from == USER && !self.broadcast && (self.legs.len() > 1 || (obs.side == Side::User && obs.broadcast)) {
             self.broadcast = true;
             changed = true;
         }
@@ -369,11 +440,15 @@ pub(crate) struct Log {
     msgs: Vec<Msg>,
     text: usize,
     truncated: bool,
+    /// omp's names of the mesh addresses its messages name (`fromLabel`, `toLabel`).
+    labels: HashMap<String, String>,
+    /// Moves with every change of a message to or from an agent of another omp instance.
+    mesh_rev: u64,
 }
 
 impl Log {
     pub(crate) fn new() -> Log {
-        Log { epoch: new_epoch(), rev: 0, next: 1, msgs: Vec::new(), text: 0, truncated: false }
+        Log { epoch: new_epoch(), rev: 0, next: 1, msgs: Vec::new(), text: 0, truncated: false, labels: HashMap::new(), mesh_rev: 0 }
     }
 
     #[cfg(test)]
@@ -386,6 +461,14 @@ impl Log {
         if obs.to.is_empty() && !obs.broadcast {
             return false;
         }
+        if let Some(label) = obs.label.take() {
+            let named = if crate::mesh::is_address(&obs.from) { Some(&obs.from) } else { obs.to.first().filter(|t| crate::mesh::is_address(t)) };
+            if let Some(address) = named
+                && (self.labels.len() < MAX_LABELS || self.labels.contains_key(address))
+            {
+                self.labels.insert(address.clone(), label);
+            }
+        }
         if obs.text.len() > MAX_BODY {
             let mut cut = MAX_BODY;
             while !obs.text.is_char_boundary(cut) {
@@ -397,6 +480,7 @@ impl Log {
         let mut learned = Vec::new();
         let mut changed = match self.find(&obs) {
             Some(i) => self.msgs[i].merge(obs, &mut learned) && self.bump(i),
+            None if obs.update_only => false,
             None => {
                 let n = self.next;
                 self.next += 1;
@@ -436,8 +520,58 @@ impl Log {
 
     fn bump(&mut self, i: usize) -> bool {
         self.rev += 1;
-        self.msgs[i].rev = self.rev;
+        let m = &mut self.msgs[i];
+        m.rev = self.rev;
+        if crate::mesh::is_address(&m.from) || m.legs.iter().any(|l| crate::mesh::is_address(&l.to)) {
+            self.mesh_rev += 1;
+        }
         true
+    }
+
+    /// Its messages between agents of this session and agents of other omp instances, one end
+    /// per such recipient (`crate::mesh`); what the user sent is none.
+    pub(crate) fn halves(&self) -> Vec<Half> {
+        let mut out = Vec::new();
+        for m in &self.msgs {
+            let from_mesh = crate::mesh::is_address(&m.from);
+            if m.from == USER {
+                continue;
+            }
+            for leg in &m.legs {
+                if from_mesh == crate::mesh::is_address(&leg.to) {
+                    continue;
+                }
+                let (local, remote) = if from_mesh { (&leg.to, &m.from) } else { (&m.from, &leg.to) };
+                out.push(Half {
+                    id: m.id(),
+                    out: !from_mesh,
+                    local: local.clone(),
+                    remote: remote.clone(),
+                    text: m.text.clone(),
+                    at: m.at(),
+                    lo: m.lo,
+                    hi: m.hi,
+                    progress: m.progress,
+                    wake_relay: m.wake_relay,
+                    reply_to: self.answered(m),
+                    receipt: leg.receipt(),
+                });
+            }
+        }
+        out
+    }
+
+    /// The mesh addresses its messages name, each once.
+    pub(crate) fn addresses(&self) -> Vec<String> {
+        let mut out: Vec<String> = Vec::new();
+        for m in &self.msgs {
+            for id in std::iter::once(&m.from).chain(m.legs.iter().map(|l| &l.to)) {
+                if crate::mesh::is_address(id) && !out.contains(id) {
+                    out.push(id.clone());
+                }
+            }
+        }
+        out
     }
 
     fn find(&self, obs: &Obs) -> Option<usize> {
@@ -484,6 +618,8 @@ impl Log {
             reset: since.is_none(),
             truncated: self.truncated,
             live,
+            // Who the mesh addresses are: the caller knows (`crate::mesh::peers`).
+            peers: Vec::new(),
         }
     }
 
@@ -491,7 +627,8 @@ impl Log {
         AgentChatMessage {
             id: m.id(),
             from: m.from.clone(),
-            to: m.legs.iter().map(|l| l.to.clone()).collect(),
+            // A broadcast omp refused went to no one; its receipt to `all` says why.
+            to: m.legs.iter().filter(|l| !(m.broadcast && l.to == ALL)).map(|l| l.to.clone()).collect(),
             broadcast: m.broadcast,
             text: m.text.clone(),
             at: m.at(),
@@ -701,6 +838,8 @@ pub(crate) struct Chat {
     files: Mutex<Files>,
     /// A [`follow`]er reads the files while a message waits in a recipient's queue.
     following: AtomicBool,
+    /// The log's `mesh_rev` the other sessions' receipts were last matched against ([`changed`]).
+    synced: AtomicU64,
 }
 
 fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
@@ -709,13 +848,20 @@ fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
 
 impl Chat {
     fn new() -> Chat {
-        Chat { log: Mutex::new(Log::new()), files: Mutex::new(Files::default()), following: AtomicBool::new(false) }
+        Chat { log: Mutex::new(Log::new()), files: Mutex::new(Files::default()), following: AtomicBool::new(false), synced: AtomicU64::new(0) }
     }
 
-    /// Folds sightings in; `true` when the log changed.
+    /// Folds sightings in; `true` when the log changed. A change between instances moves the
+    /// host's mesh view (`crate::mesh::poke`).
     pub(crate) fn absorb(&self, obs: impl IntoIterator<Item = Obs>) -> bool {
         let mut log = lock(&self.log);
-        obs.into_iter().fold(false, |changed, o| log.absorb(o) | changed)
+        let mesh = log.mesh_rev;
+        let changed = obs.into_iter().fold(false, |changed, o| log.absorb(o) | changed);
+        if log.mesh_rev != mesh {
+            drop(log);
+            crate::mesh::poke();
+        }
+        changed
     }
 
     /// Reads the session's files (when the last read is older than [`SCAN_EVERY`], or `force`)
@@ -741,6 +887,23 @@ impl Chat {
     /// A message waits in a recipient's queue ([`Log::waiting`]).
     fn waiting(&self) -> bool {
         lock(&self.log).waiting(now_ms())
+    }
+
+    /// Its ends of messages between instances ([`Log::halves`]).
+    pub(crate) fn halves(&self) -> Vec<Half> {
+        lock(&self.log).halves()
+    }
+
+    /// The mesh addresses its messages name and omp's names of them.
+    fn addresses(&self) -> (Vec<String>, HashMap<String, String>) {
+        let log = lock(&self.log);
+        (log.addresses(), log.labels.clone())
+    }
+
+    /// Whether its messages between instances changed since the last call.
+    fn mesh_moved(&self) -> bool {
+        let rev = lock(&self.log).mesh_rev;
+        self.synced.swap(rev, Ordering::AcqRel) != rev
     }
 }
 
@@ -771,6 +934,16 @@ pub(crate) fn chat(key: &str) -> Arc<Chat> {
     chat
 }
 
+/// The log of omp session `key`, when one is kept (nothing is created, its place stays).
+pub(crate) fn existing(key: &str) -> Option<Arc<Chat>> {
+    lock(&LOGS).map.get(key).cloned()
+}
+
+/// Every log kept, by session.
+pub(crate) fn logs() -> Vec<(String, Arc<Chat>)> {
+    lock(&LOGS).map.iter().map(|(k, c)| (k.clone(), c.clone())).collect()
+}
+
 // ───────────────────────────── hostd glue ─────────────────────────────
 
 /// Where a live session's log reads from: its session file and main agent id.
@@ -793,6 +966,53 @@ fn tapped(ctx: &Ctx, session_id: &str) -> bool {
 fn announce(ctx: &Ctx, session_id: &str, chat: &Chat) {
     if let Some(s) = ctx.omp.session(session_id) {
         s.set_agent_chat(chat.info(tapped(ctx, session_id)));
+    }
+}
+
+/// Session `session_id`'s log changed: its subscribers hear it, and when a message between
+/// instances changed, receipts cross over (`crate::mesh`): its own sends take what their
+/// recipients' logs say, and the senders of what reached it take what it says.
+fn changed(ctx: &Ctx, session_id: &str, chat: &Chat) {
+    announce(ctx, session_id, chat);
+    if !chat.mesh_moved() {
+        return;
+    }
+    if crate::mesh::sync_receipts(ctx, session_id) {
+        announce(ctx, session_id, chat);
+    }
+    for sender in crate::mesh::sync_senders(ctx, session_id) {
+        if let Some(c) = existing(&sender) {
+            announce(ctx, &sender, &c);
+        }
+    }
+}
+
+/// The page with who the agents of other omp instances it names are (`AgentChatLog::peers`).
+fn with_peers(ctx: &Ctx, chat: &Chat, mut page: AgentChatLog) -> AgentChatLog {
+    let (addresses, labels) = chat.addresses();
+    page.peers = crate::mesh::peers(ctx, &addresses, &labels);
+    page
+}
+
+/// The logs of every live omp session, read up to now (the sources of the host's mesh view,
+/// `crate::mesh::view`).
+pub(crate) async fn read_live(ctx: &Ctx) {
+    let reads: Vec<_> = ctx
+        .omp
+        .sessions()
+        .into_iter()
+        .filter_map(|s| {
+            let (file, main) = s.chat_source();
+            let file = file?;
+            let chat = chat(&s.session_id);
+            let reader = chat.clone();
+            Some((s.session_id.clone(), chat, tokio::task::spawn_blocking(move || reader.read_files(&file, &main, false))))
+        })
+        .collect();
+    for (sid, chat, read) in reads {
+        if read.await.unwrap_or(false) {
+            changed(ctx, &sid, &chat);
+        }
     }
 }
 
@@ -823,7 +1043,7 @@ fn follow(ctx: &Ctx, session_id: &str, chat: &Arc<Chat>) {
             if chat.waiting() {
                 let reader = chat.clone();
                 if tokio::task::spawn_blocking(move || reader.read_files(&file, &main, false)).await.unwrap_or(false) {
-                    announce(&ctx, &sid, &chat);
+                    changed(&ctx, &sid, &chat);
                 }
                 continue;
             }
@@ -849,7 +1069,7 @@ pub(crate) fn open(ctx: &Ctx, agent_id: &str, session_id: &str) {
         let reader = chat.clone();
         let changed = tokio::task::spawn_blocking(move || reader.read_files(&file, &main, false)).await.unwrap_or(false);
         if changed {
-            announce(&ctx, &sid, &chat);
+            self::changed(&ctx, &sid, &chat);
         }
         follow(&ctx, &sid, &chat);
     });
@@ -865,21 +1085,25 @@ pub(crate) async fn fetch(ctx: &Ctx, agent_id: &str, session_id: &str, p: AgentC
             .await
             .map_err(|e| ApiError::new("internal", e.to_string()))?;
         if changed {
-            announce(ctx, session_id, &chat);
+            self::changed(ctx, session_id, &chat);
         }
     }
+    // Sends to other instances take what their recipients' logs say by now.
+    if crate::mesh::sync_receipts(ctx, session_id) {
+        announce(ctx, session_id, &chat);
+    }
     follow(ctx, session_id, &chat);
-    Ok(chat.page(p.epoch.as_deref(), p.after, tapped(ctx, session_id)))
+    Ok(with_peers(ctx, &chat, chat.page(p.epoch.as_deref(), p.after, tapped(ctx, session_id))))
 }
 
 /// `session.agentChat` of a parked agent: its files only.
-pub(crate) async fn fetch_parked(session_id: Option<String>, session_file: String, p: AgentChatParams) -> Result<AgentChatLog, ApiError> {
+pub(crate) async fn fetch_parked(ctx: &Ctx, session_id: Option<String>, session_file: String, p: AgentChatParams) -> Result<AgentChatLog, ApiError> {
     let chat = chat(session_id.as_deref().unwrap_or(&session_file));
     let reader = chat.clone();
     tokio::task::spawn_blocking(move || reader.read_files(Path::new(&session_file), MAIN_AGENT, false))
         .await
         .map_err(|e| ApiError::new("internal", e.to_string()))?;
-    Ok(chat.page(p.epoch.as_deref(), p.after, false))
+    Ok(with_peers(ctx, &chat, chat.page(p.epoch.as_deref(), p.after, false)))
 }
 
 /// The meta of a parked agent's session names its log.
@@ -891,7 +1115,7 @@ pub(crate) fn parked_info(session_id: Option<&str>, session_file: &str) -> Agent
 pub(crate) fn on_leg(ctx: &Ctx, session_id: &str, leg: IrcLeg) {
     let chat = chat(session_id);
     if chat.absorb([Obs::from_leg(leg)]) {
-        announce(ctx, session_id, &chat);
+        changed(ctx, session_id, &chat);
     }
     follow(ctx, session_id, &chat);
 }
@@ -1023,6 +1247,30 @@ mod tests {
         assert_eq!(outcomes(m), vec![("Main".into(), "injected".into()), ("Orch.B".into(), "injected".into()), ("Orch".into(), "failed".into())]);
     }
 
+    /// omp ≥ 19 refuses a subagent's broadcast before any delivery (only the main agent may
+    /// broadcast): it went to no one, and its one receipt, to `all`, fails with omp's words (shapes
+    /// from omp 19.4.8's session file). The same refusal again is a second message.
+    #[test]
+    fn a_refused_broadcast_fails_with_omps_words() {
+        let mut log = Log::new();
+        let mut sender = IrcFileScan::new("Orchestrator", false);
+        let why = "Only the main agent can broadcast. Message the one agent that can answer via `agent://<id>`.";
+        let t: Millis = 1_796_660_611_057;
+        for (i, at) in [t, t + 2_000].into_iter().enumerate() {
+            let call = json!({"type": "message", "id": format!("a{i}"), "message": {"role": "assistant", "timestamp": at, "content": [{"type": "toolCall", "id": format!("c{i}"), "name": "write", "arguments": {"path": "agent://all", "content": "Plan: A builds the API."}}]}});
+            assert!(record("Orchestrator", call, &mut sender).is_none());
+            let refused = json!({"type": "message", "id": format!("r{i}"), "message": {"role": "toolResult", "toolCallId": format!("c{i}"), "toolName": "write", "timestamp": at + 157, "isError": true,
+                "content": [{"type": "text", "text": why}], "details": {"message": {"op": "send", "from": "Orchestrator", "to": "all"}, "touchesNoFiles": true}}});
+            assert!(log.absorb(record("Orchestrator", refused, &mut sender).unwrap()));
+        }
+        let page = log.page(None, None, true);
+        assert_eq!(page.messages.len(), 2, "{:#?}", page.messages);
+        for m in &page.messages {
+            assert!(m.broadcast && m.to.is_empty(), "sent to no one: {m:#?}");
+            assert_eq!(m.receipts, vec![IrcReceipt { to: "all".into(), outcome: "failed".into(), error: Some(why.into()) }]);
+        }
+    }
+
     /// After a restart only the files tell: a nested orchestrator's message to its child (seen in
     /// both transcripts) and the child's wake relay back, which names it by omp id.
     #[test]
@@ -1131,6 +1379,27 @@ mod tests {
         // The same text to the same subagent again is a message of its own.
         rebuilt.absorb(record("Orch.A", prompt("a3", "Thanks.", t + 10_000), &mut IrcFileScan::new("Orch.A", false)).unwrap());
         assert_eq!(rebuilt.page(None, None, false).messages.len(), 3);
+    }
+
+    /// The bridge answers the user's request once the subagent's turn is under way, so the
+    /// subagent's prompt can be read before hostd logs the request (the order an omp 19.4.8 lab
+    /// run had for each of three subagents): the message to every running subagent stays one
+    /// broadcast, received by all.
+    #[test]
+    fn a_users_broadcast_is_one_message_when_prompts_come_first() {
+        let t: Millis = 1_796_661_035_885;
+        let mut log = Log::new();
+        for (i, to) in ["Orch", "Orch.A", "Orch.B"].into_iter().enumerate() {
+            let at = t + i as Millis * 1_000;
+            let prompt = json!({"type": "message", "id": format!("p{i}"), "message": {"role": "user", "attribution": "user", "timestamp": at + 15, "content": [{"type": "text", "text": "Wrap up."}]}});
+            log.absorb(record(to, prompt, &mut IrcFileScan::new(to, false)).unwrap());
+            log.absorb(Obs::from_user(to, "Wrap up.", true, None, at));
+        }
+        let page = log.page(None, None, true);
+        assert_eq!(page.messages.len(), 1, "{:#?}", page.messages);
+        let m = &page.messages[0];
+        assert!(m.broadcast);
+        assert_eq!(outcomes(m), ["Orch", "Orch.A", "Orch.B"].map(|to| (to.to_owned(), "received".to_owned())));
     }
 
     /// Incremental reads of a growing tree of transcript files: nested subagents (in the folder of
@@ -1265,5 +1534,46 @@ mod tests {
         assert_eq!(page.messages.len(), MAX_MESSAGES);
         assert!(page.truncated);
         assert_eq!(page.messages[0].text, "m5", "the oldest went");
+    }
+
+    /// omp's agent mesh: Main of one instance (pid 4100) asks Main of another (pid 5894), whose
+    /// log has it from its tap with the sender's title. Each log holds its end once, labels the
+    /// address, and does not wait on its own files for the other instance; the recipient's
+    /// `received` crosses over into the sender's log, and a sighting from the other side alone
+    /// makes no message.
+    #[test]
+    fn messages_between_instances() {
+        let t = 1_793_700_000_000;
+        let mut sender = Log::new();
+        let mut ask = leg("a1", "Main", "5894", "Which port does the UI use?", t);
+        sender.absorb(Obs::from_leg(ask.clone()));
+        ask.outcome = Some("injected".into());
+        sender.absorb(Obs::from_leg(ask));
+        assert!(!sender.waiting(t + 1_000), "the other instance's transcript is not this session's to read");
+        let mut recipient = Log::new();
+        let mut got = leg("b1", "4100", "Main", "Which port does the UI use?", t + 4);
+        got.from_label = Some("API split".into());
+        got.outcome = Some("injected".into());
+        recipient.absorb(Obs::from_leg(got));
+        assert_eq!(recipient.labels.get("4100").map(String::as_str), Some("API split"));
+        assert_eq!(recipient.addresses(), vec!["4100".to_owned()]);
+        // The recipient's busy main agent takes it in at its next step.
+        let row = json!({"type": "custom_message", "id": "r1", "customType": "irc:incoming", "timestamp": t + 4, "details": {"id": "o1", "from": "4100", "fromLabel": "API split", "message": "Which port does the UI use?"}});
+        recipient.absorb(record("Main", row, &mut IrcFileScan::new("Main", true)).unwrap());
+        let (out, inb) = (sender.halves(), recipient.halves());
+        assert_eq!(out.len(), 1);
+        assert_eq!((out[0].out, out[0].local.as_str(), out[0].remote.as_str(), out[0].receipt.outcome.as_str()), (true, "Main", "5894", "injected"));
+        assert_eq!((inb[0].out, inb[0].local.as_str(), inb[0].remote.as_str(), inb[0].receipt.outcome.as_str()), (false, "Main", "4100", "received"));
+        // The recipient's end crosses over: the sender's message reads received, still one message.
+        assert!(sender.absorb(Obs::received_elsewhere("S2", &inb[0], &out[0])));
+        let page = sender.page(None, None, true);
+        assert_eq!(page.messages.len(), 1);
+        assert_eq!(outcomes(&page.messages[0]), vec![("5894".into(), "received".into())]);
+        assert!(!sender.absorb(Obs::received_elsewhere("S2", &inb[0], &out[0])), "the same end again adds nothing");
+        // An end the sender's log has no message for stays out of it.
+        let mut other = out[0].clone();
+        other.text = "Something the sender never said".into();
+        assert!(!sender.absorb(Obs::received_elsewhere("S2", &inb[0], &other)));
+        assert_eq!(sender.page(None, None, true).messages.len(), 1);
     }
 }

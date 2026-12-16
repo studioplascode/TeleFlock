@@ -739,7 +739,7 @@ mod tests {
 
         // `agent.answer` (any app, the board or a notification): only a deny works there.
         lab.request("r4", "to change my DNS").await;
-        let allow = Answer { choices: vec![CHOICE_SESSION.into()], text: None, cancel: false, chat: false, back: false };
+        let allow = Answer { choices: vec![CHOICE_SESSION.into()], text: None, cancel: false, chat: false, back: false, skip: false, finish: false, decline: false };
         let err = lab.browsers.answer_choice(AGENT, SID, "r4", "to change my DNS", &allow).await.unwrap_err();
         assert_eq!(err.code, "unsupported");
         let deny = Answer { choices: vec![CHOICE_DENY.into()], ..allow };
@@ -791,7 +791,7 @@ mod tests {
 
         // A dismissal on the board (`agent.answer` with cancel) is a deny.
         lab.request("r5", "to change my DNS").await;
-        let dismissed = Answer { choices: vec![], text: None, cancel: true, chat: false, back: false };
+        let dismissed = Answer { choices: vec![], text: None, cancel: true, chat: false, back: false, skip: false, finish: false, decline: false };
         let (bb, reason) = (lab.browsers.clone(), "to change my DNS".to_string());
         let call = tokio::spawn(async move { bb.answer_choice(AGENT, SID, "r5", &reason, &dismissed).await });
         let req = lab.serve(&["browserAnswer"]).await.remove(0);

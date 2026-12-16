@@ -2,7 +2,7 @@
 
 /**
  * Why a run started: a schedule tick, Run now, a missed tick or event run when the host came
- * back (`catchUp`), a one-time trigger, a GitHub event, `tf-hostd fire` (hosts ≥ 0.9.8 for
+ * back (`catchUp`), a one-time trigger, a GitHub event, `tf-hostd fire` (hosts ≥ 0.9.11 for
  * the last three).
  */
 export type AutomationTrigger = "schedule" | "manual" | "catchUp" | "once" | "github" | "api";

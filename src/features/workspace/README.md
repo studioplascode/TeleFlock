@@ -39,7 +39,7 @@ export function cardsLeaveSentence(cards: readonly { id: string; name: string; k
 
 // @/features/worktree/FanOutDialog       kind "fanOut" { hostId?, cwd?, prompt?, handoff?: { draftKey, text } }
 export function FanOutDialog(): JSX.Element | null;   // N worktrees fanout/<slug>/<variant>, agents <slug>-<variant>; finishes on the board with q = slug
-// "Use the best of these" (hosts with HostInfo.bestOf, ≥ 0.9.8; remembered per host with the judge's model and thinking, draft
+// "Use the best of these" (hosts with HostInfo.bestOf, ≥ 0.9.11; remembered per host with the judge's model and thinking, draft
 // "fanOut.bestOf"): once every variant runs, `fanout.bestOf` with their branches, folders, agents and models; tf-hostd waits for
 // them, then starts the judge <slug>-best in fanout/<slug>/best. With variants failed it waits for a retry, "Compare N" or any
 // way out of the dialog (board button, Esc, ✕, backdrop), which all register it over the variants running (a refusal: a toast).
@@ -80,8 +80,8 @@ export function parseFanOutBranch(branch?: string): { slug: string; variant: str
 //   promptText({ suggest?, prefill? }) in shared/overlays.tsx carries the last two.
 // Review shows a "Compare" sibling switcher (review/FanOutSiblings.tsx) for fanout/* branches.
 
-// @/features/review/ReviewView           route #/review/:hostId/:workspaceId
-export function ReviewView(props: { hostId: string; workspaceId: string }): JSX.Element;
+// @/features/review/ReviewView           route #/review/:hostId/:workspaceId[?file=<path>]
+export function ReviewView(props: { hostId: string; workspaceId: string; file?: string }): JSX.Element;
 
 // @/features/preview
 export function PreviewButton(props: { hostId: string; port: number; label?: string; size?: "sm" | "md"; className?: string }): JSX.Element;

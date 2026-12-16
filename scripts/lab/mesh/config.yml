@@ -1,0 +1,31 @@
+# Agent mesh lab omp settings (isolated agent dir; setup.sh copies this in): every role on the mock,
+# no tool approvals, no setup wizard, no update checks. omp's cross-instance messaging is on (omp's
+# default, said here because the lab is about it); charlie's project (work/offline/.omp/config.yml)
+# turns it off for that one agent.
+modelRoles:
+  default: mock/lab-1
+  smol: mock/lab-1
+  slow: mock/lab-1
+  vision: mock/lab-1
+  plan: mock/lab-1
+  commit: mock/lab-1
+  tiny: mock/lab-1
+  memory: mock/lab-1
+  task: mock/lab-1
+  advisor: mock/lab-1
+  widget: mock/lab-1
+  judge: mock/lab-1
+disabledProviders: [ollama, lm-studio, llama.cpp, apple, web]
+tools:
+  approvalMode: yolo
+task:
+  crossInstance: true
+  speculativeLaunch: false
+  completionProbe: false
+setupVersion: 2
+startup:
+  setupWizard: false
+  checkUpdate: false
+  changelogMode: hidden
+dev:
+  autoqaConsent: denied

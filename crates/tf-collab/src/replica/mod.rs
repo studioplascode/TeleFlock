@@ -77,6 +77,14 @@ const ENTRY_MEMORY: usize = 256;
 /// `customType` of omp's hidden companion to a TUI-pasted image (`details: {index, path}`, sharing
 /// the user row's timestamp): `path` is the file as pasted, before omp downscaled it.
 const IMAGE_ATTACHMENT: &str = "image-attachment";
+/// A bash or eval call that changed more files than this outside the edit tools (a checkout, a
+/// worktree added or removed, a copy, a generator: omp lists every file, each with up to 64 KiB of
+/// it) shows them in one card instead of one card each ([`Replica::change_cards`]).
+const MAX_CHANGE_CARDS: usize = 20;
+/// Diff text that one card keeps in all; a later file, or one whose diff is larger than
+/// [`CHANGES_FILE_DIFF_MAX`], is listed without it (`FileDiff.omitted`).
+const CHANGES_DIFF_BUDGET: usize = 256 * 1024;
+const CHANGES_FILE_DIFF_MAX: usize = 16 * 1024;
 
 /// A full-resolution copy tf-hostd kept of an image it sent ([`Replica::expect_originals`]).
 #[derive(Debug, Clone, PartialEq)]
@@ -425,8 +433,15 @@ pub struct Replica {
     subs: BTreeMap<String, SubState>,
     ui: ui::UiState,
     ended: bool,
-    /// Files each successful edit/write call changed (call id → files), for `SessionMeta.files`.
+    /// Files each successful edit/write call changed (call id → files), in call order, for
+    /// `SessionMeta.files`.
     file_edits: Vec<(String, Vec<ChangedFile>)>,
+    /// Each call's place in `file_edits`.
+    file_edit_at: HashMap<String, usize>,
+    /// Each path's place in `meta.files`.
+    changed_file_at: HashMap<String, usize>,
+    /// A call settled again with other files: `meta.files` is folded anew ([`Self::refresh_meta`]).
+    changed_files_stale: bool,
     /// Prompts we sent, awaiting their echo: (trimmed text, author device).
     expected_authors: VecDeque<(String, String)>,
     /// Prompts TeleFlock sent while omp was streaming, listed in `meta.queue` until their
@@ -455,6 +470,12 @@ pub struct Replica {
     scripts: HashMap<String, tf_proto::ShellScript>,
     /// The call ids in `scripts`, oldest first (at most [`MAX_SCRIPTS`]).
     script_order: VecDeque<String>,
+    /// `write` calls to omp's reply URL (`out://`, omp ≥ 19.4): drawn as the agent's prose under
+    /// the call's row id, never as tool rows.
+    reply_calls: HashSet<String>,
+    /// The rows each settled bash or eval call drew for the files it changed ([`Self::change_cards`]):
+    /// a call settled again with other changes keeps only the rows it draws then.
+    change_rows: HashMap<String, Vec<String>>,
 }
 
 impl Replica {
@@ -508,6 +529,9 @@ impl Replica {
             ui: ui::UiState::default(),
             ended: false,
             file_edits: Vec::new(),
+            file_edit_at: HashMap::new(),
+            changed_file_at: HashMap::new(),
+            changed_files_stale: false,
             expected_authors: VecDeque::new(),
             queued_sent: VecDeque::new(),
             notes: HashMap::new(),
@@ -518,6 +542,8 @@ impl Replica {
             completion: HashMap::new(),
             scripts: HashMap::new(),
             script_order: VecDeque::new(),
+            reply_calls: HashSet::new(),
+            change_rows: HashMap::new(),
         }
     }
 
@@ -898,6 +924,11 @@ impl Replica {
     /// Board "needs you" for the pending dialog.
     pub fn needs(&self) -> Option<NeedsYou> {
         self.ui.needs(!self.read_only)
+    }
+
+    /// Pending dialog `request_id` asks for a secret (bridge ≥ 2.9.0): what it says about it.
+    pub fn secret_of(&self, request_id: &str) -> Option<&tf_proto::SecretAsk> {
+        self.ui.secret_of(request_id)
     }
 
     /// Map a tf-proto [`tf_proto::Answer`] to ui-responses (exact labels).
@@ -1790,6 +1821,17 @@ impl Replica {
         let raw = blk.get("arguments").unwrap_or(&Value::Null);
         let intent = non_empty(blk, "intent").or_else(|| non_empty(raw, "i")).map(str::to_owned);
         let args = tool_args(raw);
+        match tools::reply_write(&name, &args) {
+            // omp ≥ 19.4's mid-turn reply (`write out://…`): the agent's prose, streamed as its
+            // arguments arrive, never a tool row.
+            Some(true) => {
+                self.reply_calls.insert(call_id.to_owned());
+                return self.reply_row(call_id, &args, at, !args_done, out);
+            }
+            // A write whose path could still become `out://`: no row until it can tell.
+            None if !args_done && !self.items.contains_key(&id) => return,
+            _ => {}
+        }
         let state = self.tools.entry(call_id.to_owned()).or_insert_with(|| ToolState::new(&name));
         state.block = true;
         state.completed_at = completed_at.or(state.completed_at);
@@ -1884,6 +1926,15 @@ impl Replica {
         let call_id = s(ev, "toolCallId").unwrap_or("").to_owned();
         let name = s(ev, "toolName").unwrap_or("").to_owned();
         let args = ev.get("args").filter(|a| !a.is_null());
+        if self.reply_calls.contains(&call_id) || args.is_some_and(|a| tools::reply_write(&name, a) == Some(true)) {
+            self.reply_calls.insert(call_id.clone());
+            if !self.items.contains_key(&tool_id(&call_id))
+                && let Some(a) = args
+            {
+                self.reply_row(&call_id, &tool_args(a), self.now, false, out);
+            }
+            return;
+        }
         let intent = non_empty(ev, "intent");
         let mut t = self.ensure_tool(&call_id, &name, args, intent);
         // The event carries omp's validated copy of the arguments: it stands in only until the
@@ -1922,6 +1973,12 @@ impl Replica {
         let call_id = s(ev, "toolCallId").unwrap_or("");
         let name = s(ev, "toolName").unwrap_or("").to_owned();
         let Some(partial) = ev.get("partialResult") else { return };
+        if self.reply_calls.contains(call_id) {
+            return;
+        }
+        if self.items.contains_key(&tool_id(call_id)) {
+            self.tool_replies(call_id, partial.get("details"), self.now, out);
+        }
         out.pulse(PulseKind::Tool, 1);
         let id = tool_id(call_id);
         let Some(TranscriptItem::Tool(current)) = self.items.get(&id).cloned() else {
@@ -1964,6 +2021,9 @@ impl Replica {
     #[expect(clippy::too_many_arguments, reason = "the end event and the result message each supply these from their own fields")]
     fn tool_finish(&mut self, call_id: &str, name: &str, result: &Value, is_error: bool, ended_at: Option<Millis>, effects: bool, out: &mut Update) {
         let name = if name.is_empty() { self.tools.get(call_id).map(|t| t.name.clone()).unwrap_or_default() } else { name.to_owned() };
+        if self.reply_calls.contains(call_id) {
+            return self.reply_finished(call_id, result, is_error, out);
+        }
         let mut t = self.ensure_tool(call_id, &name, None, None);
         let text = content_text(result.get("content"));
         let details = result.get("details");
@@ -2029,6 +2089,11 @@ impl Replica {
         }
         self.tools.entry(call_id.to_owned()).or_insert_with(|| ToolState::new(&name)).ended = true;
         self.upsert(TranscriptItem::Tool(t), out);
+        // omp draws what the call replied (`details.replies`) and the files it changed outside the
+        // edit tools (`details.changes`) after it.
+        let at = ended_at.unwrap_or(self.now);
+        self.tool_replies(call_id, details, at, out);
+        self.change_cards(call_id, &name, details, at, effects, out);
     }
 
     /// Folds a diff view into `SessionMeta.files` (paths relative to the session cwd; omp-internal paths such as `local://` are left out).
@@ -2049,24 +2114,32 @@ impl Replica {
                 old_path: None,
             })
             .collect();
-        match self.file_edits.iter_mut().find(|(c, _)| c == call_id) {
-            Some(e) => e.1 = files,
-            None => self.file_edits.push((call_id.to_owned(), files)),
+        // Each call's files are folded in once: a resync replays every call again, and one bash
+        // call brings up to thousands of change cards (`details.changes`).
+        if let Some(&at) = self.file_edit_at.get(call_id) {
+            if self.file_edits[at].1 != files {
+                self.file_edits[at].1 = files;
+                self.changed_files_stale = true;
+            }
+            return;
         }
-        let mut agg: Vec<ChangedFile> = Vec::new();
-        for f in self.file_edits.iter().flat_map(|(_, fs)| fs) {
-            match agg.iter_mut().find(|a| a.path == f.path) {
-                Some(a) => {
-                    a.added += f.added;
-                    a.removed += f.removed;
-                    if f.status == FileStatus::Deleted {
-                        a.status = FileStatus::Deleted;
-                    }
-                }
-                None => agg.push(f.clone()),
+        if !self.changed_files_stale {
+            for f in &files {
+                fold_changed_file(&mut self.meta.files, &mut self.changed_file_at, f);
             }
         }
-        self.meta.files = agg;
+        self.file_edit_at.insert(call_id.to_owned(), self.file_edits.len());
+        self.file_edits.push((call_id.to_owned(), files));
+    }
+
+    /// `meta.files` folded anew from every call's files, once a call's own files changed.
+    fn refold_changed_files(&mut self) {
+        self.changed_files_stale = false;
+        self.meta.files.clear();
+        self.changed_file_at.clear();
+        for f in self.file_edits.iter().flat_map(|(_, fs)| fs) {
+            fold_changed_file(&mut self.meta.files, &mut self.changed_file_at, f);
+        }
     }
 
     fn tool_result(&mut self, msg: &Value, effects: bool, out: &mut Update) {
@@ -2086,6 +2159,191 @@ impl Replica {
         self.tool_finish(&call_id, &name, &result, b(msg, "isError"), ended_at, effects, out);
     }
 
+    /// A reply write's row (`write out://…`): its content as the agent's prose, streaming while its
+    /// arguments arrive; nothing until the content shows a character.
+    fn reply_row(&mut self, call_id: &str, args: &Value, at: Millis, streaming: bool, out: &mut Update) {
+        let id = tool_id(call_id);
+        let text = s(args, "content").unwrap_or("");
+        if text.trim().is_empty() && !self.items.contains_key(&id) {
+            return;
+        }
+        self.turn_output = true;
+        if let Some(frag) = last_sentence(text) {
+            self.last_line = Some(frag);
+        }
+        let done = !streaming && matches!(self.items.get(&id), Some(TranscriptItem::Assistant(a)) if a.streaming);
+        let item = AssistantItem { id, at, text: text.to_owned(), streaming, model: None, usage: None, stop_reason: None, error: None, error_status: None, refusal: None };
+        self.stream_text(TranscriptItem::Assistant(item), done, out);
+    }
+
+    /// A reply write's result: the row stops streaming; a refused write keeps its text with omp's
+    /// reason (`Write failed` without one).
+    fn reply_finished(&mut self, call_id: &str, result: &Value, is_error: bool, out: &mut Update) {
+        self.active_tools.retain(|(c, _)| c != call_id);
+        if let Some(st) = self.tools.get_mut(call_id) {
+            st.ended = true;
+        }
+        let Some(TranscriptItem::Assistant(mut a)) = self.items.get(&tool_id(call_id)).cloned() else { return };
+        a.streaming = false;
+        if is_error {
+            let text = content_text(result.get("content"));
+            a.error = Some(if text.trim().is_empty() { "Write failed".to_owned() } else { clip(first_line(&text), 300) });
+            a.stop_reason = Some("error".to_owned());
+        }
+        self.upsert(TranscriptItem::Assistant(a), out);
+    }
+
+    /// What a bash or eval call replied to the user through `out://` (`details.replies`, omp ≥ 19.4),
+    /// each as the agent's prose after the call (rows `t:<call>.reply<n>`), as its frames bring them.
+    fn tool_replies(&mut self, call_id: &str, details: Option<&Value>, at: Millis, out: &mut Update) {
+        let Some(replies) = details.and_then(|d| d.get("replies")).and_then(Value::as_array) else { return };
+        for (n, reply) in replies.iter().enumerate() {
+            let Some(text) = reply.as_str().filter(|t| !t.trim().is_empty()) else { continue };
+            let id = format!("{}.reply{n}", tool_id(call_id));
+            if self.items.contains_key(&id) {
+                continue;
+            }
+            self.turn_output = true;
+            if let Some(frag) = last_sentence(text) {
+                self.last_line = Some(frag);
+            }
+            let item = AssistantItem { id, at, text: text.to_owned(), streaming: false, model: None, usage: None, stop_reason: None, error: None, error_status: None, refusal: None };
+            self.upsert(TranscriptItem::Assistant(item), out);
+        }
+    }
+
+    /// The files a settled bash or eval call changed outside the edit tools (`details.changes`, omp
+    /// ≥ 19.4.2: `sed -i`, redirections, the Python it ran, whatever else its shell saw change),
+    /// drawn after the call. Up to [`MAX_CHANGE_CARDS`] each as the settled card of the edit or
+    /// write call that would have made the change (rows `t:<call>:change:<n>`), counted in the
+    /// session's changed files like an edit's. More (a checkout, a worktree added or removed, a
+    /// copy: thousands of files with their contents) as one card listing them (`t:<call>:changes`,
+    /// [`Self::changes_card`]), which the session's changed files leave out. A call settled again
+    /// keeps only the rows it draws then: none when its details list no changes (omp leaves
+    /// `changes` out when no file changed), while a result without details leaves them as they are.
+    fn change_cards(&mut self, call_id: &str, name: &str, details: Option<&Value>, at: Millis, effects: bool, out: &mut Update) {
+        if name != "bash" && name != "eval" {
+            return;
+        }
+        let Some(details) = details.filter(|d| d.is_object()) else { return };
+        let changes = details.get("changes").and_then(Value::as_array).map_or(&[][..], Vec::as_slice);
+        // omp draws the changes of the edit and write tools only.
+        let drawn: Vec<(usize, &str, &Value, &Value)> = changes
+            .iter()
+            .enumerate()
+            .filter_map(|(n, change)| {
+                let tool = s(change, "tool").filter(|t| *t == "edit" || *t == "write")?;
+                let args = change.get("args").filter(|a| a.is_object())?;
+                Some((n, tool, args, change))
+            })
+            .collect();
+        let rows: Vec<String> = if drawn.len() <= MAX_CHANGE_CARDS {
+            drawn.into_iter().map(|(n, tool, args, change)| self.change_card(call_id, n, tool, args, change, at, effects, out)).collect()
+        } else {
+            vec![self.changes_card(call_id, &drawn, at, out)]
+        };
+        for id in self.change_rows.remove(call_id).iter().flatten().filter(|id| !rows.contains(id)) {
+            self.forget_file_edits(id);
+            self.remove(id, out);
+        }
+        if !rows.is_empty() {
+            self.change_rows.insert(call_id.to_owned(), rows);
+        }
+    }
+
+    /// Change `n` of call `call_id` as the settled card of the edit or write call that would have
+    /// made it; its id.
+    #[expect(clippy::too_many_arguments, reason = "one change of the call, and how its call settled")]
+    fn change_card(&mut self, call_id: &str, n: usize, tool: &str, args: &Value, change: &Value, at: Millis, effects: bool, out: &mut Update) -> String {
+        let id = format!("{}:change:{n}", tool_id(call_id));
+        let view = change_view(tool, args, change);
+        if effects {
+            self.record_file_edits(&id, view.as_ref());
+        }
+        let item = ToolItem {
+            id: id.clone(),
+            at,
+            call_id: format!("{call_id}:change:{n}"),
+            tool: tool.to_owned(),
+            title: tools::title(tool, args),
+            intent: None,
+            args: args.clone(),
+            status: ToolStatus::Ok,
+            duration_ms: None,
+            output: None,
+            truncated: false,
+            view,
+            error: None,
+            artifact: None,
+            user_run: None,
+        };
+        self.upsert(TranscriptItem::Tool(item), out);
+        id
+    }
+
+    /// The one card of a call that changed more than [`MAX_CHANGE_CARDS`] files (tool `changes`,
+    /// a diff view of every file): each file with its line counts, with its diff while the card's
+    /// diffs stay within [`CHANGES_DIFF_BUDGET`], else `omitted`. Titled by what became of the
+    /// files (`1022 new`, `3 changed · 1 deleted`); its id.
+    fn changes_card(&mut self, call_id: &str, drawn: &[(usize, &str, &Value, &Value)], at: Millis, out: &mut Update) -> String {
+        let id = format!("{}:changes", tool_id(call_id));
+        let mut files = Vec::with_capacity(drawn.len());
+        let mut budget = CHANGES_DIFF_BUDGET;
+        for (_, tool, args, change) in drawn {
+            let Some(tf_proto::ToolView::Diff(d)) = change_view(tool, args, change) else { continue };
+            for mut f in d.files {
+                if f.patch.len() > CHANGES_FILE_DIFF_MAX.min(budget) {
+                    f.patch = String::new();
+                    f.omitted = Some(true);
+                } else {
+                    budget -= f.patch.len();
+                }
+                files.push(f);
+            }
+        }
+        let count = |pick: fn(FileStatus) -> bool| files.iter().filter(|f| pick(f.status)).count();
+        let title = [
+            (count(|s| matches!(s, FileStatus::Added | FileStatus::Untracked)), "new"),
+            (count(|s| matches!(s, FileStatus::Modified | FileStatus::Renamed)), "changed"),
+            (count(|s| s == FileStatus::Deleted), "deleted"),
+        ]
+        .into_iter()
+        .filter(|(n, _)| *n > 0)
+        .map(|(n, what)| format!("{n} {what}"))
+        .collect::<Vec<_>>()
+        .join(" · ");
+        let item = ToolItem {
+            id: id.clone(),
+            at,
+            call_id: format!("{call_id}:changes"),
+            tool: "changes".to_owned(),
+            title,
+            intent: None,
+            args: Value::Object(serde_json::Map::new()),
+            status: ToolStatus::Ok,
+            duration_ms: None,
+            output: None,
+            truncated: false,
+            view: Some(tf_proto::ToolView::Diff(tf_proto::DiffView { files })),
+            error: None,
+            artifact: None,
+            user_run: None,
+        };
+        self.upsert(TranscriptItem::Tool(item), out);
+        id
+    }
+
+    /// Row `id` no longer stands for files it counted in `SessionMeta.files`: they are folded anew
+    /// without it ([`Self::refresh_meta`]).
+    fn forget_file_edits(&mut self, id: &str) {
+        if let Some(&at) = self.file_edit_at.get(id)
+            && !self.file_edits[at].1.is_empty()
+        {
+            self.file_edits[at].1.clear();
+            self.changed_files_stale = true;
+        }
+    }
+
     /// Which tool call a ui-request belongs to (ask tool / approval); for an ask question, the index
     /// of its ★ recommended option: the call's `questions[].recommended`, which omp's ask dialog
     /// only shows as the initially selected row (`initialIndex`, also 0 without one); and what the
@@ -2094,6 +2352,22 @@ impl Replica {
     /// form's ★ in its labels (omp's ` (Recommended)`).
     fn call_for_request(&self, req: &UiRequestFrame) -> ui::RequestCall {
         let title = req.title();
+        // A secret (bridge ≥ 2.9.0): the agent's open `request_secret` call and what it wrote before
+        // it; none for omp's own secret prompts.
+        if req.secret().is_some() {
+            return self
+                .order
+                .iter()
+                .rev()
+                .take(40)
+                .find_map(|id| match self.items.get(id) {
+                    Some(TranscriptItem::Tool(t)) if t.tool == "request_secret" && matches!(t.status, ToolStatus::Pending | ToolStatus::Running) => {
+                        Some(ui::RequestCall { call_id: Some(t.call_id.clone()), recommended: None, context: Some(ask_context::ask_context(&self.order, &self.items, &t.id)) })
+                    }
+                    _ => None,
+                })
+                .unwrap_or_default();
+        }
         if let Some(rest) = title.strip_prefix("Allow tool: ") {
             let tool = first_line(rest);
             let call = self
@@ -2429,6 +2703,9 @@ impl Replica {
     }
 
     fn refresh_meta(&mut self) {
+        if self.changed_files_stale {
+            self.refold_changed_files();
+        }
         let cwd = self.session_cwd();
         let subagents = self.subagents();
         let cost = self.usage();
@@ -2514,6 +2791,41 @@ impl Replica {
             }
         }
     }
+}
+
+/// Folds one call's changed file into the session's (`at`: each path's place in `files`): the
+/// first call to change a path places it, the line counts add up and a deletion sticks.
+fn fold_changed_file(files: &mut Vec<ChangedFile>, at: &mut HashMap<String, usize>, f: &ChangedFile) {
+    match at.get(&f.path) {
+        Some(&i) => {
+            let a = &mut files[i];
+            a.added += f.added;
+            a.removed += f.removed;
+            if f.status == FileStatus::Deleted {
+                a.status = FileStatus::Deleted;
+            }
+        }
+        None => {
+            at.insert(f.path.clone(), files.len());
+            files.push(f.clone());
+        }
+    }
+}
+
+/// One of a call's `details.changes` through the view of the tool that would have made it: its
+/// `args`, with its `inner` details as that tool's result. omp lists a file that did not exist
+/// before the call as a `write` (`tools/file-changes.ts`): it is new.
+fn change_view(tool: &str, args: &Value, change: &Value) -> Option<tf_proto::ToolView> {
+    let result = serde_json::json!({ "content": [], "details": change.get("inner").cloned().unwrap_or(Value::Null) });
+    let mut view = tools::view(tool, args, Some(&result), Some(false));
+    if tool == "write"
+        && let Some(tf_proto::ToolView::Diff(d)) = &mut view
+    {
+        for f in &mut d.files {
+            f.status = FileStatus::Added;
+        }
+    }
+    view
 }
 
 /// Images collab cut (no payload, url or blob left) take the journal's copy of the same row
@@ -2777,6 +3089,7 @@ fn empty_meta() -> SessionMeta {
         },
         started_at: None,
         agent_chat: None,
+        secrets: None,
     }
 }
 

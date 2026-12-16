@@ -51,7 +51,7 @@ pub struct StoreData {
     #[serde(default)]
     pub worktrees: Vec<MadeWorktree>,
     /// Repository (as its GitHub triggers name it) → what the GitHub watch remembers of it between
-    /// checks (hosts ≥ 0.9.8). Only repositories an enabled automation's trigger names are kept.
+    /// checks (hosts ≥ 0.9.11). Only repositories an enabled automation's trigger names are kept.
     #[serde(default)]
     pub github: BTreeMap<String, RepoWatch>,
     /// Automation id → when its event runs of the last hour were let through ([`EVENT_CAP`]); here,
@@ -128,7 +128,7 @@ impl StoreData {
                         // Definitions from before 0.9.7: `worktree` says a fresh worktree per run or in place.
                         let m = mode(a);
                         (a.worktree_mode, a.worktree) = (Some(m), m != AutomationWorktreeMode::InPlace);
-                        // Definitions from before 0.9.8: `schedule` is their one trigger.
+                        // Definitions from before 0.9.11: `schedule` is their one trigger.
                         if a.triggers.is_empty() && !a.schedule.trim().is_empty() {
                             a.triggers.push(AutomationTriggerSpec::Schedule { cron: a.schedule.clone() });
                         }
@@ -353,7 +353,7 @@ pub fn mode_of(d: &AutomationDraft, current: Option<&Automation>) -> AutomationW
 }
 
 /// `Automation.schedule`: the cron of its first schedule trigger, `""` when it has none (what apps
-/// before 0.9.8 read).
+/// before 0.9.11 read).
 pub fn schedule_of(triggers: &[AutomationTriggerSpec]) -> String {
     let cron = triggers.iter().find_map(|t| match t {
         AutomationTriggerSpec::Schedule { cron } => Some(cron.as_str()),
@@ -372,7 +372,7 @@ pub fn still_fires(triggers: &[AutomationTriggerSpec], after: Millis, tz: &TimeZ
     })
 }
 
-/// The triggers of a draft from an app before 0.9.8, which knows `schedule` alone: that one
+/// The triggers of a draft from an app before 0.9.11, which knows `schedule` alone: that one
 /// (`""`: none) in place of the saved automation's schedule triggers, its other triggers as saved.
 fn legacy_triggers(schedule: &str, current: Option<&Automation>) -> Vec<AutomationTriggerSpec> {
     let cron = schedule.split_whitespace().collect::<Vec<_>>().join(" ");
@@ -420,7 +420,7 @@ fn check_trigger(t: &mut AutomationTriggerSpec, now: Millis, tz: &TimeZone) -> R
 
 /// Checks a draft at `now`; returns the normalized draft, `triggers` always set. `cwd` must be an
 /// existing folder; it is stored with `~` expanded. A `worktreeMode` decides over `worktree`, and
-/// `triggers` over `schedule`, which without them (apps before 0.9.8) is its schedule trigger beside
+/// `triggers` over `schedule`, which without them (apps before 0.9.11) is its schedule trigger beside
 /// `current`'s other triggers ([`legacy_triggers`]); `schedule` becomes its first schedule
 /// trigger's cron. Every cron must fire; one left on with triggers needs one that can still start
 /// it. GitHub triggers' repositories are resolved at save (`github::resolve_repo`).
@@ -753,7 +753,7 @@ mod tests {
         }
     }
 
-    /// A file from before 0.9.8: an automation's `schedule` becomes its schedule trigger, one
+    /// A file from before 0.9.11: an automation's `schedule` becomes its schedule trigger, one
     /// without a schedule has none. `schedule` follows the first schedule trigger, and watches
     /// never come back from the file.
     #[test]
@@ -782,7 +782,7 @@ mod tests {
         assert!(back.github.is_empty() && back.event_runs.is_empty());
     }
 
-    /// An app before 0.9.8 sends `schedule` alone: it takes the place of the schedule triggers
+    /// An app before 0.9.11 sends `schedule` alone: it takes the place of the schedule triggers
     /// (`""`: none), and the automation's other triggers stay as saved, where they were.
     #[test]
     fn older_apps_drafts_keep_the_other_triggers() {

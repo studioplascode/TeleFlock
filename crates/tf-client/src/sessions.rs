@@ -1471,6 +1471,7 @@ pub(crate) mod tests {
             caps,
             started_at: None,
             agent_chat: None,
+            secrets: None,
         }
     }
 

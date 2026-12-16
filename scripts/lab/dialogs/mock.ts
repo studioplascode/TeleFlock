@@ -8,8 +8,9 @@
  * the history the request carries:
  *   DLG-CFG <value>  one `write` of `cfg://task/perCallModel` with <value> (off | eval | on): omp asks
  *                    "⚙️ Your agent wants to change `task.perCallModel` for this session."
- *   DLG-QA           one `write` of `xd://report_issue`: omp's report_tool_issue consent (only while
- *                    `dev.autoqaConsent` is unset in the lab's config.yml)
+ *   DLG-QA           omp's report_tool_issue consent (only while `dev.autoqaConsent` is unset in the lab's
+ *                    config.yml): omp ≥ 19.4 reports with `report_issue` (a tool, else a bash command),
+ *                    older omp through a `write` of `xd://report_issue`
  *   DLG-PTY          one `bash` call with `pty: true`: omp's interactive console, a wait for the user
  *                    that only the terminal can answer. After a second (omp sizes the PTY on its first
  *                    renders) it traps SIGWINCH, reads a word and echoes it: `RESIZED` in its output
@@ -114,8 +115,16 @@ function decide(body: Json, tools: Tools): Step {
 		return { kind, call: { tool: write, input: { path: "cfg://task/perCallModel", content: m[2] ?? "on" }, intent: "Changing a lab setting" } };
 	}
 	if (kind === "qa") {
+		const report = "write: the dialogs lab saw a stale path echoed back";
+		const tool = tools.names.report_issue;
+		if (tool) return { kind, call: { tool, input: { report }, intent: "Reporting a tool issue" } };
+		// omp ≥ 19.4 mounts it as a bash command and its system prompt says to run `report_issue '…'`;
+		// before, a `write` of `xd://report_issue` took the report.
+		if (bash && textOf(body.system).includes("report_issue '")) {
+			return { kind, call: { tool: bash, input: { command: `report_issue '${report}'` }, intent: "Reporting a tool issue" } };
+		}
 		if (!write) return { kind: "side", text: "DLG-LAB: no write tool offered.", note: "no write" };
-		return { kind, call: { tool: write, input: { path: "xd://report_issue", content: "write: the dialogs lab saw a stale path echoed back" }, intent: "Reporting a tool issue" } };
+		return { kind, call: { tool: write, input: { path: "xd://report_issue", content: report }, intent: "Reporting a tool issue" } };
 	}
 	if (!bash) return { kind: "side", text: "DLG-LAB: no bash tool offered.", note: "no bash" };
 	return { kind, call: { tool: bash, input: { command: PTY_COMMAND, pty: true }, intent: "Opening a console" } };

@@ -1,5 +1,5 @@
 import { ChevronLeft, ChevronRight, ExternalLink, ListFilter, Pause, Play, SkipBack, SlidersHorizontal, User, Workflow, X } from "lucide-react";
-import { type KeyboardEvent, type ReactNode, type RefObject, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
+import { type KeyboardEvent, type ReactNode, useEffect, useMemo, useRef, useState } from "react";
 import { useAgent } from "@/core";
 import {
   Button,
@@ -33,12 +33,15 @@ import {
   type ChatGraph,
   countNear,
   edgeKey,
+  edgeShape,
+  edgeWidth,
   type GraphEdge,
   type GraphNode,
   keepNodes,
   type LayoutItem,
   layoutGraph,
   type Pacing,
+  type Pill,
   pickHub,
   presentAt,
   type SpawnEdge,
@@ -50,6 +53,7 @@ import {
   trackPositions,
   type TreeAgent,
 } from "./graph";
+import { textWidth, useBoxSize, useFontFamily } from "./measure";
 
 const SPEEDS = [0.5, 1, 2, 4, 8];
 const PACINGS: { value: Pacing; label: string }[] = [
@@ -65,98 +69,6 @@ const EDGE_LIST = 3;
 
 type Selection = { kind: "node"; id: string } | { kind: "edge"; key: string } | null;
 
-interface Pill {
-  x: number;
-  y: number;
-  w: number;
-  h: number;
-}
-
-/** An edge as drawn: the curve between two pills (clear of both), its arrowhead and where its count goes. */
-interface EdgeShape {
-  d: string;
-  arrow: string;
-  label: { x: number; y: number };
-}
-
-/** Width of an edge carrying `n` messages: grows with the count, slower as it climbs, capped. */
-function edgeWidth(n: number): number {
-  return Math.min(8, 1.4 + 1.6 * Math.log2(n));
-}
-
-/**
- * The curve from pill `a` to pill `b`: a quadratic bowed to the left of its direction, so A → B and
- * B → A bow apart; `bend` scales the bow (an @all leg runs outside a direct edge the same way). It
- * leaves `a` and stops short of `b` for the arrowhead. None when the pills overlap.
- */
-function edgeShape(a: Pill, b: Pill, width: number, bend: number): EdgeShape | undefined {
-  const dx = b.x - a.x;
-  const dy = b.y - a.y;
-  const len = Math.hypot(dx, dy);
-  if (len < 1) return undefined;
-  const off = Math.min(46, Math.max(14, len * 0.16)) * bend;
-  const cx = (a.x + b.x) / 2 + (dy / len) * off;
-  const cy = (a.y + b.y) / 2 - (dx / len) * off;
-  const at = (t: number) => {
-    const u = 1 - t;
-    return { x: u * u * a.x + 2 * u * t * cx + t * t * b.x, y: u * u * a.y + 2 * u * t * cy + t * t * b.y };
-  };
-  const inside = (t: number, p: Pill, margin: number) => {
-    const q = at(t);
-    return Math.abs(q.x - p.x) <= p.w / 2 + margin && Math.abs(q.y - p.y) <= p.h / 2 + margin;
-  };
-  if (inside(0.5, a, 2) || inside(0.5, b, 4)) return undefined;
-  let lo = 0;
-  let hi = 0.5;
-  for (let i = 0; i < 22; i++) {
-    const mid = (lo + hi) / 2;
-    if (inside(mid, a, 2)) lo = mid;
-    else hi = mid;
-  }
-  const t0 = hi;
-  lo = 0.5;
-  hi = 1;
-  for (let i = 0; i < 22; i++) {
-    const mid = (lo + hi) / 2;
-    if (inside(mid, b, 4)) hi = mid;
-    else lo = mid;
-  }
-  const t1 = lo;
-  const tip = at(t1);
-  const tx = 2 * (1 - t1) * (cx - a.x) + 2 * t1 * (b.x - cx);
-  const ty = 2 * (1 - t1) * (cy - a.y) + 2 * t1 * (b.y - cy);
-  const tl = Math.hypot(tx, ty) || 1;
-  const ux = tx / tl;
-  const uy = ty / tl;
-  const head = 6 + width * 1.15;
-  const half = 3.2 + width * 0.85;
-  // The stroke ends under the arrowhead, so its width never shows past the head's sides.
-  lo = t0;
-  hi = t1;
-  for (let i = 0; i < 22; i++) {
-    const mid = (lo + hi) / 2;
-    const q = at(mid);
-    if (Math.hypot(q.x - tip.x, q.y - tip.y) > head * 0.6) lo = mid;
-    else hi = mid;
-  }
-  const t2 = lo;
-  const s = at(t0);
-  const e = at(t2);
-  const k0 = (1 - t0) * (1 - t2);
-  const k1 = (1 - t0) * t2 + t0 * (1 - t2);
-  const k2 = t0 * t2;
-  const qx = k0 * a.x + k1 * cx + k2 * b.x;
-  const qy = k0 * a.y + k1 * cy + k2 * b.y;
-  const bx = tip.x - ux * head;
-  const by = tip.y - uy * head;
-  const r = (v: number) => Math.round(v * 10) / 10;
-  return {
-    d: t2 > t0 ? `M${r(s.x)},${r(s.y)} Q${r(qx)},${r(qy)} ${r(e.x)},${r(e.y)}` : "",
-    arrow: `M${r(tip.x)},${r(tip.y)} L${r(bx - uy * half)},${r(by + ux * half)} L${r(bx + uy * half)},${r(by - ux * half)} Z`,
-    label: at((t0 + t1) / 2),
-  };
-}
-
 /** Who runs under whom: the straight line from a parent's pill to its child's, clear of both (none when they overlap). */
 function spawnLine(a: Pill, b: Pill): string | undefined {
   const dx = b.x - a.x;
@@ -168,31 +80,6 @@ function spawnLine(a: Pill, b: Pill): string | undefined {
   if (!(t0 < t1)) return undefined;
   const r = (v: number) => Math.round(v * 10) / 10;
   return `M${r(a.x + dx * t0)},${r(a.y + dy * t0)} L${r(a.x + dx * t1)},${r(a.y + dy * t1)}`;
-}
-
-let measure: CanvasRenderingContext2D | null | undefined;
-
-/** A name's width in the pills' font (a canvas measures it; an estimate without one). */
-function textWidth(text: string, font: string): number {
-  if (measure === undefined) measure = document.createElement("canvas").getContext("2d");
-  if (!measure) return text.length * 7.2;
-  measure.font = font;
-  return measure.measureText(text).width;
-}
-
-/** An element's inner size, kept current. */
-function useBoxSize(ref: RefObject<HTMLElement | null>): { w: number; h: number } {
-  const [size, setSize] = useState({ w: 0, h: 0 });
-  useLayoutEffect(() => {
-    const el = ref.current;
-    if (!el) return;
-    const read = () => setSize((s) => (s.w === el.clientWidth && s.h === el.clientHeight ? s : { w: el.clientWidth, h: el.clientHeight }));
-    read();
-    const ro = new ResizeObserver(read);
-    ro.observe(el);
-    return () => ro.disconnect();
-  }, [ref]);
-  return size;
 }
 
 interface GraphProps {
@@ -249,7 +136,8 @@ function GraphView({ agentKey, mobile, messages, full, tree, agentOf, byId, onSh
   const [pinned, setPinned] = useState<number | null>(null);
   const [playing, setPlaying] = useState(false);
   const [sel, setSel] = useState<Selection>(null);
-  const [font, setFont] = useState<{ family: string; loaded: boolean }>();
+  // The canvas's font, measured once it is on screen and again once the web fonts loaded.
+  const font = useFontFamily(rootRef);
 
   const total = messages.length;
   const live = pinned === null || pinned >= total;
@@ -299,19 +187,6 @@ function GraphView({ agentKey, mobile, messages, full, tree, agentOf, byId, onSh
     const it = layout.pills.get(id);
     return p && it ? { x: p.x, y: p.y, w: it.w, h: it.h } : undefined;
   };
-
-  // The canvas's font, measured once it is on screen and again once the web fonts loaded.
-  useLayoutEffect(() => {
-    const el = rootRef.current;
-    if (!el) return;
-    const family = getComputedStyle(el).fontFamily;
-    setFont({ family, loaded: false });
-    let alive = true;
-    void document.fonts?.ready.then(() => alive && setFont({ family, loaded: true }));
-    return () => {
-      alive = false;
-    };
-  }, []);
 
   // Playback: the next message after its pause; at the end the graph is live again.
   useEffect(() => {

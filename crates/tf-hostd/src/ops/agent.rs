@@ -70,7 +70,7 @@ pub async fn handle(ctx: &Ctx, req: HostMethod, client: &ClientHandle) -> Result
         M::SessionWriteLocal(p) => to_value(super::artifact_files::write_local(ctx, p).await?),
         M::SessionContextXray(p) => to_value(super::xray::get(ctx, &p.agent_id).await?),
         M::SessionAgentChat(p) => match parked_record(ctx, &p.agent_id) {
-            Some(rec) => to_value(crate::agent_chat::fetch_parked(rec.session_id, rec.session_file, p).await?),
+            Some(rec) => to_value(crate::agent_chat::fetch_parked(ctx, rec.session_id, rec.session_file, p).await?),
             None => {
                 let sid = session_id(ctx, &p.agent_id)?;
                 let agent_id = p.agent_id.clone();
@@ -123,6 +123,9 @@ pub async fn handle(ctx: &Ctx, req: HostMethod, client: &ClientHandle) -> Result
         M::AgentBrowserAttach(p) => to_value(ctx.browser.attach(client, p).await?),
         M::AgentBrowserDetach(p) => unit(ctx.browser.detach(client, &p.agent_id).await),
         M::AgentBrowserAnswer(p) => unit(ctx.browser.answer(client, p).await),
+        M::AgentSecretSend(p) => to_value(super::secrets::send(ctx, p, client).await?),
+        M::AgentSecrets(p) => to_value(super::secrets::list(ctx, &p.agent_id).await?),
+        M::AgentSecretDelete(p) => to_value(super::secrets::delete(ctx, p).await?),
         other => Err(ApiError::new("unknown_method", format!("`{}` is not an agent method", other.name()))),
     }
 }
@@ -156,7 +159,7 @@ pub(crate) fn omp_agent(ctx: &Ctx, agent_id: &str) -> Result<Agent, ApiError> {
     Ok(a)
 }
 
-fn session_id(ctx: &Ctx, agent_id: &str) -> Result<String, ApiError> {
+pub(crate) fn session_id(ctx: &Ctx, agent_id: &str) -> Result<String, ApiError> {
     omp_agent(ctx, agent_id)?;
     ctx.state.omp_session_of(agent_id).ok_or_else(|| {
         ApiError::new("not_connected", "this omp session is not known to TeleFlock yet")
@@ -220,6 +223,7 @@ pub fn push_meta_overlay(ctx: &Ctx, session_id: &str) {
             goal: Some(b.state.goal.clone()),
             data_plane: None,
             agent_chat: None,
+            secrets: None,
         },
         None => MetaOverlay::default(),
     };
@@ -246,6 +250,8 @@ fn session_open(ctx: &Ctx, p: SessionOpenParams, client: &ClientHandle) -> Resul
     let s = ctx.omp.session(&sid).ok_or_else(not_shared)?;
     push_meta_overlay(ctx, &sid);
     crate::agent_chat::open(ctx, &p.agent_id, &sid);
+    // How many secrets the session has (`SessionMeta::secrets`): its presence says this host keeps them.
+    super::secrets::refresh_count(ctx, &sid);
     let limit = p.limit.map(|l| l.clamp(1, 2000) as usize).unwrap_or(DEFAULT_LIMIT);
     let mut snap = s.subscribe(client, &p.agent_id, limit, p.have.as_ref());
     if snap.ui.is_none() {
@@ -340,7 +346,7 @@ async fn session_image(ctx: &Ctx, p: ImageParams) -> Result<ImageBlob, ApiError>
 
 // ───────────────────────────── collab-first ─────────────────────────────
 
-async fn prompt(ctx: &Ctx, p: PromptParams, client: &ClientHandle) -> Result<(), ApiError> {
+pub(crate) async fn prompt(ctx: &Ctx, p: PromptParams, client: &ClientHandle) -> Result<(), ApiError> {
     if p.text.trim().is_empty() && p.images.is_empty() {
         return Err(ApiError::new("invalid_params", "empty prompt"));
     }
@@ -477,9 +483,33 @@ async fn answer(ctx: &Ctx, p: AnswerParams) -> Result<(), ApiError> {
         }
     }
     let s = guest(ctx, &p.agent_id)?;
+    // A secret (§3.38): its answer is passed on, never recorded or shown; the activity names it only.
+    let secret = s.secret_of(&p.request_id).or_else(|| needs.as_ref().filter(|n| n.request_id.as_deref() == Some(p.request_id.as_str())).and_then(|n| n.secret.clone()));
     s.answer(&p.request_id, &p.answer).await?;
+    if let Some(secret) = secret {
+        let label = if p.answer.cancel { "Declined to give a secret" } else { "Gave a secret" };
+        ctx.state.record_activity(&p.agent_id, ActivityKind::Answered, label.to_owned(), secret.name);
+        ctx.state.mark_dirty();
+        return Ok(());
+    }
+    // Back only moves within an ask form: nothing was answered.
+    if p.answer.back {
+        return Ok(());
+    }
+    let step = needs.as_ref().and_then(|n| n.step.as_ref());
     let label = if p.answer.cancel {
-        "Skipped".to_string()
+        // A cancel ends an ask form of several questions whole (omp's Esc), answers and all.
+        if step.is_some_and(|s| s.total > 1) { "Dismissed the form".to_string() } else { "Skipped".to_string() }
+    } else if p.answer.skip {
+        "Skipped this question".to_string()
+    } else if p.answer.finish {
+        match step.and_then(|s| s.answered) {
+            Some(1) => "Sent 1 answer so far".to_string(),
+            Some(n) => format!("Sent {n} answers so far"),
+            None => "Sent the answers so far".to_string(),
+        }
+    } else if p.answer.decline {
+        "Declined the form".to_string()
     } else if p.answer.chat {
         "Chat about this".to_string()
     } else if let Some(t) = &p.answer.text {

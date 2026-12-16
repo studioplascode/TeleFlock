@@ -21,7 +21,7 @@ runs: Array<AutomationRun>, scheduler: AutomationScheduler,
  */
 worktreeModes?: Array<AutomationWorktreeMode>, 
 /**
- * The trigger kinds this host offers (hosts ≥ 0.9.8: all four). Older hosts run
+ * The trigger kinds this host offers (hosts ≥ 0.9.11: all four). Older hosts run
  * automations on `schedule` alone: apps edit `triggers` only where this is listed.
  */
 triggerKinds?: Array<AutomationTriggerKind>, 

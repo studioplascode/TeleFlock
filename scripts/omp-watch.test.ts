@@ -36,6 +36,7 @@ import {
   parseSemver,
   parseSubpathRemaps,
   rankCandidates,
+  relativeImports,
   remapSubpath,
   renderMarkdown,
   scoreOf,
@@ -48,6 +49,7 @@ import {
   tokenize,
   usesOf,
   variantsOf,
+  withInheritedMembers,
   xref,
 } from "./omp-watch-lib";
 
@@ -349,6 +351,33 @@ export declare function load(path: string): Promise<void>;`;
     expect(api!.members!.map((m) => m.name)).toEqual(["registerTool", "logger"]);
     expect(version).toMatchObject({ kind: "const", value: '"19.3.0"' });
     expect(load).toMatchObject({ kind: "function", value: "(path: string): Promise<void>" });
+  });
+
+  test("members inherited from another file's interface: a move into a base is no change, a local base stays apart", () => {
+    const before = `import type { X } from "./x.js";
+export interface ExtensionContext { cwd: string; }
+export interface ExtensionCommandContext extends ExtensionContext {
+    waitForIdle(): Promise<void>;
+    branch(entryId: string): Promise<{ cancelled: boolean }>;
+}`;
+    const after = `import type { SessionControlContext } from "../session-handler-types.js";
+export interface ExtensionContext { cwd: string; }
+export interface ExtensionCommandContext extends ExtensionContext, SessionControlContext {
+    reload(): Promise<void>;
+}`;
+    const bases = extractDecls(
+      `export interface ControlBase { on(event: "settled", handler: () => void): void; }
+export interface SessionControlContext extends ControlBase, Pick<Other, "x"> {
+    waitForIdle(): Promise<void>;
+    branch(entryId: string): Promise<{ cancelled: boolean }>;
+}`,
+      "session-handler-types.d.ts",
+    );
+    expect(relativeImports(after)).toEqual(["../session-handler-types.js"]);
+    const flat = withInheritedMembers(extractDecls(after, "types.d.ts"), bases);
+    expect(flat.find((d) => d.name === "ExtensionCommandContext")).toMatchObject({ members: [{ name: "reload" }, { name: "waitForIdle" }, { name: "branch" }], events: ["settled"] });
+    const d = diffDecls(withInheritedMembers(extractDecls(before, "types.d.ts"), []), flat);
+    expect(d.changed.map((c) => [c.name, c.membersAdded.map((m) => m.name), c.membersRemoved.map((m) => m.name)])).toEqual([["ExtensionCommandContext", ["reload"], []]]);
   });
 
   test("exports: declarations, specifiers, defaults and stars; JSX in .tsx", () => {

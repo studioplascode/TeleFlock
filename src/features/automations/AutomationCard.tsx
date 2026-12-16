@@ -17,7 +17,7 @@ export interface AutomationCardProps {
   automation: Automation;
   home?: string;
   now: number;
-  /** The host has triggers (tf-hostd ≥ 0.9.8): the card lists them, and Run now can send a text. */
+  /** The host has triggers (tf-hostd ≥ 0.9.11): the card lists them, and Run now can send a text. */
   withTriggers?: boolean;
   onEdit(): void;
   /** Show this automation's runs. */
@@ -26,7 +26,7 @@ export interface AutomationCardProps {
   onChanged(): void;
 }
 
-/** Run now on the host, with a text for this run (hosts ≥ 0.9.8); the toast links to the started agent. */
+/** Run now on the host, with a text for this run (hosts ≥ 0.9.11); the toast links to the started agent. */
 async function runNow(hostId: string, a: Automation, text?: string): Promise<void> {
   try {
     const run = await core.host(hostId).call("automation.run", text ? { id: a.id, text } : { id: a.id });

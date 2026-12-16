@@ -1,4 +1,4 @@
-//! Use the best of these (architecture §3.37): a fan-out's variants watched until every one is
+//! Use the best of these (architecture §3.39): a fan-out's variants watched until every one is
 //! done, then a judge agent started in a new worktree `fanout/<slug>/best` that compares them and
 //! brings the best one into its branch. One [`BestOfs`] per daemon owns `<home>/bestof.json` and
 //! the watcher; the `fanout.*` handlers reach it through [`get`].

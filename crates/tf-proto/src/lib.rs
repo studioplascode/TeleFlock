@@ -41,6 +41,7 @@ macro_rules! wire_enum {
 }
 
 pub mod accounts;
+pub mod agenttools;
 pub mod autoanswer;
 pub mod artifacts;
 pub mod autoresume;
@@ -57,12 +58,14 @@ pub mod herdr;
 pub mod hostsync;
 pub mod jobs;
 pub mod mcp;
+pub mod mesh;
 pub mod methods;
 pub mod model;
 pub mod moves;
 pub mod notify;
 pub mod plugins;
 pub mod recording;
+pub mod secrets;
 pub mod session;
 pub mod term;
 pub mod upload;
@@ -71,6 +74,7 @@ pub mod version;
 pub mod wrapped;
 pub mod xray;
 
+pub use agenttools::*;
 pub use accounts::*;
 pub use artifacts::*;
 pub use autoanswer::*;
@@ -88,12 +92,14 @@ pub use host::*;
 pub use hostsync::*;
 pub use jobs::*;
 pub use mcp::*;
+pub use mesh::*;
 pub use methods::*;
 pub use moves::*;
 pub use model::*;
 pub use notify::*;
 pub use plugins::*;
 pub use recording::*;
+pub use secrets::*;
 pub use session::*;
 pub use term::*;
 pub use upload::*;

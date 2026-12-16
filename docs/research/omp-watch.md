@@ -18,7 +18,7 @@ bun scripts/omp-watch.ts --mark-reviewed [<version>]      # move the baseline (d
 - **Packages.** The coding agent (`pi-coding-agent`), `pi-agent-core`, `pi-ai`, `pi-tui` and `pi-wire` for their CHANGELOGs; the coding agent, `pi-tui`, `pi-wire`, `pi-natives` and `pi-utils` for source structure and declarations; and every package `host/` imports (today `pi-coding-agent`, `pi-tui`, `pi-ai`) in both versions for the usage checks.
 - **Speed.** About 6 s with a warm cache (reading and parsing both coding-agent trees and indexing TeleFlock dominate); the first run of a version also downloads its tarballs (the coding agent's is 20 MB).
 - **Exit codes.** 0 report written, 1 failure (unknown version, registry unreachable and nothing cached), 2 bad arguments. Progress and a one-line summary go to stderr.
-- **Dependencies.** Bun, `tar` on the PATH, and the repository's `node_modules` (`@babel/parser`, which `@babel/core` brings, parses TypeScript).
+- **Dependencies.** Bun, `tar` on the PATH, and the repository's `node_modules` (`@babel/parser` 7, which `@babel/core` brings, parses TypeScript). Without `node_modules` Bun would install the newest parser on the fly (Babel 8 shapes its AST differently), so the script stops and says to run `bun install`.
 
 The pure parts (CHANGELOG parsing, extraction, diffs, cross-reference, scoring, Markdown) are in `scripts/omp-watch-lib.ts`, the I/O in `scripts/omp-watch.ts`; `bun test scripts/omp-watch.test.ts` covers the former.
 
@@ -48,7 +48,7 @@ Tool names (tool classes with `readonly name` beside a `label`, tool object lite
 
 ### Extension API
 
-The declarations of the extension API's types file (`dist/types/extensibility/extensions/types.d.ts`, found by `interface ExtensionAPI` if it moves): members and `on("…")` events of `ExtensionAPI`, `ExtensionContext`, `ExtensionCommandContext` and `ExtensionUIContext` first, then the other types' fields and declarations. TeleFlock's bridge programs against these. A member of those four that `host/` code calls or reads by name (`ui.custom(…)`, `ui.theme`) counts as referenced even where its name is a common word, so a changed `ExtensionUIContext.custom` is a risk.
+The declarations of the extension API's types file (`dist/types/extensibility/extensions/types.d.ts`, found by `interface ExtensionAPI` if it moves): members and `on("…")` events of `ExtensionAPI`, `ExtensionContext`, `ExtensionCommandContext` and `ExtensionUIContext` first, then the other types' fields and declarations. An interface also has the members and events it inherits from interfaces of the files its file imports (omp 19.4 moved `ExtensionCommandContext`'s `waitForIdle`, `newSession`, `branch` and `navigateTree` into `SessionControlContext` of `session-handler-types`: no change, only its `extends` grew); a base declared in the types file itself keeps its own findings. TeleFlock's bridge programs against these. A member of those four that `host/` code calls or reads by name (`ui.custom(…)`, `ui.theme`) counts as referenced even where its name is a common word, so a changed `ExtensionUIContext.custom` is a risk.
 
 ### TeleFlock's use of omp: imports, signatures, command lines
 

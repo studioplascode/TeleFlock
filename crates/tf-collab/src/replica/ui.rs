@@ -7,7 +7,12 @@
 //! * editors → `editor`.
 //! * the questions of a multi-question ask carry TeleFlock's bridge `nav` (bridge ≥ 2.2.0): it
 //!   becomes `step` (progress, Back, the answer the question already has), and `Answer.back` is
-//!   answered with its `back` value.
+//!   answered with its `back` value. An ask form's questions (bridge ≥ 2.9.0) also offer skip,
+//!   finish (once one has an answer) and, for a declinable form, decline: `step.canSkip`,
+//!   `canFinish`, `answered`, `canDecline`, answered (`Answer.skip`, `finish`, `decline`) with the
+//!   `nav` value as `back` is.
+//! * a `<booldeck>` card (bridge ≥ 2.9.0, `card`) is an ask of its two sides with `step.card`; the
+//!   pictures of a form's text (`media`) go to the session's `UiRequest` only.
 //!
 //! Multi-step answers are driven here: "Other" answers send the sentinel and then the text to the
 //! follow-up `Custom answer:` editor; multi-select answers toggle one label per round (each round is
@@ -16,7 +21,7 @@
 
 use std::collections::BTreeMap;
 
-use tf_proto::{Answer, ApiError, AskStep, Millis, NeedsKind, NeedsOption, NeedsYou, OptionTone, UiKind, UiRequest};
+use tf_proto::{Answer, ApiError, AskStep, Millis, NeedsKind, NeedsOption, NeedsYou, OptionTone, SecretAsk, SwipeCard, UiKind, UiRequest};
 
 use crate::frame::{SelectItem, UiRequestFrame};
 
@@ -27,6 +32,9 @@ pub const CUSTOM_ANSWER_PREFIX: &str = "Custom answer: ";
 pub const APPROVAL_PREFIX: &str = "Allow tool: ";
 /// omp's mark on the recommended option of a plain select (`addRecommendedSuffix`).
 pub const RECOMMENDED_SUFFIX: &str = " (Recommended)";
+/// A secret dialog's `message`, for apps that predate `UiRequest::secret`: they draw it as a
+/// confirmation with nothing to type into, and an answer without text is refused.
+pub const SECRET_ELSEWHERE: &str = "Give it in the agent's terminal, or update TeleFlock to give it here: this version cannot hide what you type.";
 
 /// A `ui-response` to send through [`crate::Guest::ui_response`].
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -130,17 +138,27 @@ fn multi_driver(label: &str, title: String, want: Vec<String>, other: Option<Str
 }
 
 /// The bridge's `nav` as an [`AskStep`]. The earlier answer's labels are option ids: only those the
-/// select offers stay.
+/// select offers stay. A `<booldeck>` card's sides are two of them (else it is no card).
 fn step(frame: &UiRequestFrame) -> Option<AskStep> {
     let nav = frame.nav()?;
     let offered = labels(frame);
     let answer = nav.answer.as_ref();
+    let card = frame.card().filter(|c| offered.contains(&c.yes.as_str()) && offered.contains(&c.no.as_str()) && c.yes != c.no).map(|c| SwipeCard {
+        yes: c.yes.clone(),
+        no: c.no.clone(),
+        content: c.content.as_deref().filter(|t| !t.trim().is_empty()).map(super::ask_context::bound),
+    });
     Some(AskStep {
         index: nav.index,
         total: nav.total,
         can_back: nav.back.is_some(),
         choices: answer.map(|a| a.choices.iter().filter(|c| offered.contains(&c.as_str())).cloned().collect()).unwrap_or_default(),
         text: answer.and_then(|a| a.text.clone()),
+        can_skip: nav.skip.is_some(),
+        can_finish: nav.finish.is_some(),
+        answered: nav.answered,
+        can_decline: nav.decline.is_some(),
+        card,
     })
 }
 
@@ -156,6 +174,9 @@ fn context_of(call: &RequestCall, frame: &UiRequestFrame) -> Option<String> {
 
 fn map(frame: &UiRequestFrame, call: &RequestCall, now: Millis) -> (UiRequest, NeedsYou) {
     let id = frame.req_id().to_string();
+    if let Some(secret) = frame.secret() {
+        return secret_dialog(id, frame.title(), secret, call, now);
+    }
     let call_id = call.call_id.clone();
     let step = step(frame);
     let context = context_of(call, frame);
@@ -174,6 +195,8 @@ fn map(frame: &UiRequestFrame, call: &RequestCall, now: Millis) -> (UiRequest, N
                 call_id,
                 context: context.clone(),
                 step: step.clone(),
+                secret: None,
+                media: frame.media().to_vec(),
             };
             let question = title.strip_prefix(CUSTOM_ANSWER_PREFIX).unwrap_or(title).to_owned();
             let needs = NeedsYou {
@@ -192,11 +215,15 @@ fn map(frame: &UiRequestFrame, call: &RequestCall, now: Millis) -> (UiRequest, N
                 context,
                 step,
                 browser: false,
+                secret: None,
             };
             (req, needs)
         }
         UiRequestFrame::Select { title, options, help_text, .. } => {
             if let Some(mapped) = cfg_approval(&id, title, options, call_id.clone(), now) {
+                return mapped;
+            }
+            if let Some(mapped) = agent_tool_approval(&id, title, options, call_id.clone(), context.clone(), now) {
                 return mapped;
             }
             if let Some(rest) = title.strip_prefix(APPROVAL_PREFIX) {
@@ -242,6 +269,8 @@ fn map(frame: &UiRequestFrame, call: &RequestCall, now: Millis) -> (UiRequest, N
                     call_id,
                     context: None,
                     step: None,
+                    secret: None,
+                    media: Vec::new(),
                 };
                 let needs = NeedsYou {
                     kind: NeedsKind::Approval,
@@ -259,6 +288,7 @@ fn map(frame: &UiRequestFrame, call: &RequestCall, now: Millis) -> (UiRequest, N
                     context: None,
                     step: None,
                     browser: false,
+                    secret: None,
                 };
                 return (req, needs);
             }
@@ -286,7 +316,8 @@ fn map(frame: &UiRequestFrame, call: &RequestCall, now: Millis) -> (UiRequest, N
                     }
                 })
                 .collect();
-            let ask = allow_other || allow_chat || frame_has_marker(frame);
+            // A `<booldeck>` card is an ask too, whatever its sides read (`Yes` / `No` by default).
+            let ask = allow_other || allow_chat || frame_has_marker(frame) || step.as_ref().is_some_and(|s| s.card.is_some());
             // omp's own selects (its confirmations, the report_tool_issue consent) title the dialog
             // `<headline>\n<message>`: the first line is the question, the rest its detail.
             let (question, detail) = match title.split_once('\n') {
@@ -306,6 +337,8 @@ fn map(frame: &UiRequestFrame, call: &RequestCall, now: Millis) -> (UiRequest, N
                 call_id,
                 context: context.clone(),
                 step: step.clone(),
+                secret: None,
+                media: frame.media().to_vec(),
             };
             // A plain Yes / No select is a confirmation (omp's `showHookConfirm`, the bridge's
             // `confirm`, the report_tool_issue consent): nothing in it is ★, decide for me never takes it.
@@ -328,10 +361,59 @@ fn map(frame: &UiRequestFrame, call: &RequestCall, now: Millis) -> (UiRequest, N
                 context: if confirm { Some(context.unwrap_or_default()) } else { context },
                 step,
                 browser: false,
+                secret: None,
             };
             (req, needs)
         }
     }
+}
+
+/// A dialog that asks for a secret (bridge ≥ 2.9.0): a `confirm` with no options, `message` saying
+/// where to give it for apps that predate `UiRequest::secret`, never a prefill; Needs you the same.
+/// The bridge titles it `<headline>\n<reason>` as omp's input shows it: the headline is the
+/// question, the rest the reason when the bridge names none.
+fn secret_dialog(id: String, title: &str, secret: &SecretAsk, call: &RequestCall, now: Millis) -> (UiRequest, NeedsYou) {
+    let (head, rest) = title.split_once('\n').unwrap_or((title, ""));
+    let head = if head.trim().is_empty() { "Secret" } else { head.trim() };
+    let reason = secret.reason.clone().or_else(|| Some(rest.trim().to_owned()).filter(|r| !r.is_empty()));
+    let secret = SecretAsk { reason: reason.clone(), ..secret.clone() };
+    // What the agent wrote before calling `request_secret`; none for omp's own prompts.
+    let context = Some(call.context.clone().unwrap_or_default());
+    let req = UiRequest {
+        id: id.clone(),
+        kind: UiKind::Confirm,
+        title: head.to_owned(),
+        message: Some(SECRET_ELSEWHERE.to_owned()),
+        options: Vec::new(),
+        allow_other: false,
+        allow_chat: false,
+        initial: None,
+        plan: None,
+        call_id: call.call_id.clone(),
+        context: context.clone(),
+        step: None,
+        secret: Some(secret.clone()),
+        media: Vec::new(),
+    };
+    let needs = NeedsYou {
+        kind: NeedsKind::Confirm,
+        request_id: Some(id),
+        since: now,
+        title: "Secret".into(),
+        question: head.to_owned(),
+        detail: reason,
+        options: Vec::new(),
+        multi: false,
+        allow_other: false,
+        allow_chat: false,
+        command: None,
+        answerable: true,
+        context,
+        step: None,
+        browser: false,
+        secret: Some(secret),
+    };
+    (req, needs)
 }
 
 /// omp's `cfg://` approval labels (interactive-mode `CFG_APPROVE_SESSION`, `CFG_APPROVE_ONCE`,
@@ -394,6 +476,8 @@ fn cfg_approval(id: &str, title: &str, options: &[SelectItem], call_id: Option<S
         call_id,
         context: None,
         step: None,
+        secret: None,
+        media: Vec::new(),
     };
     let needs = NeedsYou {
         kind: NeedsKind::Approval,
@@ -412,6 +496,64 @@ fn cfg_approval(id: &str, title: &str, options: &[SelectItem], call_id: Option<S
         context: Some(String::new()),
         step: None,
         browser: false,
+        secret: None,
+    };
+    Some((req, needs))
+}
+
+/// The choices of TeleFlock's agent-tool approval (bridge 2.9.0 `APPROVAL_CHOICES`, architecture
+/// §3.37): whether an agent may use one of the `teleflock_*` tools, asked in the agent's terminal
+/// and in TeleFlock.
+pub const AGENT_TOOL_CHOICES: [&str; 3] = ["Allow once", "Allow for this session", "Deny"];
+
+/// TeleFlock's agent-tool approval (its exact three choices make it one) as an approval: hostd's
+/// question (`Allow ana to start a new agent …?`), "Allow once" primary and ★ as omp's select
+/// highlights it (decide for me answers no approval anyway), "Deny" danger; what the agent wrote
+/// before the call stays its context.
+fn agent_tool_approval(id: &str, title: &str, options: &[SelectItem], call_id: Option<String>, context: Option<String>, now: Millis) -> Option<(UiRequest, NeedsYou)> {
+    let labels: Vec<&str> = options.iter().map(SelectItem::label).collect();
+    if labels != AGENT_TOOL_CHOICES {
+        return None;
+    }
+    const ABOUT: [&str; 3] = ["This call only", "Calls like this from this agent, until its session ends", "The agent is told you said no"];
+    const TONE: [OptionTone; 3] = [OptionTone::Primary, OptionTone::Neutral, OptionTone::Danger];
+    let opts: Vec<NeedsOption> = (0..3)
+        .map(|i| NeedsOption { id: AGENT_TOOL_CHOICES[i].to_owned(), label: AGENT_TOOL_CHOICES[i].to_owned(), description: Some(ABOUT[i].to_owned()), recommended: i == 0, tone: TONE[i] })
+        .collect();
+    let question = title.trim().to_owned();
+    let req = UiRequest {
+        id: id.to_owned(),
+        kind: UiKind::Select,
+        title: question.clone(),
+        message: None,
+        options: opts.clone(),
+        allow_other: false,
+        allow_chat: false,
+        initial: None,
+        plan: None,
+        call_id,
+        context: context.clone(),
+        step: None,
+        secret: None,
+        media: Vec::new(),
+    };
+    let needs = NeedsYou {
+        kind: NeedsKind::Approval,
+        request_id: Some(id.to_owned()),
+        since: now,
+        title: "Allow a TeleFlock action?".into(),
+        question,
+        detail: None,
+        options: opts,
+        multi: false,
+        allow_other: false,
+        allow_chat: false,
+        command: None,
+        answerable: true,
+        context,
+        step: None,
+        browser: false,
+        secret: None,
     };
     Some((req, needs))
 }
@@ -432,6 +574,12 @@ impl UiState {
 
     pub(crate) fn needs(&self, answerable: bool) -> Option<NeedsYou> {
         self.pending.values().find(|p| !p.hidden).map(|p| NeedsYou { answerable, ..p.needs.clone() })
+    }
+
+    /// What pending dialog `request_id` asks for when it asks for a secret, shown or not.
+    pub(crate) fn secret_of(&self, request_id: &str) -> Option<&SecretAsk> {
+        let req_id: u64 = request_id.parse().ok()?;
+        self.pending.get(&req_id)?.frame.secret()
     }
 
     pub(crate) fn take_replies(&mut self) -> Vec<UiReply> {
@@ -455,7 +603,7 @@ impl UiState {
         let mut hidden = false;
         // Anything but the round a driver waits for ends the drive.
         match (self.driver.take(), frame) {
-            (Some(Driver::Other { text }), UiRequestFrame::Editor { title, .. }) if title.starts_with(CUSTOM_ANSWER_PREFIX) => {
+            (Some(Driver::Other { text }), UiRequestFrame::Editor { title, secret: None, .. }) if title.starts_with(CUSTOM_ANSWER_PREFIX) => {
                 self.replies.push(UiReply { req_id, value: Some(text) });
                 hidden = true;
             }
@@ -483,6 +631,23 @@ impl UiState {
             .ok_or_else(|| ApiError::new("not_found", format!("no pending dialog {request_id}")).retryable())?;
         let frame = p.frame.clone();
         let one = |value: Option<String>| Ok(vec![UiReply { req_id, value }]);
+        if frame.secret().is_some() {
+            // A secret: the text exactly as given (spaces and a trailing newline are part of it),
+            // else a decline. Nothing else answers it, and no error repeats what was sent.
+            self.driver = None;
+            if answer.cancel {
+                return one(None);
+            }
+            let given = answer.text.as_deref().filter(|t| !t.is_empty() && answer.choices.is_empty() && !answer.chat && !answer.back);
+            let Some(value) = given else {
+                return Err(invalid("this dialog asks for a secret: send it as text, or decline")
+                    .with_hint("Update TeleFlock to give it here, or type it in the agent's terminal"));
+            };
+            if value.len() > tf_proto::SECRET_VALUE_MAX {
+                return Err(invalid(format!("a secret holds at most {} KiB", tf_proto::SECRET_VALUE_MAX / 1024)));
+            }
+            return one(Some(value.to_owned()));
+        }
         if answer.cancel {
             self.driver = None;
             return one(None);
@@ -493,6 +658,22 @@ impl UiState {
             };
             self.driver = None;
             return one(Some(back));
+        }
+        // An ask form's own ends (bridge ≥ 2.9.0), answered with the question's `nav` value as Back is.
+        if answer.skip || answer.finish || answer.decline {
+            let nav = frame.nav();
+            let (value, missing) = if answer.skip {
+                (nav.and_then(|n| n.skip.clone()), "this question cannot be skipped")
+            } else if answer.finish {
+                (nav.and_then(|n| n.finish.clone()), "this form has no answers to send yet")
+            } else {
+                (nav.and_then(|n| n.decline.clone()), "this form cannot be declined")
+            };
+            let Some(value) = value else {
+                return Err(invalid(missing));
+            };
+            self.driver = None;
+            return one(Some(value));
         }
         let text = answer.text.as_deref().filter(|t| !t.trim().is_empty());
         match &frame {
@@ -571,6 +752,8 @@ mod tests {
             help_text: None,
             nav: None,
             about: None,
+            card: None,
+            media: vec![],
         }
     }
 
@@ -578,12 +761,12 @@ mod tests {
     fn nav_ask(req_id: u64, checkbox: bool, checked: Vec<u32>, next: bool, index: u32, earlier: Option<AskNavAnswer>) -> UiRequestFrame {
         let mut f = ask(req_id, checkbox, checked, next);
         let UiRequestFrame::Select { nav, .. } = &mut f else { unreachable!() };
-        *nav = Some(AskNav { index, total: 3, back: (index > 0).then(|| "\0back".to_owned()), answer: earlier });
+        *nav = Some(AskNav { index, total: 3, back: (index > 0).then(|| "\0back".to_owned()), answer: earlier, ..AskNav::default() });
         f
     }
 
     fn answer(choices: &[&str], text: Option<&str>) -> Answer {
-        Answer { choices: choices.iter().map(|c| c.to_string()).collect(), text: text.map(str::to_owned), cancel: false, chat: false, back: false }
+        Answer { choices: choices.iter().map(|c| c.to_string()).collect(), text: text.map(str::to_owned), cancel: false, chat: false, back: false, skip: false, finish: false, decline: false }
     }
 
     fn no_call() -> RequestCall {
@@ -637,7 +820,7 @@ mod tests {
         ui.request(&ask(3, false, vec![], false), &no_call(), 0);
         assert_eq!(ui.answer("3", &answer(&[], Some("teal"))).unwrap()[0].value.as_deref(), Some(OTHER_LABEL));
         ui.end(3);
-        ui.request(&UiRequestFrame::Editor { req_id: 4, title: "Custom answer: Colors?".into(), prefill: None, nav: None, about: None }, &no_call(), 0);
+        ui.request(&UiRequestFrame::Editor { req_id: 4, title: "Custom answer: Colors?".into(), prefill: None, nav: None, about: None, secret: None, media: vec![] }, &no_call(), 0);
         assert_eq!(ui.take_replies(), vec![UiReply { req_id: 4, value: Some("teal".into()) }]);
         assert!(ui.current().is_none(), "driven editor stays hidden");
     }
@@ -676,7 +859,10 @@ mod tests {
         let mut ui = UiState::default();
         // The first question offers no Back.
         ui.request(&nav_ask(2, false, vec![], false, 0, None), &no_call(), 0);
-        assert_eq!(ui.current().unwrap().step, Some(AskStep { index: 0, total: 3, can_back: false, choices: vec![], text: None }));
+        assert_eq!(
+            ui.current().unwrap().step,
+            Some(AskStep { index: 0, total: 3, can_back: false, choices: vec![], text: None, can_skip: false, can_finish: false, answered: None, can_decline: false, card: None })
+        );
         let back = Answer { back: true, ..answer(&[], None) };
         assert_eq!(ui.answer("2", &back).unwrap_err().code, "invalid_params");
         ui.end(2);
@@ -726,7 +912,7 @@ mod tests {
         ui.request(&ask(6, true, vec![], false), &no_call(), 0);
         assert_eq!(ui.take_replies()[0].value.as_deref(), Some(OTHER_LABEL));
         ui.end(6);
-        ui.request(&UiRequestFrame::Editor { req_id: 7, title: "Custom answer: Colors?".into(), prefill: None, nav: None, about: None }, &no_call(), 0);
+        ui.request(&UiRequestFrame::Editor { req_id: 7, title: "Custom answer: Colors?".into(), prefill: None, nav: None, about: None, secret: None, media: vec![] }, &no_call(), 0);
         assert_eq!(ui.take_replies()[0].value.as_deref(), Some("teal"));
         assert!(ui.current().is_none());
         ui.end(7);
@@ -758,7 +944,7 @@ mod tests {
         assert_eq!(ui.needs(true).unwrap().since, 1_000, "the first question again, after Back");
         // Its "Other" editor too.
         ui.end(4);
-        ui.request(&UiRequestFrame::Editor { req_id: 5, title: "Custom answer: Colors?".into(), prefill: None, nav: None, about: None }, &call, 10_000);
+        ui.request(&UiRequestFrame::Editor { req_id: 5, title: "Custom answer: Colors?".into(), prefill: None, nav: None, about: None, secret: None, media: vec![] }, &call, 10_000);
         assert_eq!(ui.needs(true).unwrap().since, 1_000, "the Other editor");
         ui.end(5);
         // The next ask waits since its own first dialog; an approval since it came.
@@ -783,6 +969,8 @@ mod tests {
             help_text: None,
             nav: None,
             about: None,
+            card: None,
+            media: vec![],
         };
         ui.request(&f, &RequestCall { call_id: Some("call_1".into()), ..no_call() }, 10);
         let n = ui.needs(true).unwrap();
@@ -807,6 +995,8 @@ mod tests {
             help_text: None,
             nav: None,
             about: None,
+            card: None,
+            media: vec![],
         }
     }
 
@@ -857,6 +1047,19 @@ mod tests {
     }
 
     #[test]
+    fn agent_tool_approval_maps_to_an_approval() {
+        // The bridge's question for a `teleflock_*` call (2.9.0), worded by hostd.
+        let mut ui = UiState::default();
+        let q = "Allow ana to start a new agent in a new worktree of /src/app: “Fix the flaky test”?";
+        ui.request(&select(9, q, &AGENT_TOOL_CHOICES), &no_call(), 3);
+        let n = ui.needs(true).unwrap();
+        assert_eq!((n.kind, n.title.as_str(), n.question.as_str(), n.detail.as_deref()), (NeedsKind::Approval, "Allow a TeleFlock action?", q, None));
+        assert_eq!(n.options.iter().map(|o| o.tone).collect::<Vec<_>>(), [OptionTone::Primary, OptionTone::Neutral, OptionTone::Danger]);
+        assert_eq!(n.options.iter().filter(|o| o.recommended).map(|o| o.id.as_str()).collect::<Vec<_>>(), ["Allow once"]);
+        assert_eq!(ui.answer("9", &answer(&["Allow for this session"], None)).unwrap()[0].value.as_deref(), Some("Allow for this session"));
+    }
+
+    #[test]
     fn omps_confirmations_read_as_question_and_detail() {
         // `showHookConfirm` (and the bridge's `confirm`) title the select `<title>\n<message>`.
         let mut ui = UiState::default();
@@ -900,5 +1103,144 @@ mod tests {
         let mut ui = UiState::default();
         ui.request(&select(4, "Session store", &["SQLite", "Redis"]), &said, 0);
         assert_eq!(ui.needs(true).unwrap().context.as_deref(), Some("I looked at the session code."));
+    }
+
+    fn secret_frame(req_id: u64, raw: serde_json::Value) -> UiRequestFrame {
+        serde_json::from_value(serde_json::json!({
+            "kind": "editor", "reqId": req_id, "title": "The agent asks for the secret DB_PASSWORD\nTo run the staging migration.", "secret": raw
+        }))
+        .unwrap()
+    }
+
+    /// Bridge ≥ 2.9.0: a secret editor is a `confirm` with no options for apps that predate it,
+    /// never prefilled, with `secret` for the app that masks it; Needs you the same.
+    #[test]
+    fn a_secret_editor_maps_to_a_masked_request() {
+        let call = RequestCall { call_id: Some("call_7".into()), recommended: None, context: Some("I need the staging password.".into()) };
+        let mut ui = UiState::default();
+        ui.request(&secret_frame(3, serde_json::json!({ "name": "DB_PASSWORD", "multiline": true })), &call, 5);
+        let req = ui.current().unwrap();
+        assert_eq!((req.kind, req.title.as_str(), req.options.len(), req.initial.as_deref()), (UiKind::Confirm, "The agent asks for the secret DB_PASSWORD", 0, None));
+        assert_eq!(req.message.as_deref(), Some(SECRET_ELSEWHERE));
+        let ask = req.secret.clone().unwrap();
+        assert_eq!((ask.name.as_deref(), ask.reason.as_deref(), ask.multiline), (Some("DB_PASSWORD"), Some("To run the staging migration."), true));
+        assert_eq!((req.call_id.as_deref(), req.context.as_deref()), (Some("call_7"), Some("I need the staging password.")));
+        let n = ui.needs(true).unwrap();
+        assert_eq!((n.kind, n.title.as_str(), n.options.len(), n.allow_other, n.secret.as_ref()), (NeedsKind::Confirm, "Secret", 0, false, Some(&ask)));
+        // `true`, or a shape this hostd cannot read, still marks it secret; `false` / `null` do not.
+        for raw in [serde_json::json!(true), serde_json::json!({ "name": 7 }), serde_json::json!("x")] {
+            assert!(secret_frame(1, raw).secret().is_some());
+        }
+        for raw in [serde_json::json!(false), serde_json::Value::Null] {
+            assert!(secret_frame(1, raw).secret().is_none());
+        }
+    }
+
+    /// The value goes to omp exactly as typed; only text or a decline answer it, and a refusal
+    /// never repeats what was sent.
+    #[test]
+    fn a_secret_takes_exact_text_or_a_decline() {
+        let mut ui = UiState::default();
+        ui.request(&secret_frame(4, serde_json::json!({ "name": "KEY" })), &no_call(), 0);
+        let value = "  hunter2 with spaces\n";
+        assert_eq!(ui.answer("4", &answer(&[], Some(value))).unwrap(), vec![UiReply { req_id: 4, value: Some(value.into()) }]);
+        assert_eq!(ui.answer("4", &Answer { cancel: true, ..answer(&[], None) }).unwrap(), vec![UiReply { req_id: 4, value: None }]);
+        // An older app's Confirm (no text), a choice, chat or an empty text: refused, nothing echoed.
+        for bad in [answer(&[], None), answer(&["Yes"], Some("hunter2")), Answer { chat: true, ..answer(&[], Some("hunter2")) }, answer(&[], Some(""))] {
+            let err = ui.answer("4", &bad).unwrap_err();
+            assert_eq!(err.code, "invalid_params");
+            assert!(!err.message.contains("hunter2") && !err.message.contains("Yes"), "{}", err.message);
+        }
+        let huge = "x".repeat(tf_proto::SECRET_VALUE_MAX + 1);
+        assert!(ui.answer("4", &answer(&[], Some(&huge))).is_err());
+        // A pending "Other" answer of an ask never answers a secret editor, whatever its title.
+        let mut ui = UiState::default();
+        ui.request(&ask(1, false, vec![], false), &no_call(), 0);
+        ui.answer("1", &answer(&[], Some("teal"))).unwrap();
+        ui.end(1);
+        let sneaky: UiRequestFrame = serde_json::from_value(serde_json::json!({ "kind": "editor", "reqId": 2, "title": "Custom answer: Colors?", "secret": { "name": "X" } })).unwrap();
+        ui.request(&sneaky, &no_call(), 0);
+        assert!(ui.take_replies().is_empty());
+        assert!(ui.current().is_some_and(|r| r.secret.is_some()));
+    }
+
+    /// A 2.9.0 ask form's question as the bridge sends it: `nav` with skip, finish and decline values.
+    fn form_nav(index: u32, total: u32, answered: u32, finish: bool, decline: bool) -> AskNav {
+        AskNav {
+            index,
+            total,
+            back: (index > 0).then(|| "\0back".to_owned()),
+            skip: (total > 1).then(|| "\0skip".to_owned()),
+            finish: finish.then(|| "\0finish".to_owned()),
+            decline: decline.then(|| "\0decline".to_owned()),
+            answered: Some(answered),
+            ..AskNav::default()
+        }
+    }
+
+    #[test]
+    fn a_forms_skip_finish_and_decline_answer_with_the_bridges_values() {
+        let mut ui = UiState::default();
+        let mut f = ask(2, false, vec![], false);
+        let UiRequestFrame::Select { nav, .. } = &mut f else { unreachable!() };
+        *nav = Some(form_nav(1, 4, 1, true, false));
+        ui.request(&f, &no_call(), 0);
+        let step = ui.current().unwrap().step.clone().unwrap();
+        assert!(step.can_skip && step.can_finish && step.can_back && !step.can_decline);
+        assert_eq!(step.answered, Some(1));
+        assert_eq!(ui.needs(true).unwrap().step, Some(step));
+        assert_eq!(ui.answer("2", &Answer { skip: true, ..answer(&[], None) }).unwrap(), vec![UiReply { req_id: 2, value: Some("\0skip".into()) }]);
+        assert_eq!(ui.answer("2", &Answer { finish: true, ..answer(&[], None) }).unwrap(), vec![UiReply { req_id: 2, value: Some("\0finish".into()) }]);
+        let refused = ui.answer("2", &Answer { decline: true, ..answer(&[], None) }).unwrap_err();
+        assert_eq!(refused.code, "invalid_params");
+        // A question without them (an older bridge, a lone question, nothing answered yet) refuses them.
+        ui.end(2);
+        ui.request(&nav_ask(3, false, vec![], false, 1, None), &no_call(), 0);
+        assert!(ui.current().unwrap().step.as_ref().is_some_and(|s| !s.can_skip && !s.can_finish && s.answered.is_none()));
+        assert!(ui.answer("3", &Answer { skip: true, ..answer(&[], None) }).is_err());
+        assert!(ui.answer("3", &Answer { finish: true, ..answer(&[], None) }).is_err());
+        // A declinable form's editor: decline answers with its value; a cancel only closes it.
+        let editor: UiRequestFrame =
+            serde_json::from_value(serde_json::json!({ "kind": "editor", "reqId": 4, "title": "Email", "nav": { "index": 0, "total": 1, "decline": "\u{0}decline", "answered": 0 } })).unwrap();
+        ui.end(3);
+        ui.request(&editor, &no_call(), 0);
+        assert!(ui.current().unwrap().step.as_ref().is_some_and(|s| s.can_decline && !s.can_skip));
+        assert_eq!(ui.answer("4", &Answer { decline: true, ..answer(&[], None) }).unwrap(), vec![UiReply { req_id: 4, value: Some("\0decline".into()) }]);
+        assert_eq!(ui.answer("4", &Answer { cancel: true, ..answer(&[], None) }).unwrap(), vec![UiReply { req_id: 4, value: None }]);
+    }
+
+    #[test]
+    fn a_booldeck_card_is_an_ask_of_its_two_sides_and_its_pictures_stay_with_the_session() {
+        let mut ui = UiState::default();
+        let png = "data:image/png;base64,iVBORw0KGgo=";
+        let frame: UiRequestFrame = serde_json::from_value(serde_json::json!({
+            "kind": "select", "reqId": 7, "title": "Ship the dark theme?", "options": ["Yes", "No"], "initialIndex": 0,
+            "card": { "yes": "Yes", "no": "No", "content": "![Dark](media:0)\n\n```mermaid\ngraph LR; a-->b\n```" },
+            "nav": { "index": 2, "total": 5, "back": "\u{0}back", "skip": "\u{0}skip", "finish": "\u{0}finish", "answered": 2, "answer": { "choices": ["No"] } },
+            "about": "Triage these.", "media": [png, "javascript:alert(1)", 3]
+        }))
+        .unwrap();
+        let call = RequestCall { call_id: Some("call_9".into()), recommended: None, context: Some("Here they come.".into()) };
+        ui.request(&frame, &call, 0);
+        let req = ui.current().unwrap().clone();
+        // Default sides read Yes / No: still an ask, never a confirmation.
+        assert_eq!((req.kind, req.title.as_str()), (UiKind::Select, "Ship the dark theme?"));
+        assert_eq!(req.options.iter().map(|o| o.id.as_str()).collect::<Vec<_>>(), ["Yes", "No"]);
+        assert!(req.options.iter().all(|o| !o.recommended), "a card has no ★: decide for me never answers it");
+        let step = req.step.clone().unwrap();
+        assert_eq!(step.card, Some(SwipeCard { yes: "Yes".into(), no: "No".into(), content: Some("![Dark](media:0)\n\n```mermaid\ngraph LR; a-->b\n```".into()) }));
+        assert_eq!((step.choices.as_slice(), step.answered, step.can_skip), (&["No".to_string()][..], Some(2), true));
+        assert_eq!(req.context.as_deref(), Some("Here they come.\n\nTriage these."));
+        assert_eq!(req.media, [png], "only data:image URLs");
+        let needs = ui.needs(true).unwrap();
+        assert_eq!((needs.kind, needs.title.as_str()), (NeedsKind::Ask, "Question"));
+        assert_eq!(needs.step.and_then(|s| s.card).map(|c| c.yes), Some("Yes".into()));
+        assert_eq!(ui.answer("7", &answer(&["No"], None)).unwrap(), vec![UiReply { req_id: 7, value: Some("No".into()) }]);
+        assert!(ui.answer("7", &answer(&[], Some("maybe"))).is_err(), "a card takes one of its sides");
+        // A card whose sides are not the select's options is a plain select.
+        let odd: UiRequestFrame = serde_json::from_value(serde_json::json!({ "kind": "select", "reqId": 8, "title": "Q", "options": ["A", "B"], "card": { "yes": "X", "no": "B" }, "nav": { "index": 0, "total": 2 } })).unwrap();
+        ui.end(7);
+        ui.request(&odd, &no_call(), 0);
+        assert!(ui.current().unwrap().step.as_ref().is_some_and(|s| s.card.is_none()));
     }
 }

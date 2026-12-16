@@ -5,4 +5,12 @@ export type FileDiff = { path: string,
 /**
  * Unified diff text.
  */
-patch: string, added: number, removed: number, status: FileStatus, lang?: string, };
+patch: string, added: number, removed: number, status: FileStatus, lang?: string, 
+/**
+ * The file changed, but its diff is left out (`patch` is empty): omp ≥ 19.4 leaves out one
+ * larger than its transcript preview (`diffOmitted` on a bash or eval call's
+ * `details.changes`; `added` / `removed` are 0), and the one card of a call that changed
+ * many files keeps their diffs within a budget (hosts from 0.9.10; the counts stay). Apps
+ * before 0.9.8 show an empty diff.
+ */
+omitted?: boolean, };

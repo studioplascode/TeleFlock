@@ -96,7 +96,7 @@ describe("trigger drafts", () => {
     expect(specs.map(triggerDraft).map(triggerSpec)).toEqual(specs);
   });
 
-  test("an automation's triggers, or (hosts before 0.9.8) its schedule", () => {
+  test("an automation's triggers, or (hosts before 0.9.11) its schedule", () => {
     expect(triggerSpecs({ schedule: "0 3 * * *" })).toEqual([{ kind: "schedule", cron: "0 3 * * *" }]);
     expect(triggerSpecs({ schedule: "" })).toEqual([]);
     expect(triggerSpecs({ schedule: "", triggers: [review] })).toEqual([review]);

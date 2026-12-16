@@ -76,7 +76,7 @@ function judgeName(slug: string, taken: ReadonlySet<string>): string {
 }
 
 /**
- * tf-hostd's best of a fan-out for the demo (`fanout.bestOf`, hosts ≥ 0.9.8, `bestof.rs`): a registered
+ * tf-hostd's best of a fan-out for the demo (`fanout.bestOf`, hosts ≥ 0.9.11, `bestof.rs`): a registered
  * best of waits until every variant's agent is done (gone from the board on two checks in a row, or
  * neither working nor blocked after it was seen working), then makes `fanout/<slug>/best` from the
  * variants' base through the host's own `worktree.create` and starts the judge agent there.

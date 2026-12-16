@@ -116,6 +116,43 @@ const del = (...c: Inline[]): Inline => ({ t: "del", c });
 const link = (href: string, ...c: Inline[]): Inline => ({ t: "link", href, c });
 const br: Inline = { t: "br" };
 
+describe("omp references", () => {
+  test("`$$IMG1$$` and its kin are references, not display math; anything else between `$$` stays math", () => {
+    expect(parseInline("compare $$IMG1$$ with $$IMG12$$, key $$SEC2$$")).toEqual([
+      { t: "text", v: "compare " },
+      { t: "ref", kind: "IMG", n: 1 },
+      { t: "text", v: " with " },
+      { t: "ref", kind: "IMG", n: 12 },
+      { t: "text", v: ", key " },
+      { t: "ref", kind: "SEC", n: 2 },
+    ]);
+    expect(maths("see $$X1$$ and $$x^2$$")).toEqual([
+      { t: "math", tex: "X1", display: true },
+      { t: "math", tex: "x^2", display: true },
+    ]);
+    expect(parseInline("`$$VID1$$`")).toEqual([{ t: "code", v: "$$VID1$$" }]);
+  });
+
+  test("omp's keyed secret placeholders are secret chips, as omp draws them; a wire reference omp doesn't resolve is one too", () => {
+    expect(parseInline("logged in with $$TFREGISTRYTOKEN_K3J9X0PQ2ZA1:M$$, then $$0AB1C2D3E4F5$$ and $$IMG0$$.")).toEqual([
+      { t: "text", v: "logged in with " },
+      { t: "secret", token: "$$TFREGISTRYTOKEN_K3J9X0PQ2ZA1:M$$", name: "TFREGISTRYTOKEN" },
+      { t: "text", v: ", then " },
+      { t: "secret", token: "$$0AB1C2D3E4F5$$" },
+      { t: "text", v: " and " },
+      { t: "secret", token: "$$IMG0$$" },
+      { t: "text", v: "." },
+    ]);
+  });
+
+  test("a line opening with a reference or a secret placeholder is prose, not a display-math block", () => {
+    const [p, ...rest] = parseBlocks("$$IMG1$$ and $$IMG2$$ show the same chart.\n\n$$E=mc^2$$");
+    expect(p?.t).toBe("p");
+    expect(rest.map((b) => b.t)).toEqual(["math"]);
+    expect(parseBlocks("$$TFREGISTRYTOKEN_K3J9X0PQ2ZA1:M$$ is set.").map((b) => b.t)).toEqual(["p"]);
+  });
+});
+
 describe("inline markup", () => {
   test("strong, emphasis, strike and code nest as written", () => {
     expect(parseInline("a **b *c* d** and ~~e~~ and `f`")).toEqual([t("a "), strong(t("b "), em(t("c")), t(" d")), t(" and "), del(t("e")), t(" and "), code("f")]);
@@ -125,6 +162,13 @@ describe("inline markup", () => {
 
   test("an underscore needs a word boundary, and spaced stars are text", () => {
     expect(parseInline("snake_case_name, _real_ emphasis, __bold__ and 2 * 3 * 4")).toEqual([t("snake_case_name, "), em(t("real")), t(" emphasis, "), strong(t("bold")), t(" and 2 * 3 * 4")]);
+  });
+
+  test("==text== is a highlight (an ask form's <mark>); comparisons and spaced pairs stay text", () => {
+    const mark = (...c: Inline[]): Inline => ({ t: "mark", c });
+    expect(parseInline("the ==new **login**== page")).toEqual([t("the "), mark(t("new "), strong(t("login"))), t(" page")]);
+    expect(parseInline("if a == b and c == d, === e, \\==f==")).toEqual([t("if a == b and c == d, === e, ==f==")]);
+    expect(parseInline("x ==y == z")).toEqual([t("x ==y == z")]);
   });
 
   test("links with a title, autolinks and bare URLs", () => {

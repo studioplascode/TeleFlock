@@ -414,7 +414,7 @@ async fn deliver(ctx: &Ctx, f: &Fire) -> Result<Agent, ApiError> {
     if !ctx.auto_answer.core().permitted(f, now_ms(), apps) {
         return Err(ApiError::new(HOLD, "decide for me may not answer now"));
     }
-    s.answer(&f.request_id, &Answer { choices: f.picks.clone(), text: f.text.clone(), cancel: false, chat: false, back: false }).await?;
+    s.answer(&f.request_id, &Answer { choices: f.picks.clone(), text: f.text.clone(), cancel: false, chat: false, back: false, skip: false, finish: false, decline: false }).await?;
     Ok(agent)
 }
 

@@ -7,6 +7,7 @@ import { AiMark, SuggestButton } from "@/features/workspace/shared/ai";
 import { hostCall, usePending } from "../api";
 import { useSessionUi } from "../state";
 import { ContextXray } from "../xray/ContextXray";
+import { SecretSendContent } from "../secrets/SecretSendDialog";
 
 /** All modal dialogs of a session, driven by `useSessionUi().dialog[key]`. Mount once per session. */
 export function SessionDialogs({ agentKey }: { agentKey: string }) {
@@ -29,6 +30,9 @@ export function SessionDialogs({ agentKey }: { agentKey: string }) {
       </Dialog>
       <SessionRolesDialog agentKey={agentKey} open={dialog === "roles"} onOpenChange={onOpenChange} />
       <ContextXray agentKey={agentKey} />
+      <Dialog open={dialog === "secret"} onOpenChange={onOpenChange}>
+        {dialog === "secret" && <SecretSendContent agentKey={agentKey} close={close} />}
+      </Dialog>
     </>
   );
 }

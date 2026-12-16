@@ -1,6 +1,7 @@
 import { useEffect, useMemo } from "react";
 import { create } from "zustand";
 import { core, parseAgentKey, toApiError, useAgent, useCore, useIrcEntries, useSession } from "@/core";
+import type { MeshPeer } from "@/core/gen";
 import { useWindowVisible } from "@/design";
 import { versionBelow } from "@/features/hosts/kinds";
 import { type BoardMessage, type ChatLog, fromTranscript, logEntryOf, mergeChatPage, type QueueWatch, RECEIVED_MIN_HOSTD, type SentRow, unreadCount } from "./chat";
@@ -72,9 +73,13 @@ export interface AgentChatView {
   error?: string;
   /** The host dropped its oldest messages. */
   truncated: boolean;
+  /** Who the log's addresses of other omp instances are (none from the transcript). */
+  peers: readonly MeshPeer[];
   /** Fetch again now. */
   refresh(): void;
 }
+
+const NO_PEERS: readonly MeshPeer[] = [];
 
 /**
  * A session's agent chat. With `pollMs`, a log the host can't follow by itself (an older bridge:
@@ -115,6 +120,7 @@ export function useAgentChat(agentKey: string, pollMs?: number): AgentChatView {
     loading: useLog && held === undefined,
     error: entry?.error,
     truncated: useLog && (held?.truncated ?? false),
+    peers: useLog ? (held?.peers ?? NO_PEERS) : NO_PEERS,
     refresh: () => {
       update(agentKey, (e) => ({ ...e, error: undefined }));
       void syncAgentChat(agentKey);
@@ -148,6 +154,11 @@ export function useLoggedSend(agentKey: string, row: SentRow | undefined): { log
 
   const logged = row && held ? logEntryOf(held.messages, row) : undefined;
   return { logged, watch: { follows: !oldHost && logged !== undefined, oldHost } };
+}
+
+/** The peer table of the session's log as held (none before it was fetched): for bubbles that name agents of other instances. */
+export function useChatPeers(agentKey: string): readonly MeshPeer[] | undefined {
+  return useLogs((s) => s.logs[agentKey]?.log?.peers);
 }
 
 /** The session's read mark: where it is kept (`seenScope`) and the newest `at` read. */

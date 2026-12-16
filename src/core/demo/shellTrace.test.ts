@@ -39,6 +39,21 @@ describe("demo: bash calls with omp's script view", () => {
     expect(v.output).toContain("written in 30 s: 1988 MiB");
   });
 
+  test("ci's history: an ssh call whose script argument shows as omp 19.4's nested script", async () => {
+    const r = rig();
+    const remote = traced(await r.open()).find((t) => t.intent === "Checking the runner host over ssh");
+    const v = view(remote);
+    expect(remote?.status).toBe("error");
+    expect(v.exitCode).toBe(255);
+    const rows = v.script?.rows ?? [];
+    const at = rows.findIndex((row) => row.segments[0]?.text === "ssh");
+    expect(rows[at]).toMatchObject({ state: "fail", meta: "exit 255 · 31ms", effects: [{ kind: "network", glyph: "⇅" }] });
+    expect(rows[at]?.segments.at(-1)).toEqual({ text: "⟦script ↓⟧", style: "chip emb" });
+    const body = rows.slice(at + 1, at + 7).map((row) => `${row.depth}:${row.segments.map((s) => s.text).join("")}`);
+    expect(body).toEqual(["1:┌ remote/untraced: no per-command remote outcomes", "1:hostname", "1:docker --version", '1:for c in ["ci-1", "ci-2"]:', '2:print("%s\\\\n", f"{c}")', "1:└"]);
+    expect(rowWith(v, "w = ⟨mktemp")?.annotations).toEqual([{ name: "w", value: "/dev/shm/x.iMiy" }]);
+  });
+
   test("ci opens mid-run, two statements failed and `sleep 30` executing, and finishes", async () => {
     const r = rig();
     const live = traced(await r.open()).at(-1);

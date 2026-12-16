@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # Automation triggers lab setup (architecture §3.11 "Automations: triggers, GitHub watch, API trigger, event
-# runs", §3.37 "Best of a fan-out"): a lab herdr server, tf-hostd and real omp on the models lab's mock
+# runs", §3.39 "Best of a fan-out"): a lab herdr server, tf-hostd and real omp on the models lab's mock
 # Anthropic provider (scripts/lab/models/mock.ts, one signed-in account with a fake token, so the runs'
 # agents start and answer), a git repository whose `origin` is https://github.com/lab/repo.git (never
 # fetched: there is no network), and a fake gh (./gh) first on the lab tf-hostd's PATH that plays GitHub's

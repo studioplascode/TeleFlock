@@ -648,6 +648,24 @@ fn action_words(a: GithubAction, merged: bool) -> &'static str {
     }
 }
 
+/// A GitHub trigger in words, as the agent tools show it: `Pull requests of owner/name: ready for
+/// review; Author equals mara-lind, Reviewers equals @me`. Without a repository: the folder's.
+pub fn trigger_words(repo: Option<&str>, event: GithubEvent, actions: &[GithubAction], filters: &[GithubFilter]) -> String {
+    let mut out = format!("{} of {}", plural(event), repo.unwrap_or("the folder's GitHub repository"));
+    out.push_str(": ");
+    if actions.is_empty() {
+        out.push_str("any action");
+    } else {
+        out.push_str(&actions.iter().map(|a| action_words(*a, false)).collect::<Vec<_>>().join(", "));
+    }
+    if !filters.is_empty() {
+        let shown: Vec<String> = filters.iter().map(|f| format!("{} {} {}", field_label(event, f.field), op_words(f.op), f.values.join(", "))).collect();
+        out.push_str("; ");
+        out.push_str(&shown.join(", "));
+    }
+    out
+}
+
 fn plural(event: GithubEvent) -> &'static str {
     match event {
         GithubEvent::PullRequest => "Pull requests",

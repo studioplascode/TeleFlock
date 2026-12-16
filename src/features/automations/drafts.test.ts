@@ -122,10 +122,10 @@ describe("automation drafts: triggers", () => {
     expect("triggers" in old).toBe(false);
   });
 
-  test("the form reads the triggers, else (hosts before 0.9.8) the schedule; a new one starts on weekdays at 09:00", () => {
+  test("the form reads the triggers, else (hosts before 0.9.11) the schedule; a new one starts on weekdays at 09:00", () => {
     expect(initialForm(triggered).triggers.map((t) => t.kind)).toEqual(["schedule", "github", "api"]);
     expect(initialForm(saved).triggers).toMatchObject([{ kind: "schedule", schedule: { kind: "weekdays", hour: 9, minute: 0 } }]);
-    // A host ≥ 0.9.8 leaves `triggers` out when there are none: `schedule` is "".
+    // A host ≥ 0.9.11 leaves `triggers` out when there are none: `schedule` is "".
     expect(initialForm({ ...saved, schedule: "" }).triggers).toEqual([]);
     expect(initialForm(undefined).triggers).toMatchObject([{ kind: "schedule", schedule: { kind: "weekdays" } }]);
     const fresh = { ...initialForm(undefined), name: "Notes", cwd: "/home/ada/notes", prompt: "Tidy the notes" };

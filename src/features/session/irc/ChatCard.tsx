@@ -1,10 +1,11 @@
-import { MessagesSquare } from "lucide-react";
+import { MessagesSquare, Network } from "lucide-react";
 import { useMemo } from "react";
-import { useAgent, useSession } from "@/core";
+import { parseAgentKey, useAgent, useSession } from "@/core";
 import type { Subagent } from "@/core/gen";
 import { Button, cn, formatAge, useNow } from "@/design";
 import { AgentAvatar } from "./AgentAvatar";
 import { agentNamer, MAIN, participants, previewText, recipientsText, USER } from "./chat";
+import { openMesh, usePeerOf } from "./meshStore";
 import { type AgentChatView, useSeenMark } from "./store";
 
 /** Messages the card lists, newest last. */
@@ -21,7 +22,10 @@ export function ChatSummary({ agentKey, chat, onOpen }: { agentKey: string; chat
   const { meta } = useSession(agentKey);
   const subs = meta?.subagents ?? NO_SUBS;
   const mainName = agent?.name ?? MAIN;
-  const agentOf = useMemo(() => agentNamer(subs, mainName), [subs, mainName]);
+  // Agents of other omp instances on this host (omp's agent mesh) by name, as the host knows them.
+  const meshy = chat.peers.length > 0;
+  const peerOf = usePeerOf(agentKey, chat.peers, meshy);
+  const agentOf = useMemo(() => agentNamer(subs, mainName, peerOf), [subs, mainName, peerOf]);
   const agents = useMemo(() => participants(chat.messages, subs, agentOf).filter((p) => p.agent.kind !== "user").length, [chat.messages, subs, agentOf]);
   const seenAt = useSeenMark(agentKey).at;
   const now = useNow(30_000);
@@ -64,6 +68,14 @@ export function ChatSummary({ agentKey, chat, onOpen }: { agentKey: string; chat
         </Button>
       </div>
       {chat.source === "transcript" && !meta?.agentChat && <p className="mt-1 text-[10.5px] text-mute-2">Only {mainName}'s own messages: the host runs a TeleFlock before 0.9.0.</p>}
+      {meshy && (
+        <div className="mt-1 flex min-w-0 items-center gap-2 text-[10.5px] text-mute-2">
+          <span className="min-w-0 flex-1">Also talks with agents of other omp instances on this host.</span>
+          <Button size="sm" variant="ghost" icon={<Network />} className="h-6 shrink-0 px-2" onClick={() => openMesh(parseAgentKey(agentKey).hostId, { withAgent: parseAgentKey(agentKey).agentId })}>
+            Agent mesh
+          </Button>
+        </div>
+      )}
     </div>
   );
 }

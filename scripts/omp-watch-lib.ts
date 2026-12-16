@@ -783,6 +783,55 @@ export function extractDecls(text: string, file: string, opts: { exportedOnly?: 
   return [...byName.values()];
 }
 
+/** The relative module specifiers a file imports or re-exports from (`from "../x.js"`), in order, once each. */
+export function relativeImports(text: string): string[] {
+  const out = new Set<string>();
+  for (const m of text.matchAll(/\bfrom\s+["'](\.{1,2}\/[^"']+)["']/g)) out.add(m[1]!);
+  return [...out];
+}
+
+/**
+ * `decls` with the members and events their interfaces inherit from `bases` (interfaces of other
+ * files, e.g. the relative imports of `decls`' file) added after their own: by name, transitively
+ * among `bases`; a generic base's type arguments are ignored, a mapped base such as `Pick<…>` is
+ * skipped. Moving members into a base interface of another file (omp 19.4: `ExtensionCommandContext
+ * extends SessionControlContext`) then changes nothing. A base declared beside the interface stays
+ * apart: its own diff reports its changes once.
+ */
+export function withInheritedMembers(decls: readonly Decl[], bases: readonly Decl[]): Decl[] {
+  const local = new Set(decls.map((d) => d.name));
+  const interfaces = new Map<string, Decl>();
+  for (const d of bases) if (d.kind === "interface" && !local.has(d.name)) interfaces.set(d.name, d);
+  const flat = new Map<string, { members: Member[]; events: string[] }>();
+  const resolve = (d: Decl, seen: ReadonlySet<string>): { members: Member[]; events: string[] } => {
+    const done = flat.get(d.name);
+    if (done) return done;
+    const members = [...(d.members ?? [])];
+    const names = new Set(members.map((m) => m.name));
+    const events = new Set(d.events ?? []);
+    for (const heritage of d.extends ?? []) {
+      const name = /^([A-Za-z_$][\w$]*)\s*(?:<|$)/.exec(heritage.trim())?.[1];
+      const base = name && !seen.has(name) ? interfaces.get(name) : undefined;
+      if (!base) continue;
+      const inherited = resolve(base, new Set([...seen, base.name]));
+      for (const m of inherited.members) {
+        if (names.has(m.name)) continue;
+        names.add(m.name);
+        members.push(m);
+      }
+      for (const e of inherited.events) events.add(e);
+    }
+    const out = { members, events: [...events].sort() };
+    flat.set(d.name, out);
+    return out;
+  };
+  return decls.map((d) => {
+    if (d.kind !== "interface" || !d.extends?.length) return d;
+    const { members, events } = resolve(d, new Set([d.name]));
+    return { ...d, members, ...(events.length ? { events } : {}) };
+  });
+}
+
 function declsOf(decl: t.Node, text: string, file: string): Decl[] {
   switch (decl.type) {
     case "TSInterfaceDeclaration": {

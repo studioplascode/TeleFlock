@@ -8,8 +8,8 @@ use serde::Deserialize as _;
 use serde_json::Value;
 use tf_proto::{
     AskQuestion, AskView, BashView, ContextUsage, DiffView, FileDiff, FileStatus, ImageView, PresentKind, PresentedArtifact, ReadView,
-    SearchHit, SearchView, ShellScript, Subagent, SubagentStatus, TaskView, TodoPhase, TodoStatus, TodoTask, TodoView, ToolStatus,
-    ToolView, WebSource, WebView,
+    SearchHit, SearchView, ShellScript, Subagent, SubagentStatus, TaskView, TodoPhase, TodoStatus, TodoTask, TodoView, ToolCommand,
+    ToolStatus, ToolView, WebSource, WebView,
 };
 
 use super::util::{arr, b, clip, content_images, content_text, f, first_line, lang_of, non_empty, s, u};
@@ -21,6 +21,90 @@ const MAX_WRITE_LINES: usize = 2000;
 /// Tools whose output streams through `append {field: output}` (no view refresh per update).
 pub(crate) fn streams_output(name: &str) -> bool {
     matches!(name, "bash" | "eval")
+}
+
+/// Whether a `write` call writes to omp's reply URL (`out://`, omp ≥ 19.4's mid-turn reply channel),
+/// which omp draws as the agent's prose; `None` while streamed arguments cannot tell yet (no path, or
+/// one that could still become `out://`).
+pub(crate) fn reply_write(name: &str, args: &Value) -> Option<bool> {
+    if name != "write" {
+        return Some(false);
+    }
+    let target = s(args, "path").or_else(|| s(args, "file_path"))?.to_ascii_lowercase();
+    if target.starts_with("out://") {
+        Some(true)
+    } else if "out://".starts_with(&target) {
+        None
+    } else {
+        Some(false)
+    }
+}
+
+/// What omp calls a tool command: `server/tool` for an MCP tool (`mcp__<server>_<tool>`), else its name.
+fn command_label(name: &str) -> String {
+    name.strip_prefix("mcp__").and_then(|rest| rest.split_once('_')).map_or_else(|| name.to_owned(), |(server, tool)| format!("{server}/{tool}"))
+}
+
+/// Whether `command` is one simple invocation of `tool` (omp's `isSoleInvocation`): no pipes,
+/// lists, redirections or substitutions outside single quotes.
+fn sole_invocation(command: &str, tool: &str) -> bool {
+    let line = command.trim();
+    if line != tool && !line.starts_with(&format!("{tool} ")) && !line.starts_with(&format!("{tool}\t")) {
+        return false;
+    }
+    let mut quote: Option<char> = None;
+    let mut chars = line.chars();
+    while let Some(ch) = chars.next() {
+        if quote == Some('\'') {
+            if ch == '\'' {
+                quote = None;
+            }
+            continue;
+        }
+        if ch == '\\' {
+            chars.next();
+            continue;
+        }
+        if quote == Some('"') {
+            if ch == '"' {
+                quote = None;
+            } else if ch == '$' || ch == '`' {
+                return false;
+            }
+            continue;
+        }
+        if ch == '\'' || ch == '"' {
+            quote = Some(ch);
+        } else if "|&;<>()$`\n".contains(ch) {
+            return false;
+        }
+    }
+    true
+}
+
+/// The tools a bash run invoked as commands (`details.toolCommands`), each with its own tool's view
+/// of the details it returned; a call that was one sole command gives that command its output.
+fn tool_commands(command: &str, details: Option<&Value>, output: &str) -> Option<Vec<ToolCommand>> {
+    let list = details?.get("toolCommands")?.as_array().filter(|l| !l.is_empty())?;
+    let sole = matches!(list.as_slice(), [only] if s(only, "mode") == Some("execute") && s(only, "tool").is_some_and(|t| sole_invocation(command, t)));
+    let commands = list
+        .iter()
+        .filter_map(|d| {
+            let tool = s(d, "tool").filter(|t| !t.is_empty())?.to_owned();
+            let help = s(d, "mode") == Some("help");
+            let exit_code = d.get("exitCode").and_then(Value::as_i64).unwrap_or(0) as i32;
+            let args = d.get("args").filter(|a| a.is_object()).cloned().unwrap_or(Value::Null);
+            let view = if help || !args.is_object() {
+                None
+            } else {
+                let content = if sole { serde_json::json!([{ "type": "text", "text": output }]) } else { serde_json::json!([]) };
+                let result = serde_json::json!({ "content": content, "details": d.get("inner").cloned().unwrap_or(Value::Null) });
+                view(&tool, &args, Some(&result), Some(exit_code != 0))
+            };
+            Some(ToolCommand { label: command_label(&tool), tool, help, exit_code, args, view, sole: sole.then_some(true) })
+        })
+        .collect::<Vec<_>>();
+    (!commands.is_empty()).then_some(commands)
 }
 
 /// Path argument with a `read` selector (`:N-M`, `:raw`, …) split off.
@@ -271,12 +355,19 @@ pub(crate) fn view(name: &str, args: &Value, result: Option<&Value>, is_error: O
             // the command into `details.cwd` (the traced script is what follows it).
             cwd: non_empty(args, "cwd").or_else(|| details.and_then(|d| non_empty(d, "cwd"))).map(str::to_owned),
             // Live output streams into ToolItem.output; the final view carries it too.
-            output: if finished { text } else { String::new() },
+            output: if finished { text.clone() } else { String::new() },
             exit_code: details.and_then(|d| d.get("exitCode")).and_then(Value::as_i64).map(|c| c as i32),
             background: b(args, "async") || details.is_some_and(|d| d.get("async").is_some()),
             timed_out: details.is_some_and(|d| b(d, "timedOut")),
             script: details.and_then(|d| d.get("shellViz")).and_then(shell_script),
             timeout_s: bash_timeout(args, details),
+            tool_commands: tool_commands(s(args, "command").unwrap_or(""), details, &text),
+            access: details.and_then(|d| non_empty(d, "access")).map(str::to_owned),
+            job: details
+                .and_then(|d| d.get("async"))
+                .filter(|job| s(job, "state") == Some("running"))
+                .and_then(|job| non_empty(job, "jobId"))
+                .map(str::to_owned),
         })),
         "edit" | "ast_edit" => {
             let d = details?;
@@ -305,6 +396,7 @@ pub(crate) fn view(name: &str, args: &Value, result: Option<&Value>, is_error: O
                     added: lines.len() as u32,
                     removed: 0,
                     status: FileStatus::Modified,
+                    omitted: None,
                 }],
             }))
         }
@@ -544,7 +636,9 @@ fn file_diff(d: &Value, fallback_path: Option<&str>) -> Option<FileDiff> {
         _ => FileStatus::Modified,
     };
     let (patch, added, removed) = to_unified(diff, &path, status);
-    Some(FileDiff { lang: lang_of(&path), path, patch, added, removed, status })
+    // omp ≥ 19.4 leaves out the diff of a change too large for its preview (`diffOmitted`, `diff: ""`).
+    let omitted = d.get("diffOmitted").and_then(Value::as_bool).filter(|o| *o);
+    Some(FileDiff { lang: lang_of(&path), path, patch, added, removed, status, omitted })
 }
 
 struct Hunk {

@@ -2,7 +2,7 @@ import type { ShellEffect, ShellRow, ShellSegment, ShellWatch } from "@/core/gen
 import { TOKEN_CLASS } from "../lib/highlight";
 
 /*
- * omp's script view of a bash call (`BashView.script`) as omp 19.3's terminal draws it
+ * omp's script view of a bash call (`BashView.script`) as omp 19.4's terminal draws it
  * (ui/styles/tools/shell-viz.ts, bash.ts, frame.ts): the pure parts ShellScriptView renders and
  * Find counts. The bridge resolves omp's failure rules: structural rows never carry `fail`, and a
  * span's `fail` marks the first failed span of its command only.
@@ -11,13 +11,14 @@ import { TOKEN_CLASS } from "../lib/highlight";
 /**
  * The row gutter: `fail` (×) a statement that failed, `run` (▶) the one executing now. omp marks a
  * failed statement there and a failed span (the bridge keeps `fail` on those) inline before it; a
- * row whose first span failed takes that mark in the gutter, where it keeps the row in line.
+ * row whose first span failed takes that mark in the gutter, where it keeps the row in line, unless
+ * effect glyphs lead the row (omp draws them before its text: `⇅ × ssh …`).
  */
 export function gutterMark(row: ShellRow, running: boolean): "fail" | "run" | undefined {
   const segments = row.segments ?? [];
   if (row.state === "fail" && !segments.some((s) => s.state === "fail")) return "fail";
   if (running && segments.some((s) => s.active === true)) return "run";
-  return segments[0]?.state === "fail" ? "fail" : undefined;
+  return segments[0]?.state === "fail" && !row.effects?.length ? "fail" : undefined;
 }
 
 /** What a row's state says to a screen reader, where the gutter shows it ("" when nothing). */

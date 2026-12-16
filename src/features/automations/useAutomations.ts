@@ -62,7 +62,7 @@ export function useAutomations(hostId: string | undefined): AutomationsQuery {
 
 /**
  * The editable draft of a saved automation: everything it saved (the card's switch flips `enabled` on it), its
- * `worktreeMode` too where the host sent one (hosts ≥ 0.9.7), and its `triggers` where the host sent them (hosts ≥ 0.9.8;
+ * `worktreeMode` too where the host sent one (hosts ≥ 0.9.7), and its `triggers` where the host sent them (hosts ≥ 0.9.11;
  * one without triggers sends none, and its `schedule` "" keeps it so).
  */
 export function toDraft(a: Automation): AutomationDraft {

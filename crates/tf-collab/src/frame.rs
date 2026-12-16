@@ -162,7 +162,8 @@ impl SelectItem {
 
 /// Where a question of a multi-question ask stands (`ui-request.nav`). TeleFlock's bridge
 /// (≥ 2.2.0) adds it to the ask dialog's selects and "Other" editors; omp's collab mirroring has
-/// none.
+/// none. 2.9.0, an ask form's questions: the values that skip the question, finish the form with the
+/// answers given and decline a declinable form, and how many questions are answered.
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct AskNav {
@@ -178,6 +179,29 @@ pub struct AskNav {
     /// The answer the question already has.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub answer: Option<AskNavAnswer>,
+    /// 2.9.0: the value that leaves the question unanswered and goes on.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub skip: Option<String>,
+    /// 2.9.0: the value that ends the form with the answers given (once one has an answer).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub finish: Option<String>,
+    /// 2.9.0: the value that declines a declinable form (MCP elicitation).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub decline: Option<String>,
+    /// 2.9.0: how many of the form's questions have an answer.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub answered: Option<u32>,
+}
+
+/// 2.9.0: a `<booldeck>` card's select (`ui-request.card`): the option labels of its two sides and
+/// its content besides the question, as Markdown.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct AskCardFrame {
+    pub yes: String,
+    pub no: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub content: Option<String>,
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
@@ -197,9 +221,34 @@ fn lenient_nav<'de, D: serde::Deserializer<'de>>(d: D) -> Result<Option<AskNav>,
     Ok(raw.and_then(|v| serde_json::from_value(v).map_err(|e| log::warn!("collab: ignoring an unreadable ask nav: {e}")).ok()))
 }
 
+/// A `card` this build can't read leaves a plain select of its two sides.
+fn lenient_card<'de, D: serde::Deserializer<'de>>(d: D) -> Result<Option<AskCardFrame>, D::Error> {
+    let raw = Option::<Value>::deserialize(d)?;
+    Ok(raw.and_then(|v| serde_json::from_value(v).map_err(|e| log::warn!("collab: ignoring an unreadable ask card: {e}")).ok()))
+}
+
+/// `media`: the `data:image/…` URLs of a form's pictures; anything else in it is dropped.
+fn lenient_media<'de, D: serde::Deserializer<'de>>(d: D) -> Result<Vec<String>, D::Error> {
+    Ok(match Option::<Value>::deserialize(d)? {
+        Some(Value::Array(items)) => items.into_iter().filter_map(|v| v.as_str().filter(|s| s.starts_with("data:image/")).map(str::to_owned)).collect(),
+        _ => Vec::new(),
+    })
+}
+
+/// An editor's `secret`: what the bridge says about it, or bare (`true`, a shape this hostd cannot
+/// read): never lost, so an unreadable one never shows its answer in the clear.
+fn lenient_secret<'de, D: serde::Deserializer<'de>>(d: D) -> Result<Option<tf_proto::SecretAsk>, D::Error> {
+    let bare = || tf_proto::SecretAsk { name: None, reason: None, multiline: false };
+    Ok(match Option::<Value>::deserialize(d)? {
+        None | Some(Value::Null) | Some(Value::Bool(false)) => None,
+        Some(v) => Some(serde_json::from_value(v).unwrap_or_else(|_| bare())),
+    })
+}
+
 /// A dialog of TeleFlock's bridge (`ui-request`): omp's collab request plus the bridge's additions,
-/// `nav` (≥ 2.2.0) and `about` (≥ 2.5.0: the text of an ask form that leads to this field, as
-/// Markdown). omp's collab mirroring has neither.
+/// `nav` (≥ 2.2.0), `about` (≥ 2.5.0: the text of an ask form that leads to this field, as
+/// Markdown), an editor's `secret` (≥ 2.9.0), a `<booldeck>` card's `card` and the pictures of a
+/// form's text, `media` (≥ 2.9.0). omp's collab mirroring has none of them.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "camelCase", rename_all_fields = "camelCase")]
 pub enum UiRequestFrame {
@@ -222,6 +271,12 @@ pub enum UiRequestFrame {
         nav: Option<AskNav>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         about: Option<String>,
+        /// 2.9.0: the select is a `<booldeck>` card's.
+        #[serde(default, deserialize_with = "lenient_card", skip_serializing_if = "Option::is_none")]
+        card: Option<AskCardFrame>,
+        /// 2.9.0: the pictures `about` and the card's content name as `media:<n>`.
+        #[serde(default, deserialize_with = "lenient_media", skip_serializing_if = "Vec::is_empty")]
+        media: Vec<String>,
     },
     Editor {
         req_id: u64,
@@ -232,6 +287,14 @@ pub enum UiRequestFrame {
         nav: Option<AskNav>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         about: Option<String>,
+        /// 2.9.0: the editor asks for a secret (the `request_secret` tool, an omp prompt of its own
+        /// with `secret: true`): its answer is masked and never kept (`UiRequest::secret`). Anything
+        /// but `null` that does not read as one still marks the editor secret.
+        #[serde(default, deserialize_with = "lenient_secret", skip_serializing_if = "Option::is_none")]
+        secret: Option<tf_proto::SecretAsk>,
+        /// 2.9.0: the pictures `about` names as `media:<n>`.
+        #[serde(default, deserialize_with = "lenient_media", skip_serializing_if = "Vec::is_empty")]
+        media: Vec<String>,
     },
 }
 
@@ -255,6 +318,26 @@ impl UiRequestFrame {
     pub fn about(&self) -> Option<&str> {
         match self {
             Self::Select { about, .. } | Self::Editor { about, .. } => about.as_deref().filter(|a| !a.trim().is_empty()),
+        }
+    }
+    /// What an editor asking for a secret says about it (bridge ≥ 2.9.0).
+    pub fn secret(&self) -> Option<&tf_proto::SecretAsk> {
+        match self {
+            Self::Editor { secret, .. } => secret.as_ref(),
+            Self::Select { .. } => None,
+        }
+    }
+    /// A `<booldeck>` card's select (bridge ≥ 2.9.0).
+    pub fn card(&self) -> Option<&AskCardFrame> {
+        match self {
+            Self::Select { card, .. } => card.as_ref(),
+            Self::Editor { .. } => None,
+        }
+    }
+    /// The pictures of the dialog's form text (bridge ≥ 2.9.0).
+    pub fn media(&self) -> &[String] {
+        match self {
+            Self::Select { media, .. } | Self::Editor { media, .. } => media,
         }
     }
 }

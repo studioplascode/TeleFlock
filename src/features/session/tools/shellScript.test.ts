@@ -28,6 +28,9 @@ describe("gutter", () => {
     const later = row({ state: "ok", segments: [{ text: "docker ps" }, { text: " → " }, { text: "sed s/x//", state: "fail" }] });
     expect(gutterMark(later, false)).toBeUndefined();
     expect(rowStateLabel(first, false)).toBe("failed");
+    // effect glyphs lead the row (omp: `⇅ × ssh …`): the failed first span keeps its mark inline, after them
+    const remote = row({ state: "fail", segments: [{ text: "ssh", state: "fail" }, { text: " h 'ls'" }], effects: [{ kind: "network", glyph: "⇅", label: "ssh → remote" }] });
+    expect(gutterMark(remote, false)).toBeUndefined();
   });
 
   test("▶ only for an executing span while the script runs", () => {

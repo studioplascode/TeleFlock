@@ -201,7 +201,10 @@ wire_struct! {
         /// ≥ 0.9.5): TeleFlock's own processes, the SSH server and Tailscale run above the agents'
         /// work. Absent from older daemons.
         pub priority: Option<PriorityStatus>,
-        /// `true` on daemons that run a fan-out's best of (`fanout.bestOf`, hosts ≥ 0.9.8), so
+        /// omp's agent mesh on this host (§3.34, hosts ≥ 0.9.8): what `host.agentMesh` holds now,
+        /// so apps fetch it again when it moves. Absent from older daemons.
+        pub agent_mesh: Option<crate::mesh::AgentMeshInfo>,
+        /// `true` on daemons that run a fan-out's best of (`fanout.bestOf`, hosts ≥ 0.9.11), so
         /// apps offer "Use the best of these" only there.
         pub best_of: Option<bool>,
     }
@@ -672,6 +675,10 @@ wire_struct! {
         #[serde(default, skip_serializing_if = "std::ops::Not::not")]
         #[ts(as = "Option<bool>", optional)]
         pub browser: bool,
+        /// The agent asks for a secret (`request_secret`, hosts ≥ 0.9.8, §3.38): `kind` is `confirm`
+        /// with no options (apps before 0.9.8 can only decline it); answer with `Answer.text` in a
+        /// masked field, keep no draft of it. Decide for me never answers it.
+        pub secret: Option<crate::secrets::SecretAsk>,
     }
 }
 
@@ -871,6 +878,21 @@ wire_struct! {
         #[serde(default, skip_serializing_if = "std::ops::Not::not")]
         #[ts(as = "Option<bool>", optional)]
         pub back: bool,
+        /// Ask forms: leave this question unanswered and go on (only when the dialog's
+        /// `step.canSkip`, hosts ≥ 0.9.8); the form keeps its other answers.
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        #[ts(as = "Option<bool>", optional)]
+        pub skip: bool,
+        /// Ask forms: end the form now with the answers given so far (only when the dialog's
+        /// `step.canFinish`, hosts ≥ 0.9.8).
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        #[ts(as = "Option<bool>", optional)]
+        pub finish: bool,
+        /// A declinable form (MCP elicitation): refuse it (only when the dialog's
+        /// `step.canDecline`, hosts ≥ 0.9.8); `cancel` only closes it.
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        #[ts(as = "Option<bool>", optional)]
+        pub decline: bool,
     }
 }
 
@@ -1002,7 +1024,7 @@ mod tests {
         // Pages and answers name no document.
         n.actions = vec![NotifyAction { id: HostPage::IdleShells.action_id().into(), label: "Review".into(), answer: None }];
         assert_eq!(n.presented(), None);
-        let answer = Answer { choices: vec!["y".into()], text: None, cancel: false, chat: false, back: false };
+        let answer = Answer { choices: vec!["y".into()], text: None, cancel: false, chat: false, back: false, skip: false, finish: false, decline: false };
         n.actions = vec![NotifyAction { id: "open:presented/x-v1.md".into(), label: "x".into(), answer: Some(answer) }];
         assert_eq!(n.presented(), None);
     }

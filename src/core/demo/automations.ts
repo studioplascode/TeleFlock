@@ -478,7 +478,7 @@ export class DemoAutomations {
 
   /**
    * hostd's trigger checks (`store::check_trigger`, `github::validate`): the normalized triggers of a draft. A draft
-   * without `triggers` (an app before 0.9.8) has `schedule` in place of the saved schedule trigger, its other triggers
+   * without `triggers` (an app before 0.9.11) has `schedule` in place of the saved schedule trigger, its other triggers
    * kept. An automation left on with triggers needs one that can still start it.
    */
   private checkTriggers(d: AutomationDraft, current: Automation | undefined, now: number): AutomationTriggerSpec[] {

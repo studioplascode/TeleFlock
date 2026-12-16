@@ -38,7 +38,7 @@ export interface RunsListProps {
   /** Automation id, or "all". */
   filter: string;
   onFilter(id: string): void;
-  /** The host has triggers (tf-hostd ≥ 0.9.8), not a schedule alone. */
+  /** The host has triggers (tf-hostd ≥ 0.9.11), not a schedule alone. */
   withTriggers?: boolean;
   className?: string;
 }

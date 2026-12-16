@@ -161,7 +161,9 @@ if (first.omp.pid) {
 	const exe = Bun.spawnSync(["readlink", "-f", `/proc/${first.omp.pid}/exe`]).stdout.toString().trim();
 	check("the agent runs the lab's pinned omp", exe === env.OMP, `${exe} (pinned ${env.OMP})`);
 }
-check("omp 18.15.0", String(first.omp.version ?? host.info?.omp?.version ?? "").includes("18.15.0"), String(first.omp.version ?? host.info?.omp?.version));
+// The version of the omp the lab pinned (`omp --version` prints `omp/<version>`), asked inside the lab.
+const pinned = Bun.spawnSync([RUN, lab!, "--", env.OMP!, "--version"], { stdout: "pipe", stderr: "pipe" }).stdout.toString().trim().replace(/^omp\//, "");
+check(`omp ${pinned} (the pinned one)`, !!pinned && String(first.omp.version ?? host.info?.omp?.version ?? "").includes(pinned), String(first.omp.version ?? host.info?.omp?.version));
 
 const visible = () => herdr("pane", "read", paneId, "--source", "visible");
 
@@ -286,11 +288,24 @@ async function pty(): Promise<void> {
 	check("pty: the agent reads Needs you, not Running", a.column === "needs", a.column);
 	check("pty: not answerable in the app (Answer in terminal)", n.answerable === false && !n.requestId, `answerable ${n.answerable}, requestId ${n.requestId}`);
 	// The console prints its question a second in (see mock.ts); the card follows what the TUI shows.
-	const shown = await until("the card never showed the console's question", 15, async () => {
+	// omp 19.4 draws the console's rows only once they end (its `read -p` question, with no newline,
+	// stays off its screen too), so the card is held against the TUI's own console box.
+	const settle = Date.now() + 4_000;
+	const shown = await until("the card never showed the console's rows", 15, async () => {
 		const x = (await agentNow()).needs;
-		return x?.kind === "blocked" && /Type a word and press Enter:/.test(x.detail ?? "") ? x : undefined;
+		return x?.kind === "blocked" && /Dialogs lab console/.test(x.detail ?? "") && Date.now() > settle ? x : undefined;
 	}).catch(() => (n as Json));
-	check("pty: the question is the console the TUI shows, its rows the detail", /Console/.test(shown.question) && /Type a word and press Enter:/.test(shown.detail ?? ""), `${JSON.stringify(shown.question)} / ${JSON.stringify(shown.detail)}`);
+	// The TUI's console box: from its last `Console …` header down to its force-kill footer.
+	const screen = visible().split("\n");
+	const head = screen.findLastIndex(l => /Console .*running/.test(l));
+	const foot = screen.findIndex((l, i) => i > head && /force-kill|forwarded to PTY/i.test(l));
+	const tui = head < 0 ? "" : screen.slice(head + 1, foot < 0 ? undefined : foot).join("\n");
+	const asks = /Type a word and press Enter:/;
+	check(
+		"pty: the question is the console the TUI shows, its rows the detail",
+		head >= 0 && /Console/.test(shown.question) && /Dialogs lab console/.test(shown.detail ?? "") && asks.test(tui) === asks.test(shown.detail ?? ""),
+		`${JSON.stringify(shown.question)} / ${JSON.stringify(shown.detail)} (the TUI's console box ${head < 0 ? "not found" : asks.test(tui) ? "shows the read's question" : "doesn't show the read's question"})`,
+	);
 	say("TUI: types `lab` + Enter into the console");
 	herdr("pane", "send-text", paneId, "lab");
 	herdr("pane", "send-keys", paneId, "enter");

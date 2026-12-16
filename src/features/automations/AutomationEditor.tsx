@@ -41,9 +41,9 @@ interface Form {
   autoAnswer?: AutoAnswer;
   catchUp: boolean;
   enabled: boolean;
-  /** Hosts before 0.9.8: its one trigger, a schedule. */
+  /** Hosts before 0.9.11: its one trigger, a schedule. */
   schedule: ScheduleDraft;
-  /** Hosts ≥ 0.9.8 (`AutomationList.triggerKinds`): what starts it; empty = only Run now. */
+  /** Hosts ≥ 0.9.11 (`AutomationList.triggerKinds`): what starts it; empty = only Run now. */
   triggers: TriggerDraft[];
 }
 
@@ -89,7 +89,7 @@ export function initialForm(a: Automation | undefined): Form {
  * host has decide for me; only such a host gets the runs' own policy. `takesRoles` = its tf-hostd
  * takes the runs' own roles. `modes` = it knows worktree modes (`AutomationList.worktreeModes`, hosts
  * ≥ 0.9.7): it gets `worktreeMode`; older hosts get `worktree` alone, as they always did. `triggers` = it
- * knows triggers (`AutomationList.triggerKinds`, hosts ≥ 0.9.8): it gets `triggers`, and `schedule` the
+ * knows triggers (`AutomationList.triggerKinds`, hosts ≥ 0.9.11): it gets `triggers`, and `schedule` the
  * first schedule's cron (or ""); older hosts get the schedule alone.
  */
 export function automationDraft(form: Form, id: string | undefined, decides: boolean, takesRoles = true, modes = true, triggers = false): AutomationDraft {
@@ -120,7 +120,7 @@ const TRIGGER_ERROR = /^(GitHub trigger: |The schedule `|Give the schedule trigg
 
 /**
  * The field a save error is about (tf-hostd's `store::validate` messages), shown under it; else null (the footer).
- * `triggers`: the host has triggers (≥ 0.9.8): its trigger messages, told by how they begin, go under the Triggers
+ * `triggers`: the host has triggers (≥ 0.9.11): its trigger messages, told by how they begin, go under the Triggers
  * section; there is no Schedule field to take the rest.
  */
 export function errorField(message: string, triggers = false): FieldKey | null {
@@ -257,7 +257,7 @@ export interface AutomationEditorProps {
   timezone?: string;
   /** The worktree modes the host runs automations in (`AutomationList.worktreeModes`; absent before 0.9.7). */
   worktreeModes?: readonly AutomationWorktreeMode[];
-  /** The trigger kinds the host offers (`AutomationList.triggerKinds`; absent before 0.9.8: a schedule alone). */
+  /** The trigger kinds the host offers (`AutomationList.triggerKinds`; absent before 0.9.11: a schedule alone). */
   triggerKinds?: readonly AutomationTriggerKind[];
   /** How to fire an automation's API trigger on the host (`AutomationList.fireCommand`). */
   fireCommand?: string;
@@ -285,7 +285,7 @@ export function AutomationEditor({ hostId, automation, timezone, worktreeModes, 
     setError(null);
   };
 
-  // Hosts ≥ 0.9.8 take triggers (a Triggers section); older ones a schedule alone, previewed here.
+  // Hosts ≥ 0.9.11 take triggers (a Triggers section); older ones a schedule alone, previewed here.
   const withTriggers = triggerKinds !== undefined;
   const cron = scheduleToCron(form.schedule);
   const preview = useSchedulePreview(hostId, cron, open && !withTriggers);

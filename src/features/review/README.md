@@ -3,7 +3,12 @@
 Review and ship a worktree: route `#/review/:hostId/:workspaceId` (`ReviewView`), the diff viewer
 (`diff/`), the file tree and the ship panel (commit → push → PR → merge → done, `ShipPanel.tsx`). A chat's
 workspace (an agent in it is a chat, or its folder is under `HostInfo.chats`) gets a short "nothing to review"
-note instead, without any git or gh call.
+note instead, without any git or gh call. `?file=<path>` (a file of the session's Changed files, by its place on
+the host) opens Review at that file once the diff and the repository's root are in (`openAt.ts` `diffPathOf`: its
+path under the root; desktop scrolls its header to the top, phones open it); a file the diff does not hold (outside
+the repository, or its changes gone) leaves Review at its top with "Not in this diff". The diff keeps room below a
+last file shorter than the view (`DiffViewer` `endRoom`), so a jump to it (the file tree, `j`, `?file=`) brings its
+header to the top and the file tree follows; without it the scroll stopped short and the tree stayed on an earlier file.
 
 ## Public API (ship panel parts)
 

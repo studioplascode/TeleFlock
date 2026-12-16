@@ -1,5 +1,5 @@
 /**
- * Automation triggers (hosts ≥ 0.9.8, `AutomationList.triggerKinds`): the editor's drafts of them, what each GitHub event
+ * Automation triggers (hosts ≥ 0.9.11, `AutomationList.triggerKinds`): the editor's drafts of them, what each GitHub event
  * takes (tf-hostd's `github::validate`), the checks the editor makes before saving and the plain-English readings the
  * editor, the card and the runs list show.
  */
@@ -29,12 +29,12 @@ export const TRIGGER_KINDS: readonly AutomationTriggerKind[] = ["schedule", "onc
 
 export const KIND_LABEL: Record<AutomationTriggerKind, string> = { schedule: "Schedule", once: "One time", github: "GitHub event", api: "API" };
 
-/** What an automation's triggers are: `triggers` (hosts ≥ 0.9.8, absent when it has none), else its schedule alone. */
+/** What an automation's triggers are: `triggers` (hosts ≥ 0.9.11, absent when it has none), else its schedule alone. */
 export function triggerSpecs(a: Pick<Automation, "triggers" | "schedule">): AutomationTriggerSpec[] {
   return a.triggers ?? (a.schedule ? [{ kind: "schedule", cron: a.schedule }] : []);
 }
 
-/** The cron of the first schedule trigger, "" without one: `AutomationDraft.schedule` beside `triggers` (what apps before 0.9.8 read). */
+/** The cron of the first schedule trigger, "" without one: `AutomationDraft.schedule` beside `triggers` (what apps before 0.9.11 read). */
 export function firstCron(specs: readonly AutomationTriggerSpec[]): string {
   for (const t of specs) if (t.kind === "schedule") return t.cron;
   return "";

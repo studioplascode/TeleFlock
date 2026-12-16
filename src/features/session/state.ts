@@ -8,7 +8,7 @@ export function composerDraftKey(agentKey: string): string {
   return draftKey("composer", agentKey);
 }
 
-export type SessionDialog = "model" | "roles" | "goal" | "rename" | "fork" | "handoff" | "compact" | "newSession" | "context" | null;
+export type SessionDialog = "model" | "roles" | "goal" | "rename" | "fork" | "handoff" | "compact" | "newSession" | "context" | "secret" | null;
 export type InspectorTab = "overview" | "todos" | "agents" | "jobs" | "artifacts" | "chat" | "files" | "tree" | "btw";
 
 interface SessionUiState {

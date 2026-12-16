@@ -191,7 +191,7 @@ describe("remote auth", () => {
     expect(r.opened).toEqual(["https://auth.example/authorize?x=1"]);
   });
 
-  test("a host on this machine needs no tunnel; a browser elsewhere pastes", async () => {
+  test("a host on this machine needs no tunnel, nor does a WSL distro (WSL forwards localhost); a browser elsewhere pastes", async () => {
     const local = rig({ reach: () => "local" });
     const a = local.make({ start: local.link("openai-codex") });
     a.ctl.retain();
@@ -199,6 +199,15 @@ describe("remote auth", () => {
     expect(s.tunnel).toEqual({ state: "local", port: 1455 });
     expect(s.paste).toBe("fallback");
     expect(local.calls.some((c) => c.method === "tunnel.open")).toBe(false);
+
+    // A same-port tunnel to a WSL host would forward the port to itself: the redirect would hang.
+    const wsl = rig({ reach: () => "wsl" });
+    const w = wsl.make({ start: wsl.link("anthropic") });
+    w.ctl.retain();
+    const ws = await wsl.until(w.ctl, (x) => x.stage === "browser");
+    expect(ws.tunnel).toEqual({ state: "local", port: 54545, wsl: true });
+    expect(ws.paste).toBe("fallback");
+    expect(wsl.calls.some((c) => c.method === "tunnel.open")).toBe(false);
 
     const away = rig({ reach: () => "unreachable" });
     const b = away.make({ start: away.link("openai-codex") });

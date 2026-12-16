@@ -5,9 +5,10 @@ import { answerDraftKey, openSession, parseAgentKey, useAgent, useCore, useDraft
 import type { Answer, NeedsOption } from "@/core/gen";
 import { AnimatePresence, Kbd, Spinner, cn, popIn, spring } from "@/design";
 import { useRamblerDictation } from "@/features/dictation/useRamblerDictation";
-import { type OptionSkin, OptionTile, SkipButton, isTyping } from "@/features/inbox/AnswerParts";
-import { needsOptions, optionAnswer, otherAnswer, skipOffered } from "@/features/inbox/answers";
+import { FormActions, type OptionSkin, OptionTile, SkipButton, isTyping } from "@/features/inbox/AnswerParts";
+import { formControls, needsOptions, optionAnswer, otherAnswer, skipOffered, stepLabel } from "@/features/inbox/answers";
 import { useHostsBrowser } from "@/features/browser/RequestCard";
+import { SecretQuickAnswer } from "@/features/session/secrets/SecretAnswer";
 import { answerAgent, openAgent, openAnswerHud, openTerminal } from "./agentActions";
 
 export type QuickAnswerAppearance = "card" | "hero" | "big";
@@ -31,26 +32,7 @@ const CHIP: Record<QuickAnswerAppearance, { base: string; action: string; neutra
   },
 };
 
-/**
- * Inline answer controls for an agent's pending request (spec §1.2 "unblock in one gesture"),
- * drawn with the shared option model (`features/inbox/AnswerParts`): options with their
- * descriptions, multi-select, "Other…" free text, "Chat about this", Confirm / Cancel for bare
- * confirms, a textarea for input requests on roomy surfaces ("Answer…" → HUD on cards), or the
- * terminal when the dialog isn't answerable in-app. A multi-question ask shows "Question 2 of 3" and
- * Back (`needs.step`); a question Back brought up again shows the answer it had.
- */
-export function QuickAnswer({
-  agentKey,
-  appearance = "card",
-  max,
-  full = false,
-  numbered = false,
-  hotkeys = false,
-  mobile = false,
-  chat = true,
-  onAnswered,
-  className,
-}: {
+export interface QuickAnswerProps {
   agentKey: string;
   appearance?: QuickAnswerAppearance;
   /** Show at most this many options; a "+N more" chip opens the HUD on this agent. */
@@ -66,12 +48,41 @@ export function QuickAnswer({
   chat?: boolean;
   onAnswered?: () => void;
   className?: string;
-}) {
+}
+
+/**
+ * Inline answer controls for an agent's pending request (spec §1.2 "unblock in one gesture"),
+ * drawn with the shared option model (`features/inbox/AnswerParts`): options with their
+ * descriptions, multi-select, "Other…" free text, "Chat about this", Confirm / Cancel for bare
+ * confirms, a textarea for input requests on roomy surfaces ("Answer…" → HUD on cards), or the
+ * terminal when the dialog isn't answerable in-app. A multi-question ask shows "Question 2 of 3" and
+ * Back (`needs.step`); a question Back brought up again shows the answer it had. A secret request
+ * (`needs.secret`) gets the hidden field instead: the host refuses a Confirm without the secret.
+ */
+export function QuickAnswer(props: QuickAnswerProps) {
+  const secret = useAgent(props.agentKey)?.needs?.secret;
+  return secret ? <SecretQuickAnswer agentKey={props.agentKey} mobile={props.mobile} onAnswered={props.onAnswered} /> : <QuickAnswerControls {...props} />;
+}
+
+function QuickAnswerControls({
+  agentKey,
+  appearance = "card",
+  max,
+  full = false,
+  numbered = false,
+  hotkeys = false,
+  mobile = false,
+  chat = true,
+  onAnswered,
+  className,
+}: QuickAnswerProps) {
   const needs = useAgent(agentKey)?.needs;
   const requestId = needs?.requestId ?? "";
   const live = !!needs?.answerable && requestId !== "";
   const step = needs?.step;
   const canBack = !!step?.canBack;
+  // An ask form's question (bridge ≥ 2.9.0): Skip question, Send answers so far, Dismiss form (asks first).
+  const controls = formControls(step);
   // The answer this question already has (Back brought it up again): its options show picked, else
   // its typed text fills Other.
   const earlier = step?.choices?.filter((id) => needs?.options.some((o) => o.id === id)) ?? [];
@@ -154,6 +165,10 @@ export function QuickAnswer({
   /** 1…N picks an option, N+1 opens Other, ← goes back (Back ends this request; the previous question arrives as a new one). */
   const pickByKey = (key: string): boolean => {
     if (!live || busy || answered) return false;
+    if ((key === "s" || key === "S") && controls?.skip) {
+      void send("Skipped", { skip: true });
+      return true;
+    }
     if (key === "ArrowLeft" && canBack) {
       void send("Back", { back: true });
       return true;
@@ -238,7 +253,9 @@ export function QuickAnswer({
   // Roomy and phone layouts give Other / Chat their own row (half width each); cards keep chips.
   const rowed = full || appearance === "big";
   // Skip cancels, which omp reads as Deny / No: approvals and confirms have those as options, and omp refuses to dismiss a plan review remotely.
-  const skip = full && skipOffered(needs.kind) && (needs.options.length > 0 || editor);
+  const skip = full && skipOffered(needs.kind) && (needs.options.length > 0 || editor) && !controls?.form;
+  // A form's own row: roomy and phone surfaces (the board's cards keep their chips).
+  const formRow = rowed && (controls?.form || controls?.decline) ? <FormActions step={step} disabled={busy} className="justify-end" onAnswer={(a, label) => void send(label, a)} /> : null;
 
   const submitOther = (e: FormEvent) => {
     e.preventDefault();
@@ -263,11 +280,9 @@ export function QuickAnswer({
 
   return (
     <div className={cn("flex flex-col gap-1.5", className)} onClick={stop} onPointerDown={stop} onKeyDown={onRootKey}>
-      {step && (
+      {step && (stepLabel(step) || canBack) && (
         <div className={cn("flex flex-wrap items-center gap-x-2 gap-y-1 font-bold", rowed ? "text-xs" : "text-2xs")}>
-          <span className="text-mute tabular">
-            Question {step.index + 1} of {step.total}
-          </span>
+          {stepLabel(step) && <span className="text-mute tabular">{stepLabel(step)}</span>}
           {canBack && (
             <button
               type="button"
@@ -309,6 +324,7 @@ export function QuickAnswer({
               </span>
             )}
             {skip && <SkipButton className="ml-auto" disabled={busy} onClick={() => void send("Skipped", { cancel: true })} />}
+            {formRow}
           </div>
         </div>
       ) : editor ? (
@@ -424,6 +440,7 @@ export function QuickAnswer({
               <SkipButton disabled={busy} onClick={() => void send("Skipped", { cancel: true })} />
             </div>
           )}
+          {formRow}
         </>
       )}
     </div>

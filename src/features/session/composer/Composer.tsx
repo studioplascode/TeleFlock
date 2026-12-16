@@ -24,6 +24,7 @@ import { isSlashDraft, runSlash, type SlashContext } from "./slash";
 import { ComposerPopup, useSlashPalette } from "./SlashPalette";
 import { useRamblerDictation } from "@/features/dictation/useRamblerDictation";
 import { PasteChips, PasteMenu } from "./PasteChips";
+import { hostKeepsSecrets } from "../secrets/secrets";
 import { usePasteAttach } from "./usePasteAttach";
 import { useUndoHistory } from "./useUndoHistory";
 import { UploadChips } from "./UploadChips";
@@ -709,6 +710,11 @@ export function Composer({ agentKey, mobile = false, className, autoFocus = fals
               <IconButton label="Attach files" size={mobile ? "md" : "sm"} onClick={() => fileInput.current?.click()} disabled={!!disabledReason}>
                 <Paperclip />
               </IconButton>
+              {hostKeepsSecrets(meta) && agent?.kind === "omp" && !agent.parked && (
+                <IconButton label="Send a secret" size={mobile ? "md" : "sm"} onClick={() => useSessionUi.getState().openDialog(agentKey, "secret")} disabled={!!disabledReason}>
+                  <Lock />
+                </IconButton>
+              )}
               {dictation.supported && (
                 <IconButton
                   label={dictation.listening ? "Stop dictation" : "Dictate"}

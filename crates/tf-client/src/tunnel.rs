@@ -93,8 +93,15 @@ impl Tunnels {
         if let Some(info) = self.reuse(&rt.id, &remote_host, p.port, p.local_port)? {
             return Ok(info);
         }
-        if rt.transport().is_none() {
+        let Some(transport) = rt.transport() else {
             return Err(ApiError::new("not_connected", "the host is not connected").retryable());
+        };
+        // A host on this machine (Local, or a WSL distro: WSL forwards `localhost` to it) is reached
+        // on its own port number already: a listener there would forward that port to itself, and a
+        // browser sent to it would wait until it times out.
+        if p.local_port == Some(p.port) && matches!(transport.kind(), tf_proto::HostKind::Local | tf_proto::HostKind::Wsl) {
+            return Err(ApiError::new("invalid_params", format!("port {} of this host is reached directly: the host runs on this device", p.port))
+                .with_hint("Open http://localhost:<port>/ without a tunnel."));
         }
         let listeners = bind_local(p.local_port).await?;
         let local_port = listeners[0].local_addr().map_err(|e| ApiError::new("io_error", e.to_string()))?.port();

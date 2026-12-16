@@ -429,7 +429,7 @@ async fn controls_take_the_path_that_serves_the_session() {
     // A pending dialog (either path delivers one the same way).
     let ask = json!({ "t": "ui-request", "request": { "kind": "select", "title": "Pick a color", "options": ["Red", "Blue"], "reqId": 7 } });
     s.lock().replica.apply(&GuestEvent::Frame(HostFrame::from_value(ask)), now_ms());
-    let blue = Answer { choices: vec!["Blue".into()], text: None, cancel: false, chat: false, back: false };
+    let blue = Answer { choices: vec!["Blue".into()], text: None, cancel: false, chat: false, back: false, skip: false, finish: false, decline: false };
 
     // Nothing serves it: every control fails, retryably, with the link's own reason.
     let why = "TeleFlock's bridge in omp disconnected; waiting for it to reconnect";
@@ -1191,7 +1191,7 @@ fn select(req_id: u64, title: &str, options: [&str; 2], nav: Option<Value>) -> V
 }
 
 fn back() -> Answer {
-    Answer { choices: vec![], text: None, cancel: false, chat: false, back: true }
+    Answer { choices: vec![], text: None, cancel: false, chat: false, back: true, skip: false, finish: false, decline: false }
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -1210,7 +1210,7 @@ async fn an_asks_explanation_and_back_through_the_bridge() {
     let ui = s.ui().unwrap();
     assert_eq!(ui.call_id.as_deref(), Some("call_ask1"));
     assert_eq!(ui.context.as_deref(), Some(EXPLANATION));
-    assert_eq!(ui.step, Some(AskStep { index: 1, total: 2, can_back: true, choices: vec!["Drizzle".into()], text: None }));
+    assert_eq!(ui.step, Some(AskStep { index: 1, total: 2, can_back: true, choices: vec!["Drizzle".into()], text: None, can_skip: false, can_finish: false, answered: None, can_decline: false, card: None }));
     let needs = s.lock().replica.needs().unwrap();
     assert_eq!((needs.context.as_deref(), needs.step.as_ref()), (Some(EXPLANATION), ui.step.as_ref()), "the board has them too");
 

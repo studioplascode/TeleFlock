@@ -1,7 +1,7 @@
 #!/usr/bin/env bun
 /**
  * Automation triggers lab driver (architecture §3.11 "Automations: triggers, GitHub watch, API trigger, event
- * runs", §3.37 "Best of a fan-out"): plays the TeleFlock app against the lab tf-hostd (`tf-hostd attach`, JSON
+ * runs", §3.39 "Best of a fan-out"): plays the TeleFlock app against the lab tf-hostd (`tf-hostd attach`, JSON
  * lines) and GitHub through the fake gh (setup.sh: <GH_DATA>/pulls.json), and checks on a real herdr, git and omp:
  *
  *   a. a GitHub trigger saved without a repository (pull request ready for review, author alice, reviewers @me)
@@ -201,7 +201,7 @@ const pick = (r?: Json) => r && { id: r.id, trigger: r.trigger, status: r.status
 
 async function main(): Promise<number> {
 	note("setup", `automation triggers lab: hostd ${HOSTD}, session ${SESSION}, repo ${WORK}, gh ${GH_DATA}`);
-	send({ t: "hello", protocol: 1, client: { app: "teleflock-lab", version: "0.9.8", platform: "linux", device: "triggers-driver" }, herdrSession: SESSION });
+	send({ t: "hello", protocol: 1, client: { app: "teleflock-lab", version: "0.9.11", platform: "linux", device: "triggers-driver" }, herdrSession: SESSION });
 	await Promise.race([welcome.promise, sleep(60_000).then(() => Promise.reject(new Error("no welcome within 60 s")))]);
 	setInterval(() => send({ t: "ping", ts: Date.now() }), 10_000).unref?.();
 

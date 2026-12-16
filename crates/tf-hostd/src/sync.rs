@@ -635,6 +635,7 @@ mod tests {
             caps: caps(),
             started_at: None,
             agent_chat: None,
+            secrets: None,
         }
     }
 

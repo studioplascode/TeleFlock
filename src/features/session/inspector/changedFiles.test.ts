@@ -1,6 +1,6 @@
 import { describe, expect, test } from "bun:test";
 import type { ChangedFile } from "@/core/gen";
-import { isSessionInternalPath, repoFiles } from "./changedFiles";
+import { changedFileOnHost, isSessionInternalPath, repoFiles } from "./changedFiles";
 
 const file = (path: string, added = 1, removed = 0): ChangedFile => ({ path, added, removed, status: "modified" });
 
@@ -16,5 +16,12 @@ describe("changed files", () => {
     expect(kept.map((f) => f.path)).toEqual(["src/a.ts", "README.md"]);
     expect(kept.reduce((s, f) => s + f.added, 0)).toBe(8);
     expect(repoFiles([file("a")])).toEqual([file("a")]);
+  });
+
+  test("a file opens Review by its place on the host: under the session's folder unless the session lists it absolute", () => {
+    expect(changedFileOnHost("src/a.ts", "/w/repo/")).toBe("/w/repo/src/a.ts");
+    expect(changedFileOnHost("/w/other/src/a.ts", "/w/repo")).toBe("/w/other/src/a.ts");
+    expect(changedFileOnHost("C:\\w\\repo\\a.ts", "C:\\w")).toBe("C:\\w\\repo\\a.ts");
+    expect(changedFileOnHost("src/a.ts", undefined)).toBe("src/a.ts");
   });
 });

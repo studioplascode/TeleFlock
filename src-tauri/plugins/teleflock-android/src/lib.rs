@@ -10,6 +10,9 @@
 //! * Dictation (`Dictation.kt`): the `RECORD_AUDIO` permission flow and the system
 //!   `SpeechRecognizer`, whose partial and final phrases stream to the webview over a channel
 //!   (Android's WebView has no working Web Speech API). Webview-only: no Rust API.
+//! * Save (`Saving.kt`): files the page saves (presented documents, diagrams) are staged in the
+//!   cache dir and written where the user picks in the system's save dialog
+//!   (`ACTION_CREATE_DOCUMENT`): the WebView has no downloads. Webview-only: no Rust API.
 //! * Self-update install: a verified APK from the cache dir goes to the system installer through
 //!   the app's FileProvider (`REQUEST_INSTALL_PACKAGES`, "install unknown apps" grant flow).
 //! * Default-network changes (Wi-Fi ↔ cellular, VPN up) are reported through the same sink so

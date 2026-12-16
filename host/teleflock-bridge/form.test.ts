@@ -1,12 +1,20 @@
-// Tests for the bridge's 2.5.0 handling of omp ≥ 18.18's ask tool, which asks with one HTML form
+// Tests for the bridge's handling of omp ≥ 18.18's ask tool, which asks with one HTML form
 // (`formDialog`): the guest flow that offers the form to hostd field by field (docs/bridge-protocol.md
-// "Bridge 2.5.0"), the form text each field carries (`about`), and the race against omp's dialog.
+// "Bridge 2.5.0"), the form text each field carries (`about`), and the race against omp's dialog;
+// 2.9.0 (docs/bridge-protocol.md "Bridge 2.9.0"): skipping a question, sending the answers so far,
+// omp ≥ 19.4's `<booldeck>` cards, declinable forms (MCP elicitation), the form's pictures, Mermaid
+// diagrams and highlights, and the answers a message sent instead reports (omp's `onAbandon`).
 // omp's parser and data functions are stood in for by the parsed form and the same rules as omp's
 // `@oh-my-pi/pi-coding-agent/tools/html-form/data` (fieldQuestions, choiceValue, textValue, fieldError).
-import { describe, expect, test } from "bun:test";
+import { afterAll, describe, expect, test } from "bun:test";
+import fs from "node:fs";
+import os from "node:os";
+import path from "node:path";
 import {
 	DialogHub,
 	fallbackApproval,
+	type FormBlock,
+	type FormCard,
 	type FormChoiceField,
 	type FormField,
 	type FormKit,
@@ -20,6 +28,9 @@ import {
 type Json = Record<string, unknown>;
 
 const BACK = "\u0000back";
+const SKIP = "\u0000skip";
+const FINISH = "\u0000finish";
+const DECLINE = "\u0000decline";
 const OTHER = "Other (type your own)";
 const NEXT = "Next →";
 /** Lets the flow's promise chain run to its next dialog (a macrotask, as the bridge suite does). */
@@ -29,6 +40,11 @@ const tick = (): Promise<void> => {
 	return promise;
 };
 const text = (spans: Array<{ text: string }>) => spans.map(s => s.text).join("");
+/** What tests left to clean up (a temp folder, a web server), once the file's tests ran. */
+const cleanups: Array<() => void> = [];
+afterAll(() => {
+	for (const cleanup of cleanups) cleanup();
+});
 
 /** A form flow's `{data}`, as a plain object. */
 function formData(result: unknown): Json {
@@ -126,13 +142,19 @@ describe("ask form (guest flow)", () => {
 			selectionMarker: "radio",
 			markableCount: 2,
 			helpText: "↑/↓ navigate  Enter select  Esc cancel",
-			nav: { index: 0, total: 2 },
+			nav: { index: 0, total: 2, skip: SKIP, answered: 0 },
 			about: "Sessions live in memory and are lost on restart.",
 			reqId: 1,
 		});
 		hub.answer(1, "Redis: shared across instances, needs ops");
 		await tick();
-		expect(last()).toEqual({ kind: "editor", title: "Session lifetime (days)", prefill: "30", nav: { index: 1, total: 2, back: BACK }, reqId: 2 });
+		expect(last()).toEqual({
+			kind: "editor",
+			title: "Session lifetime (days)",
+			prefill: "30",
+			nav: { index: 1, total: 2, back: BACK, skip: SKIP, finish: FINISH, answered: 1 },
+			reqId: 2,
+		});
 		// omp's check: asked again with its error, the typed text kept.
 		hub.answer(2, "a\nfew");
 		await tick();
@@ -241,6 +263,248 @@ describe("ask form (guest flow)", () => {
 		// Its question comes from the text before it; what follows the last field goes with it.
 		expect(about.get(mode)).toBe("Nothing runs until you submit.");
 	});
+
+	test("2.9.0: a question can be skipped (a required one too) and Back reaches it; `data` lacks what was skipped", async () => {
+		const { form } = fourFields();
+		const { hub, last } = hubWithFrames();
+		const p = runGuestForm(hub, kit(form), form, new AbortController().signal);
+		await tick();
+		// Nothing answered yet: Skip, no Finish.
+		expect(last()).toEqual({ kind: "editor", title: "Project name", nav: { index: 0, total: 4, skip: SKIP, answered: 0 }, reqId: 1 });
+		hub.answer(1, SKIP);
+		await tick();
+		expect(last()).toMatchObject({ kind: "select", title: "Language?", nav: { index: 1, total: 4, back: BACK, skip: SKIP, answered: 0 }, reqId: 2 });
+		expect((last().nav as Json).finish).toBeUndefined();
+		hub.answer(2, "Rust");
+		await tick();
+		// One answer: Finish too.
+		expect(last()).toMatchObject({ kind: "editor", title: "Anything else?", prefill: "none", nav: { index: 2, back: BACK, skip: SKIP, finish: FINISH, answered: 1 }, reqId: 3 });
+		hub.answer(3, BACK);
+		await tick();
+		expect(last()).toMatchObject({ title: "Language?", initialIndex: 1, nav: { index: 1, answer: { choices: ["Rust"] }, finish: FINISH, answered: 1 }, reqId: 4 });
+		hub.answer(4, BACK);
+		await tick();
+		// The skipped field comes back as it was: unanswered.
+		expect(last()).toEqual({ kind: "editor", title: "Project name", nav: { index: 0, total: 4, skip: SKIP, finish: FINISH, answered: 1 }, reqId: 5 });
+		hub.answer(5, SKIP);
+		await tick();
+		hub.answer(6, "Rust");
+		await tick();
+		hub.answer(7, SKIP);
+		await tick();
+		expect(last()).toMatchObject({ kind: "editor", title: "Port", prefill: "8080", nav: { index: 3, answered: 1 }, reqId: 8 });
+		hub.answer(8, "9000");
+		expect(formData(await p)).toEqual({ v: "2", lang: "rs", port: 9000 });
+	});
+
+	test("2.9.0: a skip clears the answer a question had; Finish ends the form with the answers given and the hidden inputs", async () => {
+		const { form } = fourFields();
+		const { hub, last } = hubWithFrames();
+		const p = runGuestForm(hub, kit(form), form, new AbortController().signal);
+		await tick();
+		hub.answer(1, "teleflock");
+		await tick();
+		hub.answer(2, OTHER);
+		await tick();
+		// The "Other" editor carries the question's nav: Finish from there sends what was answered.
+		expect(last()).toMatchObject({ kind: "editor", title: "Custom answer: Language?", nav: { index: 1, skip: SKIP, finish: FINISH, answered: 1 }, reqId: 3 });
+		hub.answer(3, "Zig");
+		await tick();
+		hub.answer(4, BACK);
+		await tick();
+		expect(last()).toMatchObject({ title: "Language?", nav: { answer: { choices: [], text: "Zig" }, answered: 2 }, reqId: 5 });
+		hub.answer(5, SKIP);
+		await tick();
+		expect(last()).toMatchObject({ title: "Anything else?", nav: { answered: 1 }, reqId: 6 });
+		hub.answer(6, FINISH);
+		expect(formData(await p)).toEqual({ v: "2", name: "teleflock" });
+	});
+
+	test("2.9.0: text between a group's own options stays with it (omp's `optionsEnd`)", () => {
+		const db: FormChoiceField = { kind: "choice", name: "db", label: [], multi: false, options: [{ value: "pg", label: [{ text: "Postgres" }] }, { value: "lite", label: [{ text: "SQLite" }] }] };
+		const port: FormTextField = { kind: "text", name: "port", label: [], value: "" };
+		const form: FormSpec = {
+			sections: [
+				{
+					title: [],
+					blocks: [
+						{ kind: "text", spans: [{ text: "Which DB?" }] },
+						{ kind: "field", field: db, optionsEnd: 3 },
+						{ kind: "text", spans: [{ text: "Postgres needs a " }, { text: "server", style: "mark" }, { text: "." }] },
+						{ kind: "text", spans: [{ text: "Which port?" }] },
+						{ kind: "field", field: port },
+					],
+				},
+			],
+			fields: [db, port],
+			hidden: [],
+		};
+		const about = formAbout(form, kit(form).questions(form));
+		expect(about.get(db)).toBe("Postgres needs a ==server==.");
+		expect(about.get(port)).toBeUndefined();
+	});
+
+	test("2.9.0: the form's pictures go along as `media` (a file in the session's folder, the web, svg, data:), diagrams as fences", async () => {
+		const dir = fs.mkdtempSync(path.join(os.tmpdir(), "tf-form-"));
+		const png = Buffer.from("iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNk+M9QDwADhgGAWjR9awAAAABJRU5ErkJggg==", "base64");
+		fs.writeFileSync(path.join(dir, "shot.png"), png);
+		fs.writeFileSync(path.join(dir, "huge.png"), Buffer.alloc(600 * 1024));
+		const gif = Buffer.from("R0lGODlhAQABAAAAACw=", "base64");
+		const server = Bun.serve({
+			port: 0,
+			hostname: "127.0.0.1",
+			fetch: req => (new URL(req.url).pathname === "/cat.gif" ? new Response(gif, { headers: { "content-type": "image/gif" } }) : new Response("<html></html>", { headers: { "content-type": "text/html" } })),
+		});
+		cleanups.push(() => {
+			void server.stop(true);
+			fs.rmSync(dir, { recursive: true, force: true });
+		});
+		const web = `http://127.0.0.1:${server.port}`;
+		const inline = `data:image/png;base64,${png.toString("base64")}`;
+		const note: FormTextField = { kind: "text", name: "note", label: [{ text: "Your note" }], value: "" };
+		const blocks: FormBlock[] = [
+			{ kind: "text", spans: [{ text: "The " }, { text: "new", style: "mark" }, { text: " login page:" }] },
+			{ kind: "image", src: "shot.png", alt: "Login [page]" },
+			{ kind: "image", src: "huge.png", alt: "Huge" },
+			{ kind: "image", src: `${web}/cat.gif`, alt: "Cat" },
+			{ kind: "image", src: `${web}/page (1)`, alt: "Not a picture" },
+			{ kind: "svg", markup: '<svg viewBox="0 0 10 10"><rect width="10" height="10"/></svg>', alt: "Box" },
+			{ kind: "mermaid", source: "graph TD; A-->B" },
+			{ kind: "image", src: inline, alt: "Inline" },
+			{ kind: "image", src: "shot.png", alt: "Again" },
+			{ kind: "field", field: note },
+		];
+		const form: FormSpec = { sections: [{ title: [], blocks }], fields: [note], hidden: [] };
+		const frames: Json[] = [];
+		const offered = Promise.withResolvers<Json>();
+		let id = 0;
+		const hub = new DialogHub(
+			() => ++id,
+			f => {
+				frames.push(f);
+				if (f.t === "ui-request") offered.resolve(f.request as Json);
+			},
+		);
+		const p = runGuestForm(hub, kit(form), form, new AbortController().signal, { env: { cwd: () => dir } });
+		const request = await offered.promise;
+		expect(request.about).toBe(
+			[
+				"The ==new== login page:",
+				"![Login page](media:0)",
+				"*Huge*",
+				"![Cat](media:1)",
+				`[Not a picture](${web}/page%20%281%29)`,
+				"![Box](media:2)",
+				"```mermaid\ngraph TD; A-->B\n```",
+				"![Inline](media:3)",
+				"![Again](media:4)",
+			].join("\n\n"),
+		);
+		const svg = '<svg xmlns="http://www.w3.org/2000/svg" width="10" height="10" viewBox="0 0 10 10"><rect width="10" height="10"/></svg>';
+		expect(request.media).toEqual([inline, `data:image/gif;base64,${gif.toString("base64")}`, `data:image/svg+xml;base64,${Buffer.from(svg).toString("base64")}`, inline, inline]);
+		hub.answer(Number(request.reqId), "ok");
+		expect(formData(await p)).toEqual({ note: "ok" });
+	});
+});
+
+/** Four fields of the kinds a form asks (a required one first), and a hidden input. */
+function fourFields() {
+	const name: FormTextField = { kind: "text", name: "name", label: [{ text: "Project name" }], value: "", required: true };
+	const lang: FormChoiceField = {
+		kind: "choice",
+		name: "lang",
+		label: [{ text: "Language?" }],
+		multi: false,
+		other: true,
+		options: [
+			{ value: "ts", label: [{ text: "TypeScript" }] },
+			{ value: "rs", label: [{ text: "Rust" }] },
+		],
+	};
+	const notes: FormTextField = { kind: "text", name: "notes", label: [{ text: "Anything else?" }], multiline: true, value: "none" };
+	const port: FormTextField = { kind: "text", name: "port", label: [{ text: "Port" }], type: "number", value: "8080" };
+	const form: FormSpec = {
+		sections: [{ title: [], blocks: [name, lang, notes, port].map(field => ({ kind: "field" as const, field })) }],
+		fields: [name, lang, notes, port],
+		hidden: [["v", "2"]],
+	};
+	return { form };
+}
+
+/** A `<booldeck>` card as omp ≥ 19.4 parses it. */
+const card = (name: string, question: string, more: FormBlock[] = [], yes = "Keep", no = "Drop"): FormCard => ({
+	name,
+	blocks: [{ kind: "text", spans: [{ text: question }] }, ...more],
+	yes,
+	no,
+});
+
+describe("2.9.0: booldeck cards", () => {
+	test("each named card after the fields is a select of its two sides with `card`; yes / no / skip; Back undoes", async () => {
+		const form: FormSpec = {
+			sections: [{ title: [], blocks: [{ kind: "text", spans: [{ text: "Triage these findings." }] }] }],
+			fields: [],
+			hidden: [["batch", "7"]],
+			cards: [
+				card("n1", "N+1 queries in /orders", [
+					{ kind: "mermaid", source: "graph LR; page-->db" },
+					{ kind: "list", items: [[{ text: "12 queries per page" }]] },
+				]),
+				card("badge", "Badge count lags after logout", [], "Fix", "Ignore"),
+				card("", "A card without a name is not asked"),
+			],
+		};
+		const { hub, last } = hubWithFrames();
+		const p = runGuestForm(hub, kit(form), form, new AbortController().signal);
+		await tick();
+		expect(last()).toEqual({
+			kind: "select",
+			title: "N+1 queries in /orders",
+			options: ["Keep", "Drop"],
+			initialIndex: 0,
+			helpText: "↑/↓ navigate  Enter select  Esc cancel",
+			card: { yes: "Keep", no: "Drop", content: "```mermaid\ngraph LR; page-->db\n```\n\n- 12 queries per page" },
+			nav: { index: 0, total: 2, skip: SKIP, answered: 0 },
+			about: "Triage these findings.",
+			reqId: 1,
+		});
+		hub.answer(1, "Keep");
+		await tick();
+		expect(last()).toEqual({
+			kind: "select",
+			title: "Badge count lags after logout",
+			options: ["Fix", "Ignore"],
+			initialIndex: 0,
+			helpText: "↑/↓ navigate  Enter select  Esc cancel",
+			card: { yes: "Fix", no: "Ignore" },
+			nav: { index: 1, total: 2, back: BACK, skip: SKIP, finish: FINISH, answered: 1 },
+			reqId: 2,
+		});
+		hub.answer(2, BACK);
+		await tick();
+		expect(last()).toMatchObject({ title: "N+1 queries in /orders", initialIndex: 0, nav: { answer: { choices: ["Keep"] }, answered: 1 }, reqId: 3 });
+		hub.answer(3, "Drop");
+		await tick();
+		hub.answer(4, SKIP);
+		expect(formData(await p)).toEqual({ batch: "7", n1: false });
+	});
+
+	test("a lone card may be skipped (the form is still submitted); a card's sides keep apart", async () => {
+		const form: FormSpec = { sections: [], fields: [], hidden: [], cards: [card("same", "Same labels?", [], "Yes", "Yes")] };
+		const { hub, last } = hubWithFrames();
+		const p = runGuestForm(hub, kit(form), form, new AbortController().signal);
+		await tick();
+		expect(last()).toMatchObject({ options: ["Yes", "Yes (2)"], card: { yes: "Yes", no: "Yes (2)" }, nav: { index: 0, total: 1, skip: SKIP, answered: 0 } });
+		expect((last().nav as Json).back).toBeUndefined();
+		hub.answer(1, SKIP);
+		expect(formData(await p)).toEqual({});
+	});
+
+	test("a form of cards only is offered to hostd", () => {
+		const form: FormSpec = { sections: [], fields: [], hidden: [], cards: [card("a", "A?")] };
+		const omp = { formDialog: (): Promise<unknown> => Promise.withResolvers<unknown>().promise };
+		expect(raceMember(hubWithFrames().hub, "formDialog", omp.formDialog as never, omp, ["<form>…</form>", {}], fallbackApproval, kit(form))).toBeDefined();
+	});
 });
 
 describe("formDialog race", () => {
@@ -267,5 +531,79 @@ describe("formDialog race", () => {
 		expect(raceMember(hub, "formDialog", omp.formDialog as never, omp, ["<form>…</form>", {}], fallbackApproval)).toBeUndefined();
 		const empty: FormSpec = { sections: [], fields: [], hidden: [] };
 		expect(raceMember(hub, "formDialog", omp.formDialog as never, omp, ["<form></form>", {}], fallbackApproval, kit(empty))).toBeUndefined();
+	});
+
+	test("2.9.0: a message the user sends instead reports what was answered from TeleFlock with what the TUI gave (omp's `onAbandon`)", async () => {
+		const { form } = sessionForm();
+		const { hub } = hubWithFrames();
+		const steer = new AbortController();
+		const reported: Json[] = [];
+		// omp's form dialog, closed by its signal, reports what was given in the TUI (here: a lifetime).
+		const omp = {
+			formDialog(_html: string, opts: { signal: AbortSignal; onAbandon?(given: unknown): void }): Promise<unknown> {
+				const { promise, resolve } = Promise.withResolvers<unknown>();
+				opts.signal.addEventListener("abort", () => {
+					opts.onAbandon?.({ data: { ttl_days: 7 } });
+					resolve(undefined);
+				});
+				return promise;
+			},
+		};
+		const p = raceMember(hub, "formDialog", omp.formDialog as never, omp, ["<form>…</form>", { signal: steer.signal, onAbandon: (g: Json) => reported.push(g) }], fallbackApproval, kit(form));
+		await tick();
+		hub.answer(1, "Redis: shared across instances, needs ops");
+		await tick();
+		steer.abort();
+		expect(await p).toBeUndefined();
+		expect({ ...(reported.at(-1)!.data as Json) }).toEqual({ ttl_days: 7, store: "redis" });
+
+		// hostd's answers closing omp's dialog (it reports anyway) is no abandon; nor is a steer with nothing answered.
+		const quiet: Json[] = [];
+		const done = raceMember(hub, "formDialog", omp.formDialog as never, omp, ["<form>…</form>", { signal: new AbortController().signal, onAbandon: (g: Json) => quiet.push(g) }], fallbackApproval, kit(form));
+		await tick();
+		hub.answer(3, "SQLite: one file, no new service (Recommended)");
+		await tick();
+		hub.answer(4, "9");
+		expect(formData(await done)).toEqual({ ticket: "T-1", store: "sqlite", ttl_days: 9 });
+		const silent = {
+			formDialog(_html: string, opts: { signal: AbortSignal }): Promise<unknown> {
+				const { promise, resolve } = Promise.withResolvers<unknown>();
+				opts.signal.addEventListener("abort", () => resolve(undefined));
+				return promise;
+			},
+		};
+		const early = new AbortController();
+		const none = raceMember(hub, "formDialog", silent.formDialog as never, silent, ["<form>…</form>", { signal: early.signal, onAbandon: (g: Json) => quiet.push(g) }], fallbackApproval, kit(form));
+		await tick();
+		early.abort();
+		await none;
+		expect(quiet).toEqual([]);
+	});
+
+	test("2.9.0: a declinable form (MCP elicitation) offers Decline on every question; a cancel is omp's `cancel`", async () => {
+		const email: FormTextField = { kind: "text", name: "email", label: [{ text: "Email" }], value: "", required: true };
+		const form: FormSpec = { sections: [{ title: [], blocks: [{ kind: "field", field: email }] }], fields: [email], hidden: [] };
+		const omp = {
+			declinableFormDialog(_html: string, opts?: { signal?: AbortSignal }): Promise<unknown> {
+				const { promise, resolve } = Promise.withResolvers<unknown>();
+				opts?.signal?.addEventListener("abort", () => resolve("cancel"));
+				return promise;
+			},
+		};
+		const { hub, last } = hubWithFrames();
+		const ask = () => raceMember(hub, "declinableFormDialog", omp.declinableFormDialog as never, omp, ["<form>…</form>", {}], fallbackApproval, kit(form));
+		const declined = ask();
+		await tick();
+		expect(last()).toEqual({ kind: "editor", title: "Email", nav: { index: 0, total: 1, decline: DECLINE, answered: 0 }, reqId: 1 });
+		hub.answer(1, DECLINE);
+		expect(await declined).toBe("decline");
+		const cancelled = ask();
+		await tick();
+		hub.answer(2, undefined);
+		expect(await cancelled).toBe("cancel");
+		const accepted = ask();
+		await tick();
+		hub.answer(3, "me@example.com");
+		expect(formData(await accepted)).toEqual({ email: "me@example.com" });
 	});
 });

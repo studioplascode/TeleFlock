@@ -12,9 +12,8 @@ import {
   DropdownMenuTrigger,
   formatAge,
   IconButton,
-  isAndroid,
-  isTauri,
   saveBlob,
+  savesThroughDialog,
   toast,
   useIsMobile,
   useNow,
@@ -32,9 +31,6 @@ import { type DocRef, docFileName, docKind, type LoadedDoc, opensAsIs, otherVers
 import { canOpenInBrowser, openInBrowser } from "./native";
 import { imageDocument, standaloneDocument } from "./sandbox";
 import { closeFullscreen, docOf, showFullscreen, switchDoc, useFullscreenDoc } from "./viewer";
-
-/** The Android app's WebView has no downloads. */
-const canSave = !(isTauri() && isAndroid);
 
 function KindTile({ kind }: { kind: PresentKind }) {
   const Icon = KIND_ICON[kind];
@@ -187,7 +183,13 @@ function useDocActions(doc: DocRef, loaded: LoadedDoc | undefined, kind: Present
     }
     return body == null ? undefined : { text: body };
   };
-  const save = () => void bytes().then((blob) => blob && saveBlob(blob, saveName), failed("save"));
+  // The Android app saves through the system's dialog, after which nothing else says it worked.
+  const save = () =>
+    void bytes()
+      .then(async (blob) => {
+        if (blob && (await saveBlob(blob, saveName)) && savesThroughDialog()) toast({ title: `Saved ${saveName}`, status: "done" });
+      })
+      .catch(failed("save"));
   const open = () => void browserData().then((data) => data && openInBrowser(openName, data)).catch(failed("open"));
   return {
     saveName,
@@ -195,7 +197,7 @@ function useDocActions(doc: DocRef, loaded: LoadedDoc | undefined, kind: Present
     opens,
     save,
     open,
-    file: asFile ? { name: saveName, source, save: canSave && saves ? save : undefined, open: opens ? open : undefined, blocked, reading: fileBytes.reading } : undefined,
+    file: asFile ? { name: saveName, source, save: saves ? save : undefined, open: opens ? open : undefined, blocked, reading: fileBytes.reading } : undefined,
   };
 }
 
@@ -219,11 +221,9 @@ function Actions({ doc, loaded, kind, title, review, actions, onLeave }: { doc: 
             Copy {kind === "html" ? "page source" : kind === "svg" || kind === "mermaid" ? "source" : "text"}
           </DropdownMenuItem>
         )}
-        {canSave && (
-          <DropdownMenuItem icon={<Download />} disabled={!actions.saves} onSelect={actions.save}>
-            Save as {actions.saveName}
-          </DropdownMenuItem>
-        )}
+        <DropdownMenuItem icon={<Download />} disabled={!actions.saves} onSelect={actions.save}>
+          Save as {actions.saveName}
+        </DropdownMenuItem>
         {actions.opens && (
           <DropdownMenuItem icon={<ExternalLink />} onSelect={actions.open}>
             Open in browser

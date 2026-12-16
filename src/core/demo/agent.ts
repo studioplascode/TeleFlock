@@ -1,3 +1,4 @@
+import type { SecretAsk, SecretInfo } from "@/core/gen";
 import type {
   AgentChatInfo,
   Agent,
@@ -35,7 +36,7 @@ import { fileDiff } from "./codegen";
 import { MODELS, type AgentDef } from "./data";
 import { boardReportSteps, PRESENT_KIND_WORD } from "./presented";
 import { estimatePct, lastAsk, nextAsk, stageOf, stepMs } from "./progress";
-import type { Rng } from "./rng";
+import { hash, type Rng } from "./rng";
 import { replyTurn, type Step, subagentRow, type TaskSub, taskSubs, think, type ToolSpec, type UiSpec } from "./scripts";
 
 /** What an agent simulation needs from its host. */
@@ -70,7 +71,8 @@ interface PendingUi {
   /** What the agent wrote before asking (asks), the same for every question of the ask. */
   context?: string;
   /** A multi-question ask (`spec.questions`): the open question and the answers given before it. */
-  ask?: { index: number; answers: Answer[] };
+  /** `answers[i]`: undefined while question i has none (not reached, skipped). */
+  ask?: { index: number; answers: Array<Answer | undefined> };
 }
 
 const CHARS_PER_SEC = 160; // ≈ 40 tok/s
@@ -196,7 +198,8 @@ export class AgentSim {
       this.agent.omp = {
         sessionId: `01J${def.id.toUpperCase().padEnd(8, "X")}${(def.age % 9973).toString(36).toUpperCase()}`,
         sessionFile: `/home/demo/.omp/agent/sessions/${def.id}.jsonl`,
-        pid: 40_000 + (def.age % 9000),
+        // Distinct per agent: omp's agent mesh addresses an instance by its pid.
+        pid: 40_000 + (hash(def.id) % 25_000),
         version: "18.12.3",
         link: def.link ?? "live",
         linkReason: def.link === "notShared" ? "noRoom" : undefined,
@@ -269,6 +272,14 @@ export class AgentSim {
     };
   }
 
+  /** The session's secrets (`SessionMeta.secrets`, demo/secrets.ts): names and sizes, never a value. */
+  secretList: SecretInfo[] = [];
+
+  /** What the pending dialog `requestId` asks for when it asks for a secret. */
+  pendingSecret(requestId: string): SecretAsk | undefined {
+    return this.pending?.request.id === requestId ? this.pending.request.secret : undefined;
+  }
+
   /**
    * The session's meta as an event carries it: copies of the lists this sim goes on changing in place (todos' statuses,
    * subagent rows, changed files), as the wire's JSON would be. The app keeps what an event carried and the React
@@ -298,6 +309,7 @@ export class AgentSim {
       caps: this.caps,
       startedAt: a.startedAt,
       agentChat: this.chatInfo?.(),
+      secrets: this.secretList.length,
     };
   }
 
@@ -343,6 +355,11 @@ export class AgentSim {
 
   private id(): string {
     return `${this.agent.id}-${(++this.seq).toString(36)}`;
+  }
+
+  /** Puts a row another script writes into this transcript (the agent mesh's messages, `agentChat.ts`). */
+  addRow(item: TranscriptItem): void {
+    this.put(item);
   }
 
   private put(item: TranscriptItem, emit = true): void {
@@ -456,7 +473,7 @@ export class AgentSim {
   private instant(step: Exclude<Step, { t: "ui" }>, at: number): void {
     switch (step.t) {
       case "user":
-        this.put({ kind: "user", id: this.id(), at, text: step.text, images: [], author: step.author, steering: step.steering ?? false, synthetic: step.synthetic ?? false }, false);
+        this.put({ kind: "user", id: this.id(), at, text: step.text, images: step.images ?? [], author: step.author, steering: step.steering ?? false, synthetic: step.synthetic ?? false }, false);
         break;
       case "think":
         this.put({ kind: "thinking", id: this.id(), at, text: step.text, streaming: false, durationMs: step.ms, redacted: false }, false);
@@ -542,7 +559,7 @@ export class AgentSim {
         ? chatTurn(text, this.host.rng)
         : /\breport\b/i.test(text) && this.mode !== "plan"
           ? [think("Writing the latest results up as a report you can open.", 2400), ...boardReportSteps(this.nextReportVersion())]
-          : replyTurn(text, { repo, files, rng: this.host.rng, plan: this.mode === "plan", title: this.agent.title, branch: this.agent.branch, changed: this.files }));
+          : replyTurn(text, { repo, files, rng: this.host.rng, plan: this.mode === "plan", title: this.agent.title, branch: this.agent.branch, changed: this.files, secrets: `/home/demo/.teleflock/secrets/${this.agent.omp?.sessionId ?? this.agent.id}` }));
     this.cur = null;
     this.setState("working");
     // A new turn makes the idle recap out of date (the host stops sending it).
@@ -743,10 +760,16 @@ export class AgentSim {
     const options = q?.options ?? spec.options;
     const allowOther = (q ? q.allowOther : spec.allowOther) ?? false;
     const had = ask?.answers[ask.index];
+    const total = spec.questions?.length ?? 0;
+    // An ask form (bridge ≥ 2.9.0): Skip, Send answers so far once one has an answer, a `<booldeck>` card.
+    const answered = ask ? ask.answers.filter((x) => x !== undefined).length : 0;
+    const form = spec.form ? { canSkip: total > 1 || !!q?.card, canFinish: total > 1 && answered > 0, answered, ...(q?.card ? { card: q.card } : {}) } : {};
     const step: AskStep | undefined =
       ask && spec.questions
-        ? { index: ask.index, total: spec.questions.length, canBack: ask.index > 0, ...(had?.choices.length ? { choices: had.choices } : {}), ...(had?.text ? { text: had.text } : {}) }
+        ? { index: ask.index, total, canBack: ask.index > 0, ...(had?.choices.length ? { choices: had.choices } : {}), ...(had?.text ? { text: had.text } : {}), ...form }
         : undefined;
+    // A form's own text before the question goes with what the agent wrote.
+    const context = q?.about ? [p.context, q.about].filter(Boolean).join("\n\n") : p.context;
     const reqId = `ui-${this.agent.id}-${(++this.seq).toString(36)}`;
     const request: UiRequest = {
       id: reqId,
@@ -759,8 +782,10 @@ export class AgentSim {
       initial: spec.initial,
       plan: spec.plan,
       callId: p.toolItemId ? `call_${p.toolItemId}` : undefined,
-      context: p.context,
+      context,
       step,
+      secret: spec.secret,
+      ...(spec.media?.length ? { media: spec.media } : {}),
     };
     this.pending = { ...p, request };
     // A prompt only the terminal answers: Needs you `blocked`, nothing to answer in the app (tf-hostd's
@@ -785,7 +810,7 @@ export class AgentSim {
           kind: spec.needs ?? (kind === "planReview" ? "planReview" : kind === "confirm" ? "confirm" : kind === "editor" || kind === "input" ? "input" : "ask"),
           requestId: reqId,
           since: first ? at : (this.agent.needs?.since ?? at),
-          title: spec.title,
+          title: spec.secret ? "Secret" : spec.title,
           question: message ?? spec.title,
           detail: spec.detail ?? spec.plan?.content.split("\n")[0],
           options,
@@ -794,8 +819,9 @@ export class AgentSim {
           allowChat: spec.allowChat ?? false,
           command: spec.command,
           answerable: true,
-          context: p.context,
+          context,
           step,
+          secret: spec.secret,
         };
     const a = this.agent;
     a.state = "blocked";
@@ -832,16 +858,28 @@ export class AgentSim {
       this.raise({ ...p, ask: { index: p.ask.index - 1, answers: p.ask.answers } }, now, true, false);
       return true;
     }
-    if (p.ask && questions && !answer.cancel && !answer.chat && p.ask.index < questions.length - 1) {
-      const answers = [...p.ask.answers];
-      answers[p.ask.index] = answer;
+    // An ask form (bridge ≥ 2.9.0): Skip leaves the question unanswered, Send answers so far ends the form.
+    const formEnd = !!p.ask && !!questions && !!p.spec.form && (answer.skip === true || answer.finish === true);
+    if (formEnd && ((answer.skip && !p.request.step?.canSkip) || (answer.finish && !p.request.step?.canFinish))) {
+      throw apiError("invalid_params", answer.skip ? "This question cannot be skipped" : "This form has no answers to send yet");
+    }
+    const given = p.ask ? [...p.ask.answers] : [];
+    if (p.ask && answer.skip) given[p.ask.index] = undefined;
+    if (p.ask && questions && !answer.cancel && !answer.chat && !answer.finish && p.ask.index < questions.length - 1) {
+      if (!answer.skip) given[p.ask.index] = answer;
       this.host.session(this.agent.id, { k: "ui", request: null });
-      if (logged) this.host.activity(this.agent.id, "answered", `${author ?? "You"} answered ${this.agent.name}`, answerText(p.request.options, answer));
-      this.raise({ ...p, ask: { index: p.ask.index + 1, answers } }, now, true, false);
+      if (logged) this.host.activity(this.agent.id, "answered", `${author ?? "You"} answered ${this.agent.name}`, answer.skip ? "Skipped this question" : answerText(p.request.options, answer));
+      this.raise({ ...p, ask: { index: p.ask.index + 1, answers: given } }, now, true, false);
       return true;
     }
     this.pending = null;
-    const all = p.ask ? [...p.ask.answers.slice(0, p.ask.index), answer] : [answer];
+    // Each question's answer; a skipped one (or one Send answers so far never reached) reads as a skip.
+    const unanswered: Answer = { choices: [], cancel: false, chat: false, skip: true };
+    const all: Answer[] = formEnd
+      ? (questions ?? []).map((_, i) => given[i] ?? unanswered)
+      : p.ask
+        ? [...given.slice(0, p.ask.index).map((x) => x ?? unanswered), answer]
+        : [answer];
     const approval = p.spec.needs === "approval";
     const allowed = approval && !answer.cancel && answer.choices.some((c) => c.startsWith("Allow") || c.startsWith("Always"));
     if (p.toolItemId) {
@@ -855,6 +893,11 @@ export class AgentSim {
           } else {
             this.put({ ...item, status: "denied", durationMs: now - item.at });
           }
+        } else if (p.spec.secret) {
+          // A secret (§3.38): the call's result names the file, never what was typed.
+          const name = p.spec.secret.name ?? "SECRET";
+          const path = this.secretList.find((s) => s.name.toLowerCase() === name.toLowerCase())?.path;
+          this.put({ ...item, status: answer.cancel ? "aborted" : "ok", durationMs: now - item.at, output: answer.cancel ? `The user declined to give ${name}.` : `The user gave ${name}. It is in the file ${path ?? "(stored)"}; omp hides its value from you.` });
         } else {
           // One entry per question; questions a cancel or chat never reached stay unanswered.
           const asked = questions ?? [{ message: p.request.message ?? p.request.title, options: p.request.options }];
@@ -862,15 +905,17 @@ export class AgentSim {
             ...item,
             status: answer.cancel ? "aborted" : "ok",
             durationMs: now - item.at,
-            view: { type: "ask", questions: asked.map((q, i) => ({ question: q.message, options: q.options.map((o) => o.label), answer: all[i] && answerText(q.options, all[i]) })) },
+            view: { type: "ask", questions: asked.map((q, i) => ({ question: q.message, options: q.options.map((o) => o.label), answer: all[i] && !all[i]!.skip ? answerText(q.options, all[i]!) : undefined })) },
           });
         }
       }
     }
     this.host.session(this.agent.id, { k: "ui", request: null });
     const kind: ActivityKind = approval ? (allowed ? "approved" : "denied") : "answered";
-    const detail = answer.text ?? (answer.choices.join(", ") || (answer.chat ? "Chat about this" : answer.cancel ? "Skipped" : ""));
-    if (logged) this.host.activity(this.agent.id, kind, `${author ?? "You"} ${kind} ${this.agent.name}`, detail);
+    const detail = answer.text ?? (answer.choices.join(", ") || (answer.chat ? "Chat about this" : answer.finish ? "Sent the answers so far" : answer.skip ? "Skipped this question" : answer.cancel ? "Skipped" : ""));
+    // A secret (tf-hostd §3.38): the feed names it, never what was typed.
+    if (logged && p.spec.secret) this.host.activity(this.agent.id, kind, answer.cancel ? "Declined to give a secret" : "Gave a secret", p.spec.secret.name);
+    else if (logged) this.host.activity(this.agent.id, kind, `${author ?? "You"} ${kind} ${this.agent.name}`, detail);
     if (answer.chat) this.put({ kind: "user", id: this.id(), at: now, text: "Let's chat about this first.", images: [], author, steering: false, synthetic: false });
     this.queue = [...p.then(answer, all), ...this.queue];
     this.cur = null;
@@ -1154,7 +1199,7 @@ export class AgentSim {
   private instantLive(step: Extract<Step, { t: "user" | "todo" | "notice" | "mode" | "fail" }>, now: number): void {
     switch (step.t) {
       case "user":
-        this.put({ kind: "user", id: this.id(), at: now, text: step.text, images: [], author: step.author, steering: step.steering ?? false, synthetic: step.synthetic ?? false });
+        this.put({ kind: "user", id: this.id(), at: now, text: step.text, images: step.images ?? [], author: step.author, steering: step.steering ?? false, synthetic: step.synthetic ?? false });
         break;
       case "todo":
         this.setTodo(step.task, step.status);

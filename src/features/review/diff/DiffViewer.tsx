@@ -177,6 +177,7 @@ export function DiffViewer({ files, markdown, media, layout, wrap, collapsed, on
     rows.forEach((r, i) => r.t === "file" && m.set(r.file.path, i));
     return m;
   }, [rows]);
+  const lastFile = useMemo(() => rows.findLastIndex((r) => r.t === "file"), [rows]);
   const maxLen = useMemo(() => files.reduce((m, f) => Math.max(m, f.maxLen), 0), [files]);
   const [viewW, setViewW] = useState(0);
   const [viewH, setViewH] = useState(0);
@@ -234,6 +235,12 @@ export function DiffViewer({ files, markdown, media, layout, wrap, collapsed, on
   }, [scrollTo]); // eslint-disable-line react-hooks/exhaustive-deps
 
   const items = virtualizer.getVirtualItems();
+  // Room below the last file, as much as it is shorter than the view: a jump brings any file's
+  // header to the top. Without it the scroll stops short of a short last file, and the view (its
+  // pinned header, the file tree) stays on an earlier one.
+  const sizes = virtualizer.measurementsCache;
+  const lastFileStart = sizes[lastFile]?.start;
+  const endRoom = lastFileStart === undefined ? 0 : Math.max(0, viewH - ((sizes.at(-1)?.end ?? 0) - lastFileStart));
   // pinned header: the file owning the first visible row, unless that row is the file's own header
   const scrollTop = virtualizer.scrollOffset ?? 0;
   const first = items.length ? virtualizer.getVirtualItemForOffset(scrollTop) : undefined;
@@ -271,7 +278,7 @@ export function DiffViewer({ files, markdown, media, layout, wrap, collapsed, on
         aria-label="Diff"
         tabIndex={0}
       >
-        <div className="relative" style={{ height: virtualizer.getTotalSize(), minWidth: contentMinWidth }}>
+        <div className="relative" style={{ height: virtualizer.getTotalSize() + endRoom, minWidth: contentMinWidth }}>
           {items.map((vi) => {
             const row = rows[vi.index];
             if (!row) return null;

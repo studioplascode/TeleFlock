@@ -2,6 +2,7 @@
 import type { AskStep } from "./AskStep";
 import type { NeedsOption } from "./NeedsOption";
 import type { PlanReview } from "./PlanReview";
+import type { SecretAsk } from "./SecretAsk";
 import type { UiKind } from "./UiKind";
 
 /**
@@ -28,4 +29,16 @@ context?: string,
  * Multi-question asks (bridge ≥ 2.2.0): this question's place, Back, and the answer it
  * already has. Absent for single questions, older bridges and collab-only sessions.
  */
-step?: AskStep, };
+step?: AskStep, 
+/**
+ * The dialog asks for a secret (hosts ≥ 0.9.8 with bridge ≥ 2.9.0, §3.38): answer with
+ * `Answer.text` in a masked field, keep no draft of it. Its `kind` is then `confirm` with
+ * no options and `message` says where to answer, for apps that predate it.
+ */
+secret?: SecretAsk, 
+/**
+ * Ask forms (bridge ≥ 2.9.0): the pictures `context` and `step.card.content` show, as
+ * `data:image/…` URLs; the Markdown names the n-th as `![alt](media:<n>)`. Only here, never
+ * in `NeedsYou` (surfaces without the session's dialog show the alt text).
+ */
+media?: Array<string>, };

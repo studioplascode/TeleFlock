@@ -43,6 +43,7 @@ pub mod plugins;
 pub mod roles;
 pub mod services;
 pub mod search;
+pub mod secrets;
 pub mod scope;
 pub mod term;
 pub mod tools;
@@ -159,6 +160,39 @@ impl Ctx {
 
     pub(crate) async fn close(&self) {
         self.cancel.cancel();
+    }
+}
+
+#[cfg(test)]
+impl Ctx {
+    /// A context for tests: the board `state` over `omp` and `bridge`, a herdr client for `session`
+    /// whose server does not run, and every file under `home`. No worker of [`Ctx::create`] runs.
+    pub(crate) async fn for_test(session: &str, home: &std::path::Path, state: StateHandle, omp: OmpHandle, bridge: BridgeHandle) -> Arc<Ctx> {
+        let opts = tf_herdr::DiscoverOptions { bin: Some("/bin/false".into()), socket: Some(home.join("herdr.sock")), ..Default::default() };
+        let herdr = Arc::new(tf_herdr::HerdrClient::discover_with(Some(session), opts).await.expect("a herdr client without a server"));
+        let paths = Paths::new(home.join("tf"), true);
+        let cancel = CancellationToken::new();
+        let forward = crate::forward::Forwarder::start(&paths, cancel.clone());
+        let browser = crate::browser::Browsers::new(forward, bridge.clone(), state.clone(), cancel.clone());
+        Arc::new_cyclic(|me| Ctx {
+            herdr_session: session.to_string(),
+            herdr,
+            state,
+            omp,
+            bridge,
+            terms: term::TermRegistry::default(),
+            auto_answer: crate::autoanswer::AutoAnswers::open(&paths, session),
+            notify: crate::notify::Notifier::load(&paths.home, cancel.clone()),
+            chats: crate::chats::ChatRoot::new(&paths.home.join("chats")),
+            tools: tools::Tools::load(paths.home.join("tools.json"), false),
+            paths,
+            relay_port: 0,
+            sessions: SessionSubs::default(),
+            browser,
+            cancel,
+            me: me.clone(),
+            daemon: Weak::new(),
+        })
     }
 }
 

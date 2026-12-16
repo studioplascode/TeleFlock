@@ -22,6 +22,7 @@ declare module "bun:test" {
     toBeLessThanOrEqual(n: number): R;
     toBeCloseTo(n: number, digits?: number): R;
     toContain(item: unknown): R;
+    toContainEqual(item: unknown): R;
     toHaveLength(n: number): R;
     toMatch(re: RegExp | string): R;
     toThrow(expected?: unknown): R;
@@ -30,6 +31,7 @@ declare module "bun:test" {
   export const expect: {
     (actual: unknown): Matchers;
     stringContaining(sub: string): unknown;
+    objectContaining(sub: object): unknown;
     any(ctor: unknown): unknown;
   };
   export function describe(name: string, fn: () => void): void;

@@ -36,8 +36,8 @@ function AnswerBurst() {
 
 /**
  * Ctrl+J "answer next" overlay: cycles blocked agents oldest-first with their context.
- * 1…N answer (Other is N+1) · ← previous question of a multi-question ask · Tab/J/K move · Enter opens
- * the session · Esc closes.
+ * 1…N answer (Other is N+1) · ← previous question of a multi-question ask · S skips a form's question ·
+ * Tab/J/K move · Enter opens the session · Esc closes.
  */
 export function AnswerNextHud() {
   const open = useUi((s) => s.answerNextOpen);
@@ -109,8 +109,8 @@ export function AnswerNextHud() {
   };
 
   const needs = agent?.needs;
-  // number keys: the options plus Other (N+1); none for input requests or terminal-only prompts
-  const keyCount = needs?.answerable ? needsOptions(needs).length + (needs.allowOther ? 1 : 0) : 0;
+  // number keys: the options plus Other (N+1); none for input requests, terminal-only prompts or a secret
+  const keyCount = needs?.answerable && !needs.secret ? needsOptions(needs).length + (needs.allowOther ? 1 : 0) : 0;
   const index = cur ? inbox.indexOf(cur) : -1;
   return (
     <Dialog open={open} onOpenChange={setOpen}>
@@ -206,6 +206,11 @@ export function AnswerNextHud() {
                 {needs?.answerable && needs.step?.canBack && (
                   <span>
                     <Kbd>←</Kbd> previous question
+                  </span>
+                )}
+                {needs?.answerable && needs.step?.canSkip && (
+                  <span>
+                    <Kbd>S</Kbd> skip question
                   </span>
                 )}
                 <span>

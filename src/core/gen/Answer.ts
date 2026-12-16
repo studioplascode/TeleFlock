@@ -21,4 +21,19 @@ chat: boolean,
  * Ask tool: back to the previous question (only when the dialog's `step.canBack`), which
  * comes up again with the answer it had. Hosts < 0.8.0 ignore it.
  */
-back?: boolean, };
+back?: boolean, 
+/**
+ * Ask forms: leave this question unanswered and go on (only when the dialog's
+ * `step.canSkip`, hosts ≥ 0.9.8); the form keeps its other answers.
+ */
+skip?: boolean, 
+/**
+ * Ask forms: end the form now with the answers given so far (only when the dialog's
+ * `step.canFinish`, hosts ≥ 0.9.8).
+ */
+finish?: boolean, 
+/**
+ * A declinable form (MCP elicitation): refuse it (only when the dialog's
+ * `step.canDecline`, hosts ≥ 0.9.8); `cancel` only closes it.
+ */
+decline?: boolean, };
