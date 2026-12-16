@@ -1187,6 +1187,7 @@ fn initial_info(session: &str, relay_port: u16, relay: bool) -> HostInfo {
         priority: None,
         // `set_agent_mesh`, by `crate::mesh`.
         agent_mesh: None,
+        best_of: None,
     }
 }
 

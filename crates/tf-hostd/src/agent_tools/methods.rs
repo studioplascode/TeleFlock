@@ -291,6 +291,7 @@ fn draft_of(a: &Automation) -> AutomationDraft {
         name: a.name.clone(),
         enabled: a.enabled,
         schedule: a.schedule.clone(),
+        triggers: Some(a.triggers.clone()),
         cwd: a.cwd.clone(),
         worktree: a.worktree,
         worktree_mode: a.worktree_mode,
@@ -503,7 +504,7 @@ impl Call {
             Self::Automation(ch) => {
                 let mut q = format!("Allow {who} to {}", ch.words());
                 if let (Some(d), Action::Create | Action::Update) = (&ch.draft, ch.action) {
-                    let desc = crate::automations::preview(&d.schedule).description.unwrap_or_else(|| d.schedule.clone());
+                    let desc = draft_words(d);
                     q.push_str(&format!(" ({desc}, in {}): “{}”", d.cwd, clip(&d.prompt, 200)));
                 }
                 q.push('?');
@@ -572,6 +573,8 @@ async fn compose(c: &Caller, a: &AutomationArgs, current: Option<&Automation>) -
                 name: required(a.name.clone(), "name")?,
                 enabled: true,
                 schedule: required(a.schedule.clone(), "schedule")?,
+                // Saved as its one trigger, a schedule.
+                triggers: None,
                 cwd: cwd.display().to_string(),
                 worktree: mode != AutomationWorktreeMode::InPlace,
                 worktree_mode: Some(mode),
@@ -591,6 +594,8 @@ async fn compose(c: &Caller, a: &AutomationArgs, current: Option<&Automation>) -
     }
     if let Some(s) = a.schedule.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
         d.schedule = s.to_string();
+        // Saving puts it in place of the schedule triggers and keeps the other triggers.
+        d.triggers = None;
     }
     if let Some(p) = &a.prompt {
         d.prompt = p.trim().to_string();
@@ -623,11 +628,22 @@ async fn compose(c: &Caller, a: &AutomationArgs, current: Option<&Automation>) -
     if let Some(e) = a.enabled {
         d.enabled = e;
     }
-    check_schedule(&d.schedule)?;
+    if d.triggers.is_none() {
+        check_schedule(&d.schedule)?;
+    }
     if d.prompt.is_empty() && !d.plan {
         return Err(invalid("give `prompt`: what the automation's agent starts with"));
     }
     Ok(d)
+}
+
+/// What starts the automation `d` saves, for the approval question and the activity feed: its
+/// triggers, or the schedule that replaces its schedule triggers.
+fn draft_words(d: &AutomationDraft) -> String {
+    match &d.triggers {
+        Some(ts) => text::triggers_words(ts, now_ms(), &cron::local_tz()),
+        None => crate::automations::preview(&d.schedule).description.unwrap_or_else(|| d.schedule.clone()),
+    }
 }
 
 /// A compact card for `details`.
@@ -749,7 +765,7 @@ async fn change(c: &Caller, ch: Change, how: String, now: Millis, tz: &TimeZone)
     let (text, details, kind, verb) = match ch.action {
         Action::Run => {
             let cur = ch.current.as_ref().expect("prepared");
-            let run = a.run_now(&c.ctx, &cur.id).await?;
+            let run = a.run_now(&c.ctx, &cur.id, None).await?;
             let text = format!("Ran automation {name} now: {}.", text::run_words(&run));
             (text, json!({ "run": run }), ActivityKind::Started, "ran")
         }
@@ -778,8 +794,14 @@ async fn change(c: &Caller, ch: Change, how: String, now: Millis, tz: &TimeZone)
             (text, json!({ "automation": saved }), kind, verb)
         }
     };
-    let schedule = ch.draft.as_ref().map(|d| d.schedule.clone()).or_else(|| ch.current.as_ref().map(|a| a.schedule.clone())).unwrap_or_default();
-    let desc = crate::automations::preview(&schedule).description.unwrap_or(schedule);
+    let desc = clip(
+        &match (&ch.draft, &ch.current) {
+            (Some(d), _) => draft_words(d),
+            (None, Some(cur)) => text::triggers_words(&cur.triggers, now, tz),
+            (None, None) => String::new(),
+        },
+        200,
+    );
     Ok(Reply {
         text,
         details,

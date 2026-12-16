@@ -6,11 +6,14 @@ import { Button, EmptyState, IconButton, PageHeader, Skeleton, useIsMobile, useN
 import { HostPicker } from "@/features/dispatch/RepoBar";
 import { MobileHeader } from "@/features/shell/MobileHeader";
 import { AutomationCard } from "./AutomationCard";
-import { AutomationEditor } from "./AutomationEditor";
+import { AutomationEditor, type AutomationEditorProps } from "./AutomationEditor";
 import { OutdatedHost, SchedulerBanner } from "./parts";
 import { RunsList } from "./RunsList";
 import { useAutomationsPrefs } from "./store";
 import { useAutomations } from "./useAutomations";
+
+/** What the host offers an editor, as the list said when it opened. */
+type EditorHost = Pick<AutomationEditorProps, "timezone" | "worktreeModes" | "triggerKinds" | "fireCommand">;
 
 /** Route `#/automations[/:hostId]`: one host's scheduled agents, its scheduler status and run history. */
 export function AutomationsView({ hostId: routeHost }: { hostId?: string }) {
@@ -40,7 +43,7 @@ export function AutomationsView({ hostId: routeHost }: { hostId?: string }) {
 
   const q = useAutomations(hostId);
   const now = useNow(15_000);
-  const [editor, setEditor] = useState<{ key: number; automation?: Automation; open: boolean } | null>(null);
+  const [editor, setEditor] = useState<{ key: number; automation?: Automation; open: boolean; host: EditorHost } | null>(null);
   const [runFilter, setRunFilter] = useState("all");
   // Filters and the editor belong to one host.
   const [filterHost, setFilterHost] = useState(hostId);
@@ -49,7 +52,13 @@ export function AutomationsView({ hostId: routeHost }: { hostId?: string }) {
     setRunFilter("all");
     setEditor(null);
   }
-  const openEditor = (automation?: Automation) => setEditor((e) => ({ key: (e?.key ?? 0) + 1, automation, open: true }));
+  // What the host offers is read once, when the editor opens: a failed poll (which drops the list) must not turn an open
+  // editor into another one (an older host's schedule-only form) and change what Save sends.
+  const openEditor = (automation?: Automation) => {
+    const list = q.data;
+    const host: EditorHost = { timezone: list?.scheduler.timezone, worktreeModes: list?.worktreeModes, triggerKinds: list?.triggerKinds, fireCommand: list?.fireCommand };
+    setEditor((e) => ({ key: (e?.key ?? 0) + 1, automation, open: true, host }));
+  };
   const showRuns = (id: string) => {
     setRunFilter(id);
     requestAnimationFrame(() => document.getElementById("automation-runs")?.scrollIntoView({ behavior: "smooth", block: "start" }));
@@ -118,7 +127,11 @@ export function AutomationsView({ hostId: routeHost }: { hostId?: string }) {
             <EmptyState
               icon={<Clock3 />}
               title="No automations yet"
-              description="Have this host start an omp agent on a schedule: a nightly dependency audit, a weekday standup summary, a weekly flaky-test triage."
+              description={
+                data.triggerKinds
+                  ? "Have this host start an omp agent on a schedule or when something happens: a nightly dependency audit, a review of every pull request that asks you for one, a run your deploy script fires."
+                  : "Have this host start an omp agent on a schedule: a nightly dependency audit, a weekday standup summary, a weekly flaky-test triage."
+              }
               action={
                 <Button variant="primary" icon={<Plus />} onClick={() => openEditor()}>
                   New automation
@@ -128,12 +141,22 @@ export function AutomationsView({ hostId: routeHost }: { hostId?: string }) {
             />
           ) : (
             data.automations.map((a) => (
-              <AutomationCard key={a.id} hostId={hostId} automation={a} home={home} now={now} onEdit={() => openEditor(a)} onHistory={() => showRuns(a.id)} onChanged={q.reload} />
+              <AutomationCard
+                key={a.id}
+                hostId={hostId}
+                automation={a}
+                home={home}
+                now={now}
+                withTriggers={!!data.triggerKinds}
+                onEdit={() => openEditor(a)}
+                onHistory={() => showRuns(a.id)}
+                onChanged={q.reload}
+              />
             ))
           )}
         </section>
         {(data.automations.length > 0 || data.runs.length > 0) && (
-          <RunsList hostId={hostId} runs={data.runs} automations={data.automations} filter={runFilter} onFilter={setRunFilter} className="mt-3" />
+          <RunsList hostId={hostId} runs={data.runs} automations={data.automations} filter={runFilter} onFilter={setRunFilter} withTriggers={!!data.triggerKinds} className="mt-3" />
         )}
       </>
     );
@@ -144,8 +167,7 @@ export function AutomationsView({ hostId: routeHost }: { hostId?: string }) {
       key={editor.key}
       hostId={hostId}
       automation={editor.automation}
-      timezone={data?.scheduler.timezone}
-      worktreeModes={data?.worktreeModes}
+      {...editor.host}
       hostName={hostName}
       open={editor.open}
       onOpenChange={(open) => setEditor((e) => e && { ...e, open })}
@@ -186,7 +208,7 @@ export function AutomationsView({ hostId: routeHost }: { hostId?: string }) {
         kicker="Schedules"
         title="Automations"
         meta={hostPicker}
-        description={`omp agents ${hostName || "a host"} starts on a schedule, in a fresh worktree each run, in a worktree of their own or in place, whether or not an app is connected.`}
+        description={`omp agents ${hostName || "a host"} starts ${data?.triggerKinds ? "on a schedule, on GitHub events or when fired" : "on a schedule"}, in a fresh worktree each run, in a worktree of their own or in place, whether or not an app is connected.`}
         actions={
           canCreate && !q.outdated ? (
             <Button variant="primary" icon={<Plus />} onClick={() => openEditor()}>

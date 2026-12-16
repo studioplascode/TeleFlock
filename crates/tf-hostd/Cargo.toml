@@ -56,6 +56,9 @@ aes-gcm = "0.10"
 zeroize = "1"
 # Find in a session / search every session (find/): substring search, already in Cargo.lock through serde_json.
 memchr = "2"
+# GitHub triggers' `matches` filters (automations/github.rs): whole-value regular expressions,
+# already in Cargo.lock through env_filter and tauri-utils.
+regex = "1"
 
 [target.'cfg(not(target_os = "linux"))'.dependencies]
 sysinfo = { version = "0.39", default-features = false, features = ["system", "disk"] }

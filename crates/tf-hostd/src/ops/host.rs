@@ -1312,6 +1312,8 @@ pub async fn probe_info(ctx: &Ctx) -> HostInfo {
         priority: None,
         // Kept by the state store (`set_info`): omp's agent mesh on this host (`crate::mesh`).
         agent_mesh: None,
+        // This daemon judges fan-outs (`fanout.bestOf`, §3.39).
+        best_of: Some(true),
     }
 }
 

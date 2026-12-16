@@ -204,6 +204,9 @@ wire_struct! {
         /// omp's agent mesh on this host (§3.34, hosts ≥ 0.9.8): what `host.agentMesh` holds now,
         /// so apps fetch it again when it moves. Absent from older daemons.
         pub agent_mesh: Option<crate::mesh::AgentMeshInfo>,
+        /// `true` on daemons that run a fan-out's best of (`fanout.bestOf`, hosts ≥ 0.9.11), so
+        /// apps offer "Use the best of these" only there.
+        pub best_of: Option<bool>,
     }
 }
 

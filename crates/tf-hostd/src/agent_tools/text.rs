@@ -3,7 +3,7 @@
 
 use jiff::tz::TimeZone;
 use tf_proto::model::{ActivityEvent, Agent, Column, HerdrState, Workspace};
-use tf_proto::{AccountLimits, Automation, AutomationRun, AutomationRunStatus, AutomationWorktreeMode, LimitStatus, Millis, UsageInsights, UsageLive};
+use tf_proto::{AccountLimits, Automation, AutomationRun, AutomationRunStatus, AutomationTriggerSpec, AutomationWorktreeMode, LimitStatus, Millis, UsageInsights, UsageLive};
 
 use crate::util::clip;
 
@@ -206,7 +206,7 @@ pub fn agent_detail(a: &Agent, ws: Option<&Workspace>, me: &str, now: Millis, tz
     out
 }
 
-/// The automations, their schedules, next runs and recent runs.
+/// The automations, their triggers, next runs and recent runs.
 pub fn automations(list: &[Automation], runs: &[AutomationRun], tz_name: &str, now: Millis, tz: &TimeZone) -> String {
     if list.is_empty() {
         return format!("No automations on this host (times are {tz_name}). Create one with teleflock_automation create.");
@@ -237,9 +237,28 @@ fn mode_words(a: &Automation) -> String {
     }
 }
 
+/// What starts an automation: its triggers joined by `; `, "only Run now" without one.
+pub fn triggers_words(triggers: &[AutomationTriggerSpec], now: Millis, tz: &TimeZone) -> String {
+    if triggers.is_empty() {
+        return "only Run now".into();
+    }
+    let words: Vec<String> = triggers
+        .iter()
+        .map(|t| match t {
+            AutomationTriggerSpec::Schedule { cron } => match crate::automations::preview(cron).description {
+                Some(desc) => format!("`{cron}` ({desc})"),
+                None => format!("`{cron}`"),
+            },
+            AutomationTriggerSpec::Once { at } => format!("once {}", clock(*at, now, tz)),
+            AutomationTriggerSpec::Github { repo, event, actions, filters } => format!("GitHub: {}", crate::automations::github::trigger_words(repo.as_deref(), *event, actions, filters)),
+            AutomationTriggerSpec::Api {} => "tf-hostd fire".into(),
+        })
+        .collect();
+    words.join("; ")
+}
+
 pub fn automation_line(a: &Automation, now: Millis, tz: &TimeZone) -> String {
-    let desc = crate::automations::preview(&a.schedule).description.unwrap_or_default();
-    let mut out = format!("- {} (id {}) · {} · `{}`{} · {}", a.name, a.id, if a.enabled { "on" } else { "off" }, a.schedule, if desc.is_empty() { String::new() } else { format!(" ({desc})") }, mode_words(a));
+    let mut out = format!("- {} (id {}) · {} · {} · {}", a.name, a.id, if a.enabled { "on" } else { "off" }, triggers_words(&a.triggers, now, tz), mode_words(a));
     if let Some(n) = a.next_run_at {
         out.push_str(&format!(" · next {}", when(n, now, tz)));
     }
@@ -409,5 +428,34 @@ mod tests {
         assert_eq!(clock(now - 30 * 86_400_000, now, &tz), "2025-11-07 14:00");
         assert_eq!(when(now - 240_000, now, &tz), "13:56 (4m ago)");
         assert_eq!(when(now + 3_600_000, now, &tz), "15:00 (in 1h 00m)");
+    }
+
+    #[test]
+    fn an_automation_lists_every_trigger_it_has() {
+        use tf_proto::{GithubAction, GithubEvent, GithubField, GithubFilter, GithubOp};
+        let tz = TimeZone::UTC;
+        let now = 1_765_116_000_000; // 2025-12-07 14:00 UTC (a Sunday)
+        let filter = |field, values: &[&str]| GithubFilter { field, op: GithubOp::Equals, values: values.iter().map(|v| v.to_string()).collect() };
+        let triggers = [
+            AutomationTriggerSpec::Schedule { cron: "0 9 * * 1-5".into() },
+            AutomationTriggerSpec::Once { at: now + 86_400_000 },
+            AutomationTriggerSpec::Github {
+                repo: Some("demo/teleflock".into()),
+                event: GithubEvent::PullRequest,
+                actions: vec![GithubAction::ReadyForReview],
+                filters: vec![filter(GithubField::Author, &["mara-lind"]), filter(GithubField::Reviewers, &["@me"])],
+            },
+            AutomationTriggerSpec::Github { repo: None, event: GithubEvent::Issue, actions: vec![], filters: vec![] },
+            AutomationTriggerSpec::Api {},
+        ];
+        let words = triggers_words(&triggers, now, &tz);
+        let parts: Vec<&str> = words.split("; ").collect();
+        assert!(parts[0].starts_with("`0 9 * * 1-5` ("), "{words}");
+        assert_eq!(parts[1], "once Mon 14:00");
+        assert_eq!(parts[2], "GitHub: Pull requests of demo/teleflock: ready for review");
+        assert_eq!(parts[3], "Author equals mara-lind, Reviewers equals @me");
+        assert_eq!(parts[4], "GitHub: Issues of the folder's GitHub repository: any action");
+        assert_eq!(parts[5], "tf-hostd fire");
+        assert_eq!(triggers_words(&[], now, &tz), "only Run now");
     }
 }

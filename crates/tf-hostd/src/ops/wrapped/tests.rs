@@ -144,6 +144,7 @@ fn run(at: i64, status: AutomationRunStatus) -> AutomationRun {
         path: None,
         worktree_mode: None,
         error: None,
+        event: None,
     }
 }
 

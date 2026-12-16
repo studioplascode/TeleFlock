@@ -1,13 +1,17 @@
-import { ArrowUpCircle, CircleAlert, CircleCheck, FolderOpen, GitBranch, GitBranchPlus, Globe2, Server } from "lucide-react";
+import { ArrowUpCircle, CalendarClock, CircleAlert, CircleCheck, CircleDot, FolderOpen, GitBranch, GitBranchPlus, GitPullRequest, Globe2, Repeat, Server, Tag, Webhook } from "lucide-react";
 import type { ReactNode } from "react";
 import { navigate, useHostState } from "@/core";
-import type { AutomationRun, AutomationScheduler, AutomationWorktreeMode } from "@/core/gen";
+import type { AutomationRun, AutomationScheduler, AutomationTriggerKind, AutomationWorktreeMode, GithubEvent } from "@/core/gen";
 import { Button, Chip, EmptyState, Tile, cn } from "@/design";
 import { CopyCommand } from "@/features/hosts/CopyCommand";
 import { RUN_STATUS, TRIGGER_LABEL, formatWhen } from "./format";
 
 /** Each worktree mode's icon: a fresh branch, its own branch, the folder. */
 export const MODE_ICON: Record<AutomationWorktreeMode, ReactNode> = { perRun: <GitBranchPlus />, dedicated: <GitBranch />, inPlace: <FolderOpen /> };
+
+/** Each trigger kind's icon, and a GitHub trigger's by its event. */
+export const TRIGGER_ICON: Record<AutomationTriggerKind, ReactNode> = { schedule: <Repeat />, once: <CalendarClock />, github: <GitPullRequest />, api: <Webhook /> };
+export const EVENT_ICON: Record<GithubEvent, ReactNode> = { pullRequest: <GitPullRequest />, issue: <CircleDot />, release: <Tag /> };
 
 /**
  * The OS mechanism behind `AutomationScheduler.kind` (`daemon` has none): what it is called and what it does. A login item cannot
@@ -72,7 +76,7 @@ export function SchedulerBanner({ scheduler, className }: { scheduler: Automatio
 export function RunChip({ hostId, run, className }: { hostId: string; run: AutomationRun; className?: string }) {
   const live = useHostState(hostId)?.agents.some((a) => a.id === run.agentId) ?? false;
   const meta = RUN_STATUS[run.status];
-  const title = [`${meta.label} · ${TRIGGER_LABEL[run.trigger]} · ${formatWhen(run.at)}`, run.error, run.agentId && !live ? "The agent has since closed" : null].filter(Boolean).join("\n");
+  const title = [`${meta.label} · ${TRIGGER_LABEL[run.trigger]} · ${formatWhen(run.at)}`, run.event?.summary, run.error, run.agentId && !live ? "The agent has since closed" : null].filter(Boolean).join("\n");
   const chip = (
     <Chip tone={meta.tone} className={cn("max-w-full", className)}>
       <span className="truncate">{meta.label}</span>

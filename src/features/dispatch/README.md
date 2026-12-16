@@ -111,10 +111,17 @@ scales images > 3 MB to ≤ 2560 px and adds them within the caps, as the sessio
   its menu leaves out the branches of Dispatch's worktrees, `dispatchBranches`, and old
   `dispatch/*` ones). The last target, the last repo per target and each thread's mode are
   remembered. Picking a repo (chip menu, empty-state chips, Browse…) or a mode puts focus in the
-  task box. With no recent repos the empty state offers "Browse for a repository…". Under the
-  composer: "New worktree" / "Fan out" (not for a folder that is no repository) open those dialogs prefilled with the
-  host, repo (and the current draft for Fan out). The composer block is a `data-toast-anchor`: toasts
-  (a persistent needs-you one too) sit above it, never over the task box or its send button.
+  task box. With no recent repos the empty state offers "Browse for a repository…". Beside the
+  send button (phones: right under the composer, so the footer keeps the model pill readable),
+  "Fan out" (`Split`, tooltip `ACTIONS.fanOut`; repository threads only, single host or Auto, never
+  a chat or a folder that is no repository) hands the task
+  to the Fan out dialog: host (Auto: the host the next send would go to), repo and the current
+  draft's text, on its task step (`openDialog({ kind: "fanOut", …, handoff })`). Once a variant
+  got the task, the dialog clears that Dispatch draft's text if it still holds what it took
+  (images and files stay). Under the composer: "New worktree" (not for a folder that is no
+  repository) opens that dialog prefilled with the host and repo. The composer block is a
+  `data-toast-anchor`: toasts (a persistent needs-you one too) sit above it, never over the task
+  box or its send button.
 - In this folder (`inPlace[threadKey]`, per thread; `folders[threadKey]` for a folder that is no
   repository root, which always runs in place and has "New worktree" disabled with "Not a
   repository root"): each message is `agent.start { target: { kind: "cwd", cwd: <root or folder>,
@@ -137,7 +144,7 @@ scales images > 3 MB to ≤ 2560 px and adds them within the caps, as the sessio
   start chats (`chatRefusal`): a host whose daemon has no `HostInfo.chats` (`CHATS_NEED_UPDATE`
   words, the update hint as tooltip) or that was never heard from ("offline"), a group none of
   whose hosts start chats. Picked, the chip reads "No folder · chat", there is no base chip, no
-  trust and no New worktree / Fan out offers, and the hint, placeholder and empty thread say each
+  trust and no Fan out button or New worktree link, and the hint, placeholder and empty thread say each
   message starts an omp agent in a new folder of its own on the host (under `HostInfo.chats`), no
   repository. Images, videos, large pastes, templates, plan and More agent options work as for a
   repository. A send is `agent.start { target: { kind: "chat" }, spec }` with the same spec as a

@@ -90,7 +90,8 @@ pub(crate) struct Opened {
 ///   herdr's path, or on a new branch of that name from the default base when the branch is gone
 ///   too;
 /// - none, or one of another repository (the automation's folder changed): a new one on
-///   `automation/<slug>` (`-2`…`-5` when taken) from the default base. The other stays where it is.
+///   `automation/<slug>` (`-2`…`-5` while taken, `super::name_in_use`) from the default base. The
+///   other stays where it is.
 ///
 /// `opened` names the workspace a worktree made now shows in, and whether herdr opened it now.
 pub(crate) async fn ensure(maker: &impl Maker, owner: &Owner<'_>, current: Option<&AutomationWorktree>) -> Result<Own, ApiError> {
@@ -132,7 +133,7 @@ pub(crate) async fn ensure(maker: &impl Maker, owner: &Owner<'_>, current: Optio
     let (w, pane) = loop {
         let branch = if attempt == 1 { base.clone() } else { format!("{base}-{attempt}") };
         match maker.checkout(&params(&branch, false)).await {
-            Err(e) if e.code == "branch_exists" && attempt < super::BRANCH_ATTEMPTS => attempt += 1,
+            Err(e) if super::name_in_use(&e) && attempt < super::BRANCH_ATTEMPTS => attempt += 1,
             other => break other?,
         }
     };
@@ -676,6 +677,8 @@ mod tests {
 
     fn automation(id: &str, name: &str, mode: AutomationWorktreeMode, own: Option<&str>) -> Automation {
         Automation {
+            triggers: vec![],
+            watches: vec![],
             id: id.into(),
             name: name.into(),
             enabled: true,
@@ -702,6 +705,7 @@ mod tests {
 
     fn run(auto: &str, at: i64, branch: Option<&str>, path: &str) -> AutomationRun {
         AutomationRun {
+            event: None,
             id: format!("ar{at}"),
             automation_id: auto.into(),
             at,
@@ -850,6 +854,7 @@ mod tests {
 
         let saved = Automation { cwd: cwd.clone(), dedicated: Some(own.clone()), ..automation("au1", "Weekly triage", AutomationWorktreeMode::Dedicated, None) };
         let draft = |enabled: bool| AutomationDraft {
+            triggers: None,
             id: Some(saved.id.clone()),
             name: saved.name.clone(),
             enabled,

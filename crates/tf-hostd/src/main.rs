@@ -40,6 +40,25 @@ enum Cmd {
     /// Start the daemon detached unless it is running, then exit (the boot service runs this:
     /// a systemd timer, a launchd agent or a Task Scheduler task).
     Ensure,
+    /// Fire an automation that has an API trigger: start its run now, from a script, CI or an
+    /// alert (over ssh too). Starts the daemon when it is not running, then waits for the run's
+    /// launch. Exit status 0 when the run started, 1 when it did not (why on stderr), 2 on bad
+    /// arguments.
+    Fire {
+        /// The automation: its id (TeleFlock shows the command with it), or its name when no
+        /// other automation on this host has that name.
+        automation: String,
+        /// Text for this run: it reaches the agent after the prompt, as data (at most 128 KiB).
+        #[arg(long, conflicts_with = "text_file")]
+        text: Option<String>,
+        /// Read that text from a file (`-`: standard input).
+        #[arg(long, value_name = "PATH|-")]
+        text_file: Option<std::path::PathBuf>,
+        /// Print the daemon's answer as one JSON line (`{"ok":true,"run":…,"name":…,"agent":…}` or
+        /// `{"ok":false,"error":…}`) instead of a sentence.
+        #[arg(long)]
+        json: bool,
+    },
     /// Run a command, a login shell or a tool on another host through a TeleFlock app
     /// (`tf-forward <name> [-t|-T] [--cwd DIR] [--] [command…]`, `tf-forward --list`).
     #[command(disable_help_flag = true)]
@@ -78,9 +97,16 @@ fn main() {
         }
         Some(Cmd::Stop { force }) => tf_hostd::attach::stop(paths, force),
         Some(Cmd::Ensure) => tf_hostd::attach::ensure(paths, cli.relay_port),
+        Some(Cmd::Fire { automation, text, text_file, json }) => match tf_hostd::attach::fire_text(text, text_file.as_deref()) {
+            Ok(text) => tf_hostd::attach::fire(paths, &automation, text, json, cli.relay_port),
+            Err(e) => {
+                eprintln!("tf-hostd: {e}");
+                Ok(2)
+            }
+        },
         Some(Cmd::Forward { args }) => tf_hostd::forward::cli::main(args),
         None => {
-            eprintln!("tf-hostd: missing command (daemon | attach | ensure | stop | --version)");
+            eprintln!("tf-hostd: missing command (daemon | attach | ensure | stop | fire | --version)");
             Ok(2)
         }
     };
