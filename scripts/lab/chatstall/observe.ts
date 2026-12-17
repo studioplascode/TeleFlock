@@ -482,8 +482,11 @@ async function main(): Promise<number> {
 		const s = await call("session.open", { agentId, limit: 300 }, 60_000);
 		const items: Json[] = s.items ?? [];
 		const last = [...items].reverse().find(r => ["assistant", "tool", "thinking", "user"].includes(r.kind));
-		const mirror = order.map(id => JSON.stringify(rows.get(id)));
-		const diffs = items.filter((r, i) => JSON.stringify(r) !== mirror[i]).length + Math.abs(items.length - mirror.length);
+		// By content: a fresh open's rows may list their keys in another order than the live events.
+		const canonical = (row: unknown) =>
+			JSON.stringify(row, (_key, v) => (v && typeof v === "object" && !Array.isArray(v) ? Object.fromEntries(Object.entries(v).sort(([a], [b]) => (a < b ? -1 : a > b ? 1 : 0))) : v));
+		const mirror = order.map(id => canonical(rows.get(id)));
+		const diffs = items.filter((r, i) => canonical(r) !== mirror[i]).length + Math.abs(items.length - mirror.length);
 		fresh = { rows: items.length, final: !!last && last.kind === "assistant" && !last.streaming && String(last.text).includes(FINAL_END), rows_differing_from_mirror: diffs };
 		note("check", `fresh session.open: ${items.length} rows, final answer ${fresh.final ? "present" : "MISSING"}, ${diffs} rows differ from the observed mirror`);
 	} catch (e) {

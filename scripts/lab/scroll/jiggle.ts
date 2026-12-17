@@ -8,7 +8,8 @@
  * Chromium) and in WebKitGTK (TeleFlock's engine on Linux, WebKit like macOS's), puts the transcript
  * in each mode, records what every frame painted (probe.js) and checks:
  *   follow      following the bottom: no row on screen ever moves down (the view moving up), so
- *               nothing overshoots and comes back;
+ *               nothing overshoots and comes back; and the view keeps up with the bottom: it never
+ *               sits still above the content's end (3 frames or more), so what comes in comes into view;
  *   below-card  scrolled up, the live task card just above the view: the row at the top of the view
  *               stays where it is (±0.5 px);
  *   in-card     scrolled up into the live task card: the same;
@@ -18,14 +19,28 @@
  *               worth a frame) into the band again, while live rows come in at the bottom; two pages
  *               must come in, and the row at the view's top holds still between the reader's steps
  *               (after each, the row at the top then).
+ *   open        navigating into a long transcript (from the board, by the address, as the sidebar
+ *               does) lands on its last rows: no room in view below them once they are in, though the
+ *               list was sized on estimates first (docs, reconnect and pricing, twice each).
  * One PASS/FAIL line per engine and mode, exit status 1 on any FAIL.
  * `--churn ms`: besides, every `ms` a row above the view, across its top edge, on screen (follow) or
  * below it changes size by a fractional amount (a spacer in or out): the scroll logic alone must
  * hold the view, whatever the rows do.
+ * `--reduced-motion [both|os|app]`: the app with reduced motion, as the user gets it: `os` the
+ * system's preference (Chromium: `prefers-reduced-motion: reduce` emulated; WebKitGTK: GTK's
+ * animations off, which it reports as that preference), `app` the app's own setting (Settings →
+ * Appearance → Animation depends on power, Reduced on battery, the laptop on battery), `both` (the
+ * default) the two. Every line names the motion level the app ran at (html[data-motion]); a run
+ * whose level is not the one asked for fails.
  *
- * Usage: bun scripts/lab/scroll/jiggle.ts [--engines chromium,webkit] [--modes follow,below-card,in-card,older]
+ * Usage: bun scripts/lab/scroll/jiggle.ts [--engines chromium,webkit] [--modes follow,below-card,in-card,older,open]
  *          [--seconds 60] [--busy 24] [--churn 0] [--width 1400] [--height 900] [--url http://127.0.0.1:1461/]
- *          [--out results.json] [--trace] [--dpr 1]
+ *          [--out results.json] [--trace] [--dpr 1] [--route agent/forge/pool] [--layouts] [--reduced-motion both]
+ * Every line counts the "ResizeObserver loop completed with undelivered notifications" errors of the
+ * recording (a box's size change the browser held to the next frame). `--layouts` (Chromium): the run
+ * traced, its layouts and style recalculations per frame and which script forced them (`layoutWork`),
+ * and which resize observers were told what in a loop's frame and the next (`RO_SPY`). `--route`: the
+ * session to open (`agent/forge/kanban` is the demo's first).
  * `--modes quantum`: only what the engine keeps of a scroll position (written, read back) and the
  * limit that makes; every result carries it, and the limit in its line: half the scroll step the
  * engine keeps (the list goes to the nearest kept position, a fraction of a row's change is left
@@ -50,13 +65,36 @@ const arg = (name: string, def: string) => {
   return i > 0 && process.argv[i + 1] ? (process.argv[i + 1] as string) : def;
 };
 const engines = arg("engines", "chromium,webkit").split(",");
-const modes = arg("modes", "follow,below-card,in-card,older").split(",");
+const modes = arg("modes", "follow,below-card,in-card,older,open").split(",");
 const seconds = Number(arg("seconds", "60"));
 const busy = Number(arg("busy", "24"));
 const churn = Number(arg("churn", "0"));
 const trace = process.argv.includes("--trace");
+/** Chromium: trace the run for its layout work, and spy on resize observers (`layoutWork`, `RO_SPY`). */
+const layouts = process.argv.includes("--layouts");
+/** The session the lab opens (`#/…`); the busy one by default. */
+const route = arg("route", "agent/forge/pool");
+/** Reduced motion (`--reduced-motion`): from the system's preference, the app's own setting, or both; null: the app's default level. */
+const reduced = (() => {
+  const i = process.argv.indexOf("--reduced-motion");
+  if (i < 0) return null;
+  const v = process.argv[i + 1];
+  return v === "os" || v === "app" || v === "both" ? v : "both";
+})();
+const reducedOs = reduced === "os" || reduced === "both";
+const reducedApp = reduced === "app" || reduced === "both";
+/**
+ * In the page before the app (`--reduced-motion app`): Settings → Appearance → Animation depends on
+ * power with Reduced on battery (the demo's saved settings), and the motion store as the app saved it
+ * last (its first paint's level), the laptop on battery (`?power=battery`).
+ */
+const APP_REDUCED = `try {
+  const saved = JSON.parse(localStorage.getItem("tf.demo.settings") || "{}");
+  localStorage.setItem("tf.demo.settings", JSON.stringify({ ...saved, motion: "system", motionOnBattery: "reduced", motionSaver: true }));
+  localStorage.setItem("tf.motion", JSON.stringify({ state: { preference: "system", onBattery: "reduced", saver: true, power: { hasBattery: true, onBattery: true, saver: false } }, version: 0 }));
+} catch {}`;
 /** The busy session; `older` pages older rows in, so the session needs more of them than its first page holds. */
-const sessionUrl = (base: string, mode: string) => `${base}?demo&busy=${busy}${mode === "older" ? "&long=400" : ""}#/agent/forge/pool`;
+const sessionUrl = (base: string, mode: string) => `${base}?demo&busy=${busy}${mode === "older" ? "&long=400" : ""}${reducedApp ? "&power=battery" : ""}#/${route}`;
 /** What the probe runs. */
 const runOpts = (mode: string) => JSON.stringify({ mode, seconds, churn, trace });
 /** Device pixel ratio (WebKitGTK: GDK_SCALE, whole numbers only). */
@@ -122,9 +160,12 @@ function chromeBinary(): string {
 class Cdp {
   private id = 0;
   private pending = new Map<number, { resolve: (v: Json) => void; reject: (e: Error) => void }>();
+  /** Event handlers by method (one each). */
+  readonly on = new Map<string, (params: Json) => void>();
   private constructor(private ws: WebSocket) {
     ws.onmessage = (ev) => {
       const msg = JSON.parse(String(ev.data)) as Json;
+      if (msg.method) this.on.get(msg.method)?.(msg.params as Json);
       const p = msg.id != null ? this.pending.get(msg.id) : undefined;
       if (!p) return;
       this.pending.delete(msg.id);
@@ -186,6 +227,10 @@ async function chromium(base: string, mode: string): Promise<Json> {
     const { sessionId } = await cdp.send("Target.attachToTarget", { targetId, flatten: true });
     const page = (method: string, params: Json = {}) => cdp.send(method, params, sessionId);
     await page("Emulation.setDeviceMetricsOverride", { width, height, deviceScaleFactor: dpr, mobile: false });
+    if (reducedOs) await page("Emulation.setEmulatedMedia", { features: [{ name: "prefers-reduced-motion", value: "reduce" }] });
+    if (layouts || reducedApp) await page("Page.enable");
+    if (layouts) await page("Page.addScriptToEvaluateOnNewDocument", { source: RO_SPY });
+    if (reducedApp) await page("Page.addScriptToEvaluateOnNewDocument", { source: APP_REDUCED });
     await page("Page.navigate", { url: sessionUrl(base, mode) });
     const evaluate = async (expression: string) => {
       const r = await page("Runtime.evaluate", { expression, awaitPromise: true, returnByValue: true });
@@ -199,9 +244,31 @@ async function chromium(base: string, mode: string): Promise<Json> {
     await Bun.sleep(2500);
     const ua = await evaluate("navigator.userAgent");
     await evaluate(probe);
+    if (!layouts) {
+      const result = (await evaluate(`window.__scrollLab.run(${runOpts(mode)})`)) as Json;
+      cdp.close();
+      return { engine: "chromium", userAgent: ua, ...result };
+    }
+    // The run traced: layouts and style recalculations, and which of them JavaScript forced.
+    const frame0 = await evaluate("window.__roSpy.frame");
+    await page("Tracing.start", { transferMode: "ReturnAsStream", traceConfig: { includedCategories: ["devtools.timeline"], excludedCategories: ["*"] } });
     const result = (await evaluate(`window.__scrollLab.run(${runOpts(mode)})`)) as Json;
+    const complete = Promise.withResolvers<Json>();
+    cdp.on.set("Tracing.tracingComplete", complete.resolve);
+    await page("Tracing.end");
+    const { stream } = await complete.promise;
+    let text = "";
+    for (;;) {
+      const chunk = await page("IO.read", { handle: stream, size: 1 << 22 });
+      text += chunk.base64Encoded ? Buffer.from(chunk.data, "base64").toString() : chunk.data;
+      if (chunk.eof) break;
+    }
+    await page("IO.close", { handle: stream });
+    const spied = (await evaluate(`(${roSummary})(${frame0})`)) as Json;
     cdp.close();
-    return { engine: "chromium", userAgent: ua, ...result };
+    const parsed = JSON.parse(text) as Json;
+    const work = layoutWork((Array.isArray(parsed) ? parsed : parsed.traceEvents) as Json[], spied.frames);
+    return { engine: "chromium", userAgent: ua, ...result, layouts: { ...work, ...spied } };
   } finally {
     chrome.kill();
     fs.rmSync(profile, { recursive: true, force: true });
@@ -229,7 +296,9 @@ async function xvfb(): Promise<string> {
 
 async function webkit(base: string, mode: string): Promise<Json> {
   const display = await xvfb();
-  const p = spawn(["python3", path.join(here, "webkit.py"), sessionUrl(base, mode), String(width), String(height), path.join(here, "probe.js"), runOpts(mode)], {
+  // GTK's animations off: WebKitGTK reports `prefers-reduced-motion: reduce` then.
+  const pageOpts = JSON.stringify({ animations: !reducedOs, script: reducedApp ? APP_REDUCED : null });
+  const p = spawn(["python3", path.join(here, "webkit.py"), sessionUrl(base, mode), String(width), String(height), path.join(here, "probe.js"), runOpts(mode), pageOpts], {
     env: { ...process.env, ...mesa, DISPLAY: display, GDK_BACKEND: "x11", GDK_SCALE: String(dpr) },
     stdout: "pipe",
     stderr: "pipe",
@@ -243,6 +312,103 @@ async function webkit(base: string, mode: string): Promise<Json> {
   } catch {
     return { engine: "webkit", error: `no result: ${(await new Response(p.stderr).text()).slice(-800)}` };
   }
+}
+
+// ---------------------------------------------------------------- layout work (--layouts)
+
+/**
+ * In the page before the app (Chromium, `--layouts`): a frame count, and every resize observer's
+ * deliveries (which observer, by the code that made it, and what it was told about) with the frame
+ * they came in, and the frames the browser reported a resize observer loop in.
+ */
+const RO_SPY = `(() => {
+  const spy = (window.__roSpy = { frame: 0, calls: [], errors: [], sites: [] });
+  const tick = () => { spy.frame++; requestAnimationFrame(tick); };
+  requestAnimationFrame(tick);
+  const label = (t) => t.dataset && t.dataset.rowId ? "row" : t.getAttribute && t.getAttribute("role") === "log" ? "transcript scroller" : t.parentElement && t.parentElement.getAttribute && t.parentElement.getAttribute("role") === "log" ? "transcript content" : (t.tagName + "." + String(t.className).split(" ")[0]).slice(0, 40);
+  const Native = window.ResizeObserver;
+  window.ResizeObserver = class extends Native {
+    constructor(cb) {
+      const line = (new Error().stack || "").split("\\n").slice(2).find((l) => /\\/src\\/|\\.vite\\/deps\\//.test(l)) || "?";
+      const site = line.replace(/^.*?\\/(src\\/|\\.vite\\/deps\\/)/, "").replace(/\\?[^:]*/, "").replace(/\\)$/, "");
+      let id = spy.sites.indexOf(site);
+      if (id < 0) id = spy.sites.push(site) - 1;
+      super((entries, obs) => {
+        spy.calls.push([spy.frame, id, [...new Set(entries.map((e) => label(e.target)))].join("|")]);
+        return cb(entries, obs);
+      });
+    }
+  };
+  window.addEventListener("error", (e) => { if (/ResizeObserver loop/.test(e.message || "")) spy.errors.push(spy.frame); });
+})();`;
+
+/** In the page after the run: frames since `from`, the resize observer loops, and who was told what in such a frame and the next. */
+const roSummary = `(from) => {
+  const spy = window.__roSpy;
+  const at = (f) => spy.calls.filter((c) => c[0] === f).map((c) => spy.sites[c[1]] + ": " + c[2]);
+  const errors = spy.errors.filter((f) => f > from);
+  return { frames: spy.frame - from, roLoopFrames: errors.length, loops: errors.slice(0, 3).map((f) => ({ frame: f - from, inIt: at(f), next: at(f + 1) })) };
+}`;
+
+/**
+ * Layouts and style recalculations on the renderer's main thread in a trace, per frame (`frames`),
+ * and how many of them JavaScript forced (inside a script's run: a read after a write) rather than
+ * the frame's own rendering doing them, by the script whose run forced them (the file of the
+ * callback the browser called: a resize observer's, an animation frame's, React's scheduler; "lab"
+ * for the probe's own reads).
+ */
+function layoutWork(events: Json[], frames: number): Json {
+  const main = new Set(events.filter((e) => e.ph === "M" && e.name === "thread_name" && e.args?.name === "CrRendererMain").map((e) => `${e.pid}:${e.tid}`));
+  const spans: { name: string; ts: number; end: number; from: string }[] = [];
+  const open = new Map<string, Json[]>();
+  const from = (e: Json) => String(e.args?.data?.url ?? "").replace(/\?.*$/, "").split("/").pop() || "lab";
+  for (const e of events.filter((x) => main.has(`${x.pid}:${x.tid}`)).sort((a, b) => a.ts - b.ts)) {
+    if (e.ph === "X") spans.push({ name: e.name, ts: e.ts, end: e.ts + (e.dur ?? 0), from: from(e) });
+    else if (e.ph === "B") (open.get(e.name) ?? (open.set(e.name, []).get(e.name) as Json[])).push(e);
+    else if (e.ph === "E") {
+      const b = open.get(e.name)?.pop();
+      if (b) spans.push({ name: e.name, ts: b.ts, end: e.ts, from: from(b) });
+    }
+  }
+  const js = spans.filter((s) => /^(FunctionCall|EvaluateScript|FireAnimationFrame|TimerFire|EventDispatch|RunMicrotasks|v8\.callFunction|v8\.run)$/.test(s.name)).sort((a, b) => a.ts - b.ts);
+  const starts = js.map((s) => s.ts);
+  // The innermost script run around `s` (one that began before it, the nearest first, and ends after it), if any.
+  const script = (s: { ts: number; end: number }) => {
+    let lo = 0;
+    let hi = starts.length - 1;
+    while (lo <= hi) {
+      const mid = (lo + hi) >> 1;
+      if ((starts[mid] ?? Number.POSITIVE_INFINITY) <= s.ts) lo = mid + 1;
+      else hi = mid - 1;
+    }
+    // The callback's own run (a function the browser called) names it; else the event or task around it.
+    let around: string | null = null;
+    for (let i = hi; i >= 0 && i > hi - 400; i--) {
+      const run = js[i];
+      if (!run || run.end < s.end) continue;
+      if (run.name === "FunctionCall") return run.from;
+      around ??= run.from;
+    }
+    return around;
+  };
+  const per = (n: number) => +(n / Math.max(1, frames)).toFixed(3);
+  const forced = (list: { ts: number; end: number }[]) => {
+    const by: Record<string, number> = {};
+    for (const s of list) {
+      const who = script(s);
+      if (who !== null) by[who] = (by[who] ?? 0) + 1;
+    }
+    return Object.fromEntries(Object.entries(by).map(([k, n]) => [k, per(n)]));
+  };
+  const layouts = spans.filter((s) => s.name === "Layout");
+  const styles = spans.filter((s) => s.name === "UpdateLayoutTree");
+  return {
+    layoutsPerFrame: per(layouts.length),
+    forcedLayoutsPerFrame: forced(layouts),
+    styleRecalcsPerFrame: per(styles.length),
+    forcedStyleRecalcsPerFrame: forced(styles),
+    layoutMsPerFrame: per(layouts.reduce((t, s) => t + s.end - s.ts, 0) / 1000),
+  };
 }
 
 // ---------------------------------------------------------------- checks
@@ -259,9 +425,24 @@ function limitWhy(q: Json): string {
 
 function verdict(r: Json): { ok: boolean; why: string } {
   if (r.error) return { ok: false, why: r.error };
+  // The run measured the motion level it was asked for.
+  const level = r.motion?.level;
+  if (reduced ? level !== "reduced" || (reducedOs && !r.motion.prefersReduced) : level === "reduced")
+    return { ok: false, why: `the app ran at motion level ${level}${r.motion?.prefersReduced ? " (the page prefers reduced motion)" : ""}, not the one asked for (${reduced ? `reduced: ${reduced}` : "its default"})` };
   if (r.mode === "quantum") return { ok: true, why: `${JSON.stringify(r.quantum)}; ${limitWhy(r.quantum)}` };
+  if (r.mode === "open")
+    return {
+      ok: r.ok,
+      why: `room in view below the last rows once in (want ≤ 1 px, at the content's end): ${(r.visits as Json[]).map((v) => `${v.route.split("/").pop()} ${v.blank} px, ${v.fromEnd} px from the end, ${v.roomyFrames} of ${v.frames} frames with room (max ${v.maxBlank} px)`).join("; ")}`,
+    };
   if (!r.kept) return { ok: false, why: "the list did not stay in the mode it was put in" };
-  if (r.mode === "follow") return { ok: r.downMoves === 0, why: `${r.downMoves} frames moved rows down by more than the limit (max ${r.maxDown} px), ${r.cameBack} came back (${limitWhy(r.quantum)})` };
+  if (r.mode === "follow")
+    return {
+      ok: r.downMoves === 0 && r.stalls === 0,
+      why:
+        `${r.downMoves} frames moved rows down by more than the limit (max ${r.maxDown} px), ${r.cameBack} came back (${limitWhy(r.quantum)}); ` +
+        `it stopped following ${r.stalls} times (held still above the content's end for ${r.stallFrames} frames or more: ${r.longestStall} frames, ${r.stalledBehind} px at most${r.stalled?.length ? `, from ${JSON.stringify(r.stalled.slice(0, 3))} ms/px` : ""})`,
+    };
   if (r.mode === "older" && r.pages < 2) return { ok: false, why: `${r.pages} older pages came in (2 wanted)` };
   return {
     ok: r.maxAbsDev <= r.limit && r.missing === 0 && r.flips === 0,
@@ -281,7 +462,7 @@ for (const engine of engines) {
     const v = verdict(r);
     if (!v.ok) failures++;
     console.log(
-      `${v.ok ? "PASS" : "FAIL"} ${engine} ${mode} ${seconds}s${churn ? ` churn ${churn}ms` : ""} — ${v.why}; ${r.frames ?? 0} painted frames, ${r.scrollEvents ?? 0} scroll events${r.pages ? `, ${r.pages} pages` : ""}${r.afterFrame ? `; sampled in a task after each frame: ${JSON.stringify(r.afterFrame)}` : ""}${r.events?.length ? `; first: ${JSON.stringify(r.events.slice(0, 3))}` : ""}`,
+      `${v.ok ? "PASS" : "FAIL"} ${engine} ${mode} ${seconds}s${churn ? ` churn ${churn}ms` : ""}${reduced ? ` reduced motion (${reduced})` : ""} — ${v.why}; motion ${r.motion?.level ?? "?"}${r.motion?.prefersReduced ? " (prefers reduced)" : ""}; ${r.frames ?? 0} painted frames, ${r.scrollEvents ?? 0} scroll events${r.pages ? `, ${r.pages} pages` : ""}, ${r.roLoops ?? 0} resize observer loops${r.layouts ? `; layout work ${JSON.stringify(r.layouts)}` : ""}${r.afterFrame ? `; sampled in a task after each frame: ${JSON.stringify(r.afterFrame)}` : ""}${r.events?.length ? `; first: ${JSON.stringify(r.events.slice(0, 3))}` : ""}`,
     );
   }
 }

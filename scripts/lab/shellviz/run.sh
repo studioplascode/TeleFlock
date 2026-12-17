@@ -4,7 +4,8 @@
 # omp's TUI in a lab-own tmux server, every process in one network namespace with nothing but
 # loopback. Runs the checks and leaves the evidence in the lab dir:
 #   frames.jsonl     every frame the bridge sent        probe.log   the probe's summary lines
-#   present-in.json  the saved traces of the bash calls  present-out.json  the present mode's answer
+#   present-in.keep.json  the saved traces of the bash calls (the present mode deletes present-in.json)
+#   present-out.json      the present mode's answer, checked: one script per trace
 #   omp-pane.txt     omp's own TUI after the SVZ-SSH call (omp-pane.ansi: with its colours)
 # Usage: scripts/lab/shellviz/run.sh <lab>   (lab names start with svd-; stop with scripts/lab/stop <lab>)
 set -euo pipefail
@@ -70,5 +71,13 @@ wait_for "< res .* ok {\"scripts\"" 30
 cp "$root/present-in.json" "$root/present-in.keep.json"
 TF_LAB_CWD="$root/work" "$run" "$lab" -- nsenter --net="$ns" env TF_OMP_SHELLVIZ_IN="$root/present-in.json" TF_OMP_SHELLVIZ_OUT="$root/present-out.json" \
   omp --mode rpc --no-session --no-skills --no-rules --no-lsp --no-extensions -e "$bridge" </dev/null >"$root/logs/present.log" 2>&1 || true
-ls -la "$root/present-out.json" "$root/present-in.json" 2>&1 | sed 's/^/run: /'
+# The present mode answers one script per trace and deletes its input at once (bridge README "Present mode").
+python3 - "$root/present-in.keep.json" "$root/present-out.json" <<'PY' || { echo "run: the present mode's answer is wrong (see $root/logs/present.log)" >&2; exit 1; }
+import json, sys
+traces = json.load(open(sys.argv[1]))["traces"]
+out = json.load(open(sys.argv[2]))
+assert len(out["scripts"]) == len(traces) and all(s and s["rows"] for s in out["scripts"]), out
+print(f"run: present mode: {len(traces)} trace(s) in, {len(out['scripts'])} script(s) out (bridge {out['bridgeVersion']}, omp {out['ompVersion']})")
+PY
+[ ! -e "$root/present-in.json" ] || { echo "run: the present mode left its input $root/present-in.json" >&2; exit 1; }
 echo "lab $lab done; omp logs: $root/home/.omp/logs"

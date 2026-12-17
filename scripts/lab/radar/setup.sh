@@ -5,7 +5,7 @@
 #
 # Usage: scripts/lab/radar/setup.sh [<tf-hostd>]   (default /tmp/tf-lab-radar/pinned/tf-hostd: copy a
 #        built binary there first; the lab runs only its own copy)
-# Then:  bun scripts/lab/radar/drive.ts       Stop: scripts/lab/stop radar --purge
+# Then:  scripts/lab/run radar -- bun scripts/lab/radar/drive.ts       Stop: scripts/lab/stop radar --purge
 #
 # The repository <lab>/work/app (origin: a bare repository next to it) has src/app.ts (40 lines) and two
 # linked worktrees, wt-a (branch radar-a) and wt-b (branch radar-b), forked from main.

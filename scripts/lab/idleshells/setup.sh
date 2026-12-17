@@ -20,7 +20,8 @@
 #   home      a plain shell in the lab's HOME
 #   shop      a repository's primary checkout (a plain shell) with the linked worktree shop-fix
 #             (a plain shell) grouped under it
-# Only notes, home, shop-fix (and viewed, unless it is open in a terminal) may be offered or closed.
+# Only notes, home, shop, shop-fix (and viewed, unless it is open in a terminal) may be offered or
+# closed: a main checkout's last shell counts like any other (§3.17 "Idle shells: closing").
 # Logs: /tmp/tf-lab-<lab>/logs. Stop with scripts/lab/stop <lab> [--purge].
 set -euo pipefail
 
@@ -39,12 +40,12 @@ while [ $# -gt 0 ]; do
     --static) static="$2"; shift 2 ;;
     --minutes) minutes="$2"; shift 2 ;;
     --fresh) fresh=1; shift ;;
-    -h|--help) sed -n '2,24p' "$0" | sed 's/^# \{0,1\}//'; exit 0 ;;
+    -h|--help) sed -n '2,25p' "$0" | sed 's/^# \{0,1\}//'; exit 0 ;;
     --*) echo "setup: unknown option $1" >&2; exit 64 ;;
     *) break ;;
   esac
 done
-[ $# -ge 1 ] || { sed -n '2,24p' "$0" | sed 's/^# \{0,1\}//' >&2; exit 64; }
+[ $# -ge 1 ] || { sed -n '2,25p' "$0" | sed 's/^# \{0,1\}//' >&2; exit 64; }
 lab="$1"
 [[ "$lab" =~ ^idle-[a-z0-9-]+$ ]] || { echo "setup: lab names start with idle- ([a-z0-9-])" >&2; exit 64; }
 [ "${#lab}" -le 18 ] || { echo "setup: lab name $lab is too long for herdr's socket path (18 characters at most)" >&2; exit 64; }
@@ -95,7 +96,14 @@ h() { "$run" "$lab" -- herdr --session "$session" "$@"; }
 start herdr "$logs/herdr.log" herdr --session "$session" server
 herdr_up() { h status server 2>/dev/null | grep -q 'status: running'; }
 wait_for "herdr server ($session)" 30 herdr_up
-h integration install omp >"$logs/herdr-integration.log" 2>&1 || echo "setup: herdr integration install omp failed (see $logs/herdr-integration.log)" >&2
+# herdr refuses to install its omp integration while PI_CODING_AGENT_DIR points Pi and omp at one
+# dir (the lab's): install it into the lab home's ~/.omp/agent, then copy it into the lab's agent dir.
+mkdir -p "$home/.omp/agent/extensions" "$agent/extensions"
+if "$run" "$lab" -- env -u PI_CODING_AGENT_DIR herdr --session "$session" integration install omp >"$logs/herdr-integration.log" 2>&1; then
+  cp "$home/.omp/agent/extensions/herdr-omp-agent-state.ts" "$agent/extensions/"
+else
+  echo "setup: herdr integration install omp failed (see $logs/herdr-integration.log)" >&2
+fi
 
 # The repository and its linked worktree.
 TF_LAB_CWD="$home/src" "$run" "$lab" -- bash -c '

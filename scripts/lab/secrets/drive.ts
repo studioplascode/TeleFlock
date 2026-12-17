@@ -4,8 +4,9 @@
  * against the lab tf-hostd (setup.sh) through `tf-hostd attach`, with an agent hostd starts on the
  * real omp and the working tree's bridge, the mock provider scripting its turns (mock.ts).
  *
- *   start    the agent runs the lab's omp 19.4.8 with bridge 2.9.0 and the lab's TMPDIR; its session
- *            meta counts secrets; `agent.secrets` lists none, omp masks them
+ *   start    the agent runs the lab's pinned omp (the board names its version) with the working
+ *            tree's bridge and the lab's TMPDIR; its session meta counts secrets; `agent.secrets`
+ *            lists none, omp masks them
  *   send     `agent.secretSend`: the file holds exactly the value (0600, folders 0700), its metadata
  *            does not; the answer and the agent's message name the file and omp's placeholder, never
  *            the value; the agent's bash measures the file (size, sha256), `cat` shows the model the
@@ -357,7 +358,9 @@ async function main(): Promise<number> {
 	check(exe === OMP, "the agent runs the lab's pinned omp", { exe, pinned: OMP });
 	const tmpdir = first.omp.pid ? readFileSync(`/proc/${first.omp.pid}/environ`, "utf8").split("\0").find((e) => e.startsWith("TMPDIR="))?.slice(7) : undefined;
 	check(tmpdir === `${ROOT}/tmp`, "its temporary files stay in the lab (TMPDIR)", tmpdir);
-	check(String(first.omp.version).includes("19.4.8"), "omp 19.4.8", first.omp.version);
+	// The pinned omp's own version (`omp --version` prints `omp/<version>`).
+	const pinned = Bun.spawnSync([OMP, "--version"], { stdout: "pipe", stderr: "pipe" }).stdout.toString().trim().replace(/^omp\//, "");
+	check(!!pinned && String(first.omp.version).includes(pinned), `omp ${pinned} (the pinned one) on the board`, first.omp.version);
 	const connected = await until("hostd.log to say the agent's bridge connected", 15_000, () =>
 		(existsSync(`${HOSTD_HOME}/hostd.log`) ? readFileSync(`${HOSTD_HOME}/hostd.log`, "utf8") : "").split("\n").findLast((l) => l.includes("bridge connected") && l.includes(String(first.omp.sessionId))),
 	).catch(() => "");
@@ -447,7 +450,11 @@ async function main(): Promise<number> {
 	const ui = await until("the session's dialog", 10_000, () => session.ui?.secret && session.ui).catch(() => session.ui);
 	check(ui?.kind === "confirm" && ui?.secret?.name === "LAB_DB_PASSWORD" && (ui?.options ?? []).length === 0 && ui?.initial == null && /update TeleFlock/.test(ui?.message ?? ""), "the dialog: secret, no prefill, a message for apps that cannot mask it", ui);
 	await link.call("agent.answer", { agentId, requestId: needs.requestId, answer: { choices: [], text: ASKED, cancel: false, chat: false } });
-	f = await until("the requested secret's file", 30_000, () => (fileFacts("LAB_DB_PASSWORD").exists ? fileFacts("LAB_DB_PASSWORD") : undefined));
+	// The value's file is renamed into place before its metadata's: wait for both.
+	f = await until("the requested secret's file and metadata", 30_000, () => {
+		const facts = fileFacts("LAB_DB_PASSWORD");
+		return facts.exists && facts.meta ? facts : undefined;
+	});
 	check(readFileSync(f.file, "utf8") === ASKED && f.mode === 0o600 && f.privateFolders, "answered: the file holds the value, 0600 in 0700 folders", { mode: f.mode.toString(8), folders: f.folders });
 	check(!holds(f.meta, ASKED) && /"source":"requested"/.test(f.meta) && f.meta.includes(reason), "its metadata: requested, the reason, no value", f.meta);
 	await turnEnd("ask LAB_DB_PASSWORD done", seen);

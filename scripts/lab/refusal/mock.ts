@@ -63,8 +63,10 @@ type Verdict = { kind: "refuse"; category: string } | { kind: "answer" } | { kin
 
 function decide(body: Json): Verdict {
 	if (!Array.isArray(body.tools) || body.tools.length === 0) return { kind: "side" };
-	// omp also asks the main model for the session's title, in a request of its own (`<title-request>`).
-	if ((userMessages(body).at(-1) ?? "").startsWith("<title-request>")) return { kind: "side" };
+	// omp also asks the main model for the session's title (`<title-request>`) and, after a turn, for
+	// the user's likely next message (`<composer-prediction>`, omp ≥ 19.4), each in a request of its own.
+	const last = userMessages(body).at(-1) ?? "";
+	if (last.startsWith("<title-request>") || last.startsWith("<composer-prediction>")) return { kind: "side" };
 	const model = String(body.model ?? "");
 	if (model === "lab-opus-5-5" || model === "lab-haiku-5-5") return { kind: "refuse", category: "cyber" };
 	return { kind: "answer" };

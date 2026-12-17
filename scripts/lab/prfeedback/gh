@@ -11,8 +11,18 @@
 #   gh api --hostname github.com repos/lab/repo/pulls?…     <lab>/gh/pulls.json, filtered by `state`
 #   gh api --hostname github.com repos/lab/repo/pulls/comments?…   <lab>/gh/pull-comments.json
 #   gh api --hostname github.com repos/lab/repo/issues/comments?…  <lab>/gh/issue-comments.json
-#                                                           (both newest first: `id` descending)
+#                                                           (both by `id`, `direction=asc|desc` (default
+#                                                           desc), those updated at or after `since`)
 #   gh api --hostname github.com repos/lab/repo/pulls/<n>/reviews?…  <lab>/gh/reviews-<n>.json (oldest first)
+#   gh api --hostname github.com repos/lab/repo/issues/<n>/comments?since=…  <lab>/gh/issue-<n>-comments.json
+#                                                           (oldest first, those updated at or after `since`)
+#   gh api graphql --hostname github.com -f query=… -f owner=lab -f name=repo -F number=<n>   (forge.issue:
+#                                                           <lab>/gh/issue-<n>.json with those comments, their
+#                                                           node ids as ids)
+#   gh issue comment <n> [--repo lab/repo] --body <text>    (an agent posting, as drive.ts's mock makes it) appends
+#                                                           a comment by labuser (id 4242) to issue-<n>-comments.json
+#                                                           and prints its address (`…/issues/<n>#issuecomment-<id>`)
+#                                                           as gh does
 # each paged by `per_page` and `page` ([] when the file is missing). `--include` prints the answer as gh does
 # (`HTTP/2.0 <status>`, `Date`, `Etag` (a hash of the body), rate-limit headers, a blank line, the body);
 # `If-None-Match` with the current Etag answers `304 Not Modified` without a body. `gh --version`,
@@ -49,6 +59,39 @@ case "${1:-} ${2:-}" in
   "pr view")
     fail "no pull requests found for branch \"$(git rev-parse --abbrev-ref HEAD 2>/dev/null)\""
     finish "${args[@]}" ;;
+  "issue comment")
+    n="${3:-}"
+    body=""
+    set -- "${@:4}"
+    while [ $# -gt 0 ]; do
+      case "$1" in
+        --body|-b) body="$2"; shift 2 ;;
+        --repo|-R) shift 2 ;;
+        *) shift ;;
+      esac
+    done
+    file="$data/issue-$n-comments.json"
+    [ -f "$file" ] || echo '[]' >"$file"
+    id="$(( $(jq '[.[].id] | max // 0' "$file") + 1 ))"
+    now="$(date -u +%FT%TZ)"
+    url="https://github.com/lab/repo/issues/$n#issuecomment-$id"
+    jq --argjson id "$id" --arg body "$body" --arg now "$now" --arg url "$url" \
+      '. + [{id: $id, node_id: ("IC_lab" + ($id | tostring)), user: {login: "labuser", id: 4242, type: "User"},
+             author_association: "OWNER", performed_via_github_app: null, body: $body, html_url: $url,
+             created_at: $now, updated_at: $now}]' "$file" >"$file.gh.tmp" && mv "$file.gh.tmp" "$file" \
+      || fail "lab gh: couldn't post to ${file##*/}"
+    out="$url"
+    finish "${args[@]}" ;;
+  "api graphql")
+    n="$(printf '%s\n' "${args[@]}" | sed -n 's/^number=//p' | head -1)"
+    [ -f "$data/issue-$n.json" ] || { out='{"data":{"repository":{"nameWithOwner":"lab/repo","url":"https://github.com/lab/repo","issue":null}},"errors":[{"type":"NOT_FOUND","message":"Could not resolve to an Issue."}]}'; code=1; include=1; finish "${args[@]}"; }
+    comments="$data/issue-$n-comments.json"
+    [ -f "$comments" ] || echo '[]' >"$comments"
+    out="$(jq -c --slurpfile c "$comments" '. as $i | {data: {repository: {nameWithOwner: "lab/repo", url: "https://github.com/lab/repo",
+      issue: ($i + {__typename: "Issue", bodyText: $i.body, comments: {totalCount: ($c[0] | length)},
+        thread: {totalCount: ($c[0] | length), nodes: [$c[0][] | {id: .node_id, author: {login: .user.login}, createdAt: .created_at, body: .body}]}})}}}' "$data/issue-$n.json")" \
+      || fail "lab gh: bad issue-$n.json"
+    finish "${args[@]}" ;;
   "api "*) ;;
   *) fail "lab gh: only \`gh api\`, \`gh pr view\` and \`gh repo view\` are played here"; finish "${args[@]}" ;;
 esac
@@ -76,14 +119,17 @@ endpoint="${path%%\?*}"
 query=""
 [ "$endpoint" != "$path" ] && query="${path#*\?}"
 param() { printf '%s' "$query" | tr '&' '\n' | sed -n "s/^$1=//p" | head -1; }
-page() { # <file> <order: asc|desc> : the array sorted by id, filtered by state, paged
-  local file="$data/$1" state p per
+page() { # <file> <order: asc|desc> : the array sorted by id (the `direction` asked for, else <order>), filtered
+         # by state and by `since` (updated at or after it), paged
+  local file="$data/$1" state p per order since
   state="$(param state)"
   p="$(param page)"
   per="$(param per_page)"
+  order="$(param direction)"
+  since="$(param since)"
   [ -f "$file" ] || { echo '[]'; return; }
-  jq -c --arg order "$2" --arg state "${state:-}" --argjson page "${p:-1}" --argjson per "${per:-30}" '
-    [ .[] | select($state == "" or $state == "all" or .state == $state) ]
+  jq -c --arg order "${order:-$2}" --arg state "${state:-}" --arg since "${since:-}" --argjson page "${p:-1}" --argjson per "${per:-30}" '
+    [ .[] | select($state == "" or $state == "all" or .state == $state) | select($since == "" or .updated_at >= $since) ]
     | sort_by(.id) | (if $order == "desc" then reverse else . end)
     | .[(($page - 1) * $per) : ($page * $per)]' "$file"
 }
@@ -109,6 +155,19 @@ case "$endpoint" in
   repos/lab/repo/pulls/*/reviews)
     n="${endpoint#repos/lab/repo/pulls/}"
     out="$(page "reviews-${n%/reviews}.json" asc)" || fail "lab gh: bad reviews file" ;;
+  repos/lab/repo/issues/*/comments)
+    n="${endpoint#repos/lab/repo/issues/}"
+    file="$data/issue-${n%/comments}-comments.json"
+    since="$(param since)"
+    p="$(param page)"
+    per="$(param per_page)"
+    if [ -f "$file" ]; then
+      out="$(jq -c --arg since "$since" --argjson page "${p:-1}" --argjson per "${per:-30}" '
+        [ .[] | select($since == "" or .updated_at >= $since) ] | sort_by(.id)
+        | .[(($page - 1) * $per) : ($page * $per)]' "$file")" || fail "lab gh: bad ${file##*/}"
+    else
+      out='[]'
+    fi ;;
   *) status=404; out='{"message":"Not Found","status":"404"}'; fail "gh: Not Found (HTTP 404)" ;;
 esac
 etag="W/\"$(printf '%s' "$out" | sha1sum | cut -c1-40)\""

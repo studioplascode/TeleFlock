@@ -8,6 +8,7 @@
  *   … /{issues,merge_requests}?state=opened&…[&search=w][&labels=l][&scope=assigned_to_me]
  *                                          the open ones, the latest updated first
  *   … /issues/<iid>[?…], …/issues/<iid>/notes?sort=desc…      an issue (404 when none), its notes newest first
+ *   … /members/all?user_ids%5B%5D=…                            the project's members among those users
  *   … /merge_requests/<iid>, …/merge_requests/<iid>/approvals   a merge request, its approvals
  *   glab api … projects/42/pipelines/<id>/jobs?…               a pipeline's jobs
  *   glab --version / glab auth status
@@ -78,6 +79,10 @@ if ((s = sub.match(/^issues\/(\d+)$/))) json(issues.find(i => i.iid === Number(s
 if ((s = sub.match(/^issues\/(\d+)\/notes$/))) {
 	if (!issues.some(i => i.iid === Number(s![1]))) notFound();
 	json([...(data.notes[s[1]!] ?? [])].sort((a, b) => b.created_at.localeCompare(a.created_at)));
+}
+if (sub === "members/all") {
+	const ids = q.getAll("user_ids[]").map(Number);
+	json((data.members as Json[]).filter(m => !ids.length || ids.includes(m.id)));
 }
 if ((s = sub.match(/^merge_requests\/(\d+)$/))) json(mrs.find(i => i.iid === Number(s![1])) ?? notFound());
 if ((s = sub.match(/^merge_requests\/(\d+)\/approvals$/))) json(data.approvals[s[1]!] ?? notFound());

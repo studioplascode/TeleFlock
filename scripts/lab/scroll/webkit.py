@@ -3,7 +3,9 @@
 
 Loads the app in a WebKit2 WebView (run it under Xvfb: jiggle.ts does), waits for the session
 transcript, injects probe.js and prints `__scrollLab.run(...)`'s result as one JSON line.
-Usage: webkit.py <url> <width> <height> <probe.js> <run options as JSON>
+Usage: webkit.py <url> <width> <height> <probe.js> <run options as JSON> [<page options as JSON>]
+Page options: `animations` false turns GTK's animations off (WebKitGTK then reports
+`prefers-reduced-motion: reduce`); `script` runs in the page before its own scripts, at every load.
 """
 import json
 import sys
@@ -15,14 +17,20 @@ gi.require_version("WebKit2", "4.1")
 from gi.repository import GLib, Gtk, WebKit2  # noqa: E402
 
 url, width, height, probe_path, opts = sys.argv[1], int(sys.argv[2]), int(sys.argv[3]), sys.argv[4], sys.argv[5]
+page = json.loads(sys.argv[6]) if len(sys.argv) > 6 else {}
 probe = open(probe_path, encoding="utf-8").read()
 
+if page.get("animations") is False:
+    Gtk.Settings.get_default().set_property("gtk-enable-animations", False)
 window = Gtk.Window()
 window.set_default_size(width, height)
 settings = WebKit2.Settings()
 settings.set_enable_developer_extras(True)
 settings.set_enable_write_console_messages_to_stdout(False)
-view = WebKit2.WebView.new_with_settings(settings)
+content = WebKit2.UserContentManager()
+if page.get("script"):
+    content.add_script(WebKit2.UserScript.new(page["script"], WebKit2.UserContentInjectedFrames.TOP_FRAME, WebKit2.UserScriptInjectionTime.START, None, None))
+view = WebKit2.WebView(settings=settings, user_content_manager=content)
 window.add(view)
 window.connect("destroy", Gtk.main_quit)
 window.show_all()

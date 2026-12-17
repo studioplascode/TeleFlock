@@ -46,11 +46,15 @@
   ],
   "notes": {
     "4": [
-      { "id": 3, "body": "The key hashes the date. <img src=\"/uploads/def456/key.png\">", "system": false, "author": { "username": "labuser" }, "created_at": "2026-12-16T19:00:00.000Z" },
-      { "id": 2, "body": "changed the description", "system": true, "author": { "username": "erik" }, "created_at": "2026-12-06T10:00:00.000Z" },
-      { "id": 1, "body": "Seen on main too.", "system": false, "author": { "username": "erik" }, "created_at": "2026-12-05T10:00:00.000Z" }
+      { "id": 3, "body": "The key hashes the date. <img src=\"/uploads/def456/key.png\">", "system": false, "author": { "id": 17, "username": "labuser" }, "created_at": "2026-12-16T19:00:00.000Z" },
+      { "id": 2, "body": "changed the description", "system": true, "author": { "id": 21, "username": "erik" }, "created_at": "2026-12-06T10:00:00.000Z" },
+      { "id": 1, "body": "Seen on main too.", "system": false, "author": { "id": 21, "username": "erik" }, "created_at": "2026-12-05T10:00:00.000Z" }
     ]
   },
+  "members": [
+    { "id": 17, "username": "labuser", "state": "active", "access_level": 40, "membership_state": "active" },
+    { "id": 30, "username": "dana", "state": "active", "access_level": 30, "membership_state": "active" }
+  ],
   "approvals": { "23": { "approvals_required": 1, "approvals_left": 1, "approved_by": [] } },
   "jobs": {
     "901": [

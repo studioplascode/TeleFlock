@@ -6,7 +6,7 @@
  * working tree's bridge, the keyless mock provider answering `SVZ-RUN` and `SVZ-SSH` with one bash
  * call each (mock.ts).
  *
- *   1 bridge    an agent hostd starts connects its bridge: 2.9.0 on omp 19.4 (hostd.log), its hello
+ *   1 bridge    an agent hostd starts connects its bridge: the tree's on omp ≥ 19.4 (hostd.log), its hello
  *               says `caps.shellViz: true` (captured by host/teleflock-bridge/probe.ts on the lab's
  *               bridge socket while step 3 has tf-hostd down), and omp's logs have no "Failed to load
  *               extension"
@@ -458,7 +458,10 @@ async function main(): Promise<number> {
 	const connected = await soft(until("hostd.log to say the bridge connected", 15_000, () => hostdLog(0, new RegExp(`bridge connected.*session_id=${esc(a.sid)}`)).at(-1)));
 	note("hostd", connected ?? "no \"bridge connected\" line");
 	check(!!connected && connected.split(/\s+/).includes(`version=${BRIDGE_VERSION}`), `1 bridge: hostd.log says the agent's bridge ${BRIDGE_VERSION} connected`, connected);
-	check(link.agent(a.id).omp?.version?.startsWith("19.4") === true, "1 bridge: the agent runs omp 19.4", link.agent(a.id).omp?.version);
+	// What this lab checks (the script view, values left out of saved traces) is omp ≥ 19.4's.
+	const ompVersion: string | undefined = link.agent(a.id).omp?.version;
+	const [ompMajor = 0, ompMinor = 0] = String(ompVersion ?? "").split(".").map(Number);
+	check(ompMajor > 19 || (ompMajor === 19 && ompMinor >= 4), "1 bridge: the agent runs omp ≥ 19.4", ompVersion);
 
 	// 2 live
 	const live = await link.open(a.id);
@@ -664,7 +667,7 @@ async function main(): Promise<number> {
 	t = Date.now();
 	const settings = await link.call("omp.settings", { refresh: true });
 	note("settings", `omp.settings: ${Date.now() - t} ms, source ${settings.source}, omp ${settings.version}, ${settings.settings?.length} settings, config ${settings.configPath}`);
-	check(settings.source === "schema" && String(settings.version).startsWith("19.4") && settings.settings?.length > 100, "5 settings: omp.settings reads omp 19.4's schema (dump mode)", { source: settings.source, version: settings.version, n: settings.settings?.length });
+	check(settings.source === "schema" && !!ompVersion && settings.version === ompVersion && settings.settings?.length > 100, `5 settings: omp.settings reads the agents' omp ${ompVersion}'s schema (dump mode)`, { source: settings.source, version: settings.version, n: settings.settings?.length });
 	const creds = (settings.settings as Json[]).filter((s) => s.credential && s.type === "string");
 	const key = (["searxng.token", "hindsight.apiToken"].find((k) => creds.some((s) => s.id === k)) ?? creds[0]?.id) as string | undefined;
 	const secret = `svl-lab-secret-${crypto.randomUUID()}`;

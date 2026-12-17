@@ -9,7 +9,7 @@
  *             consent, installed for every project: a plain folder in the agent dir's skills/ with
  *             the archive's executable bit and the marker, omp's registry files untouched; the
  *             list marks it uploaded; `omp skill list` shows it; the running session's next prompt
- *             lists it and reads its reference file through `skill://` (after `/reload-plugins`).
+ *             lists it and reads its reference file through `skill://` (after `/reload keep`, `/reload-plugins` before omp 19.7.1).
  *   project   a zip with two skill folders and a loose README: one installed into the project's
  *             .omp/skills; `omp skill list <project>` and the running session (started there) see it.
  *   replace   a second version of the first skill: refused without `replace`, then swapped in; the
@@ -300,7 +300,7 @@ async function main(): Promise<number> {
 	const installed = await call("skills.installArchive", { uploadId: up1, scope: "user", cwd: WORK, allowScripts: true }, 300_000);
 	note("install", `changes ${JSON.stringify(installed.changes)} reload ${JSON.stringify(installed.reload)} note ${installed.note ?? "-"}`);
 	check(JSON.stringify(installed.changes) === JSON.stringify(["+ lab-pdf-forms (3 files)"]), "install: omp-style change line", installed.changes);
-	check(installed.reload?.reloaded >= 1 && !installed.note, "install: /reload-plugins reached the running session; omp lists the skill (no note)", { reload: installed.reload, note: installed.note });
+	check(installed.reload?.reloaded >= 1 && !installed.note, "install: the plugins reload reached the running session; omp lists the skill (no note)", { reload: installed.reload, note: installed.note });
 	const dir = `${USER_SKILLS}/lab-pdf-forms`;
 	const tree = files(dir);
 	note("disk", `${dir}: ${tree.join(" ")}`);

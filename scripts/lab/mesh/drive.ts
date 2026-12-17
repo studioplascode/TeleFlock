@@ -6,7 +6,7 @@
  * their turns (mock.ts):
  *
  *   start    alpha (work/api), bravo (work/web) and charlie (work/offline, whose project turns omp's
- *            `task.crossInstance` off) run the lab's omp 19.4.8 with bridge 2.9.0; each is renamed
+ *            `task.crossInstance` off) run the lab's pinned omp with the tree's bridge; each is renamed
  *            (`agent.rename`: omp's session title, which omp's roster shows in place of the pid)
  *   daemon   the omp daemon whose `agents` room they share is the lab's: one `omp
  *            __omp_worker_daemon` with the lab's environment, listening under the lab's HOME
@@ -62,6 +62,8 @@ if (!LAB || !HOSTD || !ROOT?.startsWith("/tmp/tf-lab-") || !HOSTD_HOME?.startsWi
 	process.exit(1);
 }
 const OUT = argv.includes("--out") ? argv[argv.indexOf("--out") + 1] : undefined;
+/** The version of the omp the lab pinned (`omp --version` prints `omp/<version>`). */
+const PINNED_OMP = Bun.spawnSync([OMP, "--version"], { stdout: "pipe", stderr: "pipe" }).stdout.toString().trim().replace(/^omp\//, "");
 const MODEL = "mock/lab-1";
 
 const t0 = Date.now();
@@ -426,7 +428,7 @@ async function main(): Promise<number> {
 				.split("\n")
 				.findLast((l) => l.includes("bridge connected") && l.includes(String(a.omp.sessionId))),
 		).catch(() => "");
-		check(exe === OMP && String(a.omp.version).includes("19.4.8") && connected.split(/\s+/).includes(`version=${BRIDGE_VERSION}`), `${name} runs the lab's omp 19.4.8 with the tree's bridge ${BRIDGE_VERSION}`, { exe, version: a.omp.version, connected });
+		check(!!PINNED_OMP && exe === OMP && String(a.omp.version).includes(PINNED_OMP) && connected.split(/\s+/).includes(`version=${BRIDGE_VERSION}`), `${name} runs the lab's omp ${PINNED_OMP} with the tree's bridge ${BRIDGE_VERSION}`, { exe, version: a.omp.version, connected });
 		const title = `Mesh ${name}`;
 		await link.call("agent.rename", { agentId: id, title });
 		const session = await link.open(id);

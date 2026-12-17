@@ -26,7 +26,8 @@
 #
 # Prompts (the mock keys on the marker in the newest prompt; see mock.ts):
 #   DLG-CFG <off|eval|on>  writes cfg://task/perCallModel: omp's settings approval
-#   DLG-QA                 writes xd://report_issue: omp's report_tool_issue consent (first time only)
+#   DLG-QA                 runs `report_issue` (omp < 19.4: writes xd://report_issue): omp's
+#                          report_tool_issue consent (first time only)
 #   DLG-PTY                bash with pty: omp's interactive console, answered in the terminal
 # Each turn ends with `DLG-LAB <cfg|qa|pty> done: "<the tool result's first line>"`.
 # Scripted run of every scenario with its checks: bun scripts/lab/dialogs/drive.ts <lab> (--help).
@@ -42,7 +43,7 @@ devserver="$repo/target/shared/debug/tf-devserver"
 omp="${HOME:-/root}/.local/bin/omp"
 ui=""
 fresh=0
-usage() { sed -n '2,34p' "$0" | sed 's/^# \{0,1\}//'; }
+usage() { sed -n '2,35p' "$0" | sed 's/^# \{0,1\}//'; }
 while [ $# -gt 0 ]; do
   case "$1" in
     --hostd) hostd="$2"; shift 2 ;;

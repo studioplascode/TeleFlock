@@ -4,7 +4,9 @@
  * client speaks it: POST /v1/chat/completions with `stream: true`, SSE `chat.completion.chunk`s, a
  * finish chunk, a usage chunk, `data: [DONE]`).
  *
- * Stateless, keyed on the newest user message of a request that offers tools (the agent's turn):
+ * Stateless, keyed on the newest user message of a request that offers tools (the agent's turn),
+ * omp's own messages left out (a `<system-notice>` such as the `browser` guide omp 19.7 sends once
+ * per conversation after the first eval that uses it, a `<system-injection>`):
  * - `USE-BROWSER <reason>` (a line): calls the bridge's `use_user_browser {reason}` first.
  * - `BRW-EVAL` (a line) and the code after it, up to the next `BRW-EVAL` line: one call of omp's
  *   `eval {language: "js", code}` each, which runs the code with omp's `browser` global (omp's own
@@ -69,13 +71,17 @@ function stepsOf(prompt: string): Step[] {
 	return steps;
 }
 
+/** omp's own blocks in a user message: notices, injections, reminders (date, working directory). */
+const OMP_BLOCKS = /<(system-notice|system-injection|system-reminder)\b[^>]*>[\s\S]*?<\/\1>/g;
+
 function decide(body: Json): Decision {
 	const messages: Json[] = Array.isArray(body.messages) ? body.messages : [];
 	const tools: Json[] = Array.isArray(body.tools) ? body.tools : [];
 	const names: string[] = tools.map(t => t?.function?.name).filter(Boolean);
 	const system = messages.filter(m => m.role === "system" || m.role === "developer").map(m => textOf(m.content)).join("\n");
+	// The prompt: the newest user message omp did not write itself (one of nothing but its own blocks).
 	let u = messages.length - 1;
-	while (u >= 0 && messages[u]?.role !== "user") u--;
+	while (u >= 0 && (messages[u]?.role !== "user" || !textOf(messages[u]!.content).replace(OMP_BLOCKS, "").trim())) u--;
 	const prompt = u >= 0 ? textOf(messages[u].content) : "";
 	if (!names.length || prompt.includes("<title-request>")) {
 		if (/kebab-case/i.test(system)) return { kind: "name", text: "browser-lab" };

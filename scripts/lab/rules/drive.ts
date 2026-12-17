@@ -11,7 +11,8 @@
  *              refused, nothing written
  *   load       a fresh session loads them: `omp render-system` carries the always-rule's text,
  *              `omp ttsr list` the trigger; a session started through tf-hostd sends the text to the model
- *   live       a trigger rule saved while that session runs reaches it through `/reload-plugins`: the
+ *   live       a trigger rule saved while that session runs reaches it through `/reload keep` (omp ≥ 19.7.1;
+ *              `/reload-plugins` before): the
  *              model's reply matches it and omp injects it, without a restart; an edit reaches the
  *              prompt with `/refresh`
  *   change     edit, rename, a file switched off in its own frontmatter, switches (omp's
@@ -196,7 +197,8 @@ const LIVE = '---\ndescription: "Never write LABLIVE"\ncondition: "LABLIVE"\nsco
 async function listAndCreate(): Promise<void> {
 	const global = await call("rules.list", {});
 	note("list", `omp ${global.ompVersion}: ${global.rules.length} rules, user dir ${global.userDir}`);
-	check(global.ompVersion === "19.7.0", "the list is omp 19.7.0's own", global.ompVersion);
+	const labOmp = omp(["--version"], WORK).trim().replace(/^omp\//, "");
+	check(global.ompVersion === labOmp, `the list is the lab omp's own (${labOmp})`, global.ompVersion);
 	const builtin = (global.rules as Json[]).filter(r => r.provider === "builtin-defaults");
 	check(builtin.length >= 20 && !!builtin.find(r => r.name === "ts-no-any" && r.applies === "trigger" && !r.file), "the rules built into omp are listed as read-only triggers", builtin.length);
 	check(global.userDir === USER_DIR && global.ttsrEnabled === true && global.builtinRules === true, "Global: the agent dir's rules folder, TTSR on", global.userDir);
@@ -266,7 +268,7 @@ async function sessions(): Promise<void> {
 	const first = await turn(id, "RULES-LAB hello");
 	check(first.some(r => r.system.includes("LAB-ALWAYS-BODY")), "the running session sent the always-rule's text to the model", first.map(r => r.system.length));
 
-	// Saved while the session runs: `/reload-plugins` brings it in.
+	// Saved while the session runs: `/reload keep` (`/reload-plugins` before omp 19.7.1) brings it in.
 	const live = await call("rules.save", { at: "user", name: "lab-live", text: LIVE });
 	note("reload", JSON.stringify(live.reload));
 	check(live.reload.reloaded + live.reload.queued >= 1 && /trigger rules at once/.test(live.note ?? ""), "the running session is reloaded, and the answer says when rules reach it", { reload: live.reload, note: live.note });

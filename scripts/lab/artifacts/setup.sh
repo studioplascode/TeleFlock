@@ -6,8 +6,8 @@
 #
 # Usage: scripts/lab/artifacts/setup.sh [--hostd BIN] [--devserver BIN] [--fresh] <lab>
 #   <lab>            art-<name> (≤ 18 characters: herdr's socket path must fit sun_path)
-#   --hostd BIN      the tf-hostd the devserver deploys (default target/shared/debug/tf-hostd)
-#   --devserver BIN  default target/shared/debug/tf-devserver (it embeds the bridge it deploys)
+#   --hostd BIN      the tf-hostd the devserver deploys (default $CARGO_TARGET_DIR, else target/, debug/tf-hostd)
+#   --devserver BIN  default …/debug/tf-devserver (it embeds the bridge it deploys); both run as copies in <lab>/bin
 #   --fresh          stop the lab and delete /tmp/tf-lab-<lab> first
 #
 # Prepares: the omp agent dir (models.yml, config.yml: every role on the mock, yolo, no wizard),
@@ -17,7 +17,8 @@
 # share the lab's agent dir, which this lab does without), the mock (mock.ts: the model on
 # 127.0.0.1:18773, the sink on 127.0.0.1:18774, raw TCP 18775 and UDP 18776), tf-devserver
 # (127.0.0.1:7453; it deploys and attaches tf-hostd with the lab's TF_HOSTD_HOME, relay port 47773),
-# vite (127.0.0.1:1453).
+# vite (127.0.0.1:1453, with ./vite.config.ts: no hot reload, so other edits to the tree never reload
+# the page during a run).
 # Prints the page URL; /tmp/tf-lab-<lab>/lab.env has every path.
 #
 # Agent: start it in the work folder with model mock/lab-1, from the UI (New agent: folder
@@ -30,9 +31,15 @@
 #                       way out of the viewer's sandbox toward the sink (WebRTC from the page, an empty
 #                       frame and a frame it makes, resource hints in its markup and added at runtime
 #                       included) and lists what happened
-# Each turn ends with an answer whose last line is `PRESENT-LAB <html|again|md|evil> done`.
-# Scripted run of all four plus the checks (snapshots on disk, typed `present` rows from
-# session.open/session.history, a base64 session.artifact read, an empty sink log):
+#   PRESENT-FORM        writes pick/index.html, presents it as "Lab picks" (v1): forms in a page
+#                       (`pick` posting to the sink, `outside` to https://forms.example.com, `auto`
+#                       submitted by the page's own script); a form answer the user sends from it
+#                       (`Form answer: …`) gets `PRESENT-LAB form-answer <its JSON line>` back
+# Each turn ends with an answer whose last line is `PRESENT-LAB <html|again|md|evil|form> done`.
+# Scripted run of all five plus the checks (snapshots on disk, typed `present` rows from
+# session.open/session.history, a base64 session.artifact read, an empty sink log), then the forms
+# walk: this page in headless Chromium and WebKitGTK (Xvfb, xdotool), both started inside the lab,
+# answering "Lab picks" in its frame (drive.ts's header says what it checks):
 #   bun scripts/lab/artifacts/drive.ts <lab>        (--help for its options)
 # Sandbox check: open "Evil page" in the app; every line logs/sink.log gets is something that got
 # out of the sandbox (the agent run alone never touches the sink). Expected in a browser (this lab's
@@ -41,9 +48,9 @@
 #
 # Run, from the repo root (the devserver embeds the bridge it deploys: rebuild it after bridge
 # changes):
-#   CARGO_TARGET_DIR=target/shared CARGO_PROFILE_DEV_DEBUG=0 cargo build -p tf-hostd -p tf-devserver
+#   cargo build -p tf-hostd -p tf-devserver         # the shared target ($CARGO_TARGET_DIR, else target/)
 #   scripts/lab/artifacts/setup.sh --fresh art-lab
-#   bun scripts/lab/artifacts/drive.ts art-lab      # agent.start, the four prompts, the checks
+#   bun scripts/lab/artifacts/drive.ts art-lab      # agent.start, the five prompts, the checks, the forms walk
 #   then open the printed page (the agent `presenter` is on the board, its session live)
 # Logs: /tmp/tf-lab-<lab>/logs (mock.log, sink.log, devserver.log, …; hostd: teleflock/hostd.log).
 # Stop with scripts/lab/stop <lab> [--purge].
@@ -52,10 +59,10 @@ set -euo pipefail
 here="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 repo="$(cd "$here/../../.." && pwd)"
 run="$repo/scripts/lab/run"
-hostd="$repo/target/shared/debug/tf-hostd"
-devserver="$repo/target/shared/debug/tf-devserver"
+hostd="${CARGO_TARGET_DIR:-$repo/target}/debug/tf-hostd"
+devserver="${CARGO_TARGET_DIR:-$repo/target}/debug/tf-devserver"
 fresh=0
-usage() { sed -n '2,49p' "$0" | sed 's/^# \{0,1\}//'; }
+usage() { sed -n '2,56p' "$0" | sed 's/^# \{0,1\}//'; }
 while [ $# -gt 0 ]; do
   case "$1" in
     --hostd) hostd="$2"; shift 2 ;;
@@ -92,6 +99,11 @@ for p in "$mock_port" "$sink_port" "$sink_tcp_port" "$dev_port" "$vite_port" "$r
 done
 
 "$run" "$lab" -- true # creates the lab's directories
+# The lab runs copies: another agent's build can replace a shared target's binaries at any moment.
+mkdir -p "$root/bin"
+for bin in "$hostd" "$devserver"; do [ "$(dirname "$bin")" = "$root/bin" ] || cp "$bin" "$root/bin/"; done
+hostd="$root/bin/$(basename "$hostd")"
+devserver="$root/bin/$(basename "$devserver")"
 home="$root/home"
 agent="$root/omp-agent"
 logs="$root/logs"
@@ -137,7 +149,7 @@ start devserver "$logs/devserver.log" "$devserver" --bind "127.0.0.1:$dev_port" 
   --token "$token" --allow-origin "http://127.0.0.1:$vite_port"
 wait_for "tf-devserver (127.0.0.1:$dev_port)" 30 port_busy "$dev_port"
 
-TF_LAB_CWD="$repo" start vite "$logs/vite.log" bunx vite --host 127.0.0.1 --port "$vite_port" --strictPort
+TF_LAB_CWD="$repo" start vite "$logs/vite.log" bunx vite --config "$here/vite.config.ts" --host 127.0.0.1 --port "$vite_port" --strictPort
 wait_for "vite (127.0.0.1:$vite_port)" 60 port_busy "$vite_port"
 
 url="http://127.0.0.1:$vite_port/?core=ws://127.0.0.1:$dev_port/ws&token=$token"

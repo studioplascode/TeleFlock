@@ -53,6 +53,8 @@ const env = Object.fromEntries(
 		.map(l => [l.slice(0, l.indexOf("=")), l.slice(l.indexOf("=") + 1)]),
 );
 const HOST = "lab";
+/** The version of the omp the lab pinned (`omp --version` prints `omp/<version>`), asked inside the lab. */
+const PINNED_OMP = Bun.spawnSync([`${import.meta.dir}/../run`, lab, "--", env.OMP!, "--version"], { stdout: "pipe", stderr: "pipe" }).stdout.toString().trim().replace(/^omp\//, "");
 const PHASES = ["cmd", "top"] as const;
 type Phase = (typeof PHASES)[number];
 const order = (opt("--only") ?? PHASES.join(",")).split(",").map(s => s.trim()).filter(Boolean) as Phase[];
@@ -284,7 +286,7 @@ async function phase(p: Phase): Promise<void> {
 	if ((await agents()).some(a => a.name === `boss-${p}` || a.name === `atl-${p}-worker`)) throw new Error(`boss-${p} or atl-${p}-worker is on the board already: start a fresh lab (setup.sh --fresh ${lab})`);
 	const boss = await startAgent(`boss-${p}`);
 	const exe = Bun.spawnSync(["readlink", "-f", `/proc/${boss.omp.pid}/exe`]).stdout.toString().trim();
-	check(`${p}: the agent runs the lab's pinned omp 19.4.8`, exe === env.OMP && String(boss.omp.version).includes("19.4.8"), `${exe}, ${boss.omp.version}`);
+	check(`${p}: the agent runs the lab's pinned omp ${PINNED_OMP}`, !!PINNED_OMP && exe === env.OMP && String(boss.omp.version).includes(PINNED_OMP), `${exe}, ${boss.omp.version}`);
 	const hello = await until("hostd never logged the agent's bridge", 30, () => readFileSync(`${env.HOSTD_HOME}/hostd.log`, "utf8").split("\n").find(l => l.includes("bridge connected") && l.includes(`pid=${boss.omp.pid}`))).catch(() => "");
 	check(`${p}: its bridge is the tree's ${BRIDGE_VERSION}`, hello.split(/\s+/).includes(`version=${BRIDGE_VERSION}`), hello.replace(/^.*bridge connected/, "bridge connected"));
 	const mode = p;

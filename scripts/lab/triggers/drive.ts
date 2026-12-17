@@ -13,7 +13,8 @@
  *   d. the same change by bob, and by alice without labuser asked, start nothing;
  *   e. #7 seen again unchanged starts nothing more;
  *   f. `tf-hostd fire` refuses an automation without an API trigger (exit 1); with one it runs it with
- *      trigger api and the text as its event (exit 0); two fires at the same moment both run, on distinct branches;
+ *      trigger api and the text as its event (exit 0), and so does the host's `fireCommand` (the lab's home and relay
+ *      port) as the app shows it; two fires at the same moment both run, on distinct branches;
  *   g. a best of two worktree agents: waiting, then once both went idle its judge starts on
  *      `fanout/<slug>/best` as `<slug>-best`, its first prompt naming both variants; a fresh one cancels.
  *
@@ -190,10 +191,20 @@ const mockLines = (needle: string): string[] => (existsSync(MOCK_LOG!) ? readFil
 
 // ── tf-hostd fire ──────────────────────────────────────────────────────────────────────────────
 async function fire(...args: string[]): Promise<{ code: number; out: string; err: string }> {
-	const p = Bun.spawn([HOSTD!, "--relay-port", RELAY_PORT!, "fire", ...args], { stdout: "pipe", stderr: "pipe", env: { ...process.env, TF_HOSTD_HOME: HOSTD_HOME } });
+	return fired([HOSTD!, "--relay-port", RELAY_PORT!, "fire", ...args], { ...process.env, TF_HOSTD_HOME: HOSTD_HOME }, args.join(" "));
+}
+/** The host's `fireCommand` as the app shows it to copy, the automation and its options appended: in sh, and
+ * without TF_HOSTD_HOME in the environment, so the command alone must name the lab's home. */
+async function fireAsShown(command: string, ...args: string[]): Promise<{ code: number; out: string; err: string }> {
+	const { TF_HOSTD_HOME: _, ...env } = process.env;
+	const line = `${command} ${args.map((a) => `'${a.replaceAll("'", "'\\''")}'`).join(" ")}`;
+	return fired(["sh", "-c", line], env, line);
+}
+async function fired(cmd: string[], env: Record<string, string | undefined>, what: string): Promise<{ code: number; out: string; err: string }> {
+	const p = Bun.spawn(cmd, { stdout: "pipe", stderr: "pipe", env });
 	const [out, err, code] = await Promise.all([new Response(p.stdout).text(), new Response(p.stderr).text(), p.exited]);
 	const res = { code, out: out.trim(), err: err.trim() };
-	note("fire", `${args.join(" ")} → exit ${res.code}; stdout ${JSON.stringify(res.out)}; stderr ${JSON.stringify(res.err)}`);
+	note("fire", `${what} → exit ${res.code}; stdout ${JSON.stringify(res.out)}; stderr ${JSON.stringify(res.err)}`);
 	return res;
 }
 
@@ -207,7 +218,12 @@ async function main(): Promise<number> {
 
 	const list0 = await call("automation.list");
 	check(["schedule", "once", "github", "api"].every((k) => list0.triggerKinds?.includes(k)), "the host lists the four trigger kinds", list0.triggerKinds);
-	check(typeof list0.fireCommand === "string" && list0.fireCommand.includes(`TF_HOSTD_HOME=${HOSTD_HOME}`) && /\bfire$/.test(list0.fireCommand), "fireCommand names the lab's home", list0.fireCommand);
+	// The lab's home and relay port are not the defaults: the command names both (a `fire` that finds no daemon starts one).
+	check(
+		typeof list0.fireCommand === "string" && list0.fireCommand.startsWith(`TF_HOSTD_HOME=${HOSTD_HOME} `) && list0.fireCommand.endsWith(` fire --relay-port ${RELAY_PORT}`),
+		"fireCommand names the lab's home and relay port",
+		list0.fireCommand,
+	);
 
 	// GitHub before the save: #1 ready with labuser asked (the baseline), three drafts that change later.
 	const old = Date.now() - 3_600_000;
@@ -323,8 +339,8 @@ async function main(): Promise<number> {
 	check(rApi?.status === "started" && rApi?.event?.summary === "deploy 42 failed", "f. a run with trigger api, its event summary the text", pick(rApi));
 	const pApi = await waitFor("the api agent's first prompt", 90_000, () => firstPrompt(rApi?.path));
 	check(!!pApi && pApi.startsWith("Review this pull request.") && pApi.includes('<automation-event source="fire">') && pApi.includes("deploy 42 failed"), "f. its agent's first prompt carries the text in a fire block", pApi ?? "no session");
-	const byName = await fire("Lab review", "--text", "deploy 43 failed");
-	check(byName.code === 0, "f. fire by the automation's name exits 0", byName);
+	const byName = await fireAsShown(list0.fireCommand, "Lab review", "--text", "deploy 43 failed");
+	check(byName.code === 0, "f. the host's fireCommand as shown, by the automation's name, exits 0", byName);
 	// Two fires of the same automation at the same moment: both run, each in its own worktree.
 	const both = await Promise.all(["deploy 44 failed", "deploy 45 failed"].map((t) => fire(a.id, "--text", t, "--json")));
 	const pair: (Json | undefined)[] = both.map((f) => {

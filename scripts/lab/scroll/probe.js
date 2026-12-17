@@ -62,6 +62,62 @@
   const pill = () => [...document.querySelectorAll("button")].some((b) => /Jump to latest|Streaming|\d+ new/.test(b.textContent ?? ""));
 
   /**
+   * Room in view below a transcript's rows (px): from below its last rendered row, its footer and the
+   * content's padding down to the view's bottom (none for rows that don't fill the view); and how far
+   * the view is from the content's end.
+   */
+  function room(el) {
+    const rows = [...el.querySelectorAll("[data-row-id]")];
+    const last = rows.at(-1);
+    if (!last) return null;
+    const content = el.firstElementChild;
+    const list = last.parentElement;
+    const after = content.lastElementChild;
+    const tail = (after && after !== list ? after.getBoundingClientRect().height : 0) + (Number.parseFloat(getComputedStyle(content).paddingBottom) || 0);
+    const top = el.getBoundingClientRect().top;
+    const end = last.getBoundingClientRect().bottom + tail;
+    const short = end - top + el.scrollTop <= el.clientHeight + 1;
+    return { blank: short ? 0 : top + el.clientHeight - end, fromEnd: el.scrollHeight - el.clientHeight - el.scrollTop };
+  }
+
+  /**
+   * Mode `open`: navigating into a long transcript lands on its last rows. From the board, by the
+   * address (as the sidebar and the board open a session), into each of `routes`, `rounds` times:
+   * every frame for 2.5 s once its first rows are in, the room in view below its rows (estimates the
+   * list was sized on, then measured shorter, must not leave the view in empty room under them).
+   */
+  async function openInto(routes, rounds) {
+    const visits = [];
+    for (let round = 0; round < rounds; round++) {
+      for (const route of routes) {
+        location.hash = "#/";
+        await sleep(1200);
+        location.hash = `#/${route}`;
+        const start = performance.now();
+        while (!scroller()?.querySelector("[data-row-id]") && performance.now() - start < 15000) await frame();
+        const t0 = performance.now();
+        let worst = 0;
+        let roomy = 0;
+        let frames = 0;
+        let last = null;
+        while (performance.now() - t0 < 2500) {
+          await frame();
+          const el = scroller();
+          last = el && room(el);
+          if (!last) continue;
+          frames++;
+          worst = Math.max(worst, last.blank);
+          if (last.blank > 1) roomy++;
+        }
+        visits.push({ route, frames, roomyFrames: roomy, maxBlank: +worst.toFixed(1), blank: last ? +last.blank.toFixed(1) : null, fromEnd: last ? +last.fromEnd.toFixed(1) : null });
+      }
+    }
+    // Settled on the rows' end every time: no room below them, at the content's end.
+    const ok = visits.every((v) => v.blank !== null && v.blank <= 1 && v.fromEnd <= 1);
+    return { ok, visits };
+  }
+
+  /**
    * Mode `follow`: stuck to the bottom. `below-card`: scrolled up so the live task card sits just
    * above the view. `in-card`: the view's top in the middle of the card. `history`: a third of the way down.
    */
@@ -291,6 +347,12 @@
     const scrolls = [];
     const onScroll = () => scrolls.push([performance.now(), el.scrollTop]);
     el.addEventListener("scroll", onScroll, { passive: true });
+    // "ResizeObserver loop completed with undelivered notifications": a frame whose resize observers
+    // changed the size of a box observed no deeper than the ones they were told about; the browser
+    // holds that box's notification to the next frame.
+    const roLoops = [];
+    const onError = (e) => /ResizeObserver loop/.test(e.message ?? "") && roLoops.push(performance.now());
+    window.addEventListener("error", onError);
     const start = performance.now();
     const until = start + seconds * 1000;
     const ch = new MessageChannel();
@@ -374,6 +436,7 @@
       requestAnimationFrame(tick);
     });
     el.removeEventListener("scroll", onScroll);
+    window.removeEventListener("error", onError);
     ch.port1.close();
     traced?.stop();
     painted.sort((a, b) => a.t - b.t);
@@ -385,7 +448,7 @@
     for (let i = 1; i < samples.length; i++) if (samples[i].sh - samples[i - 1].sh > 2000) pages++;
     // When the rows changed on purpose (a churn, a reader's step): a move then is not a flip.
     const changes = [...churned.map((c) => c[0]), ...picked.slice(1).map((p) => p[0])];
-    return { samples, painted, scrolls, anchor: what, anchors: rel(picked).slice(0, 12), steps: picked.length - 1, pages, changes, churned: rel(churned), trace: traced ? rel(traced.log) : null };
+    return { samples, painted, scrolls, anchor: what, anchors: rel(picked).slice(0, 12), steps: picked.length - 1, pages, changes, roLoops: roLoops.length, churned: rel(churned), trace: traced ? rel(traced.log) : null };
   }
 
   /** Rows whose height changed while recorded, most changes first (what makes the list move). */
@@ -535,41 +598,80 @@
     return { downMoves: downs, maxDown: +maxDown.toFixed(2), cameBack: backs, events };
   }
 
+  /** Frames a view following the bottom may sit still above the content's end (the glide's step comes a frame later). */
+  const STALL = 3;
+
+  /**
+   * Mode (a) too: the view keeps up with the bottom. After every frame (`post` samples), how far the
+   * content's end is below the view: a view held still more than a pixel above it for `STALL` frames
+   * or more stopped following (what comes in stays out of view). `stalls`, the longest one (frames),
+   * how far above the end the view sat in them (px), and when the first ones began.
+   */
+  function keptUp(samples, t0) {
+    let still = 0;
+    let stalls = 0;
+    let longest = 0;
+    let behind = 0;
+    const stalled = [];
+    for (let i = 1; i < samples.length; i++) {
+      const s = samples[i];
+      const gap = s.sh - s.ch - s.st;
+      still = gap > 1 && Math.abs(s.st - samples[i - 1].st) < 0.01 ? still + 1 : 0;
+      if (still < STALL) continue;
+      if (still === STALL) {
+        stalls++;
+        if (stalled.length < 10) stalled.push([Math.round(s.t - t0), +gap.toFixed(1)]);
+      }
+      longest = Math.max(longest, still);
+      behind = Math.max(behind, gap);
+    }
+    return { stalls, stallFrames: STALL, longestStall: longest, stalledBehind: +behind.toFixed(1), stalled };
+  }
+
   window.__scrollLab = {
-    async run({ mode = "follow", seconds = 60, card = "Audit every handler for per-request", settle = 1500, churn = 0, trace = false } = {}) {
-      const el = scroller();
-      if (!el) return { error: "no transcript" };
-      const q = quantum();
-      if (mode === "quantum") return { mode, kept: true, quantum: q };
-      const placed = await place(el, mode, card);
-      if (placed?.error) return { mode, ...placed };
-      await sleep(settle);
-      const following = !pill();
-      const { samples, painted, scrolls, anchor, anchors, steps, pages, changes, churned, trace: log } = await record(el, seconds, churn, mode, trace);
-      const frames = painted.length;
-      const t0 = samples[0]?.t ?? 0;
-      const analyse = (s) => (mode === "follow" ? analyseFollow(s, t0, q.limit) : analyseAnchor(s, anchor, t0, q, changes));
-      const result = { ...analyse(painted), quantum: q, limit: q.limit, heightChanges: heightChanges(el, samples) };
-      // The same checks on the samples taken in a task right after each frame: tasks that ran before
-      // it (a React commit) can show states no frame painted (WebKit runs those first at times).
-      const post = samples.filter((s) => s.phase === "post");
-      const afterFrame = analyse(post);
-      result.afterFrame = mode === "follow" ? { downMoves: afterFrame.downMoves, maxDown: afterFrame.maxDown } : { maxAbsDev: afterFrame.maxAbsDev, excursions: afterFrame.excursions };
-      // The list must have stayed in the mode it was put in (a list that caught the bottom again measures nothing).
-      const kept = following === (mode === "follow") && !pill() === following;
-      // Tracing: what happened in the half second before each of the first moves (and an anchor gone).
-      const around = log
-        ? [...(result.events ?? []).slice(0, 3), ...(result.missed ?? []).slice(0, 2).map((t) => ({ t, missing: true }))].map((e) => {
-            const from = e.t - 600;
-            const at = (rows) => rows.filter((r) => r[0] >= from && r[0] <= e.t + 120);
-            // The rows that moved (follow), else the first three.
-            const ids = e.moved?.map(([id]) => id);
-            const shown = (rows) => (ids ? rows.filter(([id]) => ids.includes(id)) : rows.slice(0, 3)).map(([id, y]) => `${id}@${y.toFixed(1)}`).join(" ");
-            const frames = [...samples, ...painted].map((s) => [Math.round(s.t - t0), s.phase, typeof s.st === "number" ? +s.st.toFixed(1) : (s.st ?? ""), s.sh ?? "", s.anchor == null ? null : +s.anchor.toFixed(1), shown(s.rows)]);
-            return { event: e, log: [...at(log), ...at(churned).map((c) => [c[0], "churn", ...c.slice(1)]), ...at(frames)].sort((a, b) => a[0] - b[0]) };
-          })
-        : undefined;
-      return { mode, seconds, churn, frames, kept, pages, steps, anchors, scrollEvents: scrolls.length, overflowAnchor: getComputedStyle(el).overflowAnchor, ...result, churned: churned.slice(0, 60), around };
+    /** A mode's result, with the motion level the app ran at (html[data-motion]) and whether the page prefers reduced motion. */
+    async run(opts) {
+      const motion = { level: document.documentElement.dataset.motion ?? null, prefersReduced: matchMedia("(prefers-reduced-motion: reduce)").matches };
+      return { ...(await runMode(opts)), motion };
     },
   };
+
+  async function runMode({ mode = "follow", seconds = 60, card = "Audit every handler for per-request", settle = 1500, churn = 0, trace = false } = {}) {
+    const el = scroller();
+    if (!el) return { error: "no transcript" };
+    const q = quantum();
+    if (mode === "quantum") return { mode, kept: true, quantum: q };
+    // Sessions that hold still (a live one may keep room a shrinking row left on purpose): the docs one's
+    // code card is estimated a screen taller than it is.
+    if (mode === "open") return { mode, kept: true, quantum: q, ...(await openInto(["agent/forge/docs", "agent/forge/reconnect", "agent/forge/pricing"], 2)) };
+    const placed = await place(el, mode, card);
+    if (placed?.error) return { mode, ...placed };
+    await sleep(settle);
+    const following = !pill();
+    const { samples, painted, scrolls, anchor, anchors, steps, pages, changes, roLoops, churned, trace: log } = await record(el, seconds, churn, mode, trace);
+    const frames = painted.length;
+    const t0 = samples[0]?.t ?? 0;
+    const analyse = (s) => (mode === "follow" ? analyseFollow(s, t0, q.limit) : analyseAnchor(s, anchor, t0, q, changes));
+    const post = samples.filter((s) => s.phase === "post");
+    const result = { ...analyse(painted), ...(mode === "follow" ? keptUp(post, t0) : {}), quantum: q, limit: q.limit, heightChanges: heightChanges(el, samples) };
+    // The same checks on the samples taken in a task right after each frame: tasks that ran before
+    // it (a React commit) can show states no frame painted (WebKit runs those first at times).
+    const afterFrame = analyse(post);
+    result.afterFrame = mode === "follow" ? { downMoves: afterFrame.downMoves, maxDown: afterFrame.maxDown } : { maxAbsDev: afterFrame.maxAbsDev, excursions: afterFrame.excursions };
+    // The list must have stayed in the mode it was put in (a list that caught the bottom again measures nothing).
+    const kept = following === (mode === "follow") && !pill() === following;
+    // Tracing: what happened in the half second before each of the first moves (and an anchor gone).
+    const around = log
+      ? [...(result.events ?? []).slice(0, 3), ...(result.missed ?? []).slice(0, 2).map((t) => ({ t, missing: true }))].map((e) => {
+          const from = e.t - 600;
+          const at = (rows) => rows.filter((r) => r[0] >= from && r[0] <= e.t + 120);
+          // The rows that moved (follow), else the first three.
+          const ids = e.moved?.map(([id]) => id);
+          const shown = (rows) => (ids ? rows.filter(([id]) => ids.includes(id)) : rows.slice(0, 3)).map(([id, y]) => `${id}@${y.toFixed(1)}`).join(" ");
+          const frames = [...samples, ...painted].map((s) => [Math.round(s.t - t0), s.phase, typeof s.st === "number" ? +s.st.toFixed(1) : (s.st ?? ""), s.sh ?? "", s.anchor == null ? null : +s.anchor.toFixed(1), shown(s.rows)]);
+          return { event: e, log: [...at(log), ...at(churned).map((c) => [c[0], "churn", ...c.slice(1)]), ...at(frames)].sort((a, b) => a[0] - b[0]) };
+        })
+      : undefined;
+    return { mode, seconds, churn, frames, kept, pages, steps, anchors, roLoops, scrollEvents: scrolls.length, overflowAnchor: getComputedStyle(el).overflowAnchor, ...result, churned: churned.slice(0, 60), around };
+  }
 })();

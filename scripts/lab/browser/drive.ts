@@ -22,7 +22,8 @@
  * 2. (a) Attach on purpose: `browser.attach` an omp agent (scout); its card says so once the board
  *    caught up; its port answers /json/version and lists its own page first, then the user's (the
  *    user's tabs are shared by default); the agent opens /set (cookies tf_a, tf_a_s) and reads
- *    the page, and its DevTools see its tab first and the user's /user tab too. It browses in the
+ *    the page, and its DevTools see its own tabs first (that page and the blank first tab the
+ *    proxy gave it, in the browser's order), then the user's /user tab. It browses in the
  *    user's tab (to /elsewhere and back); `browser.lockTab` locks the tab: its `Page.navigate`
  *    and `Page.reload` there are refused with the lock's message (the site never asks for the
  *    page) while its own tab navigates to /own; unlocked, it navigates the user's tab again.
@@ -422,7 +423,14 @@ check("(a) the agent's port answers /json/version through tf-hostd", String(vers
 const a1 = await turn(scout, `BRW-EVAL\n${openAndRead("lab", `${siteUrl}/set?k=tf_a&v=scout-a`)}`);
 const r1 = printed(a1);
 check("(a) omp opened the page in the user's browser through the proxy and read it", r1?.value === "set:scout-a" && a1.includes(`on connected http://127.0.0.1:${att.hostPort}`), brief(a1));
-check("(a) the agent's DevTools see its tab first, and the user's shared tab too", String(r1?.pages?.[0]).includes("/set?k=tf_a") && r1?.pages?.some((u: string) => u.includes("/user")), JSON.stringify(r1?.pages));
+// Its own tabs (the page it opened, the blank first tab the proxy gave it) in the browser's order, then the user's.
+const pages1: string[] = r1?.pages ?? [];
+const userAt = pages1.findIndex(u => u.includes("/user"));
+check(
+	"(a) the agent's DevTools see its own tabs first, then the user's shared tab",
+	userAt > 0 && pages1.slice(0, userAt).some(u => u.includes("/set?k=tf_a")) && pages1.slice(0, userAt).every(u => u.includes("/set?k=tf_a") || u === "about:blank"),
+	JSON.stringify(pages1),
+);
 const listed: Json[] = await (await fetch(`http://127.0.0.1:${att.hostPort}/json/list`)).json();
 check("(a) its /json/list: its page first, then the user's", String(listed[0]?.url).includes("/set?k=tf_a") && listed.some(t => String(t.url).includes("/user")), listed.map(t => t.url).join(", "));
 const userPages = await pages(user);

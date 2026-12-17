@@ -63,7 +63,8 @@ for round in 1 2 3 4 5; do
   [ "${#pids[@]}" -eq 0 ] && break
   stopped=1
   for pid in "${pids[@]}"; do
-    printf 'lab %s: TERM %s %s\n' "$name" "$pid" "$(tr '\0' ' ' <"/proc/$pid/cmdline" 2>/dev/null | cut -c1-120)"
+    # 2>/dev/null before the input: a process that exits after the scan must not print an error.
+    printf 'lab %s: TERM %s %s\n' "$name" "$pid" "$(tr '\0' ' ' 2>/dev/null <"/proc/$pid/cmdline" | cut -c1-120)"
     kill -TERM "$pid" 2>/dev/null || true
   done
   for _ in $(seq 1 20); do

@@ -127,6 +127,9 @@ const toolResult = (step: string) =>
 		return readFileSync(file, "utf8").split("\n").filter(Boolean).map(l => JSON.parse(l)).find(r => r.step === step);
 	});
 
+// The devserver deploys and starts the lab's tf-hostd once it is up (a debug build takes a while to hash and
+// copy), so setup.sh returns before the host is online: wait until it answers.
+await until("host lab answering state.get", 180, () => call("state.get", {}, 10_000), 1000);
 // Merges succeed until steps 4 and 9 make them fail.
 rmSync(`/tmp/tf-lab-${lab}/gh/MERGE_FAIL`, { force: true });
 rmSync(`/tmp/tf-lab-${lab}/glab/MERGE_FAIL`, { force: true });

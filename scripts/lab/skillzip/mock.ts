@@ -3,7 +3,7 @@
  * Skill-archive lab mock model provider: the Anthropic Messages API (`api: anthropic-messages` in
  * the lab's models.yml; POST /v1/messages, SSE when `stream: true`). Keyless, never calls anything.
  *
- * What it proves for the lab: which skills a running omp session has after `/reload-plugins`.
+ * What it proves for the lab: which skills a running omp session has after `/reload keep` (`/reload-plugins` before omp 19.7.1).
  *   - Every request of the agent (it offers tools) logs the `<skills>` listing of its system prompt
  *     (omp's `- name: description` lines).
  *   - A prompt `SKILLZIP read <url>` gets a `read` tool call of `<url>` (a `skill://` URL), then,

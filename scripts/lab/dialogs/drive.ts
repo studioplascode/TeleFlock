@@ -20,7 +20,8 @@
  *                       the app denies it
  *   tui   DLG-CFG off   the detail shows `"on" → "off"` (the denied change did not apply); Enter in the
  *                       TUI (omp highlights Allow once) answers it there and the app's card goes away
- *   qa    DLG-QA        omp's report_tool_issue consent reaches the app as a Yes/No confirmation; Yes
+ *   qa    DLG-QA        omp's report_tool_issue consent reaches the app as a Yes/No approval (omp marks
+ *                       it a permission select: hosts ≥ 0.10.0, decide for me never answers it); Yes
  *                       from the app records it (the mock collector gets the report). omp asks once per
  *                       agent dir: the agent must start while the lab's config.yml has no
  *                       `dev.autoqaConsent` (setup.sh --fresh, or delete that line, then a new agent)
@@ -260,10 +261,10 @@ async function qa(): Promise<void> {
 	const decided = /^\s*autoqaConsent:\s*(\w+)/m.exec(readFileSync(join(env.OMP_AGENT!, "config.yml"), "utf8"))?.[1];
 	if (decided) return check("qa: omp has not decided the report_tool_issue consent yet", false, `${env.OMP_AGENT}/config.yml has autoqaConsent: ${decided}`);
 	const seen = await prompt("DLG-QA: report the write tool's stale path to the omp devs.");
-	const a = await needsOf("confirm");
+	const a = await needsOf("approval");
 	const n = a.needs;
 	check("qa: the agent reads Needs you", a.column === "needs", a.column);
-	check("qa: a confirmation with Yes / No, nothing ★", n.title === "Confirm" && JSON.stringify(n.options.map((o: Json) => o.label)) === '["Yes","No"]' && !n.options.some((o: Json) => o.recommended), `${n.title}: ${n.options.map((o: Json) => o.label).join("/")}`);
+	check("qa: an approval with Yes / No, nothing ★", n.title === "Confirm" && JSON.stringify(n.options.map((o: Json) => o.label)) === '["Yes","No"]' && !n.options.some((o: Json) => o.recommended), `${n.title}: ${n.options.map((o: Json) => o.label).join("/")}`);
 	check("qa: question is omp's headline, detail its body", /Your agent/.test(n.question) && /devs/.test(n.detail ?? ""), `${n.question} | ${n.detail}`);
 	const before = visible();
 	check("qa: omp's TUI shows its own dialog too", before.includes(n.question.replace(/^\S+\s/, "").slice(0, 30)), n.question);

@@ -1,7 +1,8 @@
 #!/usr/bin/env bun
 /**
  * Collision radar lab driver: plays the app against the lab's tf-hostd through `tf-hostd attach`
- * (JSON lines). Run after setup.sh: `bun scripts/lab/radar/drive.ts`.
+ * (JSON lines). Run after setup.sh, inside the lab: `scripts/lab/run radar -- bun scripts/lab/radar/drive.ts`
+ * (the tf-hostd its attach starts again after the restart below takes the driver's environment).
  *
  * Starts two omp agents, one in each worktree; A edits line 5 of src/app.ts, B line 30: the radar
  * pairs them on the same file (`≈`). B then edits line 6, next to A's line 5: their lines meet (`⚠`).

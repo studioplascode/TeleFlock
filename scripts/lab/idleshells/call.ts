@@ -5,7 +5,7 @@
  * opened) stays open that long, so the pane counts as shown in a TeleFlock terminal.
  *
  * Usage: bun scripts/lab/idleshells/call.ts <method> '<params json>' [--hold <seconds>]
- *   e.g. call.ts term.open '{"target":{"kind":"pane","paneId":"w4:p1"},"mode":"observe","cols":80,"rows":24}' --hold 900
+ *   e.g. call.ts term.open '{"target":{"kind":"pane","paneId":"w4:p1"},"mode":"observe","cols":80,"rows":24,"takeover":false}' --hold 900
  *        call.ts cleanup.idleShellsSet '{"auto":true}'
  */
 const [method, raw = "{}", flag, secs] = process.argv.slice(2);

@@ -162,7 +162,14 @@ wait_for() { # <what> <seconds> <test…>
 start herdr "$logs/herdr.log" herdr --session "$session" server
 herdr_up() { "$run" "$lab" -- herdr --session "$session" status server 2>/dev/null | grep -q 'status: running'; }
 wait_for "herdr server ($session)" 30 herdr_up
-"$run" "$lab" -- herdr --session "$session" integration install omp >"$logs/herdr-integration.log" 2>&1 || echo "setup: herdr integration install omp failed (see $logs/herdr-integration.log)" >&2
+# herdr refuses to install its omp integration while PI_CODING_AGENT_DIR points Pi and omp at one
+# dir (the lab's): install it into the lab home's ~/.omp/agent, then copy it into the lab's agent dir.
+mkdir -p "$root/home/.omp/agent/extensions" "$agent/extensions"
+if "$run" "$lab" -- env -u PI_CODING_AGENT_DIR herdr --session "$session" integration install omp >"$logs/herdr-integration.log" 2>&1; then
+  cp "$root/home/.omp/agent/extensions/herdr-omp-agent-state.ts" "$agent/extensions/"
+else
+  echo "setup: herdr integration install omp failed (see $logs/herdr-integration.log)" >&2
+fi
 
 start mock "$logs/mock.out" env "MOCK_LOG=$logs/mock.log" bun "$here/mock.ts"
 wait_for "mock (127.0.0.1:$mock_port)" 20 port_busy "$mock_port"

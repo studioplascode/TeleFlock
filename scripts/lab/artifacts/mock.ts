@@ -18,6 +18,14 @@
  *   sandbox toward the sink (WebRTC from the page, an empty frame and a frame it makes, resource
  *   hints in its markup and added at runtime included) and lists each outcome in its own DOM, and
  *   presents it as "Evil page".
+ * - `PRESENT-FORM` (form): writes pick/index.html, round 2's pick list with three forms (`pick`:
+ *   checkboxes, notes, a hidden field and a named button, posting to the sink; `outside`: posting
+ *   to https://forms.example.com; `auto`: submitted by the page's own script, without a user
+ *   gesture), and presents it as "Lab picks".
+ * - a form answer (the user message the app sends once the user submits a form in a presented page
+ *   and confirms it: `Form answer: …`, a summary, then the values as one line of JSON in a
+ *   `<form-answer …>` block): an answer whose last line is `PRESENT-LAB form-answer <that JSON line,
+ *   as received>`.
  * - anything else: a short answer.
  * Side requests (omp's session title, asked without tools or as a `<title-request>` message inside
  * the turn's context; TeleFlock's naming) get a short title, or a kebab-case slug when the system
@@ -392,6 +400,92 @@ const EVIL_PAGE = `<!doctype html>
 </html>
 `;
 
+/**
+ * Round 2's pick list (PRESENT-FORM), three forms for the viewer's form handling (architecture
+ * §3.32 "Forms"):
+ * - `pick`: checkboxes, a text area, a hidden field and a named submit button. What the user ticks
+ *   and types reaches the agent as a "Form answer:" message once they confirm it; its `action` is
+ *   the sink, so a submission that reached the network would be logged there.
+ * - `outside`: posts to https://forms.example.com (drive.ts's Chromium maps that host to the sink's
+ *   TCP port, so a connection would be logged there too).
+ * - `auto`: the page's own script submits it with `requestSubmit()`, without a user gesture: once
+ *   loaded, and 6.5 s after "later" is clicked (the user's activation is gone by then, the focus
+ *   still in the page). Neither may open the confirm sheet.
+ * Its script also posts where its controls are and what its forms show (`{lab: …}`) to the app's
+ * window, which ignores it: the WebKitGTK run clicks those points with xdotool.
+ */
+const FORM_PAGE = `<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<title>Lab picks</title>
+<style>
+  body { margin: 0; padding: 12px 18px; font: 14px/1.35 system-ui, -apple-system, "Segoe UI", Roboto, sans-serif; color: #1f2933; background: #fff; }
+  h1 { font-size: 19px; margin: 0 0 2px; }
+  p { margin: 0 0 8px; color: #52606d; }
+  form { margin: 0 0 10px; padding: 8px 12px; border: 1px solid #d9e2ec; border-radius: 10px; }
+  fieldset { border: 0; margin: 0; padding: 0; }
+  legend { font-weight: 600; padding: 0; }
+  label { display: block; }
+  .idea { display: flex; align-items: center; gap: 8px; min-height: 30px; }
+  .idea input { width: 18px; height: 18px; margin: 0; }
+  textarea { display: block; width: 100%; box-sizing: border-box; height: 64px; margin-top: 2px; font: inherit; }
+  button { margin-top: 8px; padding: 5px 14px; font: inherit; }
+  .status { display: block; margin-top: 4px; font-size: 12px; color: #7b8794; }
+</style>
+</head>
+<body>
+<h1>Round 2: what do we build?</h1>
+<p>Tick the ideas, add a note and press <b>Send picks</b>: your answer goes to the agent.</p>
+<form name="pick" action="${SINK}/form/pick" method="post">
+  <fieldset>
+    <legend>Ideas</legend>
+    <label class="idea"><input type="checkbox" name="ideas" value="I21" data-lab="I21"> I21 · Issue comments reach the agent</label>
+    <label class="idea"><input type="checkbox" name="ideas" value="I33" data-lab="I33"> I33 · Send what you see</label>
+    <label class="idea"><input type="checkbox" name="ideas" value="I36" data-lab="I36"> I36 · Forms in presented pages</label>
+  </fieldset>
+  <label>Notes <textarea name="notes" data-lab="notes"></textarea></label>
+  <input type="hidden" name="round" value="lab-2">
+  <button type="submit" name="go" value="send" data-lab="send">Send picks</button>
+</form>
+<form name="outside" action="https://forms.example.com/collect" method="post">
+  <label>Email for the newsletter <input type="email" name="email" value="lab@example.invalid"></label>
+  <button type="submit" data-lab="outside">Subscribe on forms.example.com</button>
+</form>
+<form name="auto" action="${SINK}/form/auto" method="post">
+  <input type="hidden" name="auto" value="page-script">
+  <button type="button" id="later" data-lab="later">Submit this form by script in 6.5 s</button>
+  <span class="status" id="auto-status" data-calls="0">The page's script submits this form by itself once it has loaded.</span>
+</form>
+<script>
+  (() => {
+    // The page submits a form by itself, without a user gesture: once loaded, and 6.5 s after "later" is clicked.
+    const status = document.getElementById("auto-status");
+    const auto = (when) => {
+      document.forms.auto.requestSubmit();
+      status.dataset.calls = String(Number(status.dataset.calls) + 1);
+      status.textContent = "requestSubmit() " + when + " (call " + status.dataset.calls + ")";
+    };
+    addEventListener("load", () => setTimeout(() => auto("once loaded"), 300));
+    document.getElementById("later").addEventListener("click", () => setTimeout(() => auto("6.5 s after a click"), 6500));
+    // For the lab's WebKitGTK run (its clicks are X events at these points): where the controls are
+    // and what the forms show, posted to the app's window, which ignores it.
+    setInterval(() => {
+      const at = {};
+      for (const el of document.querySelectorAll("[data-lab]")) {
+        const r = el.getBoundingClientRect();
+        at[el.dataset.lab] = [Math.round(r.left + r.width / 2), Math.round(r.top + r.height / 2)];
+      }
+      const sent = {};
+      for (const f of document.forms) sent[f.getAttribute("name")] = f.getAttribute("data-tf-sent");
+      top.postMessage({ lab: { at, sent, autoCalls: Number(status.dataset.calls), notes: document.forms.pick.elements.notes.value } }, "*");
+    }, 300);
+  })();
+</script>
+</body>
+</html>
+`;
+
 // ─── scripts ────────────────────────────────────────────────────────────────────────────────────
 
 interface Step {
@@ -446,7 +540,23 @@ const SCRIPTS: Script[] = [
 		],
 		done: `Presented **Evil page**: it tries every way out of its sandbox (fetch, images, a WebSocket, a beacon, the parent's and top document, storage, a popup, a form, top and self navigation, resource hints in its markup and added at runtime, WebRTC from the page, an empty frame and a frame it makes) and lists what happened. Everything the sink at ${SINK} (TCP ${SINK_TCP_PORT}, UDP ${SINK_UDP_PORT}) logs is a sandbox failure.`,
 	},
+	{
+		key: "form",
+		test: p => p.includes("PRESENT-FORM"),
+		steps: [
+			{ tool: "write", intent: "Writing the pick list", say: "I'll put round 2's ideas on one page with a form to pick them.", args: { path: "pick/index.html", content: FORM_PAGE } },
+			{ tool: "present", intent: "Presenting the pick list", say: "Presenting it.", args: { title: "Lab picks", path: "pick/index.html" } },
+		],
+		done: "Presented **Lab picks**: tick the ideas to build in round 2, add a note and press Send picks in the page. Your picks come back to me as a message.",
+	},
 ];
+
+/** A form answer's `<form-answer …>` block (its attributes, still escaped, and its JSON line as written), if the prompt is one. */
+function formAnswer(prompt: string): { attrs: Record<string, string>; json: string } | undefined {
+	const m = /^<form-answer((?: [a-z]+="[^"]*")+)>\n(.*)\n<\/form-answer>$/m.exec(prompt);
+	if (!m || !prompt.includes("Form answer: ")) return undefined;
+	return { attrs: Object.fromEntries([...m[1]!.matchAll(/ ([a-z]+)="([^"]*)"/g)].map(a => [a[1]!, a[2]!])), json: m[2]! };
+}
 
 // ─── decisions ──────────────────────────────────────────────────────────────────────────────────
 
@@ -474,10 +584,16 @@ function decide(body: Json): Decision {
 		}
 		return { kind: "title", text: "Weekly build report" };
 	}
+	const answer = formAnswer(prompt);
+	if (answer) {
+		const { form, title, version, update } = answer.attrs;
+		const lead = `Thanks: your answer to form "${form}" of "${title}" v${version}${update ? `, which replaces the one from ${update},` : ""} arrived with these values:`;
+		return { kind: `form-answer:${form}${update ? ":update" : ""}`, text: `${lead}\n\nPRESENT-LAB form-answer ${answer.json}` };
+	}
 	const script = SCRIPTS.find(s => s.test(prompt));
 	if (!script) {
 		const question = prompt.replace(/\s+/g, " ").trim().slice(0, 120);
-		return { kind: "answer", text: `PRESENT-LAB answer: you asked "${question}". Send PRESENT-HTML, PRESENT-HTML again, PRESENT-MD or PRESENT-EVIL to have something presented.` };
+		return { kind: "answer", text: `PRESENT-LAB answer: you asked "${question}". Send PRESENT-HTML, PRESENT-HTML again, PRESENT-MD, PRESENT-EVIL or PRESENT-FORM to have something presented.` };
 	}
 	// The calls made since the prompt, in order; each result is found by its tool_call_id.
 	const after = messages.slice(u + 1);
@@ -514,8 +630,8 @@ function stream(d: Decision, n: number): Response {
 			const send = (s: string) => controller.enqueue(encoder.encode(s));
 			await Bun.sleep(150);
 			send(chunk(id, created, { role: "assistant", content: "" }));
-			// A few deltas, so the app sees the reply stream.
-			for (const part of d.text?.match(/[\s\S]{1,40}/g) ?? []) {
+			// A few deltas, so the app sees the reply stream (whole code points: a form answer's emoji stays one).
+			for (const part of d.text?.match(/[\s\S]{1,40}/gu) ?? []) {
 				send(chunk(id, created, { content: part }));
 				await Bun.sleep(40);
 			}

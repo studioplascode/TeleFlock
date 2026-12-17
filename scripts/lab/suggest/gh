@@ -1,0 +1,328 @@
+#!/usr/bin/env bun
+/**
+ * Suggest work lab stand-in for gh (setup.sh copies it into <lab>/bin, first on tf-hostd's PATH): GitHub's
+ * GraphQL answers for lab/app from <lab>/forge/github.json, the way gh prints them, times taken relative to now
+ * ("-2h", "-3d"):
+ *   gh api graphql --hostname github.com -f query=… -f owner=lab -f name=app -f mine=… -f stale=…
+ *     `suggest`   suggest.work's read (architecture §3.49): the viewer; the repository's default branch with
+ *                 its head's check rollup, its labels, `agents: labels(query: "agent")` with each label's
+ *                 open issues, `goodFirst`/`helpWanted` (`label(name: …)`, null when the repository has no
+ *                 such label); `stale` (open issues updated before `updated:<date`, each with who put its
+ *                 labels on it: `timelineItems` of LabeledEvents) and `mine` (the viewer's open pull
+ *                 requests, `author:@me`), the latest updated first, as GitHub's search words pick; every
+ *                 issue and comment with its author's `authorAssociation`
+ *     `labelled`  the second read for labels for agents without "agent" in their name (`label:"AI ready"`)
+ *     `issue`     forge.issue (§3.45): an issue with its body and comments (`thread`), NOT_FOUND for others
+ *     `refs`      forge.refs' `issueOrPullRequest` aliases; `items`: forge.items' search
+ *   gh api --hostname github.com --include [--header If-None-Match: …] repos/lab/app/collaborators/<login>/permission
+ *     `permission` GitHub's permission check (who may push: a member's or a collaborator's role, a labeller's), as
+ *                 `--include` prints it, status line and headers first; `permissions` in github.json (absent: read)
+ *   gh --version / gh auth status [--json hosts]
+ * <lab>/forge/GH_SIGNED_OUT: gh's "gh auth login" failure (exit 4). Every call is one line in <lab>/logs/gh.log:
+ * its exit code, its kind and its arguments with the query shortened to its kind.
+ */
+import { appendFileSync, existsSync, readFileSync, realpathSync } from "node:fs";
+import { dirname, join } from "node:path";
+
+type Json = Record<string, any>;
+const lab = join(dirname(realpathSync(process.argv[1]!)), "..");
+const args = process.argv.slice(2);
+const data = JSON.parse(readFileSync(join(lab, "forge/github.json"), "utf8")) as Json;
+const flag = (name: string) => existsSync(join(lab, "forge", name));
+const now = Date.now();
+const UNIT: Record<string, number> = { m: 60_000, h: 3_600_000, d: 86_400_000 };
+
+/** "-2h" → ISO time 2 hours ago (GitHub's format, whole seconds). */
+function at(rel: string): string {
+	const m = /^-(\d+)([mhd])$/.exec(rel);
+	if (!m) throw new Error(`lab gh: bad relative time ${rel}`);
+	return new Date(Math.floor((now - Number(m[1]) * UNIT[m[2]!]!) / 1000) * 1000).toISOString().replace(/\.000Z$/, "Z");
+}
+
+let kind = "?";
+function finish(code: number, stdout = "", stderr = ""): never {
+	const shown = args.map(a => (a.startsWith("query=") ? `query=<${kind}>` : a)).join(" ");
+	appendFileSync(join(lab, "logs/gh.log"), `${new Date().toISOString()} exit=${code} kind=${kind} args=${shown}\n`);
+	if (stdout) process.stdout.write(`${stdout}\n`);
+	if (stderr) process.stderr.write(`${stderr}\n`);
+	process.exit(code);
+}
+
+function answer(result: Json): never {
+	const errors: Json[] = result.errors ?? [];
+	const stdout = JSON.stringify(result);
+	if (errors.length) finish(1, stdout, `gh: ${errors.map(e => e.message).join("\n")}`);
+	finish(0, stdout);
+}
+
+/** `-f k=v` and `-F k=v` pairs. */
+function fields(): Record<string, string> {
+	const out: Record<string, string> = {};
+	for (let i = 0; i < args.length - 1; i++) {
+		if (args[i] === "-f" || args[i] === "-F") {
+			const kv = args[i + 1]!;
+			const eq = kv.indexOf("=");
+			out[kv.slice(0, eq)] = kv.slice(eq + 1);
+		}
+	}
+	return out;
+}
+
+/** GitHub's search words: spaces split them, except inside quotes (`label:"AI ready","x"`). */
+function words(q: string): string[] {
+	const out: string[] = [];
+	let cur = "";
+	let quoted = false;
+	for (const c of q) {
+		if (c === '"') quoted = !quoted;
+		if (c === " " && !quoted) {
+			if (cur) out.push(cur);
+			cur = "";
+		} else cur += c;
+	}
+	if (cur) out.push(cur);
+	return out;
+}
+
+/** GitHub's `bodyText`: the text without its markup (images and tags). */
+const plain = (s: string) =>
+	String(s ?? "")
+		.replace(/!\[[^\]]*\]\([^)]*\)/g, "")
+		.replace(/<[^>]+>/g, "")
+		.trim();
+const color = (name: string) => (data.labels as Json[]).find(l => l.name === name)?.color ?? "ededed";
+const issueUrl = (n: number) => `${data.repo.url}/issues/${n}`;
+const pullUrl = (n: number) => `${data.repo.url}/pull/${n}`;
+const byUpdated = (a: Json, b: Json) => at(b.updated).localeCompare(at(a.updated));
+
+function rollup(checks: Json | undefined): Json | null {
+	if (!checks) return null;
+	return {
+		state: checks.state,
+		contexts: {
+			totalCount: checks.total,
+			nodes: (checks.nodes as Json[]).map(c =>
+				c.__typename === "CheckRun"
+					? { __typename: "CheckRun", name: c.name, conclusion: c.conclusion, status: c.status, detailsUrl: c.detailsUrl, checkSuite: c.workflow ? { workflowRun: { workflow: { name: c.workflow } } } : null }
+					: { __typename: "StatusContext", context: c.context, state: c.state, targetUrl: c.targetUrl },
+			),
+		},
+	};
+}
+
+/** GitHub's authorAssociation of an issue's or a comment's author. */
+const association = (x: Json) => x.association ?? "NONE";
+
+/** An issue as suggest.work's `fragment I on Issue` asks for it, and `fragment Q` (who put its labels on it) for the stale ones. */
+function issueI(i: Json, labelled = false): Json {
+	const last = (i.comments as Json[]).at(-1);
+	return {
+		number: i.number,
+		title: i.title,
+		url: issueUrl(i.number),
+		createdAt: at(i.created),
+		updatedAt: at(i.updated),
+		author: { login: i.author },
+		authorAssociation: association(i),
+		assignees: { nodes: (i.assignees as string[]).map(login => ({ login })) },
+		labels: { nodes: (i.labels as string[]).map(name => ({ name })) },
+		comments: { totalCount: i.comments.length, nodes: last ? [{ author: { login: last.author }, authorAssociation: association(last), createdAt: at(last.at), bodyText: plain(last.body) }] : [] },
+		closedByPullRequestsReferences: { totalCount: i.linked },
+		...(labelled ? { timelineItems: { nodes: ((i.labeledBy ?? []) as Json[]).map(e => ({ actor: { __typename: e.type, login: e.actor }, label: { name: e.label } })) } } : {}),
+	};
+}
+
+/** A pull request as suggest.work's `fragment P on PullRequest` asks for it. */
+function pullP(p: Json): Json {
+	return {
+		number: p.number,
+		title: p.title,
+		url: pullUrl(p.number),
+		isDraft: p.draft,
+		createdAt: at(p.created),
+		updatedAt: at(p.updated),
+		headRefName: p.head,
+		baseRefName: p.base,
+		isCrossRepository: p.crossRepo,
+		mergeable: p.mergeable,
+		commits: { nodes: [{ commit: { oid: p.oid, abbreviatedOid: p.oid.slice(0, 7), statusCheckRollup: rollup(p.checks) } }] },
+	};
+}
+
+/** An issue or pull request as the references' `fragment F on IssueOrPullRequest` asks for it. */
+function itemF(x: Json, pull: boolean): Json {
+	const common = {
+		number: x.number,
+		title: x.title,
+		state: "OPEN",
+		createdAt: at(x.created),
+		updatedAt: at(x.updated),
+		closedAt: null,
+		author: { login: x.author },
+		labels: { nodes: ((x.labels ?? []) as string[]).map(name => ({ name, color: color(name) })) },
+		assignees: { nodes: ((x.assignees ?? []) as string[]).map(login => ({ login })) },
+		comments: { totalCount: (x.comments ?? []).length },
+		bodyText: plain(x.body ?? ""),
+	};
+	if (!pull) return { __typename: "Issue", ...common, url: issueUrl(x.number), stateReason: null };
+	const counts = new Map<string, number>();
+	for (const c of x.checks?.nodes ?? []) if (c.__typename === "CheckRun") counts.set(c.conclusion, (counts.get(c.conclusion) ?? 0) + 1);
+	return {
+		__typename: "PullRequest",
+		...common,
+		url: pullUrl(x.number),
+		isDraft: x.draft,
+		mergedAt: null,
+		headRefName: x.head,
+		baseRefName: x.base,
+		isCrossRepository: x.crossRepo,
+		reviewDecision: null,
+		commits: { nodes: [{ commit: { statusCheckRollup: { contexts: { checkRunCountsByState: [...counts].map(([state, count]) => ({ state, count })), statusContextCountsByState: [] } } } }] },
+	};
+}
+
+const issues = data.issues as Json[];
+const pulls = data.pulls as Json[];
+
+/** The open issues and pull requests GitHub's search words pick, the latest updated first. */
+function search(q: string): { issues: Json[]; pulls: Json[] } {
+	let wantIssues = true;
+	let wantPulls = true;
+	let is = issues.slice();
+	let ps = pulls.slice();
+	for (const w of words(q)) {
+		if (w === `repo:${data.repo.nameWithOwner}` || w === "is:open" || w === "sort:updated-desc") continue;
+		if (w === "is:issue") wantPulls = false;
+		else if (w === "is:pr") wantIssues = false;
+		else if (w === "author:@me") {
+			is = is.filter(i => i.author === data.viewer);
+			ps = ps.filter(p => p.author === data.viewer);
+		} else if (w === "assignee:@me") {
+			is = is.filter(i => (i.assignees as string[]).includes(data.viewer));
+			ps = [];
+		} else if (w.startsWith("updated:<")) {
+			const before = w.slice("updated:<".length);
+			is = is.filter(i => at(i.updated).slice(0, 10) < before);
+			ps = ps.filter(p => at(p.updated).slice(0, 10) < before);
+		} else if (w.startsWith("label:")) {
+			const any = [...w.slice(6).matchAll(/"([^"]*)"|([^,]+)/g)].map(m => (m[1] ?? m[2] ?? "").toLowerCase());
+			is = is.filter(i => (i.labels as string[]).some(l => any.includes(l.toLowerCase())));
+			ps = [];
+		} else if (w.startsWith("repo:")) {
+			is = [];
+			ps = [];
+		} else {
+			const t = w.toLowerCase();
+			is = is.filter(i => i.title.toLowerCase().includes(t));
+			ps = ps.filter(p => p.title.toLowerCase().includes(t));
+		}
+	}
+	return { issues: wantIssues ? is.sort(byUpdated) : [], pulls: wantPulls ? ps.sort(byUpdated) : [] };
+}
+
+/** An existing label with its open issues (`label(name: …) { name issues(first: 8, states: OPEN, …) }`), or null. */
+function labelWithIssues(name: string): Json | null {
+	const l = (data.labels as Json[]).find(x => x.name.toLowerCase() === name.toLowerCase());
+	if (!l) return null;
+	return { name: l.name, issues: { nodes: issues.filter(i => (i.labels as string[]).includes(l.name)).sort(byUpdated).slice(0, 8).map(i => issueI(i)) } };
+}
+
+const [a0, a1] = args;
+if (a0 === "--version") {
+	kind = "version";
+	finish(0, "gh version 2.106.1 (lab)");
+}
+if (a0 === "auth" && a1 === "status") {
+	kind = "auth";
+	if (flag("GH_SIGNED_OUT")) finish(1, "", "You are not logged into any GitHub hosts. To log in, run: gh auth login");
+	if (args.includes("--json")) finish(0, JSON.stringify({ hosts: { "github.com": [{ state: "success", active: true, host: "github.com", login: data.viewer, tokenSource: "keyring", scopes: "repo, read:org", gitProtocol: "https" }] } }));
+	finish(0, `github.com\n  ✓ Logged in to github.com account ${data.viewer} (keyring)\n  - Active account: true`);
+}
+if (a0 === "api" && !args.includes("graphql")) {
+	const asked = /^repos\/([^/]+\/[^/]+)\/collaborators\/([^/]+)\/permission$/.exec(args.at(-1) ?? "");
+	if (asked && args.includes("--include")) {
+		kind = "permission";
+		if (flag("GH_SIGNED_OUT")) finish(4, "", "To get started with GitHub CLI, please run:  gh auth login");
+		const login = asked[2]!;
+		const role: string = asked[1] === data.repo.nameWithOwner ? (data.permissions?.[login] ?? "read") : "none";
+		// GitHub's base permission reads `maintain` as `write` and `triage` as `read`; `role_name` is the role itself.
+		const permission = role === "maintain" ? "write" : role === "triage" ? "read" : role;
+		const body = JSON.stringify({ permission, role_name: role, user: { login } });
+		finish(0, `HTTP/2.0 200 OK\r\nContent-Type: application/json; charset=utf-8\r\nEtag: "lab-${login}-${role}"\r\n\r\n${body}`);
+	}
+}
+if (a0 !== "api" || a1 !== "graphql") finish(1, "", `lab gh: unsupported: ${args.join(" ")}`);
+
+const f = fields();
+const query = f.query ?? "";
+kind = /defaultBranchRef/.test(query) && /stale: search\(/.test(query)
+	? "suggest"
+	: /fragment I on Issue/.test(query)
+		? "labelled"
+		: /issueOrPullRequest/.test(query)
+			? "refs"
+			: /issue\(number/.test(query)
+				? "issue"
+				: /search\(/.test(query)
+					? "items"
+					: "other";
+if (flag("GH_SIGNED_OUT")) {
+	finish(4, "", "To get started with GitHub CLI, please run:  gh auth login\nAlternatively, populate the GH_TOKEN environment variable with a GitHub API authentication token.");
+}
+const repoMissing = () => `${f.owner}/${f.name}` !== data.repo.nameWithOwner;
+const notFound = (path: string[], what: string) => ({ type: "NOT_FOUND", path, locations: [{ line: 1, column: 1 }], message: `Could not resolve to ${what}.` });
+
+if (kind === "suggest") {
+	if (repoMissing()) answer({ data: { viewer: { login: data.viewer }, repository: null, stale: { nodes: [] }, mine: { nodes: [] } }, errors: [notFound(["repository"], `a Repository with the name '${f.owner}/${f.name}'`)] });
+	const d = data.defaultBranch;
+	const repository = {
+		nameWithOwner: data.repo.nameWithOwner,
+		url: data.repo.url,
+		defaultBranchRef: {
+			name: d.name,
+			target: { oid: d.oid, abbreviatedOid: d.oid.slice(0, 7), messageHeadline: d.messageHeadline, committedDate: at(d.committed), url: `${data.repo.url}/commit/${d.oid}`, statusCheckRollup: rollup(d.checks) },
+		},
+		labels: { nodes: (data.labels as Json[]).map(l => ({ name: l.name })) },
+		// GitHub's label search matches the name: every label with "agent" in it, ten at most.
+		agents: { nodes: (data.labels as Json[]).filter(l => /agent/i.test(l.name)).slice(0, 10).map(l => labelWithIssues(l.name)) },
+		goodFirst: labelWithIssues("good first issue"),
+		helpWanted: labelWithIssues("help wanted"),
+	};
+	const stale = search(f.stale ?? "");
+	const mine = search(f.mine ?? "");
+	const quiet = /\.\.\.Q\b/.test(query);
+	answer({ data: { viewer: { login: data.viewer }, repository, stale: { nodes: stale.issues.slice(0, 10).map(i => issueI(i, quiet)) }, mine: { nodes: mine.pulls.slice(0, 15).map(pullP) } } });
+}
+
+if (kind === "labelled") {
+	answer({ data: { search: { nodes: search(f.q ?? "").issues.slice(0, 8).map(i => issueI(i)) } } });
+}
+
+if (kind === "items") {
+	const found = search(f.q ?? "");
+	const nodes = [...found.issues.map(i => itemF(i, false)), ...found.pulls.map(p => itemF(p, true))].sort((a, b) => b.updatedAt.localeCompare(a.updatedAt));
+	answer({ data: { search: { nodes: nodes.slice(0, Number(f.n ?? 30)) } } });
+}
+
+if (kind === "refs") {
+	if (repoMissing()) answer({ data: { repository: null }, errors: [notFound(["repository"], `a Repository with the name '${f.owner}/${f.name}'`)] });
+	const repository: Json = { nameWithOwner: data.repo.nameWithOwner, url: data.repo.url };
+	const errors: Json[] = [];
+	for (const m of query.matchAll(/(r\d+): issueOrPullRequest\(number: (\d+)\)/g)) {
+		const n = Number(m[2]);
+		const i = issues.find(x => x.number === n);
+		const p = pulls.find(x => x.number === n);
+		repository[m[1]!] = i ? itemF(i, false) : p ? itemF(p, true) : null;
+		if (!i && !p) errors.push(notFound(["repository", m[1]!], `an issue or pull request with the number of ${n}`));
+	}
+	answer(errors.length ? { data: { repository }, errors } : { data: { repository } });
+}
+
+if (kind === "issue") {
+	const n = Number(f.number);
+	const i = issues.find(x => x.number === n);
+	if (repoMissing() || !i) answer({ data: { repository: { nameWithOwner: data.repo.nameWithOwner, url: data.repo.url, issue: null } }, errors: [notFound(["repository", "issue"], `an Issue with the number of ${n}`)] });
+	const thread = { totalCount: i.comments.length, nodes: (i.comments as Json[]).map(c => ({ id: c.id, author: { login: c.author }, authorAssociation: association(c), createdAt: at(c.at), body: c.body })) };
+	answer({ data: { repository: { nameWithOwner: data.repo.nameWithOwner, url: data.repo.url, issue: { ...itemF(i, false), body: i.body, authorAssociation: association(i), thread } } } });
+}
+finish(1, "", "lab gh: unsupported query");
