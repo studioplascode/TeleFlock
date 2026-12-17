@@ -1,5 +1,6 @@
 # Rambler lab (copy into the lab's omp agent dir): one keyless provider served by mock.ts (next to this file) on 127.0.0.1:18781.
-# Three models of different speed stand in for omp's tiny / smol / default roles.
+# Three models of different speed stand in for omp's tiny / smol / default roles (config.yml); lab-thinker is a
+# reasoning model that thinks for MOCK_THINK_MS before it answers (config-slow.yml: smol at :max).
 providers:
   mock:
     baseUrl: http://127.0.0.1:18781/v1
@@ -23,6 +24,18 @@ providers:
       - id: lab-big
         name: Rambler Lab Default
         reasoning: false
+        input: [text]
+        contextWindow: 128000
+        maxTokens: 4096
+        cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 }
+      - id: lab-thinker
+        name: Rambler Lab Thinker
+        reasoning: true
+        # Every effort up to max, like the owner's openai-codex/gpt-6-luna: a role at :max asks for max.
+        thinking: { mode: effort, efforts: [minimal, low, medium, high, xhigh, max] }
+        # A known dialect, as for a catalog model on its own host: without it omp first probes this unknown host's
+        # thinking controls (one request per effort plus a plain one, up to 45 s each) before the real request.
+        compat: { thinkingFormat: openai }
         input: [text]
         contextWindow: 128000
         maxTokens: 4096

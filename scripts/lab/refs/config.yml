@@ -1,0 +1,25 @@
+# References lab omp settings (isolated agent dir; setup.sh copies this in): every role on the mock,
+# no approvals, no setup wizard, no update checks.
+modelRoles:
+  default: refslab/lab-1
+  smol: refslab/lab-1
+  slow: refslab/lab-1
+  vision: refslab/lab-1
+  plan: refslab/lab-1
+  commit: refslab/lab-1
+  tiny: refslab/lab-1
+  memory: refslab/lab-1
+  task: refslab/lab-1
+  advisor: refslab/lab-1
+  widget: refslab/lab-1
+  judge: refslab/lab-1
+disabledProviders: [ollama, lm-studio, llama.cpp, apple, web]
+tools:
+  approvalMode: yolo
+setupVersion: 2
+startup:
+  setupWizard: false
+  checkUpdate: false
+  changelogMode: hidden
+dev:
+  autoqaConsent: denied

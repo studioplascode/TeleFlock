@@ -1,0 +1,24 @@
+# Rules lab omp settings (isolated agent dir; setup.sh copies this in). Every role on the mock.
+modelRoles:
+  default: rules-lab/lab-main
+  smol: rules-lab/lab-side
+  slow: rules-lab/lab-main
+  vision: rules-lab/lab-side
+  plan: rules-lab/lab-main
+  commit: rules-lab/lab-side
+  tiny: rules-lab/lab-side
+  memory: rules-lab/lab-side
+  task: rules-lab/lab-main
+  advisor: rules-lab/lab-side
+  widget: rules-lab/lab-side
+  judge: rules-lab/lab-side
+disabledProviders: [ollama, lm-studio, llama.cpp, apple, web]
+tools:
+  approvalMode: yolo
+setupVersion: 2
+startup:
+  setupWizard: false
+  checkUpdate: false
+  changelogMode: hidden
+dev:
+  autoqaConsent: denied

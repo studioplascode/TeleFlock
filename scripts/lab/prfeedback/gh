@@ -1,0 +1,131 @@
+#!/usr/bin/env bash
+# PR feedback lab stand-in for gh (setup.sh puts it first on the lab tf-hostd's PATH, in place of the
+# triggers lab's): answers what PR feedback's watch runs (crates/tf-hostd/src/prfeedback/github.rs through
+# automations::github's `Gh`: `gh api --include [--header If-None-Match: <etag>] <path>`) and `me`:
+#   gh api --hostname github.com user [--jq .login]        {login: labuser}; fails (HTTP 401) while
+#                                                           <lab>/gh/user-fails exists
+#   gh api --hostname github.com repos/lab/repo/collaborators/<login>/permission
+#                                                           the role <lab>/gh/permissions.json names for the
+#                                                           login ({login: admin|maintain|write|triage|read}),
+#                                                           default read
+#   gh api --hostname github.com repos/lab/repo/pulls?…     <lab>/gh/pulls.json, filtered by `state`
+#   gh api --hostname github.com repos/lab/repo/pulls/comments?…   <lab>/gh/pull-comments.json
+#   gh api --hostname github.com repos/lab/repo/issues/comments?…  <lab>/gh/issue-comments.json
+#                                                           (both newest first: `id` descending)
+#   gh api --hostname github.com repos/lab/repo/pulls/<n>/reviews?…  <lab>/gh/reviews-<n>.json (oldest first)
+# each paged by `per_page` and `page` ([] when the file is missing). `--include` prints the answer as gh does
+# (`HTTP/2.0 <status>`, `Date`, `Etag` (a hash of the body), rate-limit headers, a blank line, the body);
+# `If-None-Match` with the current Etag answers `304 Not Modified` without a body. `gh --version`,
+# `gh auth status` see gh signed in as labuser; `gh pr view` answers as gh does for a branch without a
+# pull request; `gh repo view` names lab/repo. Every call is logged to <lab>/logs/gh.log with its
+# arguments, HTTP status, exit code and answer size.
+set -uo pipefail
+here="$(cd "$(dirname "$0")" && pwd)"
+lab="$here/.."
+data="$lab/gh"
+log="$lab/logs/gh.log"
+
+out=""
+code=0
+status=-
+include=0
+fail() { printf '%s\n' "$1" >&2; code="${2:-1}"; }
+finish() {
+  printf '%s pid=%s status=%s exit=%s bytes=%s args=%s\n' "$(date -u +%FT%T.%3NZ)" "$$" "$status" "$code" "${#out}" "$*" >>"$log"
+  { [ "$code" = 0 ] || [ "$include" = 1 ]; } && [ -n "$out" ] && printf '%s\n' "$out"
+  exit "$code"
+}
+args=("$@")
+case "${1:-} ${2:-}" in
+  "--version "*) out="gh version 2.83.0 (lab)"; finish "${args[@]}" ;;
+  "auth status")
+    out='{"hosts":{"github.com":[{"state":"success","active":true,"host":"github.com","login":"labuser","tokenSource":"keyring","scopes":"repo, read:org","gitProtocol":"https"}]}}'
+    [ "${3:-}" = --json ] || out="github.com
+  ✓ Logged in to github.com account labuser (keyring)"
+    finish "${args[@]}" ;;
+  "repo view")
+    out='{"nameWithOwner":"lab/repo","url":"https://github.com/lab/repo"}'
+    finish "${args[@]}" ;;
+  "pr view")
+    fail "no pull requests found for branch \"$(git rev-parse --abbrev-ref HEAD 2>/dev/null)\""
+    finish "${args[@]}" ;;
+  "api "*) ;;
+  *) fail "lab gh: only \`gh api\`, \`gh pr view\` and \`gh repo view\` are played here"; finish "${args[@]}" ;;
+esac
+
+shift
+host=github.com
+jq_expr=""
+path=""
+if_none_match=""
+while [ $# -gt 0 ]; do
+  case "$1" in
+    --hostname) host="$2"; shift 2 ;;
+    --jq|-q) jq_expr="$2"; shift 2 ;;
+    --include|-i) include=1; shift ;;
+    --header|-H)
+      case "$2" in [Ii]f-[Nn]one-[Mm]atch:*) if_none_match="$(printf '%s' "${2#*:}" | sed 's/^ *//')" ;; esac
+      shift 2 ;;
+    -*) fail "lab gh: unknown flag $1"; finish "${args[@]}" ;;
+    *) path="$1"; shift ;;
+  esac
+done
+[ "$host" = github.com ] || { fail "HTTP 404: Not Found (https://$host/api/v3/$path)"; finish "${args[@]}"; }
+
+endpoint="${path%%\?*}"
+query=""
+[ "$endpoint" != "$path" ] && query="${path#*\?}"
+param() { printf '%s' "$query" | tr '&' '\n' | sed -n "s/^$1=//p" | head -1; }
+page() { # <file> <order: asc|desc> : the array sorted by id, filtered by state, paged
+  local file="$data/$1" state p per
+  state="$(param state)"
+  p="$(param page)"
+  per="$(param per_page)"
+  [ -f "$file" ] || { echo '[]'; return; }
+  jq -c --arg order "$2" --arg state "${state:-}" --argjson page "${p:-1}" --argjson per "${per:-30}" '
+    [ .[] | select($state == "" or $state == "all" or .state == $state) ]
+    | sort_by(.id) | (if $order == "desc" then reverse else . end)
+    | .[(($page - 1) * $per) : ($page * $per)]' "$file"
+}
+
+status=200
+case "$endpoint" in
+  user)
+    if [ -f "$data/user-fails" ]; then
+      status=401; out='{"message":"Bad credentials","status":"401"}'; fail "gh: Bad credentials (HTTP 401)"
+    else
+      out='{"login":"labuser","id":4242,"type":"User","name":"Lab User"}'
+    fi ;;
+  repos/lab/repo/collaborators/*/permission)
+    login="${endpoint#repos/lab/repo/collaborators/}"
+    login="${login%/permission}"
+    role="$(jq -r --arg l "$login" '.[$l] // "read"' "$data/permissions.json" 2>/dev/null || echo read)"
+    base="$(case "$role" in admin) echo admin ;; maintain|write) echo write ;; triage|read) echo read ;; *) echo none ;; esac)"
+    out="$(jq -cn --arg l "$login" --arg p "$base" --arg r "$role" '{permission: $p, role_name: $r, user: {login: $l, type: "User"}}')" ;;
+  repos/lab/repo) out='{"id":777,"name":"repo","full_name":"lab/repo","private":false,"visibility":"public","html_url":"https://github.com/lab/repo","default_branch":"main"}' ;;
+  repos/lab/repo/pulls) out="$(page pulls.json desc)" || fail "lab gh: bad pulls.json" ;;
+  repos/lab/repo/pulls/comments) out="$(page pull-comments.json desc)" || fail "lab gh: bad pull-comments.json" ;;
+  repos/lab/repo/issues/comments) out="$(page issue-comments.json desc)" || fail "lab gh: bad issue-comments.json" ;;
+  repos/lab/repo/pulls/*/reviews)
+    n="${endpoint#repos/lab/repo/pulls/}"
+    out="$(page "reviews-${n%/reviews}.json" asc)" || fail "lab gh: bad reviews file" ;;
+  *) status=404; out='{"message":"Not Found","status":"404"}'; fail "gh: Not Found (HTTP 404)" ;;
+esac
+etag="W/\"$(printf '%s' "$out" | sha1sum | cut -c1-40)\""
+if [ "$code" = 0 ] && [ -n "$if_none_match" ] && [ "$if_none_match" = "$etag" ]; then
+  status=304
+  out=""
+fi
+if [ "$code" = 0 ] && [ -n "$jq_expr" ] && [ "$status" != 304 ]; then
+  out="$(printf '%s' "$out" | jq -r "$jq_expr")" || fail "lab gh: --jq $jq_expr failed"
+fi
+if [ "$include" = 1 ] && [ "$status" != - ]; then
+  reason="$(case "$status" in 200) echo OK ;; 304) echo "Not Modified" ;; 404) echo "Not Found" ;; *) echo Error ;; esac)"
+  head="HTTP/2.0 $status $reason"$'\r\n'
+  head+="Content-Type: application/json; charset=utf-8"$'\r\n'
+  head+="Date: $(LC_ALL=C date -u '+%a, %d %b %Y %H:%M:%S GMT')"$'\r\n'
+  { [ "$status" = 200 ] || [ "$status" = 304 ]; } && head+="Etag: $etag"$'\r\n'
+  head+="X-Ratelimit-Limit: 5000"$'\r\n'"X-Ratelimit-Remaining: 4990"$'\r\n'"X-Ratelimit-Reset: $(($(date +%s) + 3600))"$'\r\n'
+  out="$head"$'\r\n'"$out"
+fi
+finish "${args[@]}"

@@ -4,15 +4,16 @@
 # Anthropic provider (scripts/lab/models/mock.ts, one signed-in account with a fake token, so the runs'
 # agents start and answer), a git repository whose `origin` is https://github.com/lab/repo.git (never
 # fetched: there is no network), and a fake gh (./gh) first on the lab tf-hostd's PATH that plays GitHub's
-# REST API for lab/repo from <lab>/gh/{pulls,issues,releases}.json. Everything runs inside
-# scripts/lab/run <lab> and in one network namespace with nothing but loopback.
+# REST API for lab/repo from <lab>/gh/{pulls,issues,releases}.json, and a fake glab (./glab) beside it that
+# plays GitLab's for gitlab.com's lab/tools/app from <lab>/glab/{mrs,issues,releases,members}.json. Everything
+# runs inside scripts/lab/run <lab> and in one network namespace with nothing but loopback.
 #
 # Usage: scripts/lab/triggers/setup.sh [--hostd BIN] [--fresh] <lab> <relay-port>
 #   <lab>          lab name (herdr session tf-lab-<lab>, lab dir /tmp/tf-lab-<lab>)
 #   <relay-port>   loopback port of the lab tf-hostd's collab relay (not 47466)
 #   --hostd BIN    the tf-hostd to run (default target/TriggersLab/debug/tf-hostd)
 #   --fresh        stop the lab and delete /tmp/tf-lab-<lab> first
-# Writes /tmp/tf-lab-<lab>/lab.env for drive.ts. Stop with scripts/lab/stop <lab> --purge.
+# Writes /tmp/tf-lab-<lab>/lab.env for drive.ts (and fixes.ts, gitlab.ts). Stop with scripts/lab/stop <lab> --purge.
 set -euo pipefail
 
 here="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
@@ -49,10 +50,14 @@ agent="$root/omp-agent"
 work="$root/work/lab-repo"
 logs="$root/logs"
 ghdata="$root/gh"
-mkdir -p "$root/home" "$root/bin" "$logs" "$ghdata"
+glabdata="$root/glab"
+mkdir -p "$root/home" "$root/bin" "$logs" "$ghdata" "$glabdata"
 cp "$here/gh" "$root/bin/gh"
+cp "$here/glab" "$root/bin/glab"
 for f in pulls issues releases; do [ -e "$ghdata/$f.json" ] || echo '[]' >"$ghdata/$f.json"; done
+for f in mrs issues releases members; do [ -e "$glabdata/$f.json" ] || echo '[]' >"$glabdata/$f.json"; done
 : >"$logs/gh.log"
+: >"$logs/glab.log"
 # tf-hostd reads PATH from the lab's login shell: the fake gh comes first (scripts/lab/run keeps these
 # files once they exist, and gives the shell its own PATH to prepend to).
 for rc in .profile .bashrc; do printf 'export PATH="%s/bin:$PATH"\n' "$root" >"$root/home/$rc"; done
@@ -120,6 +125,7 @@ wait_for "mock (127.0.0.1:$mock_port)" 20 "${enter[@]}" bash -c "exec 2>/dev/nul
 start hostd "$logs/hostd.stderr" bash -c "PATH=$root/bin:\$PATH TF_HOSTD_LOG=info,tf_hostd::automations=debug,tf_hostd::bestof=debug exec $hostd --relay-port $relay daemon"
 wait_for "tf-hostd daemon" 30 test -S "$home/run/hostd.sock"
 inns bash -lc 'command -v gh' | grep -qx "$root/bin/gh" || { echo "setup: the fake gh is not first on the lab login shell's PATH" >&2; exit 1; }
+inns bash -lc 'command -v glab' | grep -qx "$root/bin/glab" || { echo "setup: the fake glab is not first on the lab login shell's PATH" >&2; exit 1; }
 
 cat >"$root/lab.env" <<ENV
 LAB=$lab
@@ -133,6 +139,8 @@ WORK=$work
 LOGS=$logs
 GH_DATA=$ghdata
 GH_LOG=$logs/gh.log
+GLAB_DATA=$glabdata
+GLAB_LOG=$logs/glab.log
 MOCK_LOG=$logs/mock.log
 NETNS=$ns
 NSENTER='${enter[*]}'

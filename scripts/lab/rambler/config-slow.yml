@@ -1,0 +1,16 @@
+# Rambler slow-model lab settings (isolated omp agent dir; slow.sh copies it as config.yml): like config.yml, but
+# smol is the reasoning model at max effort, the shape of the owner's `smol: openai-codex/gpt-6-luna:max`.
+modelRoles:
+  default: mock/lab-big
+  smol: mock/lab-thinker:max
+  tiny: mock/lab-tiny
+disabledProviders: [ollama, lm-studio, llama.cpp, apple, web]
+tools:
+  approvalMode: yolo
+setupVersion: 2
+startup:
+  setupWizard: false
+  checkUpdate: false
+  changelogMode: hidden
+dev:
+  autoqaConsent: denied

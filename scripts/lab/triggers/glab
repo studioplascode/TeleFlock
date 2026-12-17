@@ -1,0 +1,153 @@
+#!/usr/bin/env bash
+# Triggers lab stand-in for glab (setup.sh puts it first on the lab tf-hostd's PATH): answers what the
+# GitLab watch runs (crates/tf-hostd/src/automations/gitlab.rs: `resolve_repo`, `check`, `me`), all
+# `glab api --hostname gitlab.com --include <path>`, for the project lab/tools/app (id 77):
+#   projects/lab%2Ftools%2Fapp                    {id: 77, path_with_namespace: lab/tools/app, visibility, …}:
+#                                                 public, or what <lab>/glab/VISIBILITY says (public|internal|private)
+#   user                                          {id: 4242, username: labuser}
+#   projects/lab%2Ftools%2Fapp/{merge_requests,issues,releases}?<query>
+#                                                 the JSON array in <lab>/glab/{mrs,issues,releases}.json ([] when
+#                                                 missing), filtered by `state` (opened|closed|merged|locked|all) and
+#                                                 `updated_after` (updated at or after it), ordered by `order_by`
+#                                                 (updated_at|created_at) and `sort` (asc|desc; releases: newest
+#                                                 created first), paged by `per_page` and `page`
+#   projects/lab%2Ftools%2Fapp/members/all/<id>   the member with that id in <lab>/glab/members.json ({id, username,
+#                                                 access_level, state, membership_state}), else GitLab's 404
+#   projects/<other>                              GitLab's 404 Project Not Found
+# `--include`/`-i` prints the answer as glab does: `HTTP/2.0 <status>`, headers (`Date`, on GitLab's clock:
+# the host's plus <lab>/glab/SKEW seconds; GitLab's `Ratelimit-*` headers), a blank line, the body; an HTTP
+# error also prints `glab: <message> (HTTP <status>)` on stderr and exits 1. A file <lab>/glab/FAIL.<what>
+# (what: mrs, issues, releases, members, project, user) holding `<status> <message>` makes those calls answer
+# that HTTP error; a file <lab>/glab/FAIL makes every call fail with its text on stderr (e.g. "glab: 401
+# Unauthorized (HTTP 401)"). `glab --version` and `glab auth status` see glab signed in to gitlab.com as
+# labuser. Every call is logged to <lab>/logs/glab.log with its arguments, HTTP status, exit code and answer
+# size.
+set -uo pipefail
+here="$(cd "$(dirname "$0")" && pwd)"
+lab="$here/.."
+data="$lab/glab"
+log="$lab/logs/glab.log"
+project=lab/tools/app
+encoded="lab%2Ftools%2Fapp"
+
+out=""
+code=0
+status=-
+include=0
+fail() { printf '%s\n' "$1" >&2; code="${2:-1}"; }
+finish() {
+  printf '%s pid=%s cwd=%s status=%s exit=%s bytes=%s args=%s\n' "$(date -u +%FT%T.%3NZ)" "$$" "$PWD" "$status" "$code" "${#out}" "$*" >>"$log"
+  # glab prints an HTTP error's answer too when asked to include headers.
+  { [ "$code" = 0 ] || [ "$include" = 1 ]; } && [ -n "$out" ] && printf '%s\n' "$out"
+  exit "$code"
+}
+
+args=("$@")
+if [ -f "$data/FAIL" ]; then
+  fail "$(cat "$data/FAIL")"
+  finish "${args[@]}"
+fi
+
+case "${1:-}" in
+  --version|version)
+    out="glab 1.46.0 (lab)"
+    finish "${args[@]}"
+    ;;
+  auth)
+    [ "${2:-}" = status ] || { fail "lab glab: only \`glab auth status\` is played here"; finish "${args[@]}"; }
+    for a in "${args[@]}"; do [ "$a" = --output ] && { fail "ERROR: unknown flag: --output"; finish "${args[@]}"; }; done
+    # glab prints its status on stderr.
+    printf '%s\n' "gitlab.com" "  ✓ Logged in to gitlab.com as labuser (keyring)" "  ✓ Git operations for gitlab.com configured to use https protocol." \
+      "  ✓ API calls for gitlab.com are made over https protocol." "  ✓ REST API Endpoint: https://gitlab.com/api/v4/" "  ✓ Token found: **************************" >&2
+    finish "${args[@]}"
+    ;;
+  api) ;;
+  *)
+    fail "lab glab: only \`glab --version\`, \`glab auth status\` and \`glab api\` are played here"
+    finish "${args[@]}"
+    ;;
+esac
+
+shift
+host=gitlab.com
+path=""
+while [ $# -gt 0 ]; do
+  case "$1" in
+    --hostname) host="$2"; shift 2 ;;
+    --include|-i) include=1; shift ;;
+    -X|--method|-H|--header|-f|-F|--field|--raw-field) shift 2 ;;
+    -*) fail "lab glab: unknown flag $1"; finish "${args[@]}" ;;
+    *) path="$1"; shift ;;
+  esac
+done
+[ "$host" = gitlab.com ] || { fail "glab: 401 Unauthorized (HTTP 401)"; finish "${args[@]}"; }
+
+endpoint="${path%%\?*}"
+query=""
+[ "$endpoint" != "$path" ] && query="${path#*\?}"
+param() { printf '%s' "$query" | tr '&' '\n' | sed -n "s/^$1=//p" | head -1; }
+
+list() { # <file> : the array, filtered, ordered and paged by the query
+  local file="$data/$1.json" state after order sort page per
+  state="$(param state)"
+  after="$(param updated_after)"
+  order="$(param order_by)"
+  sort="$(param sort)"
+  page="$(param page)"
+  per="$(param per_page)"
+  [ -f "$file" ] || { echo '[]'; return; }
+  jq -c --arg state "${state:-}" --arg after "${after:-}" --arg order "${order:-created_at}" --arg sort "${sort:-desc}" \
+    --argjson page "${page:-1}" --argjson per "${per:-20}" '
+    def t: sub("\\.[0-9]+"; "");
+    [ .[] | select($state == "" or $state == "all" or .state == $state) | select($after == "" or (.updated_at | t) >= ($after | t)) ]
+    | sort_by([(.[$order] // "" | t), (.iid // 0)]) | (if $sort == "asc" then . else reverse end)
+    | .[(($page - 1) * $per) : ($page * $per)]' "$file"
+}
+
+base="projects/$encoded"
+case "$endpoint" in
+  user) what=user ;;
+  "$base" | projects/77) what=project ;;
+  "$base/merge_requests") what=mrs ;;
+  "$base/issues") what=issues ;;
+  "$base/releases") what=releases ;;
+  "$base/members/all/"*) what=members ;;
+  *) what="" ;;
+esac
+status=200
+if [ -n "$what" ] && [ -f "$data/FAIL.$what" ]; then
+  read -r status message <"$data/FAIL.$what"
+  out="$(jq -cn --arg m "$message" '{message: $m}')"
+  fail "glab: $message (HTTP $status)"
+else
+  case "$what" in
+    user) out='{"id":4242,"username":"labuser","name":"Lab User","state":"active","web_url":"https://gitlab.com/labuser"}' ;;
+    project)
+      visibility="$(cat "$data/VISIBILITY" 2>/dev/null || echo public)"
+      out="$(jq -cn --arg v "$visibility" --arg p "$project" '{id: 77, name: "app", path: "app", path_with_namespace: $p, visibility: $v, web_url: ("https://gitlab.com/" + $p), default_branch: "main"}')" ;;
+    mrs) out="$(list mrs)" || fail "lab glab: bad $data/mrs.json" ;;
+    issues) out="$(list issues)" || fail "lab glab: bad $data/issues.json" ;;
+    releases)
+      query="${query:+$query&}order_by=created_at"
+      out="$(list releases)" || fail "lab glab: bad $data/releases.json" ;;
+    members)
+      id="${endpoint##*/}"
+      out="$(jq -c --argjson id "$id" 'map(select(.id == $id)) | first // empty' "$data/members.json" 2>/dev/null)"
+      if [ -z "$out" ]; then status=404; out='{"message":"404 Not found"}'; fail "glab: 404 Not found (HTTP 404)"; fi ;;
+    *)
+      case "$endpoint" in
+        projects/*) status=404; out='{"message":"404 Project Not Found"}'; fail "glab: 404 Project Not Found (HTTP 404)" ;;
+        *) status=-; fail "lab glab: no answer for api $path" ;;
+      esac ;;
+  esac
+fi
+if [ "$include" = 1 ] && [ "$status" != - ]; then
+  skew="$(cat "$data/SKEW" 2>/dev/null || echo 0)"
+  reason="$(case "$status" in 200) echo OK ;; 401) echo Unauthorized ;; 403) echo Forbidden ;; 404) echo "Not Found" ;; 429) echo "Too Many Requests" ;; *) echo Error ;; esac)"
+  head="HTTP/2.0 $status $reason"$'\r\n'
+  head+="Content-Type: application/json"$'\r\n'
+  head+="Date: $(LC_ALL=C date -u -d "@$(($(date +%s) + skew))" '+%a, %d %b %Y %H:%M:%S GMT')"$'\r\n'
+  head+="Ratelimit-Limit: 2000"$'\r\n'"Ratelimit-Remaining: 1990"$'\r\n'"Ratelimit-Reset: $(($(date +%s) + 60))"$'\r\n'
+  out="$head"$'\r\n'"$out"
+fi
+finish "${args[@]}"

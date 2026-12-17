@@ -1,0 +1,25 @@
+# F5 lab omp settings (isolated agent dir; setup.sh copies this in): every role on the lab model.
+# No approvals, no setup wizard, no update checks.
+modelRoles:
+  default: f5-lab/lab-claude
+  smol: f5-lab/lab-claude
+  slow: f5-lab/lab-claude
+  vision: f5-lab/lab-claude
+  plan: f5-lab/lab-claude
+  commit: f5-lab/lab-claude
+  tiny: f5-lab/lab-claude
+  memory: f5-lab/lab-claude
+  task: f5-lab/lab-claude
+  advisor: f5-lab/lab-claude
+  widget: f5-lab/lab-claude
+  judge: f5-lab/lab-claude
+disabledProviders: [ollama, lm-studio, llama.cpp, apple, web]
+tools:
+  approvalMode: yolo
+setupVersion: 2
+startup:
+  setupWizard: false
+  checkUpdate: false
+  changelogMode: hidden
+dev:
+  autoqaConsent: denied

@@ -1,0 +1,25 @@
+# Skill-archive lab omp settings (isolated agent dir; setup.sh copies this in): every role on the
+# mock's one model, no setup wizard, no update checks, tools run without asking.
+modelRoles:
+  default: skill-lab/lab-main
+  smol: skill-lab/lab-main
+  slow: skill-lab/lab-main
+  vision: skill-lab/lab-main
+  plan: skill-lab/lab-main
+  commit: skill-lab/lab-main
+  tiny: skill-lab/lab-main
+  memory: skill-lab/lab-main
+  task: skill-lab/lab-main
+  advisor: skill-lab/lab-main
+  widget: skill-lab/lab-main
+  judge: skill-lab/lab-main
+disabledProviders: [ollama, lm-studio, llama.cpp, apple, web]
+tools:
+  approvalMode: yolo
+setupVersion: 2
+startup:
+  setupWizard: false
+  checkUpdate: false
+  changelogMode: hidden
+dev:
+  autoqaConsent: denied

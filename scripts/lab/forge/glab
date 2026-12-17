@@ -1,0 +1,134 @@
+#!/usr/bin/env bash
+# Git hosting lab stand-in for glab (setup.sh copies it into the lab's bin, first on tf-hostd's PATH):
+# answers what tf-hostd runs for a repository on GitLab (architecture §3.41) on the self-managed host
+# code.example.org (known to glab only through the lab's glab config), project lab/sub/app (id 42):
+#   glab --version                                        glab 1.53.0 (lab)
+#   glab auth status [--hostname h]                       code.example.org signed in as labuser (stderr, as glab
+#                                                         prints it); a file <lab>/glab/SIGNED_OUT: a 401 instead
+#   glab api --hostname code.example.org user             {"username":"labuser",…}
+#   glab api … projects/lab%2Fsub%2Fapp                   the project (no fork)
+#   glab api … projects/lab%2Fsub%2Fapp/merge_requests?source_branch=<b>&…
+#                                                         <lab>/glab/mrs.json, those of that source branch
+#   glab api … projects/42/merge_requests/<iid>           <lab>/glab/mr-<iid>.json
+#   glab api … projects/42/pipelines/<id>/jobs?…          <lab>/glab/jobs.json
+#   glab mr create … --source-branch <b> [--target-branch <t>] [--draft] --yes -R <url>
+#                                                         merge request !7 ending at <b>'s commit (git, in the
+#                                                         checkout glab runs in), pipeline 901 running; prints its URL
+#   glab mr merge <iid> -R <url> --yes [--squash] [--remove-source-branch] [--sha <s>] [--auto-merge=false]
+#                                                         merged, unless <s> is not its head ("SHA does not match
+#                                                         HEAD of source branch")
+#   glab mr merge --help                                  a help text with --auto-merge (default true)
+# Every call is logged to <lab>/logs/glab.log with its arguments and exit code (drive.ts checks them).
+set -uo pipefail
+here="$(cd "$(dirname "$0")" && pwd)"
+lab="$here/.."
+data="$lab/glab"
+log="$lab/logs/glab.log"
+host="code.example.org"
+web="https://$host/lab/sub/app"
+code=0
+out=""
+args=("$@")
+finish() {
+  printf '%s exit=%s args=%s\n' "$(date -u +%FT%T.%3NZ)" "$code" "${args[*]}" >>"$log"
+  [ -n "$out" ] && printf '%s\n' "$out"
+  exit "$code"
+}
+fail() { printf '%s\n' "$1" >&2; code="${2:-1}"; finish; }
+signed_out() { [ -f "$data/SIGNED_OUT" ]; }
+# The value after a flag (`--sha abc` or `--sha=abc`).
+flag() {
+  local want="$1" prev=""
+  for a in "${args[@]}"; do
+    case "$a" in "$want="*) printf '%s' "${a#"$want="}"; return 0 ;; esac
+    [ "$prev" = "$want" ] && { printf '%s' "$a"; return 0; }
+    prev="$a"
+  done
+  return 1
+}
+has() { printf '%s\n' "${args[@]}" | grep -qx -- "$1"; }
+now() { date -u +%FT%T.000Z; }
+
+case "${1:-} ${2:-}" in
+  "--version "*) out="glab 1.53.0 (lab)" ;;
+  "auth status")
+    if signed_out; then
+      printf '%s\n  x %s: API call failed: GET https://%s/api/v4/user: 401 {message: 401 Unauthorized}\n' "$host" "$host" "$host" >&2
+      printf '  ✓ Git operations for %s configured to use https protocol.\n  ! No token found (checked config file, keyring, and environment variables).\n' "$host" >&2
+      code=1
+    else
+      printf '%s\n  ✓ Logged in to %s as labuser (%s)\n  ✓ Git operations for %s configured to use https protocol.\n  ✓ API calls for %s are made over https protocol.\n  ✓ REST API Endpoint: https://%s/api/v4/\n  ✓ GraphQL Endpoint: https://%s/api/graphql/\n  ✓ Token found: **************************\n' \
+        "$host" "$host" "${GLAB_CONFIG_DIR:-$HOME/.config/glab-cli}/config.yml" "$host" "$host" "$host" "$host" >&2
+    fi ;;
+  "api "*)
+    shift
+    [ "${1:-}" = "--hostname" ] && { [ "${2:-}" = "$host" ] || fail "glab: 401 Unauthorized: unknown host ${2:-} (lab)"; shift 2; }
+    signed_out && fail "glab: 401 Unauthorized (HTTP 401). To use glab, run glab auth login"
+    path="${1:-}"
+    case "$path" in
+      user) out='{"id":17,"username":"labuser","name":"Lab User","state":"active","web_url":"https://code.example.org/labuser"}' ;;
+      projects/lab%2Fsub%2Fapp) out='{"id":42,"path_with_namespace":"lab/sub/app","default_branch":"main","web_url":"https://code.example.org/lab/sub/app","merge_method":"merge","squash_option":"default_off"}' ;;
+      projects/lab%2Fsub%2Fapp/merge_requests\?*)
+        branch="$(printf '%s' "$path" | sed -n 's/.*[?&]source_branch=\([^&]*\).*/\1/p')"
+        out="$(jq -c --arg b "$branch" '[.[] | select((.source_branch | @uri) == $b)] | sort_by(.updated_at) | reverse' "$data/mrs.json")" ;;
+      projects/42/merge_requests/*|projects/lab%2Fsub%2Fapp/merge_requests/[0-9]*)
+        iid="${path##*/}"
+        [ -f "$data/mr-$iid.json" ] || fail "glab: 404 Not Found (HTTP 404)"
+        out="$(cat "$data/mr-$iid.json")" ;;
+      projects/42/pipelines/*/jobs*|projects/lab%2Fsub%2Fapp/pipelines/*/jobs*) out="$(cat "$data/jobs.json")" ;;
+      *) fail "glab: 404 Not Found (HTTP 404)" ;;
+    esac ;;
+  "mr create")
+    signed_out && fail "glab: 401 Unauthorized (HTTP 401). To use glab, run glab auth login"
+    has --yes || fail "lab glab: mr create without --yes would prompt"
+    source_branch="$(flag --source-branch)" || fail "lab glab: mr create without --source-branch"
+    target="$(flag --target-branch || echo main)"
+    title="$(flag --title)" || fail "lab glab: mr create without --title"
+    description="$(flag --description || true)"
+    sha="$(git rev-parse --verify --quiet "refs/heads/$source_branch")" || fail "glab: source branch $source_branch does not exist"
+    draft=false
+    has --draft && draft=true
+    jq -c --arg t "$title" --arg d "$description" --arg b "$source_branch" --arg tb "$target" --arg s "$sha" --argjson draft "$draft" --arg now "$(now)" --arg web "$web" \
+      '.iid = 7 | .project_id = 42 | .title = $t | .description = $d | .source_branch = $b | .target_branch = $tb | .sha = $s
+       | .draft = $draft | .work_in_progress = $draft | .state = "opened" | .created_at = $now | .updated_at = $now
+       | .detailed_merge_status = (if $draft then "draft_status" else "mergeable" end) | .has_conflicts = false
+       | .diff_refs.head_sha = $s | .head_pipeline.sha = $s | .head_pipeline.ref = $b | .web_url = "\($web)/-/merge_requests/7"' \
+      "$data/mr-template.json" >"$data/mr-7.json"
+    jq -c --slurpfile mr "$data/mr-7.json" '. + $mr' "$data/mrs.json" >"$data/mrs.json.tmp" && mv "$data/mrs.json.tmp" "$data/mrs.json"
+    printf '\nCreating merge request for %s into %s in lab/sub/app\n\n' "$source_branch" "$target" >&2
+    out="$web/-/merge_requests/7" ;;
+  "mr merge")
+    if has --help; then
+      out="Merge or accept a merge request.
+
+Usage:
+  glab mr merge {<id> | <branch>} [flags]
+
+Flags:
+      --auto-merge              Set auto-merge. (default true)
+  -m, --message string          Custom merge commit message.
+  -r, --rebase                  Rebase the commits onto the base branch.
+  -d, --remove-source-branch    Remove source branch on merge.
+      --sha string              Merge only if the HEAD of the source branch matches this SHA.
+  -s, --squash                  Squash commits on merge.
+  -y, --yes                     Skip submission confirmation prompt."
+      finish
+    fi
+    signed_out && fail "glab: 401 Unauthorized (HTTP 401). To use glab, run glab auth login"
+    iid="${3:-}"
+    f="$data/mr-$iid.json"
+    [ -f "$f" ] || fail "glab: 404 Not Found (HTTP 404)"
+    has --yes || fail "lab glab: mr merge without --yes would prompt"
+    has --rebase && fail "lab glab: --rebase is not a merge method"
+    [ "$(jq -r .state "$f")" = "opened" ] || fail "glab: 405 Method Not Allowed (HTTP 405)"
+    if want="$(flag --sha)" && [ "$want" != "$(jq -r .sha "$f")" ]; then
+      fail "glab: 409 SHA does not match HEAD of source branch: $(jq -r .sha "$f") (HTTP 409)"
+    fi
+    [ -f "$data/MERGE_FAIL" ] && fail "$(cat "$data/MERGE_FAIL")"
+    jq -c --arg now "$(now)" '.state = "merged" | .merged_at = $now | .updated_at = $now | .detailed_merge_status = "not_open"
+      | .merge_user = {"id":17,"username":"labuser"}' "$f" >"$f.tmp" && mv "$f.tmp" "$f"
+    jq -c --slurpfile mr "$f" 'map(if .iid == $mr[0].iid then $mr[0] else . end)' "$data/mrs.json" >"$data/mrs.json.tmp" && mv "$data/mrs.json.tmp" "$data/mrs.json"
+    out="✓ Merged! !$iid" ;;
+  *) fail "lab glab: unsupported: ${args[*]}" ;;
+esac
+finish

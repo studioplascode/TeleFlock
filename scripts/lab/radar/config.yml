@@ -1,0 +1,25 @@
+# Collision radar lab omp settings (isolated agent dir; setup.sh copies this in; drive.ts adds `steeringMode`
+# no approvals, no setup wizard, no update checks.
+modelRoles:
+  default: radarlab/lab-1
+  smol: radarlab/lab-1
+  slow: radarlab/lab-1
+  vision: radarlab/lab-1
+  plan: radarlab/lab-1
+  commit: radarlab/lab-1
+  tiny: radarlab/lab-1
+  memory: radarlab/lab-1
+  task: radarlab/lab-1
+  advisor: radarlab/lab-1
+  widget: radarlab/lab-1
+  judge: radarlab/lab-1
+disabledProviders: [ollama, lm-studio, llama.cpp, apple, web]
+tools:
+  approvalMode: yolo
+setupVersion: 2
+startup:
+  setupWizard: false
+  checkUpdate: false
+  changelogMode: hidden
+dev:
+  autoqaConsent: denied

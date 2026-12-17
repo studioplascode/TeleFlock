@@ -1,0 +1,87 @@
+# Fresh-omp lab (setup.sh copies this into the lab's omp agent dir): one keyless Anthropic Messages
+# provider served by mock.ts (next to this file) on 127.0.0.1:18791. Every model answers; the mock
+# logs which one each request names, so the lab sees the model omp resolved for the agent and for
+# the reviewer subagent it spawns.
+providers:
+  fresh-lab:
+    baseUrl: http://127.0.0.1:18791
+    api: anthropic-messages
+    auth: none
+    models:
+      - id: lab-main
+        name: Fresh lab-main
+        reasoning: false
+        input: [text]
+        contextWindow: 200000
+        maxTokens: 32000
+        cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 }
+      - id: lab-side
+        name: Fresh lab-side
+        reasoning: false
+        input: [text]
+        contextWindow: 200000
+        maxTokens: 32000
+        cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 }
+      - id: lab-role-default
+        name: Fresh lab-role-default
+        reasoning: false
+        input: [text]
+        contextWindow: 200000
+        maxTokens: 32000
+        cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 }
+      - id: lab-role-smol
+        name: Fresh lab-role-smol
+        reasoning: false
+        input: [text]
+        contextWindow: 200000
+        maxTokens: 32000
+        cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 }
+      - id: lab-role-slow
+        name: Fresh lab-role-slow
+        reasoning: false
+        input: [text]
+        contextWindow: 200000
+        maxTokens: 32000
+        cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 }
+      - id: lab-role-task
+        name: Fresh lab-role-task
+        reasoning: false
+        input: [text]
+        contextWindow: 200000
+        maxTokens: 32000
+        cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 }
+      - id: lab-role-plan
+        name: Fresh lab-role-plan
+        reasoning: false
+        input: [text]
+        contextWindow: 200000
+        maxTokens: 32000
+        cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 }
+      - id: lab-review-a
+        name: Fresh lab-review-a
+        reasoning: false
+        input: [text]
+        contextWindow: 200000
+        maxTokens: 32000
+        cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 }
+      - id: lab-review-b
+        name: Fresh lab-review-b
+        reasoning: false
+        input: [text]
+        contextWindow: 200000
+        maxTokens: 32000
+        cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 }
+      - id: lab-review-c
+        name: Fresh lab-review-c
+        reasoning: false
+        input: [text]
+        contextWindow: 200000
+        maxTokens: 32000
+        cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 }
+      - id: lab-review-d
+        name: Fresh lab-review-d
+        reasoning: false
+        input: [text]
+        contextWindow: 200000
+        maxTokens: 32000
+        cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 }

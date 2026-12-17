@@ -1,0 +1,127 @@
+#!/usr/bin/env bun
+/**
+ * References lab stand-in for gh (setup.sh copies it into <lab>/bin, first on tf-hostd's PATH): GitHub's
+ * GraphQL answers for the repository lab/app from <lab>/forge/github.json, the way gh prints them
+ * (architecture §3.45):
+ *   gh api graphql --hostname github.com -f query=… -f owner=lab -f name=app [-F …]
+ *     `issueOrPullRequest` aliases (`r138: issueOrPullRequest(number: 138)`): each item, or a NOT_FOUND
+ *       error at its alias (data printed all the same, exit 1, as gh does)
+ *     `search(query: $q, type: ISSUE, first: $n)`: the items GitHub's search words pick (repo:, is:open,
+ *       is:issue / is:pr, assignee:@me, label:"…", free words in the title), the latest updated first
+ *     `issue(number: $number)`: the issue with its body and comments (`thread`), NOT_FOUND for a pull request
+ *   gh --version / gh auth status [--json hosts]
+ * <lab>/forge/GH_SIGNED_OUT: gh's "gh auth login" failure (exit 4); <lab>/forge/GH_RATE_LIMITED: GitHub's
+ * RATE_LIMITED GraphQL error (exit 1). Every call is logged to <lab>/logs/gh.log: its exit code and its
+ * arguments with the query shortened to its kind.
+ */
+import { appendFileSync, existsSync, readFileSync, realpathSync } from "node:fs";
+import { dirname, join } from "node:path";
+
+type Json = Record<string, any>;
+const lab = join(dirname(realpathSync(process.argv[1]!)), "..");
+const args = process.argv.slice(2);
+const data = JSON.parse(readFileSync(join(lab, "forge/github.json"), "utf8")) as Json;
+const flag = (name: string) => existsSync(join(lab, "forge", name));
+
+function finish(code: number, stdout = "", stderr = "", kind = ""): never {
+	const shown = args.map(a => (a.startsWith("query=") ? `query=<${kind || "?"}>` : a)).join(" ");
+	appendFileSync(join(lab, "logs/gh.log"), `${new Date().toISOString()} exit=${code} args=${shown}\n`);
+	if (stdout) process.stdout.write(`${stdout}\n`);
+	if (stderr) process.stderr.write(`${stderr}\n`);
+	process.exit(code);
+}
+
+/** `-f k=v` and `-F k=v` pairs. */
+function fields(): Record<string, string> {
+	const out: Record<string, string> = {};
+	for (let i = 0; i < args.length - 1; i++) {
+		if (args[i] === "-f" || args[i] === "-F") {
+			const kv = args[i + 1]!;
+			const at = kv.indexOf("=");
+			out[kv.slice(0, at)] = kv.slice(at + 1);
+		}
+	}
+	return out;
+}
+
+/** An item as the query's fragment asks for it (GitHub's `bodyText`: the body without its markup). */
+function node(item: Json, withThread = false): Json {
+	const { body, thread, ...rest } = item;
+	const bodyText = String(body ?? "")
+		.replace(/!\[[^\]]*\]\([^)]*\)/g, "")
+		.replace(/<[^>]+>/g, "")
+		.trim();
+	return withThread ? { ...rest, bodyText, body, thread } : { ...rest, bodyText };
+}
+
+const notFound = (path: string[], what: string, n: number) => ({ type: "NOT_FOUND", path, locations: [{ line: 1, column: 1 }], message: `Could not resolve to ${what} with the number of ${n}.` });
+
+function answer(result: Json, kind: string): never {
+	const errors: Json[] = result.errors ?? [];
+	const stdout = JSON.stringify(result);
+	if (errors.length) finish(1, stdout, `gh: ${errors.map(e => e.message).join("\n")}`, kind);
+	finish(0, stdout, "", kind);
+}
+
+const [a0, a1] = args;
+if (a0 === "--version") finish(0, "gh version 2.106.1 (lab)");
+if (a0 === "auth" && a1 === "status") {
+	if (flag("GH_SIGNED_OUT")) finish(1, "", "You are not logged into any GitHub hosts. To log in, run: gh auth login");
+	if (args.includes("--json")) finish(0, JSON.stringify({ hosts: { "github.com": [{ state: "success", active: true, host: "github.com", login: data.viewer, tokenSource: "keyring", scopes: "repo, read:org", gitProtocol: "https" }] } }));
+	finish(0, `github.com\n  ✓ Logged in to github.com account ${data.viewer} (keyring)\n  - Active account: true`);
+}
+if (a0 !== "api" || a1 !== "graphql") finish(1, "", `lab gh: unsupported: ${args.join(" ")}`);
+
+const f = fields();
+const query = f.query ?? "";
+const kind = /issueOrPullRequest/.test(query) ? "refs" : /search\(/.test(query) ? "search" : /issue\(number/.test(query) ? "issue" : "other";
+if (flag("GH_SIGNED_OUT")) {
+	finish(4, "", "To get started with GitHub CLI, please run:  gh auth login\nAlternatively, populate the GH_TOKEN environment variable with a GitHub API authentication token.", kind);
+}
+if (flag("GH_RATE_LIMITED")) {
+	answer({ errors: [{ type: "RATE_LIMITED", code: "graphql_rate_limit", message: "API rate limit already exceeded for user ID 4242." }] }, kind);
+}
+const items: Json[] = data.items;
+const byNumber = (n: number) => items.find(i => i.number === n);
+
+if (kind === "refs") {
+	if (`${f.owner}/${f.name}` !== data.repo.nameWithOwner) answer({ data: { repository: null }, errors: [{ type: "NOT_FOUND", path: ["repository"], message: `Could not resolve to a Repository with the name '${f.owner}/${f.name}'.` }] }, kind);
+	const repository: Json = { ...data.repo };
+	const errors: Json[] = [];
+	for (const m of query.matchAll(/(r\d+): issueOrPullRequest\(number: (\d+)\)/g)) {
+		const item = byNumber(Number(m[2]));
+		repository[m[1]!] = item ? node(item) : null;
+		if (!item) errors.push(notFound(["repository", m[1]!], "an issue or pull request", Number(m[2])));
+	}
+	answer(errors.length ? { data: { repository }, errors } : { data: { repository } }, kind);
+}
+
+if (kind === "search") {
+	const words = (f.q ?? "").match(/(?:[^\s"]+:"[^"]*"|\S+)/g) ?? [];
+	let found = items.filter(i => i.state === "OPEN");
+	const free: string[] = [];
+	for (const w of words) {
+		if (w === `repo:${data.repo.nameWithOwner}` || w === "is:open" || w === "sort:updated-desc") continue;
+		if (w === "is:issue") found = found.filter(i => i.__typename === "Issue");
+		else if (w === "is:pr") found = found.filter(i => i.__typename === "PullRequest");
+		else if (w === "assignee:@me") found = found.filter(i => i.assignees.nodes.some((a: Json) => a.login === data.viewer));
+		else if (w.startsWith("label:")) {
+			const label = w.slice(6).replace(/^"|"$/g, "").toLowerCase();
+			found = found.filter(i => i.labels.nodes.some((l: Json) => l.name.toLowerCase() === label));
+		} else if (w.startsWith("repo:")) found = [];
+		else free.push(w.toLowerCase());
+	}
+	found = found.filter(i => free.every(w => `${i.title} ${i.body ?? ""}`.toLowerCase().includes(w)));
+	found.sort((a, b) => b.updatedAt.localeCompare(a.updatedAt));
+	answer({ data: { search: { nodes: found.slice(0, Number(f.n ?? 50)).map(i => node(i)) } } }, kind);
+}
+
+if (kind === "issue") {
+	const n = Number(f.number);
+	const item = byNumber(n);
+	if (!item || item.__typename !== "Issue") {
+		answer({ data: { repository: { ...data.repo, issue: null } }, errors: [notFound(["repository", "issue"], "an Issue", n)] }, kind);
+	}
+	answer({ data: { repository: { ...data.repo, issue: node(item, true) } } }, kind);
+}
+finish(1, "", "lab gh: unsupported query", kind);

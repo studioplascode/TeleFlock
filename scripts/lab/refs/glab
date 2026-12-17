@@ -1,0 +1,85 @@
+#!/usr/bin/env bun
+/**
+ * References lab stand-in for glab (setup.sh copies it into <lab>/bin, first on tf-hostd's PATH): GitLab's
+ * REST answers for the project lab/sub/app (id 42) on the self-managed host code.example.org (known only
+ * from the lab's glab config) from <lab>/forge/gitlab.json (architecture §3.45):
+ *   glab api --hostname code.example.org projects/lab%2Fsub%2Fapp/{issues,merge_requests}?iids%5B%5D=…
+ *                                          those numbers (none for a number that names nothing)
+ *   … /{issues,merge_requests}?state=opened&…[&search=w][&labels=l][&scope=assigned_to_me]
+ *                                          the open ones, the latest updated first
+ *   … /issues/<iid>[?…], …/issues/<iid>/notes?sort=desc…      an issue (404 when none), its notes newest first
+ *   … /merge_requests/<iid>, …/merge_requests/<iid>/approvals   a merge request, its approvals
+ *   glab api … projects/42/pipelines/<id>/jobs?…               a pipeline's jobs
+ *   glab --version / glab auth status
+ * <lab>/forge/GL_SIGNED_OUT: a 401 (glab's "glab auth login" words); <lab>/forge/GL_RATE_LIMITED: an HTTP 429.
+ * Every call is logged to <lab>/logs/glab.log with its exit code and arguments.
+ */
+import { appendFileSync, existsSync, readFileSync, realpathSync } from "node:fs";
+import { dirname, join } from "node:path";
+
+type Json = Record<string, any>;
+const lab = join(dirname(realpathSync(process.argv[1]!)), "..");
+const args = process.argv.slice(2);
+const data = JSON.parse(readFileSync(join(lab, "forge/gitlab.json"), "utf8")) as Json;
+const host = "code.example.org";
+const flag = (name: string) => existsSync(join(lab, "forge", name));
+
+function finish(code: number, stdout = "", stderr = ""): never {
+	appendFileSync(join(lab, "logs/glab.log"), `${new Date().toISOString()} exit=${code} args=${args.join(" ")}\n`);
+	if (stdout) process.stdout.write(`${stdout}\n`);
+	if (stderr) process.stderr.write(`${stderr}\n`);
+	process.exit(code);
+}
+const json = (v: unknown): never => finish(0, JSON.stringify(v));
+const notFound = (): never => finish(1, "", "glab: 404 Not Found (HTTP 404)");
+
+const [a0, a1] = args;
+if (a0 === "--version") finish(0, "glab 1.53.0 (lab)");
+if (a0 === "auth" && a1 === "status") {
+	if (flag("GL_SIGNED_OUT")) finish(1, "", `${host}\n  x ${host}: API call failed: GET https://${host}/api/v4/user: 401 {message: 401 Unauthorized}`);
+	finish(0, "", `${host}\n  ✓ Logged in to ${host} as ${data.viewer}\n  ✓ Token found: ************`);
+}
+if (a0 !== "api") finish(1, "", `lab glab: unsupported: ${args.join(" ")}`);
+const rest = args.slice(1);
+if (rest[0] === "--hostname") {
+	if (rest[1] !== host) finish(1, "", `glab: 401 Unauthorized: unknown host ${rest[1]} (lab)`);
+	rest.splice(0, 2);
+}
+if (flag("GL_SIGNED_OUT")) finish(1, "", "glab: 401 Unauthorized (HTTP 401). To use glab, run glab auth login");
+if (flag("GL_RATE_LIMITED")) finish(1, "", "glab: 429 Too Many Requests (HTTP 429)");
+
+const [path = "", qs = ""] = (rest[0] ?? "").split("?");
+const q = new URLSearchParams(qs);
+const project = encodeURIComponent(data.project.path);
+const issues: Json[] = data.issues;
+const mrs: Json[] = data.mrs;
+const list = (all: Json[]): Json[] => {
+	const iids = q.getAll("iids[]").map(Number);
+	if (iids.length) return all.filter(i => iids.includes(i.iid));
+	let out = all.filter(i => !q.get("state") || i.state === q.get("state"));
+	const search = q.get("search")?.toLowerCase();
+	if (search) out = out.filter(i => `${i.title} ${i.description}`.toLowerCase().includes(search));
+	const label = q.get("labels")?.toLowerCase();
+	if (label) out = out.filter(i => i.labels.some((l: Json) => l.name.toLowerCase() === label));
+	if (q.get("scope") === "assigned_to_me") out = out.filter(i => i.assignees.some((a: Json) => a.username === data.viewer));
+	return out.sort((a, b) => b.updated_at.localeCompare(a.updated_at)).slice(0, Number(q.get("per_page") ?? 20));
+};
+
+const m = path.match(/^projects\/([^/]+)(?:\/(.*))?$/);
+if (path === "user") json({ id: 17, username: data.viewer, name: "Lab User", state: "active" });
+if (!m) notFound();
+const [, id, sub = ""] = m!;
+if (id !== project && id !== String(data.project.id)) notFound();
+if (sub === "") json({ id: data.project.id, path_with_namespace: data.project.path, default_branch: "main", web_url: data.project.web });
+if (sub === "issues") json(list(issues));
+if (sub === "merge_requests") json(list(mrs));
+let s: RegExpMatchArray | null;
+if ((s = sub.match(/^issues\/(\d+)$/))) json(issues.find(i => i.iid === Number(s![1])) ?? notFound());
+if ((s = sub.match(/^issues\/(\d+)\/notes$/))) {
+	if (!issues.some(i => i.iid === Number(s![1]))) notFound();
+	json([...(data.notes[s[1]!] ?? [])].sort((a, b) => b.created_at.localeCompare(a.created_at)));
+}
+if ((s = sub.match(/^merge_requests\/(\d+)$/))) json(mrs.find(i => i.iid === Number(s![1])) ?? notFound());
+if ((s = sub.match(/^merge_requests\/(\d+)\/approvals$/))) json(data.approvals[s[1]!] ?? notFound());
+if ((s = sub.match(/^pipelines\/(\d+)\/jobs$/))) json(data.jobs[s[1]!] ?? notFound());
+notFound();

@@ -1,0 +1,15 @@
+# Skill-archive lab (setup.sh copies this into the lab's omp agent dir): one keyless Anthropic
+# Messages provider served by mock.ts on 127.0.0.1:18793.
+providers:
+  skill-lab:
+    baseUrl: http://127.0.0.1:18793
+    api: anthropic-messages
+    auth: none
+    models:
+      - id: lab-main
+        name: Skill lab main
+        reasoning: false
+        input: [text]
+        contextWindow: 200000
+        maxTokens: 32000
+        cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 }

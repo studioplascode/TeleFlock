@@ -1,0 +1,26 @@
+# Fresh-omp lab omp settings (isolated agent dir; setup.sh copies this in; drive.ts rewrites it to
+# change the reviewer's model while the agent idles). Every role on a model of its own, so the mock's
+# log says which role a request resolved through; the agent under test starts on lab-main explicitly.
+modelRoles:
+  default: fresh-lab/lab-role-default
+  smol: fresh-lab/lab-role-smol
+  slow: fresh-lab/lab-role-slow
+  vision: fresh-lab/lab-side
+  plan: fresh-lab/lab-role-plan
+  commit: fresh-lab/lab-side
+  tiny: fresh-lab/lab-side
+  memory: fresh-lab/lab-side
+  task: fresh-lab/lab-role-task
+  advisor: fresh-lab/lab-side
+  widget: fresh-lab/lab-side
+  judge: fresh-lab/lab-side
+disabledProviders: [ollama, lm-studio, llama.cpp, apple, web]
+tools:
+  approvalMode: yolo
+setupVersion: 2
+startup:
+  setupWizard: false
+  checkUpdate: false
+  changelogMode: hidden
+dev:
+  autoqaConsent: denied

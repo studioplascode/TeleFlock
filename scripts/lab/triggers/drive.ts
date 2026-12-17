@@ -201,7 +201,7 @@ const pick = (r?: Json) => r && { id: r.id, trigger: r.trigger, status: r.status
 
 async function main(): Promise<number> {
 	note("setup", `automation triggers lab: hostd ${HOSTD}, session ${SESSION}, repo ${WORK}, gh ${GH_DATA}`);
-	send({ t: "hello", protocol: 1, client: { app: "teleflock-lab", version: "0.9.11", platform: "linux", device: "triggers-driver" }, herdrSession: SESSION });
+	send({ t: "hello", protocol: 1, client: { app: "teleflock-lab", version: "0.10.0", platform: "linux", device: "triggers-driver" }, herdrSession: SESSION });
 	await Promise.race([welcome.promise, sleep(60_000).then(() => Promise.reject(new Error("no welcome within 60 s")))]);
 	setInterval(() => send({ t: "ping", ts: Date.now() }), 10_000).unref?.();
 

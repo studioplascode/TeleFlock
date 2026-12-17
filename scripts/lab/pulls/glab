@@ -1,0 +1,97 @@
+#!/usr/bin/env bash
+# Pull request review lab stand-in for glab (setup.sh puts it in the lab's bin, first on tf-hostd's PATH):
+# answers what tf-hostd's ops/pulls runs for GitLab merge requests (architecture §3.40) of
+# gitlab.example.com/lab/repo (project id 42):
+#   glab api --hostname gitlab.example.com projects/lab%2Frepo/merge_requests/<iid>      <lab>/glab/mr-<iid>.json
+#     …/merge_requests/<iid>/approvals                                                <lab>/glab/approvals-<iid>.json
+#     …/merge_requests/<iid>/diffs?per_page=100&page=<p>                               <lab>/glab/diffs-<iid>.json (page 1)
+#     projects/<id>/pipelines/<pipeline>/jobs?per_page=100                             <lab>/glab/jobs-<pipeline>.json
+#     projects/lab%2Frepo                                                              <lab>/glab/project.json
+#     -X POST …/merge_requests/<iid>/cancel_merge_when_pipeline_succeeds              the merge request
+#     anything else: "404 Not Found", exit 1
+#   glab mr merge <iid> -R https://gitlab.example.com/lab/repo --yes …   "✓ Merged!" and the merge request is
+#                                                                        merged; a file <lab>/glab/MERGE_FAIL
+#                                                                        fails it with its text instead
+#   glab mr merge --help                                                 glab's flags, `--auto-merge` among them
+#   glab --version, glab auth status                                     signed in to gitlab.example.com as labuser
+# Every call is logged to <lab>/logs/glab.log with its arguments and exit code (merges are what drive.ts checks).
+set -uo pipefail
+here="$(cd "$(dirname "$0")" && pwd)"
+lab="$here/.."
+data="$lab/glab"
+log="$lab/logs/glab.log"
+code=0
+out=""
+args=("$@")
+finish() {
+  printf '%s exit=%s args=%s\n' "$(date -u +%FT%T.%3NZ)" "$code" "${args[*]}" >>"$log"
+  [ -n "$out" ] && printf '%s\n' "$out"
+  exit "$code"
+}
+missing() {
+  printf 'glab: 404 Not Found (HTTP 404)\n' >&2
+  code=1
+}
+case "${1:-} ${2:-}" in
+  "--version "*) out="glab 1.50.0 (lab)" ;;
+  "auth status")
+    printf 'gitlab.example.com\n  ✓ Logged in to gitlab.example.com as labuser (%s/home/.config/glab-cli/config.yml)\n  ✓ Git operations for gitlab.example.com configured to use https protocol.\n  ✓ API calls for gitlab.example.com are made over https protocol\n  ✓ REST API Endpoint: https://gitlab.example.com/api/v4/\n  ✓ Token: **************************\n' "$lab" >&2 ;;
+  "mr merge")
+    if [ "${3:-}" = "--help" ]; then
+      out="Merge or accept a merge request.
+
+USAGE
+  glab mr merge {<id> | <branch>} [--flags]
+
+FLAGS
+  --auto-merge              Set auto-merge. (default true)
+  -h --help                 Show help for this command.
+  -m --message              Custom merge commit message.
+  -r --rebase               Rebase the commits onto the base branch.
+  -d --remove-source-branch Remove source branch on merge.
+  --sha                     Merge commit SHA.
+  -s --squash               Squash commits on merge.
+  --squash-message          Custom squash commit message.
+  -y --yes                  Skip submission confirmation prompt."
+    elif [ -f "$data/MERGE_FAIL" ]; then
+      cat "$data/MERGE_FAIL" >&2
+      code=1
+    elif [ -f "$data/mr-$3.json" ]; then
+      jq -c '.state = "merged" | .merged_at = "2026-12-16T12:00:00Z" | .merge_user = {"username": "labuser"} | .detailed_merge_status = "not_open"' "$data/mr-$3.json" >"$data/mr-$3.json.tmp" && mv "$data/mr-$3.json.tmp" "$data/mr-$3.json"
+      out="✓ Merged!"
+    else
+      missing
+    fi ;;
+  "api --hostname")
+    shift 3
+    method=GET
+    if [ "${1:-}" = "-X" ]; then method="$2"; shift 2; fi
+    path="${1:-}"
+    p="${path%%\?*}"
+    case "$method $p" in
+      "GET projects/lab%2Frepo") out="$(cat "$data/project.json")" ;;
+      GET\ projects/lab%2Frepo/merge_requests/*/approvals)
+        n="${p#projects/lab%2Frepo/merge_requests/}"; n="${n%/approvals}"
+        if [ -f "$data/approvals-$n.json" ]; then out="$(cat "$data/approvals-$n.json")"; else missing; fi ;;
+      GET\ projects/lab%2Frepo/merge_requests/*/diffs)
+        n="${p#projects/lab%2Frepo/merge_requests/}"; n="${n%/diffs}"
+        if [ ! -f "$data/diffs-$n.json" ]; then missing
+        elif [[ "$path" == *"page=1"* ]]; then out="$(cat "$data/diffs-$n.json")"
+        else out="[]"; fi ;;
+      GET\ projects/lab%2Frepo/merge_requests/*)
+        n="${p#projects/lab%2Frepo/merge_requests/}"
+        if [ -f "$data/mr-$n.json" ]; then out="$(cat "$data/mr-$n.json")"; else missing; fi ;;
+      GET\ projects/42/pipelines/*/jobs)
+        n="${p#projects/42/pipelines/}"; n="${n%/jobs}"
+        if [ -f "$data/jobs-$n.json" ]; then out="$(cat "$data/jobs-$n.json")"; else missing; fi ;;
+      POST\ projects/lab%2Frepo/merge_requests/*/cancel_merge_when_pipeline_succeeds)
+        n="${p#projects/lab%2Frepo/merge_requests/}"; n="${n%/cancel_merge_when_pipeline_succeeds}"
+        if [ -f "$data/mr-$n.json" ]; then
+          jq -c '.merge_when_pipeline_succeeds = false' "$data/mr-$n.json" >"$data/mr-$n.json.tmp" && mv "$data/mr-$n.json.tmp" "$data/mr-$n.json"
+          out="$(cat "$data/mr-$n.json")"
+        else missing; fi ;;
+      *) missing ;;
+    esac ;;
+  *) printf 'lab glab: unsupported: %s\n' "$*" >&2; code=1 ;;
+esac
+finish

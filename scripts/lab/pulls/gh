@@ -1,0 +1,38 @@
+#!/usr/bin/env bash
+# Pull request review lab stand-in for gh (setup.sh puts it in the lab's bin, first on tf-hostd's PATH):
+# answers what tf-hostd's ops/pulls runs (architecture §3.40) for lab/repo:
+#   gh pr view <n> --repo lab/repo --json …     <lab>/gh/pr-<n>.json (missing: "no pull requests found", exit 1)
+#   gh repo view lab/repo --json …              <lab>/gh/repo.json
+#   gh pr diff <n> --repo lab/repo              <lab>/gh/pr-<n>.diff (empty when missing)
+#   gh pr merge <n> --repo lab/repo …           "✓ Squashed and merged pull request lab/repo#<n>"; a file
+#                                               <lab>/gh/MERGE_FAIL fails it with its text instead
+#   gh --version, gh auth status                signed in as labuser
+# Every call is logged to <lab>/logs/gh.log with its arguments and exit code (merges are what drive.ts checks).
+set -uo pipefail
+here="$(cd "$(dirname "$0")" && pwd)"
+lab="$here/.."
+data="$lab/gh"
+log="$lab/logs/gh.log"
+code=0
+out=""
+finish() {
+  printf '%s exit=%s args=%s\n' "$(date -u +%FT%T.%3NZ)" "$code" "$*" >>"$log"
+  [ -n "$out" ] && printf '%s\n' "$out"
+  exit "$code"
+}
+args=("$@")
+case "${1:-} ${2:-}" in
+  "--version "*) out="gh version 2.106.1 (lab)" ;;
+  "auth status") out="github.com: Logged in to github.com account labuser" ;;
+  "pr view")
+    f="$data/pr-$3.json"
+    if [ -f "$f" ]; then out="$(cat "$f")"; else printf 'no pull requests found for #%s\n' "$3" >&2; code=1; fi ;;
+  "repo view") out="$(cat "$data/repo.json")" ;;
+  "pr diff") out="$(cat "$data/pr-$3.diff" 2>/dev/null)" ;;
+  "pr merge")
+    if [ -f "$data/MERGE_FAIL" ]; then cat "$data/MERGE_FAIL" >&2; code=1
+    elif printf '%s\n' "$@" | grep -qx -- --auto; then out="✓ Pull request lab/repo#$3 will be automatically merged via squash when all requirements are met"
+    else out="✓ Squashed and merged pull request lab/repo#$3"; fi ;;
+  *) printf 'lab gh: unsupported: %s\n' "$*" >&2; code=1 ;;
+esac
+finish "${args[@]}"

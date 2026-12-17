@@ -1,0 +1,30 @@
+#!/usr/bin/env bash
+# Git hosting lab stand-in for gh (setup.sh copies it into the lab's bin, first on tf-hostd's PATH): the
+# GitHub repository lab/app keeps going through gh exactly as before GitLab support (architecture §3.41):
+#   gh pr view --json …                 <lab>/gh/pr.json (pull request #12 of feat/gh, open)
+#   gh --version                        gh version 2.106.1 (lab)
+#   gh auth status [--json hosts]       signed in to github.com as labuser
+# Every call is logged to <lab>/logs/gh.log with its arguments and exit code.
+set -uo pipefail
+here="$(cd "$(dirname "$0")" && pwd)"
+lab="$here/.."
+code=0
+out=""
+args=("$@")
+case "${1:-} ${2:-}" in
+  "--version "*) out="gh version 2.106.1 (lab)" ;;
+  "auth status")
+    if printf '%s\n' "$@" | grep -qx -- --json; then
+      out='{"hosts":{"github.com":[{"state":"success","active":true,"host":"github.com","login":"labuser","tokenSource":"keyring","scopes":"gist, read:org, repo","gitProtocol":"https"}]}}'
+    else
+      out="github.com
+  ✓ Logged in to github.com account labuser (keyring)
+  - Active account: true
+  - Git operations protocol: https"
+    fi ;;
+  "pr view") out="$(cat "$lab/gh/pr.json")" ;;
+  *) printf 'lab gh: unsupported: %s\n' "$*" >&2; code=1 ;;
+esac
+printf '%s exit=%s args=%s\n' "$(date -u +%FT%T.%3NZ)" "$code" "${args[*]}" >>"$lab/logs/gh.log"
+[ -n "$out" ] && printf '%s\n' "$out"
+exit "$code"
