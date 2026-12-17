@@ -5,4 +5,11 @@ import type { ToolUpdate } from "./ToolUpdate";
  * Automatic updates of omp (`omp update`) and herdr (`herdr update`, no live handoff) on
  * this host: checked at daemon start and every 6 hours while `auto` is on.
  */
-export type ToolUpdates = { auto: boolean, omp: ToolUpdate, herdr: ToolUpdate, nextCheckAt?: number, };
+export type ToolUpdates = { auto: boolean, omp: ToolUpdate, herdr: ToolUpdate, nextCheckAt?: number, 
+/**
+ * Restart an idle agent TeleFlock launched onto this host's newer omp and TeleFlock bridge
+ * before it takes the next message sent to it (§3.9 "Restarts onto a newer omp", default
+ * on; `host.toolsConfig {restartIdle}`). Absent from hosts before 0.10.0, whose agents keep
+ * their omp until they restart, so apps hide the setting for them.
+ */
+restartIdle?: boolean, };

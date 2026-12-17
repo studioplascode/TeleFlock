@@ -1,7 +1,8 @@
 import { Globe, Hourglass } from "lucide-react";
-import { useState } from "react";
+import { type ReactNode, useState } from "react";
 import { core, toApiError, useAgent, useBrowser, useHosts } from "@/core";
 import { Button, cn, isAndroid, toast } from "@/design";
+import { AskCountdown } from "@/features/autoAnswer/AskCountdown";
 import { answerRequest, type RequestChoice } from "./actions";
 import { agentRequestView, allowingText, type RequestAgent, type RequestView, waitingText } from "./requests";
 
@@ -71,8 +72,8 @@ export function RequestButtons({ view, size = "sm", className }: { view: Request
   );
 }
 
-/** The request as a question: the agent, why it asks, what allowing means, and the answers. */
-export function RequestCard({ view, hostName, compact = false }: { view: RequestView; hostName?: string | null; compact?: boolean }) {
+/** The request as a question: the agent, why it asks, what allowing means, and the answers (`children` under them). */
+export function RequestCard({ view, hostName, compact = false, children }: { view: RequestView; hostName?: string | null; compact?: boolean; children?: ReactNode }) {
   const waiting = view.phase === "waiting";
   return (
     <div className={cn("rounded-tile bg-[linear-gradient(180deg,var(--color-sheet-1),var(--color-sheet-2))] shadow-[var(--shadow-d2),inset_0_0_0_1px_color-mix(in_srgb,var(--color-sun-1)_45%,transparent)]", compact ? "p-3" : "p-4")}>
@@ -94,19 +95,27 @@ export function RequestCard({ view, hostName, compact = false }: { view: Request
                 : allowingText(view.shareTabs)}
           </p>
           <RequestButtons view={view} className="mt-3" />
+          {children}
         </div>
       </div>
     </div>
   );
 }
 
-/** The session's card for its agent's request (it has no question card of its own: hostd asks no dialog). */
-export function SessionBrowserRequest({ agent, hostName }: { agent: RequestAgent; hostName?: string | null }) {
+/**
+ * The session's card for its agent's request (it has no question card of its own: hostd asks no
+ * dialog), with decide for me's countdown when it declines the request once no app was connected.
+ */
+export function SessionBrowserRequest({ agent, agentKey, hostName }: { agent: RequestAgent; agentKey: string; hostName?: string | null }) {
   const status = useBrowser();
   // A core without the browser (status unknown) can only deny, like a phone.
   const view = agentRequestView(agent, status, useHostsBrowser());
   if (!view) return null;
-  return <RequestCard view={view} hostName={hostName} />;
+  return (
+    <RequestCard view={view} hostName={hostName}>
+      <AskCountdown agentKey={agentKey} requestId={view.requestId} />
+    </RequestCard>
+  );
 }
 
 /** Above a session's composer while its agent asks for the browser. */
@@ -117,7 +126,7 @@ export function SessionBrowserAsk({ agentKey, className }: { agentKey: string; c
   if (!agent || !(agent.needs?.browser || agent.browser?.request)) return null;
   return (
     <div className={className}>
-      <SessionBrowserRequest agent={agent} hostName={multi ? hostName : null} />
+      <SessionBrowserRequest agent={agent} agentKey={agentKey} hostName={multi ? hostName : null} />
     </div>
   );
 }

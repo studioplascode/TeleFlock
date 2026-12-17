@@ -1,4 +1,4 @@
-import { Activity, BarChart3, Blocks, BrushCleaning, Cable, Clock3, Globe, Grid3x3, Inbox, KeyRound, LayoutDashboard, type LucideIcon, PartyPopper, Puzzle, Send, Server, Settings2, SlidersHorizontal } from "lucide-react";
+import { Activity, BarChart3, Blocks, BrushCleaning, Cable, Clock3, GitPullRequest, Globe, Grid3x3, Inbox, KeyRound, LayoutDashboard, type LucideIcon, PartyPopper, Puzzle, ScrollText, Send, Server, Settings2, SlidersHorizontal } from "lucide-react";
 import type { Agent, Column, NeedsKind } from "@/core/gen";
 import { formatAge, formatElapsed } from "@/design";
 
@@ -129,6 +129,7 @@ export const ACTIONS = {
   openFolder: { label: "Open folder", description: "Add any folder as a workspace, with or without an agent" },
   pastSessions: { label: "Past sessions", description: "Resume an earlier omp session in a new pane" },
   quickCapture: { label: "Quick capture", description: "A small box over any app: send a task, paste a screenshot, answer the next question" },
+  beforeYouGo: { label: "Before you go…", description: "What could stall while you're away, one fix for each, and Away until" },
   sendToAgent: { label: "Send to agent…", description: "Put the task in an agent's composer instead of starting a new one" },
 
   // ── one agent ──
@@ -150,6 +151,7 @@ export const ACTIONS = {
   moveHost: { label: "Move to host…", description: "Continue this agent on another connected host: its branch, changes and session travel along" },
   stopTurn: { label: "Stop turn", shortcut: "Esc", description: "Interrupt the current turn; the session stays" },
   resumeTurn: { label: "Resume", shortcut: "F5", slash: "/retry", description: "Resume the stopped turn" },
+  restartRequest: { label: "Restart request", shortcut: "F5", description: "The provider sends nothing: abort this request and send it again" },
   resumeNow: { label: "Resume now", description: "Resume it and its stopped subagents now, without waiting for the limit" },
   noAutoResume: { label: "Don't auto-resume", description: "It stays stopped until you resume it" },
   dismissAutoResume: { label: "Dismiss", description: "Forget this stop; resume it yourself when you want" },
@@ -204,13 +206,15 @@ export const VIEWS = {
   omp: { label: "omp settings", shortcut: "Ctrl 8", description: "omp's models, roles, tools and every other setting, per host", icon: SlidersHorizontal },
   mcp: { label: "MCP servers", description: "Tool servers omp can use, per host: add, sign in, test, turn on or off", icon: Blocks },
   plugins: { label: "Skills & plugins", description: "Skills and plugins omp loads, per host: install from the registry or a marketplace, update, turn on or off", icon: Puzzle },
+  rules: { label: "Rules", description: "Rules omp's agents follow, per host and project: write and edit them, switch them on or off, copy them to another host", icon: ScrollText },
   accounts: { label: "Accounts", description: "Subscription logins omp uses, per host: link, unlink, pick the default", icon: KeyRound },
   cleanup: { label: "Cleanup", description: "Worktrees per host, by pull request, age and size: delete merged or stale ones; omp's storage", icon: BrushCleaning },
   wall: { label: "Wall", description: "Live transcripts side by side, 2×2 or 3×3, answered in place: for a big monitor", icon: Grid3x3 },
+  pulls: { label: "Pull requests", description: "Pull requests agents presented for your review: changes, checks, merge order, merge", icon: GitPullRequest },
 } as const satisfies Record<string, ViewDef>;
 
 /** omp's own per-host pages (the omp area), in the order every entry point lists them. */
-export const OMP_PAGES = ["omp", "mcp", "plugins", "accounts"] as const;
+export const OMP_PAGES = ["omp", "mcp", "plugins", "rules", "accounts"] as const;
 
 /**
  * Send keys, one contract everywhere. Single message boxes (session composer, Dispatch, Other…,

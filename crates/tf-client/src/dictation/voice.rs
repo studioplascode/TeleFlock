@@ -53,6 +53,8 @@ impl Listening for Session {
 /// Removing the chosen model waits this long for its sessions to let go of the files (Windows
 /// can't delete a file in use).
 const RELEASE_WAIT: Duration = Duration::from_secs(3);
+/// A failed download of a model's hotword vocabulary is tried again after this long.
+const VOCAB_RETRY: Duration = Duration::from_secs(600);
 
 pub(super) struct Dictation {
     data_dir: PathBuf,
@@ -64,6 +66,8 @@ pub(super) struct Dictation {
     errors: Mutex<HashMap<&'static str, String>>,
     /// Live sessions by the page's id.
     sessions: Mutex<HashMap<String, Live>>,
+    /// When each model's missing hotword vocabulary was last fetched ([`Dictation::ensure_vocab`]).
+    vocab_tried: Mutex<HashMap<&'static str, Instant>>,
     serial: AtomicU64,
     emit: OnceLock<Emit>,
     starter: Starter,
@@ -170,6 +174,7 @@ impl Dictation {
             downloads: Mutex::default(),
             errors: Mutex::default(),
             sessions: Mutex::default(),
+            vocab_tried: Mutex::default(),
             serial: AtomicU64::new(0),
             emit: OnceLock::new(),
             starter,
@@ -433,7 +438,11 @@ impl Dictation {
             };
             this.emit(&|| AppEvent::DictationSession { session: id.clone(), event: event.clone() });
         });
-        let started = (self.starter)(SessionOpts { data_dir: self.data_dir.clone(), locale: p.locale }, sink);
+        let hotwords = p.hotwords.unwrap_or_default();
+        if !hotwords.is_empty() {
+            self.ensure_vocab();
+        }
+        let started = (self.starter)(SessionOpts { data_dir: self.data_dir.clone(), locale: p.locale, hotwords }, sink);
         let mut sessions = lock(&self.sessions);
         match started {
             Ok(session) => {
@@ -455,6 +464,28 @@ impl Dictation {
                 Err(start_error(e))
             }
         }
+    }
+
+    /// Fetches the chosen model's hotword vocabulary in the background when it lacks it (a model
+    /// installed before the catalog listed it, or whose download of it failed): the session
+    /// starting now decodes without hotwords, the next ones with them.
+    fn ensure_vocab(self: &Arc<Self>) {
+        let Some(model) = self.store.selected().filter(|m| m.vocab.is_some() && self.store.vocab_path(m).is_none()) else { return };
+        {
+            let mut tried = lock(&self.vocab_tried);
+            if tried.get(model.id).is_some_and(|t| t.elapsed() < VOCAB_RETRY) {
+                return;
+            }
+            tried.insert(model.id, Instant::now());
+        }
+        let this = Arc::clone(self);
+        let _ = std::thread::Builder::new().name("tf-dictation-vocab".into()).spawn(move || {
+            match Downloader::new(&this.user_agent).and_then(|dl| this.store.fetch_vocab(model, &dl, &AtomicBool::new(false))) {
+                Ok(true) => log::info!("dictation: {}'s hotword vocabulary installed", model.id),
+                Ok(false) => {}
+                Err(e) => log::warn!("dictation: {}'s hotword vocabulary: {e}", model.id),
+            }
+        });
     }
 
     pub(super) fn cancel_sessions(&self) {

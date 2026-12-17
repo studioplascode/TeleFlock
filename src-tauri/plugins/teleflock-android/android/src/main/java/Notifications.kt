@@ -1,6 +1,7 @@
 package dev.teleflock.android
 
 import android.Manifest
+import android.app.Notification
 import android.app.NotificationChannel
 import android.app.NotificationManager
 import android.app.PendingIntent
@@ -22,8 +23,10 @@ object Notifications {
     const val CHANNEL_EVENTS = "agents.events"
     /** Quiet hours: same content, no sound, no heads-up. */
     const val CHANNEL_QUIET = "agents.quiet"
-    /** Ongoing keep-alive notice of the foreground service. */
-    const val CHANNEL_KEEPALIVE = "keepalive"
+    /** Keep me posted's ongoing notice ([KeepPostedService]). */
+    const val CHANNEL_POSTED = "posted"
+    /** The keep-alive service's channel, which Keep me posted replaced: deleted from existing installs. */
+    private const val CHANNEL_KEEPALIVE = "keepalive"
 
     const val GROUP_AGENTS = "dev.teleflock.agents"
     const val KEY_REPLY = "reply"
@@ -36,12 +39,15 @@ object Notifications {
     const val EXTRA_ACTION = "actionId"
     const val EXTRA_OPEN_URL = "openUrl"
 
-    private const val COLOR_ACCENT = 0xFFA35CF0.toInt()
+    const val COLOR_ACCENT = 0xFFA35CF0.toInt()
     private const val COLOR_NEEDS = 0xFFFF3D77.toInt()
     private const val COLOR_ERROR = 0xFFFF5A5A.toInt()
 
+    /** The channels are set up in this process. */
+    @Volatile private var channelsReady = false
+
     fun ensureChannels(ctx: Context) {
-        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.O) return
+        if (channelsReady || Build.VERSION.SDK_INT < Build.VERSION_CODES.O) return
         val nm = ctx.getSystemService(NotificationManager::class.java)
         nm.createNotificationChannels(
             listOf(
@@ -57,12 +63,26 @@ object Notifications {
                     description = "Agent notifications during quiet hours (silent)"
                     setShowBadge(true)
                 },
-                NotificationChannel(CHANNEL_KEEPALIVE, "Connection", NotificationManager.IMPORTANCE_LOW).apply {
-                    description = "Keeps host connections alive while TeleFlock is in the background"
-                    setShowBadge(false)
-                },
             )
         )
+        // Created only when missing: from then on its settings are the user's and Android's, which
+        // raises a minimum-importance channel to low the first time a foreground service's
+        // notification shows on it (the user can lower it again). Creating it again would lower
+        // it back, until the next start raised it again.
+        if (nm.getNotificationChannel(CHANNEL_POSTED) == null) {
+            nm.createNotificationChannel(
+                NotificationChannel(CHANNEL_POSTED, "Keep me posted", NotificationManager.IMPORTANCE_MIN).apply {
+                    description = "Shown while Keep me posted keeps TeleFlock connected in the background"
+                    setShowBadge(false)
+                    setSound(null, null)
+                    enableVibration(false)
+                    enableLights(false)
+                    lockscreenVisibility = Notification.VISIBILITY_SECRET
+                }
+            )
+        }
+        nm.deleteNotificationChannel(CHANNEL_KEEPALIVE)
+        channelsReady = true
     }
 
     fun canPost(ctx: Context): Boolean =
@@ -94,6 +114,7 @@ object Notifications {
     private fun requestCode(id: Int, tag: String, action: String): Int =
         31 * (31 * id + tag.hashCode()) + action.hashCode()
 
+    @Synchronized
     fun post(ctx: Context, a: NotifyArgs) {
         if (!canPost(ctx)) return
         ensureChannels(ctx)
@@ -200,6 +221,7 @@ object Notifications {
      * removes `(tag, id)` if it still shows [notificationId]. A newer notification of the same
      * agent, or the "Sent" confirmation of an inline reply, stays.
      */
+    @Synchronized
     fun retract(ctx: Context, tag: String, id: Int, notificationId: String) {
         val nm = ctx.getSystemService(NotificationManager::class.java) ?: return
         val shown = nm.activeNotifications.any {
@@ -215,6 +237,7 @@ object Notifications {
      * it from 2), keeps the count current and removes the summary with the last child. [gone]:
      * a child just cancelled that may still be listed as active.
      */
+    @Synchronized
     fun syncGroupSummary(ctx: Context, gone: Pair<String?, Int>? = null) {
         val nm = ctx.getSystemService(NotificationManager::class.java) ?: return
         val listed = nm.activeNotifications.filter { it.notification.group == GROUP_AGENTS }
@@ -246,40 +269,42 @@ object Notifications {
 
     private const val SUMMARY_ID = 0x7F10C
 
+    /** Removes `(tag, id)`, answered from the notification itself. */
+    @Synchronized
+    fun remove(ctx: Context, tag: String, id: Int) {
+        NotificationManagerCompat.from(ctx).cancel(tag, id)
+        syncGroupSummary(ctx, gone = tag to id)
+    }
+
     /**
+     * Replaces `(tag, id)` with how an action on [notificationId] ended ([ActionNotices]), unless
+     * a newer notification of the same agent took its place while the action was on its way.
      * After a RemoteInput reply the notification MUST be re-posted (or cancelled), otherwise the
      * reply field keeps spinning.
      */
-    fun markReplied(ctx: Context, id: Int, tag: String?, reply: String, delivered: Boolean, openUrl: String?) {
+    @Synchronized
+    internal fun showActionResult(
+        ctx: Context,
+        id: Int,
+        tag: String,
+        notificationId: String,
+        notice: ActionNotice,
+        openUrl: String?,
+    ) {
         if (!canPost(ctx)) return
+        val nm = ctx.getSystemService(NotificationManager::class.java) ?: return
+        val shown = nm.activeNotifications.firstOrNull { it.tag == tag && it.id == id }
+        if (shown != null && shown.notification.extras.getString(EXTRA_NOTIFICATION) != notificationId) return
         val n = NotificationCompat.Builder(ctx, CHANNEL_QUIET)
             .setSmallIcon(R.drawable.ic_stat_teleflock)
-            .setColor(if (delivered) COLOR_ACCENT else COLOR_ERROR)
-            .setContentTitle(if (delivered) "Sent" else "Not sent: open TeleFlock")
-            .setContentText(reply)
+            .setColor(if (notice.error) COLOR_ERROR else COLOR_ACCENT)
+            .setContentTitle(notice.title)
+            .setContentText(notice.text)
             .setGroup(GROUP_AGENTS)
             .setOnlyAlertOnce(true)
             .setAutoCancel(true)
-            .setTimeoutAfter(if (delivered) 4_000 else 0)
-            .setContentIntent(openAppIntent(ctx, requestCode(id, tag ?: "", "replied"), openUrl))
-            .build()
-        try {
-            NotificationManagerCompat.from(ctx).notify(tag, id, n)
-        } catch (_: SecurityException) {
-        }
-    }
-
-    /** A button could not reach the core (process was cold-started by the tap). */
-    fun markUndelivered(ctx: Context, id: Int, tag: String?, openUrl: String?) {
-        if (!canPost(ctx)) return
-        val n = NotificationCompat.Builder(ctx, CHANNEL_QUIET)
-            .setSmallIcon(R.drawable.ic_stat_teleflock)
-            .setColor(COLOR_ERROR)
-            .setContentTitle("TeleFlock is not connected")
-            .setContentText("Tap to open and answer there")
-            .setGroup(GROUP_AGENTS)
-            .setAutoCancel(true)
-            .setContentIntent(openAppIntent(ctx, requestCode(id, tag ?: "", "undelivered"), openUrl))
+            .setTimeoutAfter(notice.timeoutMs)
+            .setContentIntent(openAppIntent(ctx, requestCode(id, tag, "result"), openUrl))
             .build()
         try {
             NotificationManagerCompat.from(ctx).notify(tag, id, n)

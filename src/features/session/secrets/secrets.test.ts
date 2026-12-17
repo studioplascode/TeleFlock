@@ -1,5 +1,5 @@
 import { describe, expect, test } from "bun:test";
-import { formatBytes, hostKeepsSecrets, replacedName, SECRET_NAME_MAX, SECRET_VALUE_MAX, secretNameError, secretValueError } from "./secrets";
+import { formatBytes, hostKeepsSecrets, replacedName, SECRET_NAME_MAX, SECRET_VALUE_MAX, secretNameError, secretsKeptText, secretValueError } from "./secrets";
 
 describe("secret names and values", () => {
   test("names follow tf-proto's rule", () => {
@@ -26,5 +26,13 @@ describe("secret names and values", () => {
     expect(hostKeepsSecrets({})).toBe(false);
     expect(hostKeepsSecrets({ secrets: 0 })).toBe(true);
     expect([formatBytes(12), formatBytes(1500), formatBytes(20_480)]).toEqual(["12 B", "1.5 KB", "20 KB"]);
+  });
+});
+
+describe("how long secrets are kept", () => {
+  test("only a host that deletes them on Mark done says so", () => {
+    expect(secretsKeptText("0.10.0")).toContain("Mark done");
+    expect(secretsKeptText("0.10.0")).toContain("Mark done");
+    for (const v of ["0.9.10", "0.9.8", undefined, null]) expect(secretsKeptText(v)).not.toContain("Mark done");
   });
 });

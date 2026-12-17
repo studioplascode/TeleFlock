@@ -30,9 +30,9 @@ function Notes() {
           <span>
             Forwards only work while TeleFlock is running and connected to both hosts. Turn on{" "}
             <button type="button" className="font-bold text-accent-hi underline decoration-accent-hi/40 underline-offset-2 focus-ring" onClick={() => navigate({ name: "settings" })}>
-              Stay connected in the background
+              Keep me posted
             </button>{" "}
-            in Settings to keep them going with the app closed.
+            in Settings to keep them going with TeleFlock closed.
           </span>
         </p>
       )}

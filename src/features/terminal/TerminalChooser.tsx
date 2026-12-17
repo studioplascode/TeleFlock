@@ -1,8 +1,9 @@
-import { ChevronRight, Plus, Server, SquareTerminal } from "lucide-react";
+import { ChevronRight, Plus, Server, SquareTerminal, X } from "lucide-react";
 import type { ReactNode } from "react";
 import { navigate, useAgent, useColumnKeys, useHostIds, useHosts, useHostStates } from "@/core";
-import { Button, EmptyState, StatusOrb, Tile } from "@/design";
+import { Button, EmptyState, IconButton, StatusOrb, Tile } from "@/design";
 import { haptic } from "@/features/shell/haptics";
+import { closePane } from "@/features/workspace/workspaceActions";
 import { MobileHeader } from "@/features/shell/MobileHeader";
 import { agentTier, COLUMN_STATUS, connSummary, PHASE_STATUS } from "@/features/shell/status";
 import { agentStateWord } from "@/features/shell/vocab";
@@ -124,13 +125,20 @@ export function TerminalChooser() {
             <h2 className="kicker px-1 pb-1">Shells</h2>
             <Tile className="divide-y divide-line overflow-hidden">
               {shells.map(({ hostId, ws, tab, pane }) => (
-                <Row
-                  key={`${hostId}/${pane.id}`}
-                  orb={<SquareTerminal className="size-4 text-mute" aria-hidden />}
-                  title={paneName(pane)}
-                  detail={[multiHost ? nameOf(hostId) : null, `${ws.label} › ${tab.label}`, paneDetail(pane, states[hostId]?.info.home, ws.cwd)].filter(Boolean).join(" · ")}
-                  onClick={() => navigate({ name: "terminal", hostId, paneId: pane.id })}
-                />
+                // One Close (§3.5 "Closing"), beside the row: asks only when something runs there.
+                <div key={`${hostId}/${pane.id}`} className="flex items-center pr-1.5">
+                  <div className="min-w-0 flex-1">
+                    <Row
+                      orb={<SquareTerminal className="size-4 text-mute" aria-hidden />}
+                      title={paneName(pane)}
+                      detail={[multiHost ? nameOf(hostId) : null, `${ws.label} › ${tab.label}`, paneDetail(pane, states[hostId]?.info.home, ws.cwd)].filter(Boolean).join(" · ")}
+                      onClick={() => navigate({ name: "terminal", hostId, paneId: pane.id })}
+                    />
+                  </div>
+                  <IconButton label={`Close ${paneName(pane)}`} className="size-11" onClick={() => void closePane(hostId, pane)}>
+                    <X />
+                  </IconButton>
+                </div>
               ))}
               {newShells
                 .filter((s) => !s.empty)

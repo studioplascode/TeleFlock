@@ -3,6 +3,8 @@ import { useId } from "react";
 import { parseAgentKey } from "@/core";
 import type { Subagent } from "@/core/gen";
 import { cn } from "@/design";
+import { PeekLayer } from "@/features/peek/PeekLayer";
+import { usePeekRow } from "@/features/peek/store";
 import { sessionScope, type SubMarks, subMarksOf, useInspectorCards } from "../inspector/cards";
 import { useSessionUi } from "../state";
 import { completedSummary, groupSubagents, opensByDefault, type SubagentNode, tallyTotal } from "./grouping";
@@ -27,6 +29,7 @@ export function SubagentList({ agentKey, sessionId, subs }: { agentKey: string; 
   const branch = (n: SubagentNode) => <SubagentBranch key={n.sub.id} node={n} agentKey={agentKey} scope={scope} marks={marks} />;
   return (
     <div className="flex flex-col gap-1">
+      <PeekLayer />
       {g.active.map(branch)}
       {g.completed.length > 0 && (
         <>
@@ -57,9 +60,13 @@ function SubagentBranch({ node, agentKey, scope, marks }: { node: SubagentNode; 
   const id = node.sub.id;
   const childrenId = useId();
   const open = marks.open.includes(id) || (!marks.closed.includes(id) && opensByDefault(node));
+  // its hover card (desktop), beside the panel on its left
+  const peek = usePeekRow({ kind: "subagent", key: agentKey, subId: id }, "left");
   return (
     <div className="flex min-w-0 flex-col">
-      <SubagentCard sub={node.sub} label={node.label} note={node.orphanOf && `from ${node.orphanOf}`} dense onOpen={() => useSessionUi.getState().openSubagent(agentKey, id)} />
+      <div className="min-w-0" {...peek}>
+        <SubagentCard sub={node.sub} label={node.label} note={node.orphanOf && `from ${node.orphanOf}`} dense onOpen={() => useSessionUi.getState().openSubagent(agentKey, id)} />
+      </div>
       {node.children.length > 0 && (
         // The rail starts under the row's status orb.
         <div className="ml-3 flex min-w-0 flex-col gap-1 border-l border-ink/[0.08] pl-1">

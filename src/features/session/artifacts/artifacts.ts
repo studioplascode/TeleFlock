@@ -11,7 +11,7 @@ import { isPresentedAsset, presentedName } from "./kinds";
  * review. One list per agent key, shared by the inspector rail, the mobile tab and the viewer.
  */
 
-export type ArtifactSection = "review" | "presented" | "plans" | "notes" | "outputs" | "handoffs";
+export type ArtifactSection = "review" | "presented" | "plans" | "notes" | "outputs" | "handoffs" | "logs";
 
 export const SECTION_LABEL: Record<ArtifactSection, string> = {
   review: "Under review",
@@ -20,7 +20,16 @@ export const SECTION_LABEL: Record<ArtifactSection, string> = {
   notes: "Reports & notes",
   outputs: "Subagent outputs",
   handoffs: "Handoffs",
+  logs: "Logs",
 };
+
+/** The sections that start collapsed (their open state is remembered per device, `useGroupOpen`). */
+export const COLLAPSED_SECTIONS: ReadonlySet<ArtifactSection> = new Set(["outputs", "logs"]);
+
+/** omp's tool-output spill files (`local://<N>.log`, one per truncated tool result) and any other `.log` file. */
+export function isLog(f: ArtifactFile): boolean {
+  return f.kind === "local" && /\.log$/i.test(f.name);
+}
 
 export interface ArtifactRow {
   key: string;
@@ -45,14 +54,18 @@ const basename = (name: string) => name.slice(name.lastIndexOf("/") + 1);
 export interface ArtifactGroup {
   section: ArtifactSection;
   rows: ArtifactRow[];
+  /** Total size of the rows' files. */
+  bytes: number;
+  /** Logs: older ones the host left out of the list (`SessionArtifacts.logsOmitted`). */
+  omitted: number;
 }
 
 /**
- * Rows by section (pending review first), each newest first; empty sections left out. A document
+ * Rows by section (pending review first, logs last), each newest first; empty sections left out. A document
  * the agent presented is one row (its newest version); the files it references are not listed.
  */
-export function artifactRows(files: readonly ArtifactFile[], review: PlanReview | undefined): ArtifactGroup[] {
-  const sections: Record<ArtifactSection, ArtifactRow[]> = { review: [], presented: [], plans: [], notes: [], outputs: [], handoffs: [] };
+export function artifactRows(files: readonly ArtifactFile[], review: PlanReview | undefined, logsOmitted = 0): ArtifactGroup[] {
+  const sections: Record<ArtifactSection, ArtifactRow[]> = { review: [], presented: [], plans: [], notes: [], outputs: [], handoffs: [], logs: [] };
   const reviewed = review?.path ? files.find((f) => f.url === review.path) : undefined;
   if (review) {
     const name = review.path ? basename(review.path) : "";
@@ -72,12 +85,25 @@ export function artifactRows(files: readonly ArtifactFile[], review: PlanReview 
         continue;
       }
     }
-    const section: ArtifactSection = f.kind === "agent" ? "outputs" : f.kind === "handoff" ? "handoffs" : isPlan(f) ? "plans" : "notes";
+    const section: ArtifactSection = f.kind === "agent" ? "outputs" : f.kind === "handoff" ? "handoffs" : isLog(f) ? "logs" : isPlan(f) ? "plans" : "notes";
     sections[section].push({ key: `${f.kind}:${f.name}`, section, title: f.title || basename(f.name), ref: f.url ?? f.name, file: f });
   }
   // Newest first, like the listing.
   sections.presented = [...presented.values()].sort((a, b) => (b.file?.mtime ?? 0) - (a.file?.mtime ?? 0)).map(({ version: _, ...row }) => row);
-  return (Object.keys(sections) as ArtifactSection[]).filter((s) => sections[s].length > 0).map((section) => ({ section, rows: sections[section] }));
+  return (Object.keys(sections) as ArtifactSection[]).filter((s) => sections[s].length > 0).map((section) => ({
+      section,
+      rows: sections[section],
+      bytes: sections[section].reduce((n, r) => n + (r.file?.size ?? 0), 0),
+      omitted: section === "logs" ? logsOmitted : 0,
+    }));
+}
+
+/** 2053 → "2,053" */
+export const formatCount = (n: number): string => n.toLocaleString("en-US");
+
+/** The Logs header's right side: "3 · 292 B", or with older logs left out of the list "100 newest of 2,053". */
+export function logsSummary(g: Pick<ArtifactGroup, "rows" | "bytes" | "omitted">): string {
+  return g.omitted > 0 ? `${formatCount(g.rows.length)} newest of ${formatCount(g.rows.length + g.omitted)}` : `${formatCount(g.rows.length)} · ${formatBytes(g.bytes)}`;
 }
 
 /** 812 B, 4.2 KB, 18 KB, 1.3 MB */

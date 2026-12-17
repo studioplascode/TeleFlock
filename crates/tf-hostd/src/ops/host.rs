@@ -62,6 +62,7 @@ pub async fn handle(ctx: &Ctx, req: HostMethod, client: &ClientHandle) -> Result
         HostMethod::HostToolsUpdate(_) | HostMethod::HostToolsConfig(_) => crate::ops::tools::handle(ctx, req).await,
         HostMethod::HostAutoAnswerSet(p) => to_value(crate::autoanswer::set_default(ctx, p)?),
         HostMethod::HostAutoAnswerReview(p) => to_value(crate::autoanswer::review(ctx, &client.info().device, p)?),
+        HostMethod::HostAwaySet(p) => to_value(crate::autoanswer::set_away(ctx, &client.info().device, p)?),
         HostMethod::HostAutoResume(_) => to_value(crate::recovery::config()?),
         HostMethod::HostAutoResumeSet(p) => to_value(crate::recovery::set_config(p.enabled, p.bring_back)?),
         HostMethod::HostRefusalFallback(_) => to_value(crate::refusal::config()?),
@@ -69,6 +70,7 @@ pub async fn handle(ctx: &Ctx, req: HostMethod, client: &ClientHandle) -> Result
         HostMethod::HostAgentTools(_) => to_value(crate::agent_tools::config()?),
         HostMethod::HostAgentToolsSet(p) => to_value(crate::agent_tools::set_config(&p)?),
         HostMethod::HostAgentMesh(_) => to_value(crate::mesh::view(ctx).await?),
+        HostMethod::HostRepliesSet(p) => to_value(crate::replies::set_enabled(ctx, p)?),
         HostMethod::HostHerdrRestart(_) | HostMethod::HostHerdrLoad(_) | HostMethod::HostHerdrConfig(_) => {
             crate::herdr_health::handle(ctx, req).await
         }
@@ -351,7 +353,9 @@ fn omp_missing() -> ApiError {
 
 async fn fetch_models() -> Result<ModelCatalog, ApiError> {
     let bin = omp_bin().ok_or_else(omp_missing)?;
-    let (roles, list) = tokio::join!(omp_config_get(&bin, "modelRoles"), rpc_models(&bin));
+    // omp ≥ 19.6.1 starts new sessions on `modelPreset` (older omp lack both keys: no preset).
+    let (roles, preset, presets, list) =
+        tokio::join!(omp_config_get(&bin, "modelRoles"), omp_config_get(&bin, "modelPreset"), omp_config_get(&bin, "modelPresets"), rpc_models(&bin));
     let list = match list {
         Ok(v) => v,
         Err(rpc_err) => {
@@ -366,8 +370,32 @@ async fn fetch_models() -> Result<ModelCatalog, ApiError> {
             v.get("models").and_then(Value::as_array).cloned().unwrap_or_default()
         }
     };
-    let roles = roles.ok().and_then(|v| v.get("value").cloned()).unwrap_or(Value::Null);
-    Ok(ModelCatalog { models: list.iter().filter_map(parse_model).collect(), roles: parse_roles(&roles) })
+    let value = |r: Result<Value, ApiError>| r.ok().and_then(|v| v.get("value").cloned()).unwrap_or(Value::Null);
+    let (roles, preset) = with_preset(value(roles), &value(preset), &value(presets));
+    Ok(ModelCatalog { models: list.iter().filter_map(parse_model).collect(), roles: parse_roles(&roles), preset })
+}
+
+/// `modelRoles` as a new omp ≥ 19.6.1 session runs them on the default preset `preset` (a name in
+/// `presets`, omp's `modelPresets`): the preset's roles replace the config's, `null` unsets one. A
+/// preset that is gone leaves the config's roles (omp's `defaultSessionModelPreset`).
+pub(crate) fn with_preset(mut roles: Value, preset: &Value, presets: &Value) -> (Value, Option<String>) {
+    let Some(name) = preset.as_str().filter(|n| !n.is_empty()) else { return (roles, None) };
+    let Some(own) = presets.get(name).and_then(|p| p.get("modelRoles")).and_then(Value::as_object) else { return (roles, None) };
+    if !roles.is_object() {
+        roles = Value::Object(Default::default());
+    }
+    let map = roles.as_object_mut().expect("an object");
+    for (role, v) in own {
+        match v {
+            Value::Null => {
+                map.remove(role);
+            }
+            v => {
+                map.insert(role.clone(), v.clone());
+            }
+        }
+    }
+    (roles, Some(name.to_owned()))
 }
 
 /// `omp config get <key> --json` (read-only).
@@ -747,11 +775,20 @@ fn parse_integration_line(line: &str) -> IntegrationState {
     }
 }
 
+/// The forges the board's repositories are on (its workspaces' `RepoInfo.forge`; agents run in
+/// them), GitHub's first. Empty when none is on a forge.
+fn board_forges(state: &tf_proto::HostState) -> Vec<tf_proto::Forge> {
+    let on = |forge: tf_proto::Forge| state.workspaces.iter().any(|w| w.repo.as_ref().and_then(|r| r.forge) == Some(forge));
+    [tf_proto::Forge::Github, tf_proto::Forge::Gitlab].into_iter().filter(|f| on(*f)).collect()
+}
+
 /// The setup checklist (no side effects).
 pub async fn setup_status(ctx: &Ctx) -> SetupStatus {
     let port = ctx.relay_port;
     let omp = omp_bin();
-    let (integration, sharing, login_bound, missing, github) = tokio::join!(
+    let forges = board_forges(&ctx.state.snapshot());
+    let on_gitlab = forges.contains(&tf_proto::Forge::Gitlab);
+    let (integration, sharing, login_bound, missing, github, gitlab) = tokio::join!(
         herdr_integration(ctx),
         async {
             let bin = omp.as_ref()?;
@@ -759,7 +796,8 @@ pub async fn setup_status(ctx: &Ctx) -> SetupStatus {
         },
         scope::herdr_in_login_session(&ctx.herdr.endpoint().socket),
         install::missing(ctx),
-        crate::ops::gh_auth::setup(ctx)
+        crate::ops::gh_auth::setup(ctx),
+        crate::forge::glab_auth::setup(ctx, on_gitlab)
     );
     let installed = bridge_install_path();
     let bridge_installed = installed.is_file();
@@ -833,6 +871,12 @@ pub async fn setup_status(ctx: &Ctx) -> SetupStatus {
     issues.extend(ctx.omp.relay_issue());
     issues.extend(missing.extras);
     issues.extend(github.issues);
+    // GitLab's items after GitHub's (§3.41): glab's install while a repository is on GitLab, its
+    // sign-in while glab is installed.
+    if on_gitlab && crate::ops::git::resolve_bin("glab").is_none() {
+        issues.push(install::glab_issue());
+    }
+    issues.extend(gitlab.issue);
     let (applying, failed) = lock(&APPLYING).report(&issues);
     SetupStatus {
         herdr_integration: integration == IntegrationState::Current,
@@ -844,6 +888,8 @@ pub async fn setup_status(ctx: &Ctx) -> SetupStatus {
         failed,
         gh_signed_in: github.gh_signed_in,
         git_identity: github.git_identity,
+        glab_signed_in: gitlab.glab_signed_in,
+        forges,
     }
 }
 
@@ -949,7 +995,7 @@ fn yaml_scalar(raw: &str) -> Option<String> {
 
 /// Fix order within one `host.setupApply`: installs first (later fixes configure what they
 /// install), the optional tools last.
-const APPLY_ORDER: [&str; 10] = [
+const APPLY_ORDER: [&str; 11] = [
     install::FIX_BUN,
     install::FIX_OMP,
     install::FIX_HERDR,
@@ -959,6 +1005,7 @@ const APPLY_ORDER: [&str; 10] = [
     FIX_GLOBAL_BRIDGE,
     install::FIX_GIT,
     install::FIX_GH,
+    install::FIX_GLAB,
     install::FIX_FFMPEG,
 ];
 /// `host.setupApply` answers once its fixes are done or after this long (the app's request
@@ -1187,7 +1234,7 @@ fn is_bridge(source: &[u8]) -> bool {
 }
 
 /// `const BRIDGE_VERSION = "1.3.0";` → `1.3.0`.
-fn bridge_version(source: &[u8]) -> String {
+pub(crate) fn bridge_version(source: &[u8]) -> String {
     String::from_utf8_lossy(source)
         .lines()
         .find_map(|l| l.trim().strip_prefix("const BRIDGE_VERSION = ").map(|v| v.trim_end_matches(';').trim_matches('"').to_string()))
@@ -1306,14 +1353,26 @@ pub async fn probe_info(ctx: &Ctx) -> HostInfo {
         // Kept by the state store (`set_info`): idle shells (`ops::cleanup::shells`).
         idle_shells: None,
         pruned: Vec::new(),
-        // Kept by the state store (`set_info`): decide for me's review items.
+        // Kept by the state store (`set_info`): decide for me's review items and Away window.
         decisions: Vec::new(),
+        declines: Vec::new(),
+        away: None,
         // Kept by the state store (`set_info`): what runs above the agents' work.
         priority: None,
         // Kept by the state store (`set_info`): omp's agent mesh on this host (`crate::mesh`).
         agent_mesh: None,
         // This daemon judges fan-outs (`fanout.bestOf`, §3.39).
         best_of: Some(true),
+        // The session's pull request sets (§3.40); the state store keeps a newer one `ops::pulls` published.
+        pulls: Some(crate::ops::pulls::info(&ctx.paths.home, &ctx.herdr_session)),
+        // Kept by the state store (`set_info`): TeleFlock's recommended omp settings (`ops::omp_recommend`).
+        omp_recommendations: None,
+        // Set by the state store's rebuild (`crate::replies`).
+        replies: None,
+        // Kept by the state store (`set_info`): PR feedback (`crate::prfeedback`).
+        pr_feedback: None,
+        // Kept by the state store (`set_info`): the collision radar (`crate::radar`).
+        radar: None,
     }
 }
 
@@ -1412,6 +1471,20 @@ mod tests {
     fn meminfo_parse() {
         let (used, total) = platform::meminfo("MemTotal:       1000 kB\nMemFree:  10 kB\nMemAvailable:    250 kB\n");
         assert_eq!((used, total), (750 * 1024, 1000 * 1024));
+    }
+
+    #[test]
+    fn a_default_preset_decides_the_roles_it_sets() {
+        let roles = serde_json::json!({"default": "a/d", "smol": "a/s", "plan": "a/p"});
+        let presets = serde_json::json!({"cheap": {"modelRoles": {"default": "b/d:low", "plan": null}, "defaultThinkingLevel": "low"}});
+        let (got, name) = with_preset(roles.clone(), &serde_json::json!("cheap"), &presets);
+        assert_eq!(name.as_deref(), Some("cheap"));
+        assert_eq!(got, serde_json::json!({"default": "b/d:low", "smol": "a/s"}), "set roles replaced, null unset, the rest config's");
+        // No preset (omp < 19.6.1 has no such key), or one that is gone: config's roles.
+        assert_eq!(with_preset(roles.clone(), &Value::Null, &presets), (roles.clone(), None));
+        assert_eq!(with_preset(roles.clone(), &serde_json::json!("gone"), &presets), (roles, None));
+        let (alone, _) = with_preset(Value::Null, &serde_json::json!("cheap"), &presets);
+        assert_eq!(alone, serde_json::json!({"default": "b/d:low"}));
     }
 
     #[test]

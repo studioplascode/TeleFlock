@@ -184,6 +184,7 @@ fn empty_report() -> CleanupReport {
         sessions_pending: None,
         background: None,
         stats: None,
+        delete_all: false,
     }
 }
 
@@ -272,6 +273,8 @@ impl Scanner {
         let background = g.want.is_none() && g.running.as_ref().is_some_and(|run| run.kind == CleanupScanKind::Background);
         r.background = Some(CleanupBackground { every_ms: paced(EVERY).as_millis() as u64, running: background, next_at: g.next_at.filter(|_| !r.scanning) });
         r.stats = g.stats.clone();
+        // `cleanup.plan` and `cleanup.remove {discard}` (a group's Delete all).
+        r.delete_all = true;
         r
     }
 
@@ -529,7 +532,7 @@ pub(crate) async fn recheck_pr(ctx: &Ctx, root: &Path, w: &CleanupWorktree) -> L
     };
     let answer = match &found {
         Lookup::Found(pr) => Ok(pr.clone()),
-        Lookup::Failed(e) | Lookup::GhDown(e) | Lookup::NotGithub(e) => Err(e.clone()),
+        Lookup::Failed(e) | Lookup::GhDown(e) | Lookup::RepoDown(e) => Err(e.clone()),
     };
     let memo = PrMemo { checked_at: now_ms(), found: answer };
     let sc = scanner(&ctx.herdr_session);
@@ -700,10 +703,17 @@ async fn scan(ctx: Arc<Ctx>, sc: Arc<Scanner>, run: Run) {
     let git_ms = started.elapsed().as_millis() as u64 - sessions_ms;
     let extra = Extra { owners: attribute(&mut repos, &clues, &sessions, &board.agents), pending: sessions.pending };
 
+    // Repositories on GitLab ask glab, not gh: gh being down leaves them alone (§3.41).
+    let mut gitlab = HashSet::new();
+    for repo in &repos {
+        if crate::forge::gitlab_repo(Path::new(&repo.root)).await.is_some() {
+            gitlab.insert(repo.root.clone());
+        }
+    }
     // Cached sizes and pull requests now; the due ones are worked out below.
     let (size_jobs, pr_jobs) = {
         let g = sc.inner.lock().unwrap();
-        plan(&g, &mut repos, refresh, now_ms(), &n)
+        plan(&g, &mut repos, &gitlab, refresh, now_ms(), &n)
     };
     publish(&sc, &repos, &extra, false);
     let first_ms = started.elapsed().as_millis() as u64;
@@ -787,6 +797,7 @@ fn publish(sc: &Scanner, repos: &[CleanupRepo], extra: &Extra, done: bool) {
             sessions_pending: (extra.pending > 0).then(|| u32::try_from(extra.pending).unwrap_or(u32::MAX)),
             background: None,
             stats: None,
+            delete_all: false,
         });
     }
     sc.tick.send_modify(|t| *t += 1);
@@ -849,10 +860,13 @@ struct PrJob {
     branch: Option<String>,
     /// The worktree's HEAD (abbreviated): a settled pull request has to end there.
     head: Option<String>,
+    /// Its repository is on GitLab: glab answers, so gh being down does not stop it.
+    gitlab: bool,
 }
 
-/// Fills cached sizes and pull requests in, and lists what is due (sizes oldest first).
-fn plan(g: &Inner, repos: &mut [CleanupRepo], refresh: bool, now: Millis, n: &Counters) -> (Vec<SizeJob>, Vec<PrJob>) {
+/// Fills cached sizes and pull requests in, and lists what is due (sizes oldest first). `gitlab`:
+/// the roots of the repositories on GitLab, which gh being down does not stop.
+fn plan(g: &Inner, repos: &mut [CleanupRepo], gitlab: &HashSet<String>, refresh: bool, now: Millis, n: &Counters) -> (Vec<SizeJob>, Vec<PrJob>) {
     let gh_down = g
         .gh_down
         .as_ref()
@@ -861,6 +875,7 @@ fn plan(g: &Inner, repos: &mut [CleanupRepo], refresh: bool, now: Millis, n: &Co
     let mut sizes = Vec::new();
     let mut prs = Vec::new();
     for (ri, repo) in repos.iter_mut().enumerate() {
+        let on_gitlab = gitlab.contains(&repo.root);
         let not_github = g
             .not_github
             .get(&repo.root)
@@ -901,7 +916,7 @@ fn plan(g: &Inner, repos: &mut [CleanupRepo], refresh: bool, now: Millis, n: &Co
             if let Some(m) = memo {
                 show_pr(w, m);
             }
-            if gh_down
+            if (gh_down && !on_gitlab)
                 || not_github.is_some()
                 || memo.is_some_and(|m| !refresh && age(m.checked_at, now) < prs::ttl(&m.found))
             {
@@ -923,6 +938,7 @@ fn plan(g: &Inner, repos: &mut [CleanupRepo], refresh: bool, now: Millis, n: &Co
                 dir,
                 branch,
                 head: w.head.clone(),
+                gitlab: on_gitlab,
             });
         }
     }
@@ -1035,10 +1051,10 @@ async fn fill_within(
             // Learned while this one waited for its turn.
             {
                 let g = sc.inner.lock().unwrap();
-                let down = g
-                    .gh_down
-                    .as_ref()
-                    .is_some_and(|(at, _)| at.elapsed() < GH_DOWN_FOR);
+                let down = !job.gitlab
+                    && g.gh_down
+                        .as_ref()
+                        .is_some_and(|(at, _)| at.elapsed() < GH_DOWN_FOR);
                 if down
                     || g.not_github
                         .get(&job.root)
@@ -1083,7 +1099,7 @@ async fn fill_within(
                     tracing::info!("cleanup: no pull requests from gh on this host: {e}");
                     g.gh_down = Some((Instant::now(), e));
                 }
-                Filled::Pr(job, Lookup::NotGithub(e)) => {
+                Filled::Pr(job, Lookup::RepoDown(e)) => {
                     for repo in repos.iter_mut().filter(|r| r.root == job.root) {
                         repo.pr_error = Some(e.clone());
                     }
@@ -2482,7 +2498,7 @@ mod tests {
     #[test]
     fn a_restart_keeps_sizes_and_pull_requests() {
         let now = now_ms();
-        let pr = CleanupPr { number: 9, url: "https://github.com/o/r/pull/9".into(), title: "Ship it".into(), state: "MERGED".into(), draft: false, closed_at: Some(now - 86_400_000) };
+        let pr = CleanupPr { number: 9, url: "https://github.com/o/r/pull/9".into(), title: "Ship it".into(), state: "MERGED".into(), draft: false, closed_at: Some(now - 86_400_000), forge: None };
         let kept = cache::Facts {
             sizes: [("/wt/a".to_string(), size_memo(5 << 30, now - 120_000, now - 120_000))].into(),
             prs: [("/wt/a\0b\0".to_string(), PrMemo { checked_at: now - 120_000, found: Ok(Some(pr.clone())) })].into(),
@@ -2493,7 +2509,7 @@ mod tests {
         let g = Inner { restored: true, sizes: back.sizes, prs: back.prs, ..Default::default() };
         let mut repos = vec![CleanupRepo { root: "/r".into(), name: "r".into(), error: None, pr_error: None, worktrees: vec![blank("/wt/a")] }];
         let n = Counters::default();
-        let (sizes, prs) = plan(&g, &mut repos, false, now, &n);
+        let (sizes, prs) = plan(&g, &mut repos, &HashSet::new(), false, now, &n);
         assert!(sizes.is_empty() && prs.is_empty(), "nothing due");
         assert_eq!((get(&n.sizes_kept), get(&n.prs_kept)), (1, 1));
         let w = &repos[0].worktrees[0];
@@ -2510,7 +2526,7 @@ mod tests {
         let mut repos = vec![CleanupRepo { root: "/r".into(), name: "r".into(), error: None, pr_error: None, worktrees: paths.iter().map(|p| blank(&p.display().to_string())).collect() }];
         let n = Arc::new(Counters::default());
         let refresh = kind == CleanupScanKind::Refresh;
-        let (sizes, _) = plan(&sc.inner.lock().unwrap(), &mut repos, refresh, now_ms(), &n);
+        let (sizes, _) = plan(&sc.inner.lock().unwrap(), &mut repos, &HashSet::new(), refresh, now_ms(), &n);
         let due = sizes.iter().map(|j| (j.path.clone(), match &j.work { SizeWork::Check(_) => SizeWork::Check(Blob::default()), w => w.clone() })).collect();
         fill_within(sc, &mut repos, &Extra::default(), sizes, Vec::new(), &n, &run(kind), budget).await;
         (due, Arc::into_inner(n).unwrap())

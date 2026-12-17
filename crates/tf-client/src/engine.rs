@@ -1,5 +1,6 @@
 //! The app core: profiles, settings, per-host connections, app methods, forwarding of host
-//! methods, notification policy, badge and keep-alive.
+//! methods, notification policy, badge, and on Android when connections run (`lifecycle.rs`,
+//! Keep me posted) and Tailscale in TeleFlock (`tailnet.rs`).
 
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
@@ -21,7 +22,8 @@ use tokio::task::JoinHandle;
 use crate::conn::{self, ConnCmd, HostRt, HostView, Tracked};
 use crate::deploy::{Artifacts, HOSTD_VERSION};
 use crate::forward::{self, Forwards};
-use crate::link::{Link, timeout_for};
+use crate::lifecycle::{Change, Hold, Lifecycle};
+use crate::link::{Link, host_request_timeout, timeout_for};
 use crate::platform::{BadgeState, NotifyStyle, Platform};
 use crate::presence;
 use crate::recording::{self, Recordings};
@@ -30,6 +32,7 @@ use crate::settings::{default_settings, in_quiet_hours, is_muted, local_minutes_
 use crate::session_cache::SessionCache;
 use crate::sessions::{self, AgentHint, SessionHost, Sessions};
 use crate::state::{CacheRecord, apply_patches, counts};
+use crate::tailnet::{self, Tailnet};
 use crate::tunnel::Tunnels;
 use crate::util::{invalid, now_ms, rand_id, read_json, to_value, write_atomic, write_json};
 
@@ -103,7 +106,13 @@ pub(crate) struct Inner {
     tasks: Mutex<HashMap<String, JoinHandle<()>>>,
     pub tunnels: Tunnels,
     badge: Mutex<Option<BadgeState>>,
-    keep_alive: Mutex<Option<bool>>,
+    /// When connections run: the app on screen, the grace, Keep me posted, holds (Android).
+    lifecycle: Mutex<Lifecycle>,
+    /// Wakes the lifecycle driver after an input (its next check may have moved) and when the
+    /// engine goes.
+    lifecycle_input: Arc<tokio::sync::Notify>,
+    /// Tailscale in TeleFlock: the app's own Tailscale node (Android).
+    pub(crate) tailnet: Tailnet,
     /// Serializes `hosts.json` / `settings.json` writes.
     io: tokio::sync::Mutex<()>,
     /// Password / key sign-in secrets (`secrets.json`), never part of the profiles.
@@ -128,6 +137,8 @@ pub(crate) struct Inner {
     pub browser: crate::browser::Browser,
     /// On-device dictation: speech models and recognition sessions (`dictation/`).
     pub dictation: crate::dictation::Dictation,
+    /// This device's power source (`power.rs`).
+    pub power: Arc<crate::power::PowerHub>,
 }
 
 /// Inputs and output of this device's presence ([`presence`]).
@@ -259,6 +270,7 @@ impl Inner {
         self.update_status(rt, |s| {
             s.phase = phase;
             s.message = message;
+            s.paused = None;
             if !matches!(phase, ConnPhase::Reconnecting | ConnPhase::Error) {
                 s.error = None;
                 s.next_retry_at = None;
@@ -295,18 +307,67 @@ impl Inner {
         }
     }
 
-    pub fn refresh_keep_alive(&self) {
-        let on = self.settings.lock().unwrap().keep_alive
-            && self.hosts.lock().unwrap().values().any(|rt| rt.wanted.load(Ordering::SeqCst));
-        let changed = {
-            let mut last = self.keep_alive.lock().unwrap();
-            let changed = *last != Some(on);
-            *last = Some(on);
-            changed
-        };
-        if changed {
-            self.platform.set_keep_alive(on);
+    /// Feeds the lifecycle an input and acts on what it decides: parking closes every link and
+    /// stops Tailscale in TeleFlock (hosts stay wanted), resuming connects them again.
+    pub(crate) fn life(self: &Arc<Self>, input: impl FnOnce(&mut Lifecycle, tokio::time::Instant) -> Change) {
+        let change = input(&mut self.lifecycle.lock().unwrap(), tokio::time::Instant::now());
+        self.lifecycle_input.notify_one();
+        self.apply(change);
+    }
+
+    /// Connections are parked (Android, in the background).
+    pub(crate) fn parked(&self) -> bool {
+        self.lifecycle.lock().unwrap().parked()
+    }
+
+    fn apply(self: &Arc<Self>, change: Change) {
+        let hosts: Vec<Arc<HostRt>> = self.hosts.lock().unwrap().values().cloned().collect();
+        match change {
+            Change::None => {}
+            Change::Park => {
+                log::info!("in the background: closing host connections");
+                for rt in hosts {
+                    let _ = rt.cmd.send(ConnCmd::Pause);
+                }
+                let inner = self.clone();
+                self.runtime.spawn(async move { tailnet::park(&inner).await });
+            }
+            Change::Resume => {
+                log::info!("back: connecting hosts");
+                let inner = self.clone();
+                self.runtime.spawn(async move { tailnet::resume(&inner).await });
+                for rt in hosts.into_iter().filter(|rt| rt.wanted.load(Ordering::SeqCst)) {
+                    let _ = rt.cmd.send(ConnCmd::Connect);
+                }
+            }
         }
+    }
+
+    /// Keep me posted changed (`settings.set`, the tile, the notification's Stop): the shell holds
+    /// or drops its background service, and connections stay or follow the app.
+    fn keep_posted_changed(self: &Arc<Self>, on: bool) {
+        if self.lifecycle.lock().unwrap().keep_posted() == on {
+            return;
+        }
+        log::info!("Keep me posted {}", if on { "on" } else { "off" });
+        self.platform.set_keep_posted(on);
+        self.life(|l, now| l.set_keep_posted(on, now));
+    }
+
+    /// Saves and publishes settings (`settings.set`, [`Engine::set_keep_posted`]).
+    async fn store_settings(self: &Arc<Self>, s: Settings) -> Result<(), ApiError> {
+        {
+            let _io = self.io.lock().await;
+            write_json(&self.cfg.data_dir.join("settings.json"), &s).await?;
+        }
+        {
+            let _g = self.emit_lock.lock().unwrap();
+            *self.settings.lock().unwrap() = s.clone();
+            self.send(AppEvent::Settings { settings: s.clone() });
+        }
+        self.keep_posted_changed(s.keep_posted);
+        self.request_presence_refresh();
+        Ok(())
     }
 
     fn cache_path(&self, host_id: &str) -> PathBuf {
@@ -588,7 +649,8 @@ impl Inner {
             wsl: p == "windows",
             tunnels: true,
             notifications: self.platform.supports_notifications(),
-            keep_alive: p == "android",
+            keep_posted: p == "android",
+            tailnet: self.tailnet.available(),
         }
     }
 
@@ -832,16 +894,51 @@ fn conn_key(p: &HostProfile) -> impl PartialEq + use<> {
     (p.kind, p.address.clone(), p.user.clone(), p.port, p.auth, p.key_path.clone(), p.distro.clone(), p.herdr_session.clone(), p.relay_port)
 }
 
+/// Opens Tailscale in TeleFlock's library (`Platform::tailnet_library`).
+fn tailnet_loader(library: String) -> tailnet::Loader {
+    Box::new(move || {
+        #[cfg(all(feature = "tailnet", unix))]
+        return tf_transport::tailnet::EmbeddedNode::load(&library)
+            .map(|n| n as Arc<dyn tf_transport::TailnetNode>)
+            .map_err(|e| e.to_string());
+        #[cfg(not(all(feature = "tailnet", unix)))]
+        Err(format!("this build of TeleFlock has no Tailscale node ({library})"))
+    })
+}
+
+/// The lifecycle driver sleeps on its input: let it see the engine is gone.
+impl Drop for Inner {
+    fn drop(&mut self) {
+        self.lifecycle_input.notify_one();
+    }
+}
+
 impl Engine {
     /// Starts the engine: loads profiles, settings and cached host states, emits them, and
     /// connects auto-connect hosts. Must run inside a tokio runtime.
     pub async fn start(cfg: EngineConfig, platform: Arc<dyn Platform>) -> (Engine, broadcast::Receiver<AppEvent>) {
+        let tailnet = platform.tailnet_library().map(tailnet_loader);
+        Self::start_with(cfg, platform, tailnet).await
+    }
+
+    /// [`Engine::start`] with Tailscale in TeleFlock's node from `tailnet` (tests: a fake).
+    pub(crate) async fn start_with(
+        cfg: EngineConfig,
+        platform: Arc<dyn Platform>,
+        tailnet: Option<tailnet::Loader>,
+    ) -> (Engine, broadcast::Receiver<AppEvent>) {
         let (tx, rx) = broadcast::channel(EVENT_CAPACITY);
         if let Err(e) = tokio::fs::create_dir_all(cfg.data_dir.join("cache")).await {
             log::error!("data dir {}: {e}", cfg.data_dir.display());
         }
-        let mut settings = match read_json::<Settings>(&cfg.data_dir.join("settings.json")).await {
-            Ok(Some(s)) => s,
+        let mut settings = match read_json::<Value>(&cfg.data_dir.join("settings.json")).await {
+            Ok(Some(mut v)) => {
+                crate::settings::migrate(&mut v);
+                serde_json::from_value(v).unwrap_or_else(|e| {
+                    log::error!("settings.json: {e}; using default settings");
+                    default_settings(String::new())
+                })
+            }
             Ok(None) => default_settings(String::new()),
             Err(e) => {
                 log::error!("{e}; using default settings");
@@ -865,6 +962,8 @@ impl Engine {
         let recordings = Recordings::load(&cfg.data_dir).await;
         let browser = crate::browser::Browser::load(&cfg).await;
         let dictation = crate::dictation::Dictation::new(&cfg);
+        let tailnet = Tailnet::new(&cfg.data_dir, tailnet);
+        tailnet.load().await;
         let inner = Arc::new(Inner {
             cfg,
             platform,
@@ -877,7 +976,9 @@ impl Engine {
             tasks: Mutex::new(HashMap::new()),
             tunnels: Tunnels::default(),
             badge: Mutex::new(None),
-            keep_alive: Mutex::new(None),
+            lifecycle: Mutex::new(Lifecycle::new(settings.keep_posted)),
+            lifecycle_input: Arc::default(),
+            tailnet,
             io: tokio::sync::Mutex::new(()),
             secrets,
             page_epoch: std::sync::atomic::AtomicU64::new(0),
@@ -889,12 +990,14 @@ impl Engine {
             recordings,
             browser,
             dictation,
+            power: Arc::default(),
         });
         let engine = Engine { inner: inner.clone() };
         forward::start(&inner);
         recording::start(&inner);
         crate::browser::start(&inner);
         crate::dictation::start(&inner);
+        crate::power::start(&inner, inner.platform.clone());
 
         for p in &profiles {
             let cached = match read_json::<CacheRecord>(&inner.cache_path(&p.id)).await {
@@ -910,12 +1013,42 @@ impl Engine {
         for ev in engine.replay_locked() {
             inner.send(ev);
         }
+        // Before the hosts: a host waiting for Tailscale in TeleFlock finds it starting.
+        inner.platform.set_keep_posted(settings.keep_posted);
+        tailnet::publish(&inner);
+        tailnet::resume(&inner).await;
         for p in &profiles {
             if p.auto_connect && p.kind != HostKind::Demo {
                 engine.send_cmd(&p.id, ConnCmd::Connect);
             }
         }
-        inner.refresh_keep_alive();
+
+        // The lifecycle's own clock: the end of the background grace and of holds. Without one
+        // pending it sleeps until the next input (no timer at all while parked or in front).
+        let weak = Arc::downgrade(&inner);
+        let input = inner.lifecycle_input.clone();
+        tokio::spawn(async move {
+            loop {
+                let Some(next) = weak.upgrade().map(|i| i.lifecycle.lock().unwrap().next_check(tokio::time::Instant::now())) else {
+                    break;
+                };
+                let notified = input.notified();
+                match next {
+                    Some(at) => {
+                        tokio::select! {
+                            _ = tokio::time::sleep_until(at) => {}
+                            _ = notified => continue,
+                        }
+                    }
+                    None => {
+                        notified.await;
+                        continue;
+                    }
+                }
+                let Some(inner) = weak.upgrade() else { break };
+                inner.life(|l, now| l.step(now));
+            }
+        });
 
         // Periodic cache flush.
         let weak = Arc::downgrade(&inner);
@@ -989,7 +1122,11 @@ impl Engine {
             AppEvent::Forwards { forwards: forward::list(i) },
             AppEvent::Browser { status: crate::browser::status(i) },
         ];
+        if i.tailnet.available() {
+            out.push(AppEvent::Tailnet { status: i.tailnet.status(&i.device_name()) });
+        }
         out.extend(i.dictation.replay());
+        out.extend(i.power.replay());
         for p in profiles {
             let Some(rt) = i.host(&p.id) else { continue };
             let v = rt.view.lock().unwrap();
@@ -1028,8 +1165,15 @@ impl Engine {
     }
 
     /// Window focus, foreground or network change: verify live links (window focus only the ones
-    /// the host has been quiet on, see [`Resume`]) and retry waiting hosts now.
+    /// the host has been quiet on, see [`Resume`]) and retry waiting hosts now. Nothing while
+    /// connections are parked (a network change in the background).
     pub fn resume(&self, why: Resume) {
+        if self.inner.parked() {
+            return;
+        }
+        if why == Resume::Network {
+            tailnet::network_changed(&self.inner);
+        }
         let hosts: Vec<Arc<HostRt>> = self.inner.hosts.lock().unwrap().values().cloned().collect();
         for rt in hosts {
             if !rt.wanted.load(Ordering::SeqCst) {
@@ -1046,6 +1190,35 @@ impl Engine {
                 }
             }
         }
+    }
+
+    /// Android: the whole app came to the screen (`true`) or left it (`false`): whatever TeleFlock
+    /// activity is started, its preview window included. Leaving starts the background grace
+    /// unless Keep me posted is on; coming back connects parked hosts at once.
+    pub fn app_foreground(&self, on: bool) {
+        self.inner.life(|l, now| l.set_foreground(on, now));
+    }
+
+    /// Android: the last activity finished (closed from recents, Back at the root): connections
+    /// park at once unless Keep me posted is on.
+    pub fn app_closed(&self) {
+        self.inner.life(|l, now| l.close(now));
+    }
+
+    /// Keep me posted toggled outside the page (the Quick Settings tile, the notification's Stop):
+    /// saved and published like `settings.set`.
+    pub async fn set_keep_posted(&self, on: bool) -> Result<(), ApiError> {
+        let mut s = self.inner.settings();
+        if s.keep_posted == on {
+            return Ok(());
+        }
+        s.keep_posted = on;
+        self.inner.store_settings(s).await
+    }
+
+    /// Whether Keep me posted is on (the Android shell's tile and service follow it).
+    pub fn keep_posted(&self) -> bool {
+        self.inner.lifecycle.lock().unwrap().keep_posted()
     }
 
     /// Every session a UI has open, sent again as a `reset` of what its mirror holds: for a UI
@@ -1107,7 +1280,13 @@ impl Engine {
         for t in tasks {
             let _ = tokio::time::timeout(Duration::from_secs(5), t).await;
         }
+        tailnet::shutdown(&self.inner).await;
         crate::browser::shutdown(&self.inner).await;
+    }
+
+    #[cfg(test)]
+    pub(crate) fn inner(&self) -> &Arc<Inner> {
+        &self.inner
     }
 
     /// Web origins whose pages may open the TeleFlock Browser's DevTools besides the app's own
@@ -1168,7 +1347,7 @@ impl Engine {
         // Session history goes through the mirror (pages it holds are not fetched again).
         let result = match &req {
             HostMethod::SessionHistory(p) => sessions::history(&host, &link, p).await?,
-            _ => link.request(method, params, timeout_for(method)).await?,
+            _ => link.request(method, params, host_request_timeout(&req)).await?,
         };
         // Record the terminals the page opened (checked under the view lock, like `page_closed`'s
         // drain); one opened while the page went away is released at once.
@@ -1288,6 +1467,9 @@ impl Engine {
         if guarded && resolved() {
             return Err(stale_request());
         }
+        // Answered from a notification in the background: connections stay (or come back) long
+        // enough to deliver it, even when the grace ends meanwhile, then park again.
+        self.inner.life(|l, now| l.hold(Hold::Answer, now + crate::lifecycle::GRACE, now));
         if rt.link().is_none() {
             self.send_cmd(host_id, ConnCmd::Connect);
             if !rt.wait_online(Duration::from_secs(30)).await {
@@ -1368,10 +1550,12 @@ impl Engine {
                 to_value(&Empty {})
             }
             AppMethod::AppPresence(p) => {
+                i.power.ui_visible(p.visible);
                 i.presence.lock().unwrap().ui = Some(p);
                 i.request_presence_refresh();
                 to_value(&Empty {})
             }
+            AppMethod::AppPowerReq(_) => to_value(&i.power.get().await?),
             AppMethod::AppNotifyRead(p) => {
                 let rt = i.host(&p.host_id).ok_or_else(|| not_found_host(&p.host_id))?;
                 i.mark_read(&rt, |n| read_by(&p, n));
@@ -1452,7 +1636,6 @@ impl Engine {
                         }
                         if p.auto_connect && p.kind != HostKind::Demo {
                             self.send_cmd(&p.id, ConnCmd::Connect);
-                            i.refresh_keep_alive();
                         }
                     }
                     Some(old) => {
@@ -1501,7 +1684,6 @@ impl Engine {
                 }
                 i.emit_profiles();
                 i.refresh_badge();
-                i.refresh_keep_alive();
                 to_value(&Empty {})
             }
             AppMethod::HostsConnect(r) => {
@@ -1510,7 +1692,6 @@ impl Engine {
                     return Err(ApiError::new("unsupported", "demo hosts are simulated by the frontend"));
                 }
                 self.send_cmd(&r.host_id, ConnCmd::Connect);
-                i.refresh_keep_alive();
                 to_value(&Empty {})
             }
             AppMethod::HostsDisconnect(r) => {
@@ -1525,7 +1706,6 @@ impl Engine {
                 let rt = i.host(&r.host_id).ok_or_else(|| not_found_host(&r.host_id))?;
                 rt.approve_host_key(&r.fingerprint)?;
                 self.send_cmd(&r.host_id, ConnCmd::Connect);
-                i.refresh_keep_alive();
                 to_value(&Empty {})
             }
             AppMethod::HostsTest(HostSaveParams { profile, secrets: trial }) => {
@@ -1550,18 +1730,17 @@ impl Engine {
                 if s.device_name.is_empty() {
                     s.device_name = i.platform.device_name();
                 }
-                {
-                    let _io = i.io.lock().await;
-                    write_json(&i.cfg.data_dir.join("settings.json"), &s).await?;
-                }
-                {
-                    let _g = i.emit_lock.lock().unwrap();
-                    *i.settings.lock().unwrap() = s.clone();
-                    i.send(AppEvent::Settings { settings: s.clone() });
-                }
-                i.refresh_keep_alive();
-                i.request_presence_refresh();
+                i.store_settings(s.clone()).await?;
+                // The default tailnet name follows the device name.
+                tailnet::publish(i);
                 to_value(&s)
+            }
+            AppMethod::TailnetStatusReq(_) if i.tailnet.available() => to_value(&i.tailnet.status(&i.device_name())),
+            AppMethod::TailnetSignIn(p) if i.tailnet.available() => to_value(&tailnet::sign_in(i, p).await?),
+            AppMethod::TailnetSignOut(_) if i.tailnet.available() => to_value(&tailnet::sign_out(i).await?),
+            AppMethod::TailnetSetDeviceName(p) if i.tailnet.available() => to_value(&tailnet::set_device_name(i, &p.device_name).await?),
+            AppMethod::TailnetStatusReq(_) | AppMethod::TailnetSignIn(_) | AppMethod::TailnetSignOut(_) | AppMethod::TailnetSetDeviceName(_) => {
+                Err(ApiError::new("unsupported", "Tailscale in TeleFlock is only available in the Android app"))
             }
             AppMethod::TunnelOpen(p) => {
                 let rt = i.host(&p.host_id).ok_or_else(|| not_found_host(&p.host_id))?;
@@ -1605,7 +1784,13 @@ impl Engine {
             | AppMethod::BrowserTakeOver(_)
             | AppMethod::BrowserHandBack(_)
             | AppMethod::BrowserLendTab(_)
-            | AppMethod::BrowserLockTab(_)) => crate::browser::call(i, m).await,
+            | AppMethod::BrowserLockTab(_)
+            | AppMethod::BrowserExtensionsReq(_)
+            | AppMethod::BrowserExtensionInspect(_)
+            | AppMethod::BrowserExtensionAdd(_)
+            | AppMethod::BrowserExtensionRemove(_)
+            | AppMethod::BrowserExtensionKeep(_)
+            | AppMethod::BrowserExtensionAction(_)) => crate::browser::call(i, m).await,
             m @ (AppMethod::RecordingStart(_)
             | AppMethod::RecordingAppend(_)
             | AppMethod::RecordingPause(_)
@@ -1635,7 +1820,7 @@ mod tests {
         /// `(host_id, notification_id)` per `retract` call.
         pub retracted: Mutex<Vec<(String, String)>>,
         pub badges: Mutex<Vec<BadgeState>>,
-        pub keep_alive: Mutex<Vec<bool>>,
+        pub keep_posted: Mutex<Vec<bool>>,
     }
     impl TestPlatform {
         fn take_retracted(&self) -> Vec<String> {
@@ -1652,8 +1837,8 @@ mod tests {
         fn open_external(&self, _: &str) -> Result<(), ApiError> {
             Ok(())
         }
-        fn set_keep_alive(&self, on: bool) {
-            self.keep_alive.lock().unwrap().push(on);
+        fn set_keep_posted(&self, on: bool) {
+            self.keep_posted.lock().unwrap().push(on);
         }
         fn set_badge(&self, b: BadgeState) {
             self.badges.lock().unwrap().push(b);
@@ -2049,7 +2234,6 @@ mod tests {
             assert!(n[0].2.reply, "ask with allowOther offers inline reply");
         }
         assert_eq!(platform.badges.lock().unwrap().last(), Some(&BadgeState { needs: 1, running: 1 }));
-        assert_eq!(platform.keep_alive.lock().unwrap().last(), Some(&true));
 
         // Tunnel through the Local transport to a loopback server.
         let server = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -2134,12 +2318,26 @@ mod tests {
         assert!(closed(home.path()), "page_closed sends term.close for {tid}");
         assert!(engine.inner.host("lab").unwrap().view.lock().unwrap().terms.is_empty());
 
+        // Android, closed without Keep me posted: the link closes at once and the host waits,
+        // still wanted; a network change in the background leaves it alone; opening the app
+        // connects it again.
+        engine.app_closed();
+        let ev = wait_event(&mut rx, &mut seen, |e| phase_is(e, ConnPhase::Offline)).await;
+        let AppEvent::HostStatus { status, .. } = ev else { unreachable!() };
+        assert_eq!((status.message.as_deref(), status.paused), (Some(crate::conn::PAUSED), Some(true)));
+        let rt = engine.inner.host("lab").unwrap();
+        assert!(rt.wanted.load(Ordering::SeqCst) && rt.link().is_none());
+        engine.resume(Resume::Network);
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        assert_eq!(rt.status().phase, ConnPhase::Offline, "parked hosts ignore network changes");
+        engine.app_foreground(true);
+        wait_event(&mut rx, &mut seen, |e| phase_is(e, ConnPhase::Online)).await;
+
         engine.call(None, "hosts.disconnect", serde_json::json!({"hostId": "lab"})).await.unwrap();
         wait_event(&mut rx, &mut seen, |e| phase_is(e, ConnPhase::Offline)).await;
         assert!(engine.call(Some("lab"), "fs.home", serde_json::json!({})).await.is_err());
         tokio::time::sleep(Duration::from_millis(200)).await;
         assert!(data.path().join("cache/lab.json").is_file());
-        assert_eq!(platform.keep_alive.lock().unwrap().last(), Some(&false));
         engine.shutdown().await;
     }
 

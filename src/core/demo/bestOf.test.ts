@@ -1,5 +1,5 @@
 import { describe, expect, test } from "bun:test";
-import type { BestOf, BestOfList, BestOfVariant, HostState, WorktreeCreated } from "../gen";
+import type { Agent, BestOf, BestOfList, BestOfVariant, HostState, WorktreeCreated } from "../gen";
 import { BEST_OF_WATCH_MS, DemoBestOf, JUDGE_START_MS } from "./bestOf";
 import { ManualClock } from "./clock";
 import { DemoEngine } from "./engine";
@@ -108,13 +108,21 @@ describe("demo best of a fan-out", () => {
     expect(refused({ slug: "a/b" }).message).toBe("`a/b` is no fan-out name for a branch: letters, digits, `.`, `_` and `-`, at most 64");
     expect(refused({ cwd: "/home/demo/nowhere" })).toMatchObject({ code: "not_found", message: "/home/demo/nowhere does not exist" });
     expect(refused({ cwd: "/home/demo/notes" }).code).toBe("not_git_repo");
+    // The judge's own settings, as a launch checks them.
+    expect(refused({ judge: { kind: "omp", plan: false, model: "gpt" } })).toMatchObject({ code: "invalid_params", message: "judge: model must be `provider/id`, got `gpt`" });
+    expect(refused({ judge: { kind: "omp", plan: false, model: "@1x" } }).message).toBe("judge: model must be `provider/id` or `@<role>`, got `@1x`");
+    expect(refused({ judge: { kind: "omp", plan: false, roleModels: { smol: "mini" } } }).message).toMatch(/^judge: model role `smol`/);
+    expect(refused({ judge: { kind: "omp", plan: false, autoAnswer: { enabled: true, afterSecs: 1, onlyWhenNoApp: false } } }).message).toMatch(/^judge: autoAnswer\.afterSecs/);
+    expect(() => bo.call("fanout.bestOf", { ...ok, slug: "slow-judge", judge: { kind: "omp", plan: false, model: "@slow", thinking: "high" } })).not.toThrow();
   });
 
   test("cancel: a judge starting now is busy (retryable), an ended one is answered as it is", () => {
     const d = direct();
     const b = d.bo.call("fanout.bestOf", { cwd: ROOT, slug: "dark-mode", task: TASK, variants: [variant("opus"), variant("luna")], trust: false, judge: { kind: "omp", plan: false } }) as BestOf;
-    // Both variants' agents are gone: two checks, then the judge starts in the background.
+    // Both variants' agents are gone: two checks, one more with all done, then the judge starts in the background.
     d.clock.advance(2 * BEST_OF_WATCH_MS);
+    expect(d.bo.call("fanout.bestOfList", {})).toMatchObject({ items: [{ status: "waiting", done: 2 }] });
+    d.clock.advance(BEST_OF_WATCH_MS);
     let busy: unknown;
     try {
       d.bo.call("fanout.bestOfCancel", { id: b.id });
@@ -135,12 +143,53 @@ describe("demo best of a fan-out", () => {
     });
     const params = { cwd: ROOT, slug: "dark-mode", task: TASK, variants: [variant("opus"), variant("luna")], trust: false, judge: { kind: "omp", plan: false } };
     const b = d.bo.call("fanout.bestOf", params) as BestOf;
-    d.clock.advance(2 * BEST_OF_WATCH_MS + JUDGE_START_MS);
+    d.clock.advance(3 * BEST_OF_WATCH_MS + JUDGE_START_MS);
     expect(d.bo.call("fanout.bestOfCancel", { id: b.id })).toMatchObject({ status: "failed", error: "fatal: 'fanout/dark-mode/best' is not a valid branch name" });
     expect(d.notes).toEqual(["Best of dark-mode failed"]);
     const anew = d.bo.call("fanout.bestOf", params) as BestOf;
     expect(anew).toMatchObject({ status: "waiting" });
     expect(anew.id).not.toBe(b.id);
+  });
+
+  test("a judge start that can pass is tried again", () => {
+    let tries = 0;
+    const d = direct(() => {
+      tries += 1;
+      if (tries < 3) throw Object.assign(new Error("the new pane's shell never became ready (waited 45 s)"), { code: "busy", retryable: true });
+    });
+    const b = d.bo.call("fanout.bestOf", { cwd: ROOT, slug: "dark-mode", task: TASK, variants: [variant("opus"), variant("luna")], trust: false, judge: { kind: "omp", plan: false } }) as BestOf;
+    d.clock.advance(3 * BEST_OF_WATCH_MS + JUDGE_START_MS);
+    expect(tries).toBe(1);
+    expect(d.bo.call("fanout.bestOfList", {})).toMatchObject({ items: [{ id: b.id, status: "waiting" }] });
+    // Every variant found done twice more before each try.
+    d.clock.advance(4 * (2 * BEST_OF_WATCH_MS + JUDGE_START_MS));
+    expect(tries).toBe(3);
+    expect(d.bo.call("fanout.bestOfList", {})).toMatchObject({ items: [{ id: b.id, status: "started", branch: "fanout/dark-mode/best" }] });
+  });
+
+  test("variants that join, a fan-out made again, and an agent whose omp ended mid-turn", () => {
+    const agents: Agent[] = [];
+    const d = direct(undefined, () => agents);
+    const params = { cwd: ROOT, slug: "dark-mode", task: TASK, variants: [variant("opus"), variant("luna")], trust: false, judge: { kind: "omp", plan: false } };
+    const b = d.bo.call("fanout.bestOf", params) as BestOf;
+    // Compared two; a retried third one runs too: it joins.
+    const joined = d.bo.call("fanout.bestOf", { ...params, variants: [...params.variants, variant("kimi")] }) as BestOf;
+    expect(joined).toMatchObject({ id: b.id, status: "waiting" });
+    expect(joined.variants.map((v) => v.key)).toEqual(["opus", "luna", "kimi"]);
+    // The same branches run by other agents (the fan-out made again after its branches were deleted): another best of.
+    const again = d.bo.call("fanout.bestOf", { ...params, variants: params.variants.map((v) => ({ ...v, agentId: `${v.agentId}-again` })) }) as BestOf;
+    expect(again.id).not.toBe(b.id);
+    d.bo.call("fanout.bestOfCancel", { id: again.id });
+    // Every variant had worked when herdr crashed: their ended cards are no "done" until they are back.
+    const card = (id: string, turn: "idle" | "working" | "replying"): Agent =>
+      ({ id, state: "idle", column: "review", archived: false, turns: 2, parked: { at: 1, sessionFile: "/s.jsonl", ended: { at: 1, cause: "herdrCrashed", reason: "herdr crashed", turn } } }) as unknown as Agent;
+    agents.push(card("dark-mode-opus", "working"), card("dark-mode-luna", "replying"), card("dark-mode-kimi", "working"));
+    d.clock.advance(10 * BEST_OF_WATCH_MS);
+    expect(d.bo.call("fanout.bestOfList", {})).toMatchObject({ items: [{ id: again.id }, { id: b.id, status: "waiting", done: 0 }] });
+    // Dismissed to Done: finished.
+    for (const a of agents) delete a.parked?.ended;
+    d.clock.advance(2 * BEST_OF_WATCH_MS + JUDGE_START_MS);
+    expect(d.bo.call("fanout.bestOfCancel", { id: b.id })).toMatchObject({ status: "started", done: 3 });
   });
 
   test("a host whose tf-hostd predates best of answers unknown_method", async () => {
@@ -153,15 +202,15 @@ function variant(key: string): BestOfVariant {
   return { key, branch: `fanout/dark-mode/${key}`, path: `/home/demo/.herdr/worktrees/teleflock/fanout-dark-mode-${key}`, agentId: `dark-mode-${key}` };
 }
 
-/** DemoBestOf alone: no agents on the board, every folder a repository's or `notes`, worktree.create recorded (or `refuse`d). */
-function direct(refuse?: () => never) {
+/** DemoBestOf alone: no agents on the board (or `agents`), every folder a repository's or `notes`, worktree.create recorded (`refuse` may throw). */
+function direct(refuse?: () => void, agents: () => Agent[] = () => []) {
   const clock = new ManualClock();
   const created: Record<string, unknown>[] = [];
   const notes: string[] = [];
   const bo = new DemoBestOf({
     supported: true,
     clock,
-    agents: () => [],
+    agents,
     folderExists: (p) => p === ROOT || p === "/home/demo/notes",
     call: (_m, q) => {
       created.push(q);

@@ -2,10 +2,16 @@
 import type { AgentMeshInfo } from "./AgentMeshInfo";
 import type { AutoAnswer } from "./AutoAnswer";
 import type { AutoDecision } from "./AutoDecision";
+import type { AwayInfo } from "./AwayInfo";
 import type { HerdrHealth } from "./HerdrHealth";
 import type { IdleShells } from "./IdleShells";
+import type { OmpRecommendations } from "./OmpRecommendations";
+import type { PrFeedbackInfo } from "./PrFeedbackInfo";
 import type { PriorityStatus } from "./PriorityStatus";
 import type { PrunedAgent } from "./PrunedAgent";
+import type { PullsInfo } from "./PullsInfo";
+import type { RadarInfo } from "./RadarInfo";
+import type { RepliesInfo } from "./RepliesInfo";
 import type { SetupStatus } from "./SetupStatus";
 import type { ToolUpdates } from "./ToolUpdates";
 import type { VersionInfo } from "./VersionInfo";
@@ -58,6 +64,19 @@ pruned?: Array<PrunedAgent>,
  */
 decisions?: Array<AutoDecision>, 
 /**
+ * Requests decide for me declined because no app was connected for their whole wait
+ * (§3.23 "Unreachable", hosts ≥ 0.10.0), not reviewed yet, oldest first: `AutoDecision`s
+ * with `declined`, reviewed with `host.autoAnswerReview` as `decisions` are. Kept apart
+ * from `decisions` so apps before 0.10.0 never show them as picks.
+ */
+declines?: Array<AutoDecision>, 
+/**
+ * "Away until <time>" (§3.23 "Away", `host.awaySet`; hosts ≥ 0.10.0, where it is always
+ * present): the window that holds, or the last one for a day after it ended. Absent from
+ * older daemons, so apps offer no "Away until" for them.
+ */
+away?: AwayInfo, 
+/**
  * What tf-hostd does so the host stays responsive while agents load it (§3.35, hosts
  * ≥ 0.9.5): TeleFlock's own processes, the SSH server and Tailscale run above the agents'
  * work. Absent from older daemons.
@@ -69,7 +88,37 @@ priority?: PriorityStatus,
  */
 agentMesh?: AgentMeshInfo, 
 /**
- * `true` on daemons that run a fan-out's best of (`fanout.bestOf`, hosts ≥ 0.9.11), so
+ * `true` on daemons that run a fan-out's best of (`fanout.bestOf`, hosts ≥ 0.10.0), so
  * apps offer "Use the best of these" only there.
  */
-bestOf?: boolean, };
+bestOf?: boolean, 
+/**
+ * The sets of pull requests agents presented for review in this herdr session (§3.40,
+ * hosts ≥ 0.10.0): its presence says the host reviews pull requests (`pulls.*`). Absent
+ * from older daemons, so apps hide the feature for them.
+ */
+pulls?: PullsInfo, 
+/**
+ * omp settings TeleFlock recommends a value for on this host (§3.10 "Recommendations",
+ * hosts ≥ 0.10.0): open, declined or already in place. Absent from older daemons and
+ * while omp's settings schema can't be read on the host, so apps show nothing then.
+ */
+ompRecommendations?: OmpRecommendations, 
+/**
+ * Suggested replies and follow-ups (§3.42, hosts ≥ 0.10.0): on or off on this host
+ * (`host.repliesSet`). Absent from older daemons, so apps hide the setting for them.
+ */
+replies?: RepliesInfo, 
+/**
+ * PR feedback finds its agent (§3.46, hosts ≥ 0.10.0): the outside feedback on agents'
+ * pull requests that waits for the user, and the pull requests watched. Present only
+ * while the feature is on for the host (`prFeedback.configSet`); older daemons never send
+ * it, and answer `prFeedback.*` with `unknown_method`.
+ */
+prFeedback?: PrFeedbackInfo, 
+/**
+ * Collision radar (§3.44, hosts ≥ 0.10.0): worktrees of this host whose changes meet,
+ * "main moved under you", the ignore list and the ignored pairs; `rev` says when to read
+ * `radar.get` again. Absent from older daemons, so apps show no radar for their agents.
+ */
+radar?: RadarInfo, };

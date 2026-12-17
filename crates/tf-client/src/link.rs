@@ -15,7 +15,7 @@ use async_compression::tokio::bufread::ZstdDecoder;
 use async_compression::tokio::write::ZstdEncoder;
 use serde_json::Value;
 use tf_proto::host::{FEATURE_BROWSER, FEATURE_FORWARD, FEATURE_NOTIFY_KINDS, FEATURE_PRESENCE, FEATURE_SESSION_SYNC, FEATURE_ZSTD};
-use tf_proto::{ApiError, ClientMsg, FwdEv, FwdOffer, HostState, Millis, Presence, ServerMsg, StatePatch};
+use tf_proto::{ai_request_ms, ApiError, ClientMsg, FwdEv, FwdOffer, HostMethod, HostState, Millis, Presence, ServerMsg, StatePatch};
 use tokio::io::{AsyncBufRead, AsyncBufReadExt, AsyncRead, AsyncWrite, AsyncWriteExt, BufReader, Lines, ReadBuf};
 use tokio::sync::{mpsc, oneshot, watch};
 use tokio::time::Instant;
@@ -47,6 +47,14 @@ pub const HOST_SYNC_TIMEOUT: Duration = Duration::from_secs(180);
 /// Skill and plugin installs, upgrades, removals and switches run omp's CLI on the host (downloads:
 /// `bun install`, `git clone`, registry tarballs; up to 240 s), then read the list again.
 pub const PLUGINS_CHANGE_TIMEOUT: Duration = Duration::from_secs(300);
+/// Rule changes start omp on the host twice (omp checks the file, then lists the rules again, up to
+/// 15 s and 20 s) around the write and the running sessions' `/reload-plugins`.
+pub const RULES_CHANGE_TIMEOUT: Duration = Duration::from_secs(90);
+/// `ai.complete` / `ai.wait`: what the link allows beyond the request's own `timeoutMs`, by which the host
+/// answers (the answer, an error, or `pending` for a call that runs on).
+pub const AI_SLACK: Duration = Duration::from_secs(5);
+/// `ai.prewarm` and `ai.cancel` answer at once.
+pub const AI_QUICK_TIMEOUT: Duration = Duration::from_secs(10);
 
 /// Receives everything the daemon pushes. Called from the link's reader task, in order.
 pub trait LinkSink: Send + Sync + 'static {
@@ -67,9 +75,23 @@ pub fn timeout_for(method: &str) -> Duration {
         | "automation.run" | "agent.autoResumeNow" | "agent.useAccount" => LAUNCH_TIMEOUT,
         "accounts.unlink" | "accounts.prefer" => ACCOUNTS_CHANGE_TIMEOUT,
         "hostSync.export" | "hostSync.plan" | "hostSync.seal" | "hostSync.apply" => HOST_SYNC_TIMEOUT,
-        "skills.install" | "skills.update" | "plugins.install" | "plugins.remove" | "plugins.setEnabled" | "plugins.upgrade"
+        "skills.install" | "skills.update" | "skills.installArchive" | "plugins.install" | "plugins.remove" | "plugins.setEnabled" | "plugins.upgrade"
         | "plugins.marketplaceAdd" | "plugins.marketplaceUpdate" => PLUGINS_CHANGE_TIMEOUT,
+        "rules.save" | "rules.remove" | "rules.setEnabled" | "rules.setBuiltin" => RULES_CHANGE_TIMEOUT,
         _ => DEFAULT_TIMEOUT,
+    }
+}
+
+/// The link's timeout for one host request: [`timeout_for`] its method, except the AI calls, which the host
+/// holds for as long as the request's own `timeoutMs` says ([`ai_request_ms`]: a call that outlives it answers
+/// `pending` and goes on through `ai.wait`).
+pub fn host_request_timeout(req: &HostMethod) -> Duration {
+    let ai = |ms: Option<u32>| Duration::from_millis(ai_request_ms(ms).into()) + AI_SLACK;
+    match req {
+        HostMethod::AiComplete(p) => ai(p.timeout_ms),
+        HostMethod::AiWait(p) => ai(p.timeout_ms),
+        HostMethod::AiPrewarm(_) | HostMethod::AiCancel(_) => AI_QUICK_TIMEOUT,
+        other => timeout_for(other.name()),
     }
 }
 
@@ -957,5 +979,22 @@ mod tests {
         // omp's credential export (≤ 60 s) and config reads on both sides of an apply.
         assert_eq!(timeout_for("hostSync.apply"), HOST_SYNC_TIMEOUT);
         assert_eq!(timeout_for("hostSync.keyBegin"), DEFAULT_TIMEOUT);
+    }
+
+    /// An AI request is held by the host for its own `timeoutMs` (clamped as the host clamps it): the link waits
+    /// that plus its slack, whatever the 30 s default, so a long Rambler wait is never cut off on the way.
+    #[test]
+    fn ai_requests_get_their_own_deadline_plus_slack() {
+        let complete = |timeout_ms: Option<u32>| {
+            HostMethod::AiComplete(AiCompleteParams { task: "ramble".into(), system: "s".into(), prompt: "p".into(), role: None, timeout_ms, cwd: None, call_id: Some("c".into()), silence_ms: None, cap_ms: None })
+        };
+        assert_eq!(host_request_timeout(&complete(Some(55_000))), Duration::from_secs(60));
+        assert_eq!(host_request_timeout(&complete(None)), Duration::from_secs(25));
+        assert_eq!(host_request_timeout(&complete(Some(600_000))), Duration::from_secs(65));
+        assert_eq!(host_request_timeout(&complete(Some(0))), Duration::from_secs(7));
+        assert_eq!(host_request_timeout(&HostMethod::AiWait(AiWaitParams { call_id: "c".into(), timeout_ms: Some(40_000) })), Duration::from_secs(45));
+        assert_eq!(host_request_timeout(&HostMethod::AiCancel(AiCancelParams { call_id: "c".into() })), AI_QUICK_TIMEOUT);
+        let prewarm = AiPrewarmParams { task: "ramble".into(), system: "s".into(), role: None, cwd: None };
+        assert_eq!(host_request_timeout(&HostMethod::AiPrewarm(prewarm)), AI_QUICK_TIMEOUT);
     }
 }

@@ -12,7 +12,9 @@ export type SessionRoleModels = {
  */
 session: { [key in string]: string }, 
 /**
- * What the host's omp config (global, then project) assigns.
+ * What the host's omp config (global, then project) assigns; on a session on an omp model
+ * preset (`preset`), the preset's roles in place of the config's for the roles it sets (a
+ * role it unsets is left out).
  */
 host: { [key in string]: string }, 
 /**
@@ -30,4 +32,9 @@ active?: string,
 /**
  * `agent.setRoleModels`: why the active model did not follow a changed `default` role.
  */
-warning?: string, };
+warning?: string, 
+/**
+ * The omp model preset the session is on (omp ≥ 19.6.1, `/modelpreset switch`; bridge ≥
+ * 2.10.0): the roles it sets are in `host`, and the agent's own roles go over them.
+ */
+preset?: string, };

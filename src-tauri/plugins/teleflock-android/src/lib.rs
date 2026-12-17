@@ -1,11 +1,19 @@
 //! TeleFlock Android glue (Kotlin package `dev.teleflock.android`).
 //!
-//! * `KeepAliveService`: a `remoteMessaging` foreground service that keeps the process (and the
-//!   in-process Rust core with its SSH sessions) at foreground priority while `keepAlive` is on.
-//! * Agent notifications with up to 3 action buttons and an optional inline reply. Taps on
-//!   buttons / replies and swipe-dismissals reach Rust over JNI ([`set_sink`]) even when no
-//!   WebView is alive; taps on the body open the app through a `teleflock://` deep link.
-//!   Notifications handled elsewhere are retracted by tag + id (the group summary follows).
+//! * Keep me posted (`KeepPostedService`): a `remoteMessaging` foreground service that keeps the
+//!   process, and with it the in-process Rust core (SSH links, the embedded Tailscale node),
+//!   running while TeleFlock is in the background or closed from recents ([`start_keep_posted`],
+//!   [`stop_keep_posted`]). Its notification is one quiet line with Stop. The Quick Settings tile
+//!   (`KeepPostedTile`) and Stop ask the core through [`NativeEvent::KeepPosted`].
+//! * Agent notifications with up to 3 action buttons and an optional inline reply, posted and
+//!   retracted over JNI with the application context ([`post_notification`],
+//!   [`retract_notification`]): no activity or WebView needed. Taps on buttons / replies and
+//!   swipe-dismissals reach Rust over JNI ([`set_sink`]); a tap waits for the core's
+//!   [`ActionReply`] and the notification says how it went. Taps on the body open the app
+//!   through a `teleflock://` deep link. Notifications handled elsewhere are retracted by tag +
+//!   id (the group summary follows).
+//! * The app as a whole entering and leaving the front ([`NativeEvent::AppForeground`], androidx
+//!   `ProcessLifecycleOwner`), and closed for good ([`NativeEvent::AppClosed`]).
 //! * `POST_NOTIFICATIONS` permission flow, haptics, battery-optimisation status.
 //! * Dictation (`Dictation.kt`): the `RECORD_AUDIO` permission flow and the system
 //!   `SpeechRecognizer`, whose partial and final phrases stream to the webview over a channel
@@ -17,14 +25,16 @@
 //!   the app's FileProvider (`REQUEST_INSTALL_PACKAGES`, "install unknown apps" grant flow).
 //! * Default-network changes (Wi-Fi ↔ cellular, VPN up) are reported through the same sink so
 //!   the core can reconnect immediately.
-//! * Activity lifecycle ([`has_activity`], [`in_foreground`], [`NativeEvent::ActivityResumed`]): the keep-alive
-//!   service can keep the process running after its activity is destroyed (swiped away from
-//!   recents). Kotlin commands are skipped while no activity is alive, and an activity created in
-//!   such a process asks for a window, which Tauri only creates once per process. Resumes are
-//!   reported too: Tauri's `RunEvent::Resumed` never fires on Android.
+//! * Activity lifecycle ([`has_activity`], [`in_foreground`], [`NativeEvent::ActivityResumed`]):
+//!   Keep me posted can keep the process running after its activity is destroyed (swiped away
+//!   from recents). Kotlin commands are skipped while no activity is alive, and an activity
+//!   created in such a process asks for a window, which Tauri only creates once per process.
+//!   Resumes are reported too: Tauri's `RunEvent::Resumed` never fires on Android.
 //!
 //! On non-Android targets the plugin registers nothing; the types still compile so the app can
 //! share code paths.
+
+use std::sync::mpsc;
 
 use serde::{Deserialize, Serialize};
 use tauri::{
@@ -35,7 +45,10 @@ use tauri::{
 #[cfg(target_os = "android")]
 mod android;
 #[cfg(target_os = "android")]
-pub use android::{ApkInstall, Permission, TeleFlockAndroid, TeleFlockAndroidExt, has_activity, in_foreground, set_sink};
+pub use android::{
+    ApkInstall, Permission, TeleFlockAndroid, TeleFlockAndroidExt, has_activity, in_foreground, post_notification,
+    retract_notification, set_sink, start_keep_posted, stop_keep_posted,
+};
 
 /// A user action on one of our notifications, delivered from the Kotlin `ActionReceiver`.
 #[derive(Debug, Clone, Deserialize, Serialize, PartialEq, Eq)]
@@ -58,9 +71,11 @@ pub struct NotificationRef {
 }
 
 /// Events Kotlin pushes into Rust without going through the WebView.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug)]
 pub enum NativeEvent {
-    Action(NotificationAction),
+    /// A button or inline reply on one of our notifications. The notification waits for `reply`:
+    /// answer it once the action reached its agent, or did not.
+    Action { action: NotificationAction, reply: ActionReply },
     /// The user swiped a notification away.
     Dismissed(NotificationRef),
     /// The default network changed (became available or its capabilities changed).
@@ -68,6 +83,64 @@ pub enum NativeEvent {
     /// `MainActivity.onResume`. `needs_window`: it has no WebView, e.g. the launcher created it
     /// in a process that outlived the previous activity.
     ActivityResumed { needs_window: bool },
+    /// The app as a whole came to the front (`true`: androidx `ProcessLifecycleOwner` ON_START,
+    /// one of its activities started, `PreviewActivity` included) or left it (`false`: ON_STOP,
+    /// 0.7 s after the last one stopped, so rotations don't count). On a cold start the first
+    /// `true` comes before the app's `setup` runs.
+    AppForeground(bool),
+    /// `MainActivity` finished for good (swiped away from recents, Back at the root), reported
+    /// before Tauri destroys its window. Never for a configuration change.
+    AppClosed,
+    /// Turn Keep me posted on or off: a click on the Quick Settings tile, the notification's
+    /// Stop, or an app launch from the tile when it could not start the service itself (Android
+    /// refused, or no core ran). That launch reports from `TeleFlockPlugin.load` on a cold
+    /// start, which can come before the app's `setup` has finished.
+    KeepPosted(bool),
+}
+
+/// How a [`NativeEvent::Action`] ended, for the notification waiting for it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ActionOutcome {
+    /// The agent has it: a button's notification goes away, a reply's says "Sent".
+    Delivered,
+    /// It did not reach the agent: the notification asks to answer in the app.
+    Failed,
+}
+
+/// The answer to a [`NativeEvent::Action`]. The Kotlin `ActionReceiver` waits up to 9 s for it
+/// (keeping its broadcast, and so the process, alive), then says the action is still being sent.
+/// Dropping it unanswered counts as [`ActionOutcome::Failed`].
+#[derive(Debug)]
+pub struct ActionReply(mpsc::SyncSender<ActionOutcome>);
+
+impl ActionReply {
+    /// A reply and the receiving end the JNI thread waits on.
+    #[cfg(any(target_os = "android", test))]
+    pub(crate) fn pair() -> (Self, ActionWait) {
+        let (tx, rx) = mpsc::sync_channel(1);
+        (Self(tx), ActionWait(rx))
+    }
+
+    /// Any thread; never blocks. An answer that comes after the wait ended goes nowhere.
+    pub fn send(self, outcome: ActionOutcome) {
+        let _ = self.0.send(outcome);
+    }
+}
+
+/// The receiving end of an [`ActionReply`].
+#[cfg(any(target_os = "android", test))]
+pub(crate) struct ActionWait(mpsc::Receiver<ActionOutcome>);
+
+#[cfg(any(target_os = "android", test))]
+impl ActionWait {
+    /// The outcome, or `None` when none came within `timeout`: still being sent.
+    pub(crate) fn wait(self, timeout: std::time::Duration) -> Option<ActionOutcome> {
+        match self.0.recv_timeout(timeout) {
+            Ok(outcome) => Some(outcome),
+            Err(mpsc::RecvTimeoutError::Disconnected) => Some(ActionOutcome::Failed),
+            Err(mpsc::RecvTimeoutError::Timeout) => None,
+        }
+    }
 }
 
 /// One action button.
@@ -91,7 +164,8 @@ pub enum NotifyCategory {
 }
 
 /// A notification to post. `(tag, id)` is the Android identity: re-posting with the same pair
-/// replaces the previous notification (one live notification per agent).
+/// replaces the previous notification (one live notification per agent). Kotlin reads it as
+/// `NotifyArgs`.
 #[derive(Debug, Clone, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct Notify {
@@ -129,4 +203,28 @@ pub fn init<R: Runtime>() -> TauriPlugin<R> {
             Ok(())
         })
         .build()
+}
+
+#[cfg(test)]
+mod tests {
+    use std::time::Duration;
+
+    use super::*;
+
+    #[test]
+    fn an_action_reply_reports_its_outcome_and_an_unanswered_one_fails() {
+        let (reply, wait) = ActionReply::pair();
+        reply.send(ActionOutcome::Delivered);
+        assert_eq!(wait.wait(Duration::from_secs(5)), Some(ActionOutcome::Delivered));
+
+        // The core dropped the event (not set up yet, the host gone): the tap must not pass for sent.
+        let (reply, wait) = ActionReply::pair();
+        drop(reply);
+        assert_eq!(wait.wait(Duration::from_secs(5)), Some(ActionOutcome::Failed));
+
+        // No answer in time: still being sent. An answer after that neither blocks nor panics.
+        let (reply, wait) = ActionReply::pair();
+        assert_eq!(wait.wait(Duration::from_millis(20)), None);
+        reply.send(ActionOutcome::Delivered);
+    }
 }

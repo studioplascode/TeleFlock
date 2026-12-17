@@ -20,6 +20,8 @@ const MAX_PRESET_SELECTOR: usize = 256;
 pub fn default_settings(device_name: String) -> Settings {
     Settings {
         motion: MotionPref::System,
+        motion_on_battery: None,
+        motion_saver: None,
         notify_needs: true,
         notify_finished: true,
         notify_errors: true,
@@ -27,7 +29,7 @@ pub fn default_settings(device_name: String) -> Settings {
         notify_sound: true,
         quiet_start: None,
         quiet_end: None,
-        keep_alive: true,
+        keep_posted: false,
         terminal_font_size: 13,
         default_model: None,
         default_thinking: None,
@@ -42,6 +44,17 @@ pub fn default_settings(device_name: String) -> Settings {
         device_kind: None,
         capture_shortcut: None,
         model_presets: Vec::new(),
+    }
+}
+
+/// Settings saved by apps before 0.10.0 named Keep me posted `keepAlive` (the always-on
+/// "Stay connected in the background", on by default): their choice carries over.
+pub fn migrate(v: &mut serde_json::Value) {
+    let Some(o) = v.as_object_mut() else { return };
+    if let Some(old) = o.remove("keepAlive")
+        && !o.contains_key("keepPosted")
+    {
+        o.insert("keepPosted".into(), serde_json::Value::Bool(old.as_bool().unwrap_or(false)));
     }
 }
 
@@ -231,6 +244,31 @@ pub fn is_muted(s: &Settings, host_id: &str, agent_id: &str) -> bool {
 mod tests {
     use super::*;
     use tf_proto::ThinkingLevel;
+
+    /// A settings file of an app before 0.10.0 keeps the user's background choice as Keep me
+    /// posted; files without either load with it off, and a file with both keeps the new one.
+    #[test]
+    fn keep_alive_becomes_keep_posted() {
+        let load = |mut v: serde_json::Value| {
+            migrate(&mut v);
+            serde_json::from_value::<Settings>(v).unwrap()
+        };
+        let mut old = serde_json::to_value(default_settings("pixel".into())).unwrap();
+        let o = old.as_object_mut().unwrap();
+        o.remove("keepPosted");
+        o.insert("keepAlive".into(), true.into());
+        assert!(load(old.clone()).keep_posted);
+        old["keepAlive"] = false.into();
+        assert!(!load(old.clone()).keep_posted);
+        old.as_object_mut().unwrap().remove("keepAlive");
+        assert!(!load(old.clone()).keep_posted, "absent: off");
+        old["keepAlive"] = true.into();
+        old["keepPosted"] = false.into();
+        let mut v = old;
+        migrate(&mut v);
+        assert_eq!(v.get("keepAlive"), None, "the old field is dropped");
+        assert_eq!(v["keepPosted"], false);
+    }
 
     #[test]
     fn hhmm() {

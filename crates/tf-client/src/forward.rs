@@ -843,7 +843,6 @@ mod tests {
         fn open_external(&self, _: &str) -> Result<(), ApiError> {
             Ok(())
         }
-        fn set_keep_alive(&self, _: bool) {}
         fn set_badge(&self, _: crate::platform::BadgeState) {}
         fn device_name(&self) -> String {
             "test-device".into()

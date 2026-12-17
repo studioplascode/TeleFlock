@@ -2,6 +2,10 @@
 
 export type ServiceLogsParams = { dir?: string, global?: string, name: string, 
 /**
+ * The unit's id from the list (omp ≥ 19).
+ */
+id?: string, 
+/**
  * Newest lines to read, 1–1000 (default 200).
  */
 lines?: number, };

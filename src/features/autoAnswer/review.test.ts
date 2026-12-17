@@ -151,6 +151,8 @@ describe("what a row shows", () => {
   test("how long it waited, whose setting", () => {
     expect(decisionMeta(decision({ waitedMs: 1_200_000 }))).toBe("waited 20 min · host default");
     expect(decisionMeta(decision({ waitedMs: 5_400_000, source: "agent" }))).toBe("waited 1 h 30 min · its own setting");
+    // Answered or declined in an Away window, maybe with the phone connected: never "no app connected".
+    expect(decisionMeta(decision({ waitedMs: 1_200_000, declined: true, away: true }))).toBe("you were away · waited 20 min · host default");
   });
 
   test("the Inbox badge counts decisions too, calm while nothing waits on you", () => {

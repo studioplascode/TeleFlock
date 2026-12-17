@@ -25,7 +25,8 @@
 //!   "used since the report");
 //!
 //! then it goes exactly like `worktree.remove {path}`: through herdr when a workspace shows it
-//! (which closes that workspace), else `git worktree remove [--force]` from the main worktree;
+//! (which closes that workspace; herdr's own `workspace.get` asked last that the workspace still
+//! shows this worktree, [`still_shows`]), else `git worktree remove [--force]` from the main worktree;
 //! uncommitted changes need `force` (`dirty_worktree`: git checks them itself, at that moment), a
 //! repository owned by another user `trust` (`untrusted_repo`). The branch is always kept.
 //! Without `expect` (older apps), a folder already gone drops only its own registration.
@@ -47,6 +48,9 @@
 //! between. (0.9.7) It is the record of the repository the page listed the row under
 //! (`expect.repo_root`): two repositories can each keep a record of the same path, both gone, and
 //! only that repository's record and row go.
+//!
+//! **Delete all** (`discard`, 0.10.0): a group's worktrees whatever their state, as the user
+//! confirmed each (`discard.rs`).
 
 use std::path::{Path, PathBuf};
 use std::time::Duration;
@@ -55,6 +59,7 @@ use tf_proto::{Agent, ApiError, CleanupExpect, CleanupExpectPr, CleanupRemovePar
 
 use super::prs::Lookup;
 use super::scan;
+use crate::clients::ClientHandle;
 use crate::ops::fs::resolve_path;
 use crate::ops::workspace::map_herdr;
 use crate::ops::worktree::{remove_failure, remove_path, remove_registered, same_path};
@@ -63,8 +68,12 @@ use scan::BoardNow;
 
 const QUICK: Duration = Duration::from_secs(10);
 
-pub async fn remove(ctx: &Ctx, p: &CleanupRemoveParams) -> Result<Empty, ApiError> {
+pub async fn remove(ctx: &Ctx, p: &CleanupRemoveParams, client: &ClientHandle) -> Result<Empty, ApiError> {
     let path = resolve_path(&p.path)?;
+    if let Some(d) = &p.discard {
+        let expect = p.expect.as_ref().ok_or_else(|| ApiError::new("invalid_params", "cleanup.remove with discard needs expect: what the user confirmed"))?;
+        return super::discard::delete(ctx, &path, p.trust, expect, d, client).await;
+    }
     if p.forget {
         return forget(ctx, &path, p.trust, p.expect.as_ref().and_then(|e| e.repo_root.as_deref()).map(Path::new)).await;
     }
@@ -100,7 +109,8 @@ pub async fn remove(ctx: &Ctx, p: &CleanupRemoveParams) -> Result<Empty, ApiErro
                 stale_verdict(&path, cut, &first)?;
             }
             if let Some(pr) = &expect.pr {
-                pr_verdict(&path, pr, &scan::recheck_pr(ctx, &root, &first).await)?;
+                let gitlab = crate::forge::gitlab_repo(&root).await.is_some();
+                pr_verdict(&path, pr, &scan::recheck_pr(ctx, &root, &first).await, gitlab)?;
             }
         }
         Ok(())
@@ -108,17 +118,14 @@ pub async fn remove(ctx: &Ctx, p: &CleanupRemoveParams) -> Result<Empty, ApiErro
     // (b) The fast local facts read last, (c) the removal at once: nothing awaited in between.
     match in_order(slow, &ctx.herdr_session, &root, &path, expect, p.force, p.trust, || BoardNow::of(ctx)).await? {
         Go::Gone => {}
-        Go::Herdr(workspace) => {
-            still_a_checkout(&path)?;
-            ctx.herdr.worktree_remove(&workspace, p.force, p.trust).await.map_err(map_herdr)?;
-        }
+        Go::Herdr(workspace) => through_herdr(&ctx.herdr, &path, &workspace, p.force, p.trust, |what| changed(&path, &what)).await?,
         Go::Git => remove_registered(&path, &root, p.force, p.trust, || still_a_checkout(&path)).await?,
     }
     Ok(removed(ctx, &path))
 }
 
 /// After a removal: the cards that ran in it leave the board, the row the report.
-fn removed(ctx: &Ctx, path: &Path) -> Empty {
+pub(super) fn removed(ctx: &Ctx, path: &Path) -> Empty {
     ctx.state.drop_parked_where(|r| crate::state::parked::ran_in(r, path, |other| same_path(Path::new(other), path)));
     tracing::info!(path = %path.display(), "cleanup removed a worktree (or found it gone)");
     scan::forget(&ctx.herdr_session, path);
@@ -192,9 +199,49 @@ pub(crate) async fn in_order(
     Ok(held.map_or(Go::Git, |w| Go::Herdr(w.id.clone())))
 }
 
+/// A removal through herdr's workspace `workspace` (which closes it), its last looks right before:
+/// the checkout still there ([`still_a_checkout`]) and herdr's own `workspace.get` saying the
+/// workspace still shows it ([`still_shows`], `refuse` wording what changed); then herdr's
+/// `worktree.remove` of that workspace.
+pub(super) async fn through_herdr(
+    herdr: &tf_herdr::HerdrClient,
+    path: &Path,
+    workspace: &str,
+    force: bool,
+    trust: bool,
+    refuse: impl FnOnce(String) -> ApiError,
+) -> Result<(), ApiError> {
+    still_a_checkout(path)?;
+    still_shows(path, workspace, herdr.workspace_get(workspace).await, refuse)?;
+    herdr.worktree_remove(workspace, force, trust).await.map(drop).map_err(map_herdr)
+}
+
+/// herdr's answer right before a removal through the workspace `workspace` (`got`: its
+/// `workspace.get` now): it still shows the linked worktree at `path`. The board the checks read
+/// may lag behind herdr (the workspace closed since, its id another workspace's now), and herdr
+/// removes the worktree of whatever workspace it is given. Else nothing is removed: what changed,
+/// worded by `refuse` (`worktree_changed`), or herdr's error when it can't be asked.
+pub(super) fn still_shows(
+    path: &Path,
+    workspace: &str,
+    got: tf_herdr::Result<tf_herdr::WorkspaceInfo>,
+    refuse: impl FnOnce(String) -> ApiError,
+) -> Result<(), ApiError> {
+    let ws = match got {
+        Ok(ws) => ws,
+        Err(e) if e.is_not_found() => return Err(refuse(format!("its herdr workspace {workspace} closed"))),
+        Err(e) => return Err(map_herdr(e)),
+    };
+    match ws.worktree.filter(|t| t.is_linked_worktree) {
+        Some(t) if same_path(Path::new(&t.checkout_path), path) => Ok(()),
+        Some(t) => Err(refuse(format!("herdr's workspace {workspace} shows {} now", t.checkout_path))),
+        None => Err(refuse(format!("herdr's workspace {workspace} shows no linked worktree now"))),
+    }
+}
+
 /// The last look before git or herdr removes a worktree: its checkout is still there (a folder with
 /// its `.git`). A folder gone or unmounted in between is not removed: git would drop its record.
-fn still_a_checkout(path: &Path) -> Result<(), ApiError> {
+pub(super) fn still_a_checkout(path: &Path) -> Result<(), ApiError> {
     if path.join(".git").is_file() {
         Ok(())
     } else {
@@ -289,19 +336,21 @@ pub(crate) fn stale_verdict(path: &Path, cut: Millis, now: &CleanupWorktree) -> 
 /// A removal chosen for its pull request (`want`: merged or closed) against what gh says now: the
 /// same pull request, still merged or closed at the worktree's HEAD, or no removal. Reopened,
 /// another one on the branch, or none at its HEAD any more → `worktree_changed`; gh can't tell →
-/// `pr_unverified`. Never on the report's pull request alone.
-pub(crate) fn pr_verdict(path: &Path, want: &CleanupExpectPr, found: &Lookup) -> Result<(), ApiError> {
+/// `pr_unverified`. Never on the report's pull request alone. `gitlab`: the repository is on
+/// GitLab (a merge request, `!n`, asked through glab).
+pub(crate) fn pr_verdict(path: &Path, want: &CleanupExpectPr, found: &Lookup, gitlab: bool) -> Result<(), ApiError> {
+    let (noun, sigil, cli) = if gitlab { ("merge request", "!", "glab") } else { ("pull request", "#", "gh") };
     let changed = |what: String| -> Result<(), ApiError> {
         Err(ApiError::new("worktree_changed", format!("{} changed since the report: {what}", path.display()))
-            .with_hint("Nothing was deleted. Look at its pull request as it is now: the page shows it again."))
+            .with_hint(format!("Nothing was deleted. Look at its {noun} as it is now: the page shows it again.")))
     };
     match found {
         Lookup::Found(Some(pr)) if pr.number == want.number && (pr.state == "MERGED" || pr.state == "CLOSED") => Ok(()),
-        Lookup::Found(Some(pr)) if pr.number == want.number => changed(format!("its pull request #{} was reopened", pr.number)),
-        Lookup::Found(Some(pr)) => changed(format!("another pull request is on its branch now (#{}, {})", pr.number, pr.state.to_lowercase())),
-        Lookup::Found(None) => changed(format!("gh lists no merged or closed pull request at its HEAD any more (#{} was)", want.number)),
-        Lookup::GhDown(e) | Lookup::NotGithub(e) | Lookup::Failed(e) => Err(ApiError::new("pr_unverified", format!("couldn't check its pull request #{}: {e}", want.number))
-            .with_hint("Nothing was deleted: a worktree chosen for its merged or closed pull request goes only once gh confirms that. Try again when gh answers (signed in, rate limit over).")),
+        Lookup::Found(Some(pr)) if pr.number == want.number => changed(format!("its {noun} {sigil}{} was reopened", pr.number)),
+        Lookup::Found(Some(pr)) => changed(format!("another {noun} is on its branch now ({sigil}{}, {})", pr.number, pr.state.to_lowercase())),
+        Lookup::Found(None) => changed(format!("{cli} lists no merged or closed {noun} at its HEAD any more ({sigil}{} was)", want.number)),
+        Lookup::GhDown(e) | Lookup::RepoDown(e) | Lookup::Failed(e) => Err(ApiError::new("pr_unverified", format!("couldn't check its {noun} {sigil}{}: {e}", want.number))
+            .with_hint(format!("Nothing was deleted: a worktree chosen for its merged or closed {noun} goes only once {cli} confirms that. Try again when {cli} answers (signed in, rate limit over)."))),
     }
 }
 
@@ -363,14 +412,14 @@ pub(crate) fn still_there(path: &Path) -> Option<String> {
     }
 }
 
-fn not_missing(path: &Path, why: &str) -> ApiError {
+pub(super) fn not_missing(path: &Path, why: &str) -> ApiError {
     ApiError::new("not_missing", format!("{}: {why}. Nothing was forgotten.", path.display()))
         .with_hint("Its files stay as they are. Delete it on its own if it should go (the checkout goes, the branch stays).")
 }
 
 /// Deletes the admin dir of the linked worktree at `path` (`<git dir>/worktrees/<id>`), nothing
 /// else, after checking once more that nothing is at `path`.
-async fn drop_registration(root: &Path, path: &Path) -> Result<(), ApiError> {
+pub(super) async fn drop_registration(root: &Path, path: &Path) -> Result<(), ApiError> {
     let common = scan::common_dir(root).await.ok_or_else(|| ApiError::new("not_git_repo", format!("{} has no git dir", root.display())))?;
     let admins = common.join("worktrees");
     let Some(admin) = scan::admin_dir(path, &common).filter(|a| a.parent().is_some_and(|p| same_path(p, &admins))) else {
@@ -386,7 +435,7 @@ async fn drop_registration(root: &Path, path: &Path) -> Result<(), ApiError> {
 
 /// The main worktree of the repository `path` belongs to: from the checkout, else (the folder is
 /// gone) from the last report or a parked agent's record.
-async fn repo_root(ctx: &Ctx, path: &Path) -> Result<PathBuf, ApiError> {
+pub(super) async fn repo_root(ctx: &Ctx, path: &Path) -> Result<PathBuf, ApiError> {
     if path.is_dir() {
         return match git::repo_top(path).await? {
             Some(top) => Ok(top.root),
@@ -496,6 +545,8 @@ mod tests {
     use super::*;
     use crate::ops::git::tests::{fixture, sh};
     use crate::ops::worktree::remove_checkout;
+    use serde_json::{Value, json};
+    use std::sync::{Arc, Mutex};
     use tf_proto::CleanupPr;
 
     fn listed(root: &Path) -> String {
@@ -779,14 +830,14 @@ mod tests {
     }
 
     fn pr(number: u32, state: &str) -> CleanupPr {
-        CleanupPr { number, url: format!("https://github.com/lab/repo/pull/{number}"), title: "lab".into(), state: state.into(), draft: false, closed_at: None }
+        CleanupPr { number, url: format!("https://github.com/lab/repo/pull/{number}"), title: "lab".into(), state: state.into(), draft: false, closed_at: None, forge: None }
     }
 
     /// As `remove` goes with `expect.pr`: the worktree as it is now, then gh's answer of now
     /// (`found`, what `prs::lookup` returns), then the removal.
     async fn delete_chosen_for_pr(root: &Path, wt: &Path, expect: &CleanupExpect, now: &CleanupWorktree, found: Lookup) -> Result<(), ApiError> {
         verdict(wt, expect, now)?;
-        pr_verdict(wt, expect.pr.as_ref().unwrap(), &found)?;
+        pr_verdict(wt, expect.pr.as_ref().unwrap(), &found, false)?;
         remove_checkout(wt, Some(root), false, false).await.map(|_| ())
     }
 
@@ -817,7 +868,7 @@ mod tests {
         for other in [Lookup::Found(Some(pr(57, "OPEN"))), Lookup::Found(Some(pr(57, "MERGED"))), Lookup::Found(None)] {
             assert_eq!(delete_chosen_for_pr(root, &wt, &closed, &now, other.clone()).await.unwrap_err().code, "worktree_changed", "{other:?}");
         }
-        for down in [Lookup::GhDown("gh is not signed in".into()), Lookup::Failed("HTTP 403: API rate limit exceeded".into()), Lookup::NotGithub("no GitHub remote".into())] {
+        for down in [Lookup::GhDown("gh is not signed in".into()), Lookup::Failed("HTTP 403: API rate limit exceeded".into()), Lookup::RepoDown("no GitHub remote".into())] {
             let err = delete_chosen_for_pr(root, &wt, &closed, &now, down).await.unwrap_err();
             assert_eq!(err.code, "pr_unverified");
             assert!(err.message.starts_with("couldn't check its pull request #41: "), "{}", err.message);
@@ -881,7 +932,7 @@ mod tests {
         let task = tokio::spawn(async move {
             let slow = async {
                 held.await.ok();
-                pr_verdict(&wt, expect.pr.as_ref().unwrap(), &Lookup::Found(Some(pr(41, "MERGED"))))
+                pr_verdict(&wt, expect.pr.as_ref().unwrap(), &Lookup::Found(Some(pr(41, "MERGED"))), false)
             };
             let empty = || BoardNow { workspaces: Vec::new(), agents: Vec::new(), autos: None };
             match in_order(slow, "cleanup-test", &root, &wt, &expect, false, false, empty).await? {
@@ -990,5 +1041,116 @@ mod tests {
         sh(root, &["rev-parse", "--verify", "-q", "refs/heads/fg"]);
         forget_at(root, &wt, false).await.unwrap();
         assert!(still_there(&root.join("a.txt/below")).is_none(), "a file on the way: nothing can be there");
+    }
+
+    /// Through herdr, a worktree goes only while herdr itself (not the board, which may lag behind
+    /// it) says the workspace still shows it: closed since, another folder (its id another
+    /// workspace's now) or no linked worktree refuse as the caller words it; herdr not answering is
+    /// its error; the same folder through a symlink goes.
+    #[test]
+    fn herdr_removes_only_through_a_workspace_that_still_shows_the_worktree() {
+        let td = tempfile::tempdir().unwrap();
+        let wt = td.path().join("wt");
+        std::fs::create_dir(&wt).unwrap();
+        let shows = |path: &Path, linked: bool| tf_herdr::WorkspaceInfo {
+            workspace_id: "w4".into(),
+            worktree: Some(tf_herdr::WorkspaceWorktree { checkout_path: path.display().to_string(), is_linked_worktree: linked, ..Default::default() }),
+            ..Default::default()
+        };
+        let refuse = |what: String| changed(&wt, &what);
+        still_shows(&wt, "w4", Ok(shows(&wt, true)), refuse).unwrap();
+        #[cfg(unix)]
+        {
+            let link = td.path().join("link");
+            std::os::unix::fs::symlink(&wt, &link).unwrap();
+            still_shows(&link, "w4", Ok(shows(&wt, true)), refuse).unwrap();
+        }
+        let refused = [
+            (Ok(shows(&td.path().join("other"), true)), "shows"),
+            (Ok(shows(&wt, false)), "no linked worktree"),
+            (Ok(tf_herdr::WorkspaceInfo { workspace_id: "w4".into(), ..Default::default() }), "no linked worktree"),
+            (Err(tf_herdr::HerdrError::new("workspace_not_found", "no workspace w4")), "closed"),
+        ];
+        for (got, why) in refused {
+            let err = still_shows(&wt, "w4", got, refuse).unwrap_err();
+            assert!(err.code == "worktree_changed" && err.message.contains("changed since the report") && err.message.contains(why), "{why}: {}", err.message);
+        }
+        let err = still_shows(&wt, "w4", Err(tf_herdr::HerdrError::new("timeout", "herdr did not answer")), refuse).unwrap_err();
+        assert_eq!(err.code, "timeout");
+    }
+
+    /// A herdr that answers `workspace.get` with `shows` (a workspace, or a string: that error's
+    /// code) and `worktree.remove` as done, recording every request but `ping`.
+    #[cfg(unix)]
+    async fn fake_herdr(dir: &Path, shows: Arc<Mutex<Value>>, calls: Arc<Mutex<Vec<(String, Value)>>>) -> tf_herdr::HerdrClient {
+        use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+        let sock = dir.join("herdr.sock");
+        let listener = tokio::net::UnixListener::bind(&sock).unwrap();
+        tokio::spawn(async move {
+            while let Ok((stream, _)) = listener.accept().await {
+                let (shows, calls) = (shows.clone(), calls.clone());
+                tokio::spawn(async move {
+                    let (r, mut w) = stream.into_split();
+                    let mut lines = BufReader::new(r).lines();
+                    while let Ok(Some(line)) = lines.next_line().await {
+                        let req: Value = serde_json::from_str(&line).unwrap();
+                        let (id, method) = (req["id"].clone(), req["method"].as_str().unwrap_or_default().to_string());
+                        if method != "ping" {
+                            calls.lock().unwrap().push((method.clone(), req["params"].clone()));
+                        }
+                        let reply = match method.as_str() {
+                            "ping" => json!({"id": id, "result": {"type": "pong", "version": "0.9.5", "protocol": 22}}),
+                            "workspace.get" => match shows.lock().unwrap().clone() {
+                                Value::String(code) => json!({"id": id, "error": {"code": code, "message": "no such workspace"}}),
+                                ws => json!({"id": id, "result": {"type": "workspace_info", "workspace": ws}}),
+                            },
+                            "worktree.remove" => json!({"id": id, "result": {"type": "worktree_removed", "workspace_id": req["params"]["workspace_id"], "forced": req["params"]["force"]}}),
+                            other => json!({"id": id, "error": {"code": "unknown_method", "message": other}}),
+                        };
+                        if w.write_all(format!("{reply}\n").as_bytes()).await.is_err() {
+                            return;
+                        }
+                    }
+                });
+            }
+        });
+        let opts = tf_herdr::DiscoverOptions { bin: Some("/bin/false".into()), socket: Some(sock), request_timeout: Duration::from_secs(2) };
+        tf_herdr::HerdrClient::discover_with(Some("tf-lab-cleanup-unit"), opts).await.unwrap()
+    }
+
+    /// Delete's removal through herdr asks herdr's own `workspace.get` right before: herdr removes
+    /// the worktree only of a workspace that still shows it, and is never told to remove anything
+    /// when that workspace closed, shows another folder (its id another workspace's now) or no
+    /// linked worktree; a checkout gone is refused before herdr is asked at all.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_delete_through_herdr_asks_herdr_whether_the_workspace_still_shows_it() {
+        let td = tempfile::tempdir().unwrap();
+        let wt = td.path().join("wt");
+        std::fs::create_dir(&wt).unwrap();
+        std::fs::write(wt.join(".git"), "gitdir: /nowhere\n").unwrap();
+        let shows = |path: &Path, linked: bool| json!({"workspace_id": "w4", "label": "wt", "worktree": {"checkout_path": path, "is_linked_worktree": linked}});
+        let answer = Arc::new(Mutex::new(Value::Null));
+        let calls = Arc::new(Mutex::new(Vec::new()));
+        let herdr = fake_herdr(td.path(), answer.clone(), calls.clone()).await;
+        let refuse = |what: String| changed(&wt, &what);
+        let methods = |calls: &Arc<Mutex<Vec<(String, Value)>>>| calls.lock().unwrap().drain(..).map(|(m, _)| m).collect::<Vec<_>>();
+
+        for (now, why) in [(json!("workspace_not_found"), "closed"), (shows(&td.path().join("other"), true), "shows"), (shows(&wt, false), "no linked worktree")] {
+            *answer.lock().unwrap() = now;
+            let err = through_herdr(&herdr, &wt, "w4", true, false, refuse).await.unwrap_err();
+            assert!(err.code == "worktree_changed" && err.message.contains(why), "{why}: {}", err.message);
+            assert_eq!(methods(&calls), ["workspace.get"], "{why}: herdr is not told to remove anything");
+        }
+
+        *answer.lock().unwrap() = shows(&wt, true);
+        through_herdr(&herdr, &wt, "w4", true, false, refuse).await.unwrap();
+        let sent = calls.lock().unwrap().drain(..).collect::<Vec<_>>();
+        assert_eq!(sent.iter().map(|(m, _)| m.as_str()).collect::<Vec<_>>(), ["workspace.get", "worktree.remove"]);
+        assert_eq!(sent[1].1, json!({"workspace_id": "w4", "force": true}), "that workspace, forced as asked");
+
+        std::fs::remove_file(wt.join(".git")).unwrap();
+        assert_eq!(through_herdr(&herdr, &wt, "w4", true, false, refuse).await.unwrap_err().code, "worktree_changed");
+        assert!(methods(&calls).is_empty(), "a checkout gone: herdr is not asked");
     }
 }

@@ -26,10 +26,16 @@ use tf_proto::{ApiError, ArtifactContent, ArtifactFile, ArtifactKind, ArtifactPa
 use crate::ops::fs::io_error;
 use crate::ops::Ctx;
 
-/// Files listed at most (newest first).
+/// Files listed at most (newest first), logs not counted.
 const MAX_FILES: usize = 500;
+/// `.log` files listed at most (the newest): omp writes one per truncated tool result, thousands in a
+/// long session, and they must never crowd the reports, plans and outputs out of the list.
+const MAX_LOGS: usize = 100;
 /// Directory entries one listing looks at, at most (a runaway `local://` tree stays cheap).
 const MAX_VISITS: usize = 20_000;
+/// `.log` entries one listing counts, at most, on a budget of their own: a directory full of them
+/// does not use up the visits before the other files are seen. Past it logs are not counted.
+const MAX_LOG_VISITS: usize = 50_000;
 /// `local://` directory depth.
 const LOCAL_DEPTH: usize = 16;
 /// Nested subagents (`crate::artifacts` walks transcripts as deep).
@@ -97,7 +103,7 @@ fn safe_session_id(sid: Option<&str>) -> String {
 
 pub async fn list(ctx: &Ctx, agent_id: &str) -> Result<SessionArtifacts, ApiError> {
     let Some(paths) = session_paths(ctx, agent_id)? else {
-        return Ok(SessionArtifacts { dir: None, local_root: None, files: Vec::new(), truncated: false });
+        return Ok(SessionArtifacts { dir: None, local_root: None, files: Vec::new(), truncated: false, logs_omitted: None });
     };
     tokio::task::spawn_blocking(move || list_paths(&paths)).await.map_err(|e| ApiError::new("internal", format!("listing artifacts: {e}")))
 }
@@ -220,15 +226,20 @@ fn paste_number(name: &str) -> Option<u64> {
 
 // ───────────────────────────── listing ─────────────────────────────
 
-/// Lists `paths` (blocking).
+/// Lists `paths` (blocking): up to [`MAX_FILES`] other files and the [`MAX_LOGS`] newest `.log` files,
+/// newest first, with the number of older logs left out.
 pub(crate) fn list_paths(paths: &SessionPaths) -> SessionArtifacts {
-    let mut files = Vec::new();
-    let mut visits = MAX_VISITS;
-    walk_local(&paths.local_root, "", 0, &mut files, &mut visits);
-    walk_outputs(&paths.dir, "", 0, &mut files, &mut visits);
-    files.sort_by(|a, b| b.mtime.cmp(&a.mtime).then_with(|| a.name.cmp(&b.name)));
+    let mut walk = Walk { files: Vec::new(), logs: Vec::new(), visits: MAX_VISITS, log_visits: MAX_LOG_VISITS };
+    walk_local(&paths.local_root, "", 0, &mut walk);
+    walk_outputs(&paths.dir, "", 0, &mut walk);
+    let Walk { mut files, mut logs, visits, .. } = walk;
+    let newest = |a: &ArtifactFile, b: &ArtifactFile| b.mtime.cmp(&a.mtime).then_with(|| a.name.cmp(&b.name));
+    files.sort_by(newest);
+    logs.sort_by(newest);
     let truncated = files.len() > MAX_FILES || visits == 0;
     files.truncate(MAX_FILES);
+    let logs_omitted = logs.len().saturating_sub(MAX_LOGS) as u64;
+    logs.truncate(MAX_LOGS);
     for f in &mut files {
         let path = paths.root(f.kind).join(&f.name);
         if f.name.ends_with(".md") {
@@ -237,25 +248,49 @@ pub(crate) fn list_paths(paths: &SessionPaths) -> SessionArtifacts {
             f.title = html_title(&path);
         }
     }
+    files.extend(logs);
+    files.sort_by(newest);
     SessionArtifacts {
         dir: Some(paths.dir.display().to_string()),
         local_root: Some(paths.local_root.display().to_string()),
         files,
         truncated,
+        logs_omitted: (logs_omitted > 0).then_some(logs_omitted),
     }
 }
 
-/// `(name, file type, metadata)` of a dir's entries with UTF-8 names; symlinks are not followed.
-fn entries(dir: &Path, visits: &mut usize) -> Vec<(String, fs::FileType, Option<fs::Metadata>)> {
+/// What one listing collects and what it may still look at.
+struct Walk {
+    /// Everything but logs.
+    files: Vec<ArtifactFile>,
+    /// The `local://` `.log` files.
+    logs: Vec<ArtifactFile>,
+    visits: usize,
+    log_visits: usize,
+}
+
+fn is_log(name: &str) -> bool {
+    name.len() > 4 && name.as_bytes()[name.len() - 4..].eq_ignore_ascii_case(b".log")
+}
+
+/// `(name, file type, metadata)` of a dir's entries with UTF-8 names; symlinks are not followed. A
+/// `.log` file is counted against `log_visits`, everything else against `visits`; a log's metadata
+/// is read only when `log_meta` (the `local://` walk lists them).
+fn entries(dir: &Path, walk: &mut Walk, log_meta: bool) -> Vec<(String, fs::FileType, Option<fs::Metadata>)> {
     let Ok(rd) = fs::read_dir(dir) else { return Vec::new() };
     let mut out = Vec::new();
     for e in rd.flatten() {
-        if *visits == 0 {
+        let (Ok(name), Ok(ft)) = (e.file_name().into_string(), e.file_type()) else { continue };
+        let log = ft.is_file() && is_log(&name);
+        let budget = if log { &mut walk.log_visits } else { &mut walk.visits };
+        if *budget == 0 {
+            if log {
+                continue; // logs past their budget are not counted; the walk goes on to the others
+            }
             break;
         }
-        *visits -= 1;
-        let (Ok(name), Ok(ft)) = (e.file_name().into_string(), e.file_type()) else { continue };
-        let meta = if ft.is_file() { e.metadata().ok() } else { None };
+        *budget -= 1;
+        let meta = if ft.is_file() && (!log || log_meta) { e.metadata().ok() } else { None };
         out.push((name, ft, meta));
     }
     out
@@ -273,21 +308,22 @@ fn mtime(meta: &fs::Metadata) -> Millis {
     meta.modified().ok().and_then(|t| t.duration_since(UNIX_EPOCH).ok()).map_or(0, |d| d.as_millis() as Millis)
 }
 
-fn walk_local(root: &Path, rel: &str, depth: usize, out: &mut Vec<ArtifactFile>, visits: &mut usize) {
-    for (name, ft, meta) in entries(&root.join(rel), visits) {
+fn walk_local(root: &Path, rel: &str, depth: usize, walk: &mut Walk) {
+    for (name, ft, meta) in entries(&root.join(rel), walk, true) {
         let path = join(rel, &name);
         if ft.is_dir() && depth < LOCAL_DEPTH {
-            walk_local(root, &path, depth + 1, out, visits);
+            walk_local(root, &path, depth + 1, walk);
         } else if let Some(meta) = meta.filter(|_| ft.is_file()) {
-            out.push(file(ArtifactKind::Local, path.clone(), Some(format!("local://{path}")), &meta));
+            let f = file(ArtifactKind::Local, path.clone(), Some(format!("local://{path}")), &meta);
+            if is_log(&name) { walk.logs.push(f) } else { walk.files.push(f) }
         }
     }
 }
 
 /// Subagent outputs (`<id>.md` beside `<id>.jsonl`) under `dir/rel`, their subagents' dirs (`<id>/`
 /// beside `<id>.jsonl`), and at the top the saved handoffs.
-fn walk_outputs(dir: &Path, rel: &str, depth: usize, out: &mut Vec<ArtifactFile>, visits: &mut usize) {
-    let list = entries(&dir.join(rel), visits);
+fn walk_outputs(dir: &Path, rel: &str, depth: usize, walk: &mut Walk) {
+    let list = entries(&dir.join(rel), walk, false);
     let transcripts: HashSet<&str> = list.iter().filter(|(_, ft, _)| ft.is_file()).filter_map(|(n, _, _)| n.strip_suffix(".jsonl")).collect();
     let mut subdirs = Vec::new();
     for (name, ft, meta) in &list {
@@ -300,13 +336,13 @@ fn walk_outputs(dir: &Path, rel: &str, depth: usize, out: &mut Vec<ArtifactFile>
         let Some(meta) = meta.as_ref().filter(|_| ft.is_file()) else { continue };
         let Some(id) = name.strip_suffix(".md") else { continue };
         if transcripts.contains(id) {
-            out.push(file(ArtifactKind::Agent, join(rel, name), Some(format!("agent://{id}")), meta));
+            walk.files.push(file(ArtifactKind::Agent, join(rel, name), Some(format!("agent://{id}")), meta));
         } else if depth == 0 && name.starts_with("handoff-") {
-            out.push(file(ArtifactKind::Handoff, name.clone(), None, meta));
+            walk.files.push(file(ArtifactKind::Handoff, name.clone(), None, meta));
         }
     }
     for sub in subdirs {
-        walk_outputs(dir, &sub, depth + 1, out, visits);
+        walk_outputs(dir, &sub, depth + 1, walk);
     }
 }
 
@@ -555,6 +591,57 @@ mod tests {
         assert!(!list.truncated);
         assert_eq!(list.files[3].size, 7);
         assert_eq!(list.local_root.as_deref(), Some(paths.local_root.to_str().unwrap()));
+    }
+
+    #[test]
+    fn thousands_of_spill_logs_never_crowd_out_the_rest() {
+        let tmp = tempfile::tempdir().unwrap();
+        let file = tmp.path().join("sessions/-w/2026-10-29T10-00-00-000Z_S1.jsonl");
+        write(&file, "{}\n", 0);
+        let paths = SessionPaths::of(&file, Some("S1"), false).unwrap();
+        let d = &paths.dir;
+        write(&d.join("local/q3-plan.md"), "# Plan\n", 5000);
+        write(&d.join("local/reports/scan.md"), "# Report\n", 5000);
+        write(&d.join("Explore.jsonl"), "{}\n", 5000);
+        write(&d.join("Explore.md"), "# Findings\n", 5000);
+        // 2,000 spill logs, all newer than all of those, in the same dir as the plan and the session's own tool logs
+        for n in 0..2000u64 {
+            write(&d.join(format!("local/{n}.log")), "out", 1 + (2000 - n));
+        }
+        for n in 0..300 {
+            write(&d.join(format!("{n}.bash.log")), "out", 1);
+        }
+        let list = list_paths(&paths);
+        let local: Vec<&str> = list.files.iter().filter(|f| f.name.ends_with(".md")).map(|f| f.name.as_str()).collect();
+        assert_eq!(local.len(), 3, "{local:?}");
+        for want in ["q3-plan.md", "reports/scan.md", "Explore.md"] {
+            assert!(local.contains(&want), "{want} missing: {local:?}");
+        }
+        let logs: Vec<&str> = list.files.iter().filter(|f| f.name.ends_with(".log")).map(|f| f.name.as_str()).collect();
+        assert_eq!(logs.len(), MAX_LOGS);
+        assert_eq!(list.logs_omitted, Some(2000 - MAX_LOGS as u64));
+        // the newest logs are the ones kept (the highest numbers), and the list is newest first
+        assert_eq!(logs[0], "1999.log");
+        assert!(logs.contains(&"1900.log") && !logs.contains(&"1899.log"));
+        assert!(list.files.windows(2).all(|w| w[0].mtime >= w[1].mtime));
+        assert!(!list.truncated);
+    }
+
+    #[test]
+    fn logs_do_not_use_up_the_walk_before_other_files_are_seen() {
+        let mut walk = Walk { files: Vec::new(), logs: Vec::new(), visits: 3, log_visits: 2 };
+        let tmp = tempfile::tempdir().unwrap();
+        for n in 0..10 {
+            write(&tmp.path().join(format!("{n}.log")), "x", 0);
+        }
+        for n in 0..3 {
+            write(&tmp.path().join(format!("{n}.md")), "x", 0);
+        }
+        let got = entries(tmp.path(), &mut walk, true);
+        // 3 non-logs (their whole budget) and the 2 logs the log budget allows; the rest are skipped, not counted against the others
+        assert_eq!(got.iter().filter(|(n, ..)| n.ends_with(".md")).count(), 3);
+        assert_eq!(got.iter().filter(|(n, ..)| n.ends_with(".log")).count(), 2);
+        assert_eq!((walk.visits, walk.log_visits), (0, 0));
     }
 
     #[test]

@@ -9,6 +9,8 @@ import { tildify } from "@/features/workspace/shared/paths";
 import { cardsLeaveSentence, cardsLeaving } from "@/features/workspace/workspaceActions";
 import { expectOf } from "./background";
 import { type BulkKind, type BulkSet, type Kept } from "./classify";
+import { DeleteAllList, GraveList } from "./DeleteAllDialogs";
+import { type DeleteAllOutcome, type DeleteAllPlan, type DeleteAllResult, discardOf, expectForAll, outcomeTitle, planDeleteAll, whyNot, worktreeName } from "./deleteAll";
 
 /*
  * Removing worktrees from the Cleanup page, always through `cleanup.remove`. hostd checks each worktree
@@ -280,9 +282,10 @@ export interface BulkOutcome {
  * A bulk action: confirm the exact list, then remove one at a time without force or trust (anything that
  * needs either is left for its own Delete), never `forget` (bulk actions take no folder that is gone). A host
  * that checks each worktree against what the page showed (`opts.revalidates`) gets its `expect`, with the
- * merged or closed pull request a worktree was chosen for (the host asks gh again right before): one that
- * changed since the report (also a pull request reopened) is not removed and listed as such ("changed since
- * the report: …"), nor one whose pull request gh couldn't confirm ("couldn't check its pull request #41: …").
+ * merged or closed pull request a worktree was chosen for (the host asks gh, or glab for a GitLab merge request,
+ * again right before): one that changed since the report (also a pull request reopened) is not removed and
+ * listed as such ("changed since the report: …"), nor one whose pull request couldn't be confirmed
+ * ("couldn't check its pull request #41: …"; the host's words, GitLab's `!41` included).
  * `onProgress` gets the count done; `opts.title` replaces the confirm's (an agent group names its agent).
  * Null when cancelled.
  */
@@ -330,4 +333,80 @@ export async function removeMany(
     duration: out.failed.length ? 12_000 : 4000,
   });
   return out;
+}
+
+/** What `deleteAll` needs besides the worktrees. */
+export interface DeleteAllOptions {
+  /** Whose worktrees they are, for the confirm's title: "of kanban", "no agent worked in", "of the automation “Nightly”". */
+  of: string;
+  home?: string;
+  /** The host answered what each worktree is now (or couldn't): the confirms follow. */
+  onChecked(): void;
+  /** Removals done of `total`, from 0 once confirmed; `paths`: the worktrees it removes. */
+  onProgress(done: number, total: number, paths: string[]): void;
+}
+
+/**
+ * A group's "Delete all" (hosts ≥ 0.10.0): every one of `worktrees` whatever its state. The host says what each is now
+ * (`cleanup.plan`); the confirm lists exactly what goes with each (agents stopped first, uncommitted changes, commits
+ * on no branch, files git ignores, a lock, a folder already gone, commits not pushed that stay on their branch) with
+ * the totals, and what it leaves out (a main checkout, a folder that is no linked worktree) and why; when anything is
+ * lost for good or someone's work stops, a second confirm lists just that. Then one `cleanup.remove {discard}` at a
+ * time, one failure not stopping the rest: the host checks each worktree again right before and keeps one that changed
+ * since the confirm. The outcome, for the page's results; what was not removed is also toasted (it outlasts the page).
+ * Null when cancelled or the host couldn't say.
+ */
+export async function deleteAll(hostId: string, worktrees: readonly CleanupWorktree[], opts: DeleteAllOptions): Promise<DeleteAllOutcome | null> {
+  let plan: DeleteAllPlan;
+  try {
+    const answer = await core.host(hostId).call("cleanup.plan", { worktrees: worktrees.map((w) => ({ path: w.path, repoRoot: w.repoRoot })) });
+    // The done cards that ran in a worktree leave the board with it; the agents in it are stopped (listed apart).
+    plan = planDeleteAll(answer, (w) => cardsLeaving(hostId, w).filter((a) => a.parked).map((a) => a.name || a.id));
+  } catch (e) {
+    opts.onChecked();
+    const d = describeError(e);
+    toast({ title: "Couldn't check the worktrees", description: d.hint ? `${d.title} — ${d.hint}` : d.title, status: "error" });
+    return null;
+  }
+  opts.onChecked();
+  const n = plan.items.length;
+  if (n === 0) {
+    const why = [...plan.left.map((l) => `${tildify(l.path, opts.home)} (${l.why})`), ...plan.gone.map((p) => `${tildify(p, opts.home)} (already gone)`)];
+    toast({ title: "Nothing to delete", description: why.join("; ") || undefined, duration: 8000 });
+    return null;
+  }
+  const ok = await confirmAction({
+    title: n === 1 ? `Delete the worktree ${opts.of}?` : `Delete all ${n} worktrees ${opts.of}?`,
+    body: <DeleteAllList plan={plan} home={opts.home} />,
+    confirmLabel: plan.grave ? "Continue…" : `Delete ${n === 1 ? "it" : `all ${n}`}${plan.totals.bytes > 0 ? ` (${formatBytes(plan.totals.bytes)})` : ""}`,
+    danger: true,
+  });
+  if (!ok) return null;
+  if (plan.grave) {
+    const sure = await confirmAction({ title: "This can't be undone", body: <GraveList plan={plan} />, confirmLabel: n === 1 ? "Delete and discard" : `Delete all ${n} and discard`, danger: true });
+    if (!sure) return null;
+  }
+  const paths = plan.items.map((d) => d.worktree.path);
+  const results: DeleteAllResult[] = [];
+  opts.onProgress(0, n, paths);
+  for (const [i, d] of plan.items.entries()) {
+    const w = d.worktree;
+    try {
+      await core.host(hostId).call("cleanup.remove", { path: w.path, force: true, trust: false, forget: w.missing, expect: expectForAll(w), discard: discardOf(d) });
+      results.push({ doomed: d, ok: true });
+    } catch (e) {
+      results.push({ doomed: d, ok: false, why: whyNot(w.path, toApiError(e)) });
+    }
+    opts.onProgress(i + 1, n, paths);
+  }
+  const outcome: DeleteAllOutcome = { results, left: plan.left, gone: plan.gone };
+  const failed = results.filter((r) => !r.ok);
+  if (failed.length > 0)
+    toast({
+      title: outcomeTitle(outcome, formatBytes),
+      description: `${failed.length} not removed: ${failed.map((f) => `${worktreeName(f.doomed.worktree)} (${f.why})`).join("; ")}`,
+      status: "error",
+      duration: 12_000,
+    });
+  return outcome;
 }

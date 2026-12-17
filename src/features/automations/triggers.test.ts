@@ -2,18 +2,31 @@ import { describe, expect, test } from "bun:test";
 import type { AutomationRun, AutomationTriggerSpec } from "@/core/gen";
 import { errorField } from "./AutomationEditor";
 import {
+  DEVELOPERS,
   type FilterDraft,
+  MEMBERS,
   PAST_ONLY,
   type TriggerDraft,
+  WRITE_ACCESS,
+  actionAbout,
+  authorsBy,
+  authorsChoice,
+  authorsFor,
+  authorsWords,
   canStillStart,
   filterProblem,
   firstCron,
   githubSummary,
+  gitlabHost,
   newFilter,
   newTrigger,
   oneTimeDone,
   onceAt,
+  openPublicRepos,
+  openToAnyone,
   regexProblem,
+  rolesChoice,
+  rolesFor,
   startsOn,
   triggerDraft,
   triggerLine,
@@ -24,6 +37,7 @@ import {
   withField,
   withOp,
 } from "./triggers";
+import { glabLogin } from "./useAutomations";
 
 const NOW = Date.UTC(2026, 11, 4, 12, 0);
 const HOUR = 3_600_000;
@@ -92,11 +106,58 @@ describe("trigger summaries", () => {
 
 describe("trigger drafts", () => {
   test("saved triggers round-trip through the editor", () => {
-    const specs: AutomationTriggerSpec[] = [{ kind: "schedule", cron: "30 8 * * 1-5" }, { kind: "once", at: NOW + 90_500 }, review, { kind: "api" }];
+    const limited: AutomationTriggerSpec = { ...review, authors: ["owner", "contributor"] };
+    const specs: AutomationTriggerSpec[] = [{ kind: "schedule", cron: "30 8 * * 1-5" }, { kind: "once", at: NOW + 90_500 }, review, limited, { kind: "api" }];
     expect(specs.map(triggerDraft).map(triggerSpec)).toEqual(specs);
   });
 
-  test("an automation's triggers, or (hosts before 0.9.11) its schedule", () => {
+  test("a new GitHub trigger takes people with write access; a release takes no author filter", () => {
+    const fresh = newTrigger("github");
+    if (fresh.kind !== "github") throw new Error("github");
+    expect(triggerSpec(fresh)).toMatchObject({ kind: "github", event: "pullRequest", authors: ["writeAccess"] });
+    const release = withEvent(fresh, "release");
+    expect(triggerSpec(release)).not.toHaveProperty("authors");
+    // Switching back keeps them.
+    expect(triggerSpec(withEvent(release, "issue"))).toMatchObject({ event: "issue", authors: [...WRITE_ACCESS] });
+    expect(triggerSpec({ ...fresh, authors: [] })).not.toHaveProperty("authors");
+  });
+
+  test("who can start it: the editor's choices say what is checked", () => {
+    expect(authorsChoice(["writeAccess"])).toBe("writeAccess");
+    expect(authorsChoice(["contributor", "writeAccess"])).toBe("contributors");
+    expect(authorsChoice([])).toBe("anyone");
+    // The associations the default once named are associations, not write access.
+    expect(authorsChoice(["owner", "member", "collaborator"])).toBe("custom");
+    expect(authorsFor("anyone", ["owner"])).toEqual([]);
+    expect(authorsFor("custom", ["owner", "firstTimer"])).toEqual(["owner", "firstTimer"]);
+    // Picking starts from write access, not from anyone.
+    expect(authorsFor("custom", [])).toEqual([...WRITE_ACCESS]);
+    expect(authorsWords({ event: "pullRequest", authors: [...WRITE_ACCESS] })).toBe("people with write access");
+    expect(authorsWords({ event: "issue" })).toBe("anyone");
+    expect(authorsWords({ event: "pullRequest", authors: ["firstTimeContributor", "owner"] })).toBe("owners or first-time contributors (by GitHub association)");
+    expect(authorsWords({ event: "pullRequest", authors: ["owner", "member", "collaborator"] })).toBe("owners, organization members or collaborators (by GitHub association, any access)");
+    expect(authorsWords({ event: "release" })).toBe("people with write access");
+    expect(authorsBy(["writeAccess"])).toContain("GitHub is asked whether each author may push");
+    expect(authorsBy(["member"])).toContain("may only read it");
+  });
+
+  test("a trigger that lets anyone start a run on a public repository warns on its card", () => {
+    const issues: AutomationTriggerSpec = { kind: "github", repo: "octo/lib", event: "issue", actions: [], filters: [] };
+    const releases: AutomationTriggerSpec = { kind: "github", repo: "octo/app", event: "release", actions: [], filters: [] };
+    expect(openToAnyone(review) && openToAnyone(issues)).toBe(true);
+    expect(openToAnyone({ ...review, authors: ["owner"] }) || openToAnyone(releases)).toBe(false);
+    const watches = [
+      { repo: "demo/teleflock", public: true },
+      { repo: "octo/lib", public: false },
+      { repo: "octo/app", public: true },
+    ];
+    expect(openPublicRepos({ triggers: [review, issues, releases, review], watches })).toEqual(["demo/teleflock"]);
+    expect(openPublicRepos({ triggers: [{ ...review, authors: [...WRITE_ACCESS] }], watches })).toEqual([]);
+    // Visibility not known yet: no warning on the card (the editor's is conditional).
+    expect(openPublicRepos({ triggers: [review], watches: [{ repo: "demo/teleflock" }] })).toEqual([]);
+  });
+
+  test("an automation's triggers, or (hosts before 0.10.0) its schedule", () => {
     expect(triggerSpecs({ schedule: "0 3 * * *" })).toEqual([{ kind: "schedule", cron: "0 3 * * *" }]);
     expect(triggerSpecs({ schedule: "" })).toEqual([]);
     expect(triggerSpecs({ schedule: "", triggers: [review] })).toEqual([review]);
@@ -116,7 +177,7 @@ describe("trigger drafts", () => {
   });
 
   test("blank values are dropped, an empty repository is the folder's", () => {
-    const d: TriggerDraft = { key: 1, kind: "github", repo: "  ", event: "pullRequest", actions: [], filters: [filter({ field: "labels", op: "oneOf", values: [" bug ", "", "ui"] })] };
+    const d: TriggerDraft = { key: 1, kind: "github", repo: "  ", event: "pullRequest", actions: [], filters: [filter({ field: "labels", op: "oneOf", values: [" bug ", "", "ui"] })], authors: [] };
     expect(triggerSpec(d)).toEqual({ kind: "github", repo: null, event: "pullRequest", actions: [], filters: [{ field: "labels", op: "oneOf", values: ["bug", "ui"] }] });
   });
 
@@ -128,10 +189,12 @@ describe("trigger drafts", () => {
       event: "pullRequest",
       actions: ["opened", "readyForReview"],
       filters: [filter({ field: "author", op: "equals", values: ["alice"] }), filter({ field: "draft", op: "equals", values: ["false"] })],
+      authors: ["owner"],
     };
     const issue = withEvent(pr, "issue");
     expect(issue.actions).toEqual(["opened"]);
     expect(issue.filters.map((f) => f.field)).toEqual(["author"]);
+    expect(issue.authors).toEqual(["owner"]);
   });
 
   test("changing a filter's field or operator keeps what still fits", () => {
@@ -175,7 +238,7 @@ describe("trigger checks before saving", () => {
     expect(triggersProblem([{ key: 1, kind: "once", date: "", time: "" }], false, NOW)).toBe("Pick a date and a time");
     expect(triggersProblem([triggerDraft({ kind: "schedule", cron: "0 25 * * *" })], true, NOW)).toContain("out of range");
     expect(triggersProblem([triggerDraft({ kind: "schedule", cron: "0 0 30 2 *" })], true, NOW)).toBe("`0 0 30 2 *` never runs");
-    const empty: TriggerDraft = { key: 1, kind: "github", repo: "", event: "pullRequest", actions: [], filters: [filter({ field: "author", op: "equals", values: [" "] })] };
+    const empty: TriggerDraft = { key: 1, kind: "github", repo: "", event: "pullRequest", actions: [], filters: [filter({ field: "author", op: "equals", values: [" "] })], authors: [] };
     expect(triggersProblem([empty], true, NOW)).toBe("Author: add a value");
   });
 
@@ -199,6 +262,104 @@ describe("trigger checks before saving", () => {
     expect(errorField("hour 25 is out of range (0–23)", true)).toBeNull();
     expect(errorField("Give the automation a name.", true)).toBe("name");
     expect(errorField("autoAnswer.afterSecs must be 60–86400 seconds (1 minute to 24 hours), not 5", true)).toBe("roles");
+  });
+});
+
+describe("GitLab triggers", () => {
+  const mrs: AutomationTriggerSpec = {
+    kind: "gitlab",
+    repo: "group/sub/app",
+    event: "pullRequest",
+    actions: ["opened", "readyForReview"],
+    filters: [{ field: "draft", op: "equals", values: ["false"] }],
+    authors: ["maintainer", "developer"],
+  };
+
+  test("a new one takes developers, maintainers and owners; saved ones round-trip; a release takes no roles", () => {
+    const fresh = newTrigger("gitlab");
+    if (fresh.kind !== "gitlab") throw new Error("gitlab");
+    expect(triggerSpec(fresh)).toEqual({ kind: "gitlab", repo: null, event: "pullRequest", actions: [], filters: [], authors: ["owner", "maintainer", "developer"] });
+    expect(triggerSpec(withEvent(fresh, "release"))).not.toHaveProperty("authors");
+    // Anyone's sends no roles, as a GitHub trigger sends no associations.
+    expect(triggerSpec({ ...fresh, authors: [] })).not.toHaveProperty("authors");
+    expect([mrs, { ...mrs, repo: null, authors: undefined }].map(triggerDraft).map(triggerSpec)).toEqual([mrs, { kind: "gitlab", repo: null, event: "pullRequest", actions: mrs.actions, filters: mrs.filters }]);
+  });
+
+  test("who can start it, by role in the project", () => {
+    expect(rolesChoice(["developer", "owner", "maintainer"])).toBe("developers");
+    expect(rolesChoice([...MEMBERS])).toBe("members");
+    expect(rolesChoice([])).toBe("anyone");
+    expect(rolesChoice(["maintainer"])).toBe("custom");
+    expect(rolesFor("members", ["owner"])).toEqual([...MEMBERS]);
+    expect(rolesFor("anyone", ["owner"])).toEqual([]);
+    // Picking starts from developers and up, not from anyone.
+    expect(rolesFor("custom", [])).toEqual([...DEVELOPERS]);
+    expect(rolesFor("custom", ["guest", "none"])).toEqual(["guest", "none"]);
+    expect(authorsWords({ kind: "gitlab", event: "pullRequest", authors: [...DEVELOPERS] })).toBe("developers, maintainers and owners");
+    expect(authorsWords({ kind: "gitlab", event: "issue", authors: [...MEMBERS] })).toBe("any member of the project");
+    expect(authorsWords({ kind: "gitlab", event: "pullRequest", authors: ["none", "maintainer"] })).toBe("maintainers or people who are not members");
+    expect(authorsWords({ kind: "gitlab", event: "issue" })).toBe("anyone");
+    expect(authorsWords({ kind: "gitlab", event: "release" })).toBe("developers and up");
+  });
+
+  test("it reads as GitLab's: merge requests, `MR` on the card", () => {
+    expect(githubSummary(mrs)).toBe("Merge requests that aren't drafts, when opened or marked ready for review");
+    expect(triggerLine(mrs)).toBe("GitLab · MR opened or ready for review · group/sub/app");
+    expect(triggerLine({ kind: "gitlab", repo: null, event: "issue", actions: [], filters: [] })).toBe("GitLab · issue activity");
+    expect(startsOn(["gitlab"])).toBe("Runs on GitLab events");
+    expect(startsOn(["schedule", "github", "gitlab"])).toBe("Runs on schedule and on GitHub and GitLab events");
+    expect(actionAbout("gitlab", "published")).toBe("A release appeared: GitLab's releases are public at once");
+    expect(actionAbout("github", "published")).not.toContain("GitLab");
+  });
+
+  test("only what GitLab has: no pre-releases, a release is never a draft", () => {
+    const release = withEvent({ ...(newTrigger("gitlab") as Extract<TriggerDraft, { kind: "gitlab" }>), actions: ["published", "prereleased"], filters: [filter({ field: "tag", op: "startsWith", values: ["v"] }), filter({ field: "prerelease", op: "equals", values: ["false"] })] }, "release");
+    expect(release.actions).toEqual(["published"]);
+    expect(release.filters.map((f) => f.field)).toEqual(["tag"]);
+    expect(filterProblem("release", { field: "draft", op: "equals", values: ["true"] }, true, "gitlab")).toBe("Releases on GitLab have no draft");
+    expect(filterProblem("release", { field: "draft", op: "equals", values: ["true"] })).toBeNull();
+    expect(filterProblem("pullRequest", { field: "tag", op: "equals", values: ["v1"] }, true, "gitlab")).toBe("Merge requests have no tag");
+    expect(triggersProblem([{ key: 1, kind: "gitlab", repo: "", event: "release", actions: [], filters: [filter({ field: "prerelease", op: "equals", values: ["true"] })], authors: [] }], true, NOW)).toBe(
+      "Pre-release: releases on GitLab have no pre-release",
+    );
+  });
+
+  test("a public or internal project warns on the card only for the GitLab trigger whose watch it is", () => {
+    const open: AutomationTriggerSpec = { ...mrs, authors: [] };
+    const github: AutomationTriggerSpec = { ...review, repo: "group/sub/app" };
+    // The same name on both forges: each trigger goes by its own forge's watch.
+    const watches = [
+      { repo: "group/sub/app", forge: "gitlab" as const, public: true },
+      { repo: "group/sub/app", public: false },
+    ];
+    expect(openPublicRepos({ triggers: [open, github], watches }, "gitlab")).toEqual(["group/sub/app"]);
+    expect(openPublicRepos({ triggers: [open, github], watches })).toEqual([]);
+    expect(openPublicRepos({ triggers: [mrs], watches }, "gitlab")).toEqual([]);
+  });
+
+  test("the project's host, and who `@me` is there", () => {
+    expect(gitlabHost("group/sub/app")).toBe("gitlab.com");
+    expect(gitlabHost("gitlab.example.com/team/app")).toBe("gitlab.example.com");
+    // A top group with a dot is still gitlab.com's when nothing follows two parts.
+    expect(gitlabHost("my.group/app")).toBe("gitlab.com");
+    const status = {
+      installed: true,
+      accounts: [
+        { host: "gitlab.com", login: "ada", ok: true, active: true },
+        { host: "gitlab.example.com", login: "ada-work", ok: true, active: true },
+        { host: "git.corp", login: "stale", ok: false, active: true },
+      ],
+    };
+    expect(glabLogin(status as never)).toEqual({ login: "ada", signedOut: false, missing: false });
+    expect(glabLogin(status as never, "gitlab.example.com").login).toBe("ada-work");
+    expect(glabLogin({ installed: true, accounts: [status.accounts[2]] } as never, "git.corp")).toEqual({ login: undefined, signedOut: true, missing: false });
+    expect(glabLogin({ installed: false, accounts: [] } as never)).toEqual({ login: undefined, signedOut: false, missing: true });
+    // Not asked yet, or a host before 0.10.0: nothing said.
+    expect(glabLogin(undefined)).toEqual({ login: undefined, signedOut: false, missing: false });
+  });
+
+  test("its save errors show under the Triggers section", () => {
+    expect(errorField("GitLab trigger: glab knows no GitLab host git.corp: sign in to it from Host setup in the app, then save again.", true)).toBe("triggers");
   });
 });
 

@@ -2,6 +2,7 @@ package dev.teleflock.android
 
 import android.content.Context
 import android.content.Intent
+import android.os.Build
 import android.os.Bundle
 import android.os.Handler
 import android.os.Looper
@@ -33,10 +34,15 @@ internal class Dictation(private val context: Context) {
     /** A recognition service is installed (visible through the manifest's `<queries>` on API 30+). */
     fun available(): Boolean = SpeechRecognizer.isRecognitionAvailable(context)
 
-    /** Starts listening for [channel]; a session still running (another composer) ends first. */
-    fun start(channel: Channel) {
+    /**
+     * Starts listening for [channel]; a session still running (another composer) ends first.
+     * [biasing]: names and terms the person is likely to say (the agent's files, identifiers,
+     * branch), handed to the recognition service as `EXTRA_BIASING_STRINGS` on Android 13 and
+     * later. A hint the service may ignore.
+     */
+    fun start(channel: Channel, biasing: List<String> = emptyList()) {
         session?.end(null)
-        session = Session(channel).also { it.next() }
+        session = Session(channel, biasing).also { it.next() }
     }
 
     /**
@@ -54,7 +60,7 @@ internal class Dictation(private val context: Context) {
 
     private fun find(id: Long): Session? = session?.takeIf { id == 0L || it.channel.id == id }
 
-    private inner class Session(val channel: Channel) {
+    private inner class Session(val channel: Channel, private val biasing: List<String>) {
         /** The phrase being captured; null between phrases. */
         private var phrase: Phrase? = null
 
@@ -99,13 +105,15 @@ internal class Dictation(private val context: Context) {
 
             init {
                 recognizer.setRecognitionListener(this)
-                recognizer.startListening(
-                    Intent(RecognizerIntent.ACTION_RECOGNIZE_SPEECH)
-                        .putExtra(RecognizerIntent.EXTRA_LANGUAGE_MODEL, RecognizerIntent.LANGUAGE_MODEL_FREE_FORM)
-                        .putExtra(RecognizerIntent.EXTRA_PARTIAL_RESULTS, true)
-                        .putExtra(RecognizerIntent.EXTRA_MAX_RESULTS, 1)
-                        .putExtra(RecognizerIntent.EXTRA_CALLING_PACKAGE, context.packageName)
-                )
+                val intent = Intent(RecognizerIntent.ACTION_RECOGNIZE_SPEECH)
+                    .putExtra(RecognizerIntent.EXTRA_LANGUAGE_MODEL, RecognizerIntent.LANGUAGE_MODEL_FREE_FORM)
+                    .putExtra(RecognizerIntent.EXTRA_PARTIAL_RESULTS, true)
+                    .putExtra(RecognizerIntent.EXTRA_MAX_RESULTS, 1)
+                    .putExtra(RecognizerIntent.EXTRA_CALLING_PACKAGE, context.packageName)
+                if (biasing.isNotEmpty() && Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+                    intent.putStringArrayListExtra(RecognizerIntent.EXTRA_BIASING_STRINGS, ArrayList(biasing))
+                }
+                recognizer.startListening(intent)
             }
 
             /** Callbacks of an ended session or a finished phrase are stale. */

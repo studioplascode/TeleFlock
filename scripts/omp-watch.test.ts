@@ -26,8 +26,10 @@ import {
   identifiersOf,
   idStrength,
   inRange,
+  type JsonOutput,
   moduleShape,
   ompCommandLines,
+  ompJsonCalls,
   oneLine,
   paramShape,
   parseArgs,
@@ -35,6 +37,7 @@ import {
   parseChangelog,
   parseSemver,
   parseSubpathRemaps,
+  printedShapes,
   rankCandidates,
   relativeImports,
   remapSubpath,
@@ -47,6 +50,7 @@ import {
   type Structure,
   summarizeRpcSchema,
   tokenize,
+  typeClosure,
   usesOf,
   variantsOf,
   withInheritedMembers,
@@ -643,6 +647,137 @@ describe("TeleFlock's use of omp in the report", () => {
     expect(usage.lists[2]!.findings[0]!.detail).toEqual(["`--no-tools` at crates/tf-hostd/src/ops/mcp/helper.rs:240, `-e` at crates/tf-hostd/src/ops/mcp/helper.rs:240", "omp 19.0.1 accepted it"]);
     expect(report.candidates.slice(0, 3).map((f) => f.change)).toEqual(["fatal", "fatal", "signature"]);
     expect(renderMarkdown(report)).toContain("compiled and bundled omp serve extensions only the package's exported modules");
+  });
+});
+
+describe("omp's JSON that tf-hostd parses", () => {
+  const files = (tree: Record<string, string>) => (pkg: string, file: string) => tree[`${pkg}:${file}`];
+  const model = `
+import type { DaemonState, UnitScope, UnitSnapshot } from "../daemon/daemon-types";
+export interface PsDaemonInfo { pid: number; build: string; startedAt: number }
+export interface PsScopeReport { scope: UnitScope; units: UnitSnapshot[] }
+export interface PsBoard { daemon?: PsDaemonInfo; reports: PsScopeReport[] }
+export interface Unrelated { x: Map<string, DaemonState> }`;
+  const types = (extra: string) => `
+export type DaemonState = "starting" | "ready" | "exited";
+export type UnitScope = { kind: "global" } | { kind: "project"; dir: string };
+export interface UnitPolicy { hold: "leases" | "persist"; idleMs: number }
+export interface UnitSnapshot { id: string; key: string; state: DaemonState; pids: number[]; policy: UnitPolicy; ${extra}
+  /** A method is no JSON. */
+  render(theme: Theme): string }`;
+
+  test("a type's closure follows its fields through its file, relative imports, re-exports and stars", () => {
+    const tree = {
+      "pi-coding-agent:src/cli/ps-model.ts": model,
+      "pi-coding-agent:src/daemon/daemon-types.ts": "export * from './unit-types';",
+      "pi-coding-agent:src/daemon/unit-types.ts": types("owner?: string;"),
+    };
+    const shape = typeClosure(
+      [
+        { file: "src/cli/ps-model.ts", name: "PsBoard" },
+        { file: "src/cli/ps-model.ts", name: "Gone" },
+      ],
+      files(tree),
+    );
+    expect(shape.decls.map((d) => `${d.name} ${d.file}`)).toEqual([
+      "PsBoard src/cli/ps-model.ts",
+      "PsDaemonInfo src/cli/ps-model.ts",
+      "PsScopeReport src/cli/ps-model.ts",
+      "UnitScope src/daemon/unit-types.ts",
+      "UnitSnapshot src/daemon/unit-types.ts",
+      "DaemonState src/daemon/unit-types.ts",
+      "UnitPolicy src/daemon/unit-types.ts",
+    ]);
+    expect(shape.missing).toEqual(["Gone"]);
+    // Another package's declarations are named by their package.
+    const usage = typeClosure([{ package: "pi-ai", file: "src/usage.ts", name: "UsageReport" }], files({ "pi-ai:src/usage.ts": "import { Provider } from './types.js';\nexport interface UsageReport { provider: Provider; limits: Record<string, number> }", "pi-ai:src/types.ts": 'export type Provider = "anthropic" | "openai";' }));
+    expect(usage.decls.map((d) => d.file)).toEqual(["pi-ai/src/usage.ts", "pi-ai/src/types.ts"]);
+  });
+
+  test("printers: the keys of what a function stringifies, else of the object it returns", () => {
+    const cli = `
+function handleGet(key, json) {
+  if (json) console.log(JSON.stringify(redacted ? { key: setting.id, redacted: true } : { key: setting.id, value }));
+}
+async function printEntries(entries, json) {
+  const result: Record<string, { value?: unknown; type: string }> = {};
+  await writeStdout(JSON.stringify(result, null, 2));
+}
+async function runList(flags) {
+  const payload = { generatedAt: Date.now(), reports: trimmed, ...extra };
+  if (flags.json) process.stdout.write(JSON.stringify(providers.map(p => ({ id: p.id, name: p.name }))));
+  else process.stdout.write(JSON.stringify(payload));
+}
+const toModelJson = (model) => { return { provider: model.provider, id: model.id }; };`;
+    const keys = (fn: string) => printedShapes(cli, "src/cli/x.ts", fn)?.map((d) => `${d.name}: ${d.members?.map((m) => (m.name === "(type)" ? m.type : m.name)).join(", ") ?? d.value}`);
+    expect(keys("handleGet")).toEqual(["handleGet() JSON: key, redacted, value"]);
+    expect(keys("printEntries")).toEqual(["printEntries() JSON: Record<string, { value?: unknown; type: string }>"]);
+    expect(keys("runList")).toEqual(["runList() JSON: id, name", "runList() JSON #2: generatedAt, reports, ...extra"]);
+    expect(keys("toModelJson")).toEqual(["toModelJson() returns: provider, id"]);
+    expect(printedShapes(cli, "src/cli/x.ts", "missing")).toBeUndefined();
+  });
+
+  test("tf-hostd's --json call sites: the omp subcommand of each argv, no gh, no tests", () => {
+    const rust = `
+/// omp's units.
+async fn list() -> Result<String, ApiError> {
+    let args = ["ps", "--all", "--json"].map(String::from);
+    omp(&args).await
+}
+
+/// The unit as omp left it.
+async fn act(verb: &str, id: &str) {
+    let out = omp(&strings(&["ps", "info", id, "--json"])).await;
+    let mut args = vec!["config".to_string(), "list".into()];
+    args.push("--json".into());
+}
+
+/// gh's accounts.
+fn gh_status(bin: &Path) { run(bin, &["auth", "status", "--json", "hosts"]); }
+
+#[cfg(test)]
+mod tests {
+    fn omp_fixture() { run(&["usage", "--json"]); }
+}`;
+    const calls = ompJsonCalls([{ path: "crates/tf-hostd/src/ops/x.rs", text: rust }], new Set(["ps", "config", "usage", "auth"]));
+    expect(calls.map((c) => `${c.command} ${c.fn}:${c.line}`)).toEqual(["ps list:4", "ps info act:10", "config list act:12"]);
+  });
+
+  test("a field the parser reads that went is a risk; a new shape and an unwatched command lead; an added field trails", () => {
+    const shape = (tree: Record<string, string>) => typeClosure([{ file: "src/cli/ps-model.ts", name: "PsBoard" }], files(tree));
+    const before = shape({ "pi-coding-agent:src/cli/ps-model.ts": model, "pi-coding-agent:src/daemon/daemon-types.ts": types("owner?: string; generation: string;") });
+    const after = shape({ "pi-coding-agent:src/cli/ps-model.ts": model, "pi-coding-agent:src/daemon/daemon-types.ts": types("owner?: number; adopted?: boolean;") });
+    const outputs: JsonOutput[] = [
+      { command: "omp ps --json", argv: ["ps"], parser: "crates/tf-hostd/src/ops/services.rs", area: "jobs", types: [{ file: "src/cli/ps-model.ts", name: "PsBoard" }], printers: [{ file: "src/cli/ps-cli.ts", name: "runList" }] },
+      { command: "omp gc --json", argv: ["gc"], parser: "crates/tf-hostd/src/ops/cleanup/storage.rs", area: "sessions", types: [{ file: "src/cli/gc-cli.ts", name: "GcResult" }] },
+    ];
+    const empty = (version: string): Structure => ({ version, commands: [], settings: [], tools: [], details: [], extension: [], wire: [], natives: [], areas: {} });
+    const report = buildReport({
+      meta: { since: "19.4.8", to: "19.7.0", releases: [], packages: [], generatedAt: "", notes: [] },
+      changelogs: [],
+      before: empty("19.4.8"),
+      after: empty("19.7.0"),
+      teleflock: { index: buildIndex([{ path: "crates/tf-hostd/src/ops/services.rs", text: "struct UnitSnapshot { generation: Option<String>, owner: Option<String> }" }]), app: [], hostd: [] },
+      imports: [],
+      json: {
+        outputs,
+        before: { "omp ps --json": { decls: before.decls, missing: ["runList"] }, "omp gc --json": { decls: [], missing: ["GcResult"] } },
+        after: { "omp ps --json": { decls: after.decls, missing: [] }, "omp gc --json": { decls: [], missing: ["GcResult"] } },
+        calls: [
+          { file: "crates/tf-hostd/src/ops/services.rs", fn: "list", line: 4, command: "ps" },
+          { file: "crates/tf-hostd/src/ops/models.rs", fn: "fetch", line: 9, command: "models" },
+        ],
+      },
+    });
+    const json = report.sections.find((s) => s.id === "json")!;
+    const rows = (i: number) => json.lists[i]!.findings.map((f) => `${f.change} ${f.why} ${f.key}`);
+    expect(rows(0)).toEqual(["removed risk json:UnitSnapshot.generation@ps", "changed risk json:UnitSnapshot.owner@ps", "added gap json:UnitSnapshot.adopted@ps"]);
+    expect(rows(1)).toEqual(["reshaped risk json:ps#runList", "unwatched risk json:unwatched:models", "stale risk json:gc#GcResult", "stale risk json:stale:gc"]);
+    const owner = json.lists[0]!.findings[1]!;
+    expect(owner.detail).toEqual(["`?: string` → `?: number`"]);
+    expect(owner.xref.hits[0]!.files).toEqual(["crates/tf-hostd/src/ops/services.rs"]);
+    expect(json.lists[1]!.findings[1]!.detail).toEqual(["`fetch` crates/tf-hostd/src/ops/models.rs:9"]);
+    expect(renderMarkdown(report)).toContain("## omp's JSON that tf-hostd parses");
   });
 });
 

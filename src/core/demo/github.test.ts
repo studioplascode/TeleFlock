@@ -42,7 +42,8 @@ describe("demo GitHub sign-in and git identity", () => {
     const r = rig();
     const before = await r.call<SetupStatus>("forge", "host.setup");
     expect([before.ghSignedIn, before.gitIdentity]).toEqual([false, false]);
-    expect(ids(before).slice(-2)).toEqual([SIGN_IN_GH, SET_GIT_IDENTITY]);
+    // GitHub's items, then GitLab's (forge has repositories on both).
+    expect(ids(before).slice(-3)).toEqual([SIGN_IN_GH, SET_GIT_IDENTITY, "sign-in-glab"]);
     const signIn = before.issues.find((i) => i.id === SIGN_IN_GH);
     expect([signIn?.severity, signIn?.fixable, signIn?.recommended]).toEqual(["info", false, true]);
     expect(signIn?.detail).toContain("`gh auth login`");

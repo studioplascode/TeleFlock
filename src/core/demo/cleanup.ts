@@ -4,9 +4,12 @@ import type {
   AutomationList,
   AutomationWorktreeKind,
   CleanupAgent,
+  CleanupDiscard,
   CleanupExpect,
   CleanupOwner,
   CleanupOwnerRef,
+  CleanupPlan,
+  CleanupPlanned,
   CleanupReport,
   CleanupRepo,
   CleanupScanKind,
@@ -20,7 +23,7 @@ import type {
   WorktreeList,
 } from "../gen";
 import type { DemoClock } from "./clock";
-import { HOME, REPOS, WORKTREES, repoForPath } from "./data";
+import { HOME, REPOS, WORKTREES, prUrlOf, repoForge, repoForPath } from "./data";
 
 /** What the simulated Cleanup page backend (`cleanup.*`) needs from its demo host. */
 export interface CleanupHostEnv {
@@ -29,7 +32,7 @@ export interface CleanupHostEnv {
   clock: DemoClock;
   /** The board now (workspaces and agents, parked ones included). */
   state(): HostState;
-  /** The host's own methods (`worktree.list`, `gh.prStatus`, `worktree.remove`). */
+  /** The host's own methods (`worktree.list`, `gh.prStatus`, `worktree.remove`, `agent.stop`). */
   call(method: string, params: Record<string, unknown>): unknown;
 }
 
@@ -69,6 +72,10 @@ interface Extra {
   bytes: number;
   pr?: SeedPr;
   dirty?: number;
+  /** Commits ahead of its upstream. */
+  unpushed?: number;
+  /** What git ignores in it (`cleanup.plan`); else the repository's usual ones. */
+  ignored?: string[];
   missing?: boolean;
   locked?: string;
   orphan?: boolean;
@@ -175,8 +182,24 @@ function seedExtras(): Extra[] {
     sub("infra", "sweep-secrets", { branch: "sweep/secrets", createdDaysAgo: 10, activeDaysAgo: 9, dirty: 2, pr: { number: 41, title: "Move secrets to the vault", state: "CLOSED", closedDaysAgo: 2 }, owner: "sweep", subagents: ["SweepSecrets", "SweepSecrets.Verify"] }),
     // Subagent worktrees of cards on the board.
     sub("api-gateway", "invoices-pdf", { branch: "invoices/pdf-renderer", createdDaysAgo: 5, activeDaysAgo: 4, pr: { number: 93, title: "Render invoices as PDF", state: "MERGED", closedDaysAgo: 1 }, owner: "invoices", subagents: ["PdfRenderer"] }),
+    // kanban (working in its own worktree) left one of every state behind: its group's Delete all shows them all.
+    sub("teleflock", "kanban-dnd", {
+      branch: "kanban/drag-and-drop",
+      createdDaysAgo: 3,
+      activeDaysAgo: 1,
+      dirty: 4,
+      unpushed: 2,
+      ignored: [".env.local", "node_modules/", "target/"],
+      owner: "kanban",
+      subagents: ["DragDrop"],
+    }),
+    { path: `${WORKTREES}/teleflock/kanban-bisect`, head: "5e1c0aa", createdDaysAgo: 4, activeDaysAgo: 3, bytes: 940 * MB, orphan: true, owner: "kanban", subagents: ["Bisect"] },
+    sub("teleflock", "kanban-demo-video", { branch: "kanban/demo-video", createdDaysAgo: 6, activeDaysAgo: 5, locked: "recording the demo video", owner: "kanban", subagents: ["Recorder"] }),
+    { path: `${WORKTREES}/teleflock/kanban-spike`, branch: "kanban/spike", head: "a11ce55", createdDaysAgo: 9, activeDaysAgo: 8, bytes: 0, missing: true, owner: "kanban", subagents: ["Spike"] },
     sub("api-gateway", "invoices-tax", { branch: "invoices/tax-rules", createdDaysAgo: 5, activeDaysAgo: 1, pr: { number: 94, title: "Tax rules per country", state: "OPEN" }, owner: "invoices", subagents: ["TaxRules"] }),
     sub("infra", "audit-iam", { branch: "audit/iam", createdDaysAgo: 30, activeDaysAgo: 22, owner: "audit", subagents: ["IamReview"] }),
+    // omp-plugins is on GitLab: its worktree's merge request !19 was merged (glab answers for it).
+    sub("omp-plugins", "jira-sync", { branch: "feat/jira-sync", createdDaysAgo: 13, activeDaysAgo: 5, pr: { number: 19, title: "Jira tool: sync issue states", state: "MERGED", closedDaysAgo: 4 } }),
   ];
 }
 
@@ -205,6 +228,28 @@ interface Scan {
   cancel(): void;
 }
 
+/** What git ignores in a repository's worktrees, by repository (`cleanup.plan`), files first as hostd lists them. */
+const IGNORED: Record<string, string[]> = {
+  teleflock: [".env.local", "node_modules/", "target/"],
+  "api-gateway": [".env", "bin/"],
+  "marketing-site": [".env.local", ".next/", "node_modules/"],
+  "herdr-web": ["dist/", "node_modules/"],
+  infra: ["terraform.tfstate.backup", ".terraform/"],
+};
+
+/** `CleanupRemoveParams.discard` as the app sent it. */
+function discardFrom(raw: unknown): CleanupDiscard | undefined {
+  if (typeof raw !== "object" || raw === null) return undefined;
+  const d = raw as Record<string, unknown>;
+  return {
+    dirty: typeof d.dirty === "number" ? d.dirty : undefined,
+    orphanCommits: d.orphanCommits === true,
+    locked: d.locked === true,
+    missing: d.missing === true,
+    agents: Array.isArray(d.agents) ? d.agents.filter((a): a is string => typeof a === "string") : [],
+  };
+}
+
 /** `CleanupRemoveParams.expect` as the app sent it. */
 function expectFrom(raw: unknown): CleanupExpect | undefined {
   if (typeof raw !== "object" || raw === null) return undefined;
@@ -228,7 +273,9 @@ function expectFrom(raw: unknown): CleanupExpect | undefined {
  * 90 s after a removal), so a page asking with `latest` is answered at once; Rescan, a report older than
  * that, or an app without `latest` and a report over a minute old run a scan that fills sizes and pull
  * requests in ~2 s. `cleanup.remove` keeps hostd's checks (busy, locked, unsaved commits, dirty, `expect`,
- * `forget`), and an `omp gc` check / apply covers blobs and WAL (compression unsupported, as on Linux).
+ * `forget`); a group's Delete all (`cleanup.plan`, `cleanup.remove {discard}`) stops the agents in a worktree and
+ * deletes it whatever its state, refusing what it was not confirmed on; and an `omp gc` check / apply covers blobs
+ * and WAL (compression unsupported, as on Linux).
  * studio-pc plays a host whose tf-hostd predates the page.
  */
 export class DemoCleanup {
@@ -256,8 +303,13 @@ export class DemoCleanup {
     switch (method) {
       case "cleanup.worktrees":
         return this.worktrees(Boolean(p.refresh), typeof p.waitMs === "number" ? p.waitMs : 0, Boolean(p.latest));
-      case "cleanup.remove":
+      case "cleanup.remove": {
+        const discard = discardFrom(p.discard);
+        if (discard) return this.discard(String(p.path ?? ""), expectFrom(p.expect), discard);
         return this.remove(String(p.path ?? ""), Boolean(p.force), Boolean(p.trust), Boolean(p.forget), expectFrom(p.expect));
+      }
+      case "cleanup.plan":
+        return this.planRemoval(Array.isArray(p.worktrees) ? (p.worktrees as { path?: unknown }[]).map((r) => String(r?.path ?? "")) : []);
       case "cleanup.storage":
         return this.storage(typeof p.waitMs === "number" ? p.waitMs : 0);
       case "cleanup.storageRun":
@@ -394,6 +446,8 @@ export class DemoCleanup {
       owners: [...owners.values()],
       background: { everyMs: EVERY_MS, running: scan?.kind === "background", nextAt: scan ? undefined : this.nextAt },
       stats: this.stats(repos),
+      // `cleanup.plan` and `cleanup.remove {discard}`: a group's Delete all (tf-hostd ≥ 0.10.0).
+      deleteAll: true,
     };
   }
 
@@ -496,7 +550,10 @@ export class DemoCleanup {
       activeBy: lastAgent ? "agent" : "git",
       size: filled ? sizeOf(path) : undefined,
       sizePartial: false,
-      pr: filled && found ? { number: found.number, url: found.url, title: found.title, state: found.state, draft: found.draft, closedAt: found.state === "OPEN" ? undefined : this.now - 2 * DAY } : undefined,
+      pr:
+        filled && found
+          ? { number: found.number, url: found.url, title: found.title, state: found.state, draft: found.draft, closedAt: found.state === "OPEN" ? undefined : this.now - 2 * DAY, ...(found.forge ? { forge: found.forge } : {}) }
+          : undefined,
       prCheckedAt: filled ? this.now : undefined,
       lastAgent,
       owner: own(last?.id),
@@ -504,14 +561,17 @@ export class DemoCleanup {
   }
 
   private fromExtra(x: Extra, filled: boolean): CleanupWorktree {
-    const repo = repoForPath(x.path)?.name ?? "repo";
+    const repo = repoForPath(x.path);
+    // a GitLab repository's is a merge request (glab's answer, `forge: gitlab`)
+    const forge = repo && repoForge(repo) === "gitlab" ? { forge: "gitlab" as const } : {};
     const pr = x.pr && {
       number: x.pr.number,
-      url: `https://github.com/demo/${repo}/pull/${x.pr.number}`,
+      url: repo ? prUrlOf(repo, x.pr.number) : `https://github.com/demo/repo/pull/${x.pr.number}`,
       title: x.pr.title,
       state: x.pr.state,
       draft: false,
       closedAt: x.pr.closedDaysAgo !== undefined ? this.now - x.pr.closedDaysAgo * DAY : undefined,
+      ...forge,
     };
     return {
       path: x.path,
@@ -520,6 +580,7 @@ export class DemoCleanup {
       missing: !!x.missing,
       locked: x.locked,
       dirty: x.missing ? undefined : (x.dirty ?? 0),
+      unpushed: x.missing ? undefined : x.unpushed,
       orphanCommits: !!x.orphan,
       agents: 0,
       busy: false,
@@ -534,14 +595,75 @@ export class DemoCleanup {
     };
   }
 
+  /** The live agents on the board in a worktree: in its herdr workspace, or in a folder inside it. */
+  private agentsIn(w: CleanupWorktree): Agent[] {
+    return this.env.state().agents.filter((a) => !a.parked && ((w.workspaceId !== undefined && a.workspaceId === w.workspaceId) || a.cwd === w.path || !!a.cwd?.startsWith(`${w.path}/`)));
+  }
+
+  /** `cleanup.plan`: each worktree as it is now, with what git ignores in it and the agents in it. */
+  private planRemoval(paths: string[]): CleanupPlan {
+    const rows = this.report().repos.flatMap((r) => r.worktrees);
+    const worktrees = paths.map((path): CleanupPlanned => {
+      const base: CleanupPlanned = { path, ignoredMore: 0, agents: [], gone: false };
+      if (REPOS.some((r) => r.root === path))
+        return {
+          ...base,
+          error: { code: "not_git_repo", message: `${path} is the repository's main checkout`, hint: "Only linked worktrees are deleted here, never a repository's main checkout or another folder.", retryable: false },
+        };
+      const w = rows.find((x) => x.path === path);
+      if (!w) return { ...base, gone: true };
+      const extra = this.extras.find((x) => x.path === path);
+      const agents = this.agentsIn(w).map((a) => ({ agentId: a.id, name: a.name, state: a.state }));
+      return { ...base, worktree: w, agents, ignored: w.missing ? [] : (extra?.ignored ?? IGNORED[repoForPath(path)?.name ?? ""] ?? []) };
+    });
+    return { worktrees };
+  }
+
+  /**
+   * `cleanup.remove {discard}` (a group's Delete all): checked as hostd checks it (`expect`, then what `d` confirmed:
+   * no more uncommitted changes, no lock or unsaved commits it was not confirmed with, no other agent in it, a folder
+   * that was gone still gone), its agents stopped first (`agent.stop`, pane closed), then removed whatever its state.
+   */
+  private discard(path: string, expect: CleanupExpect | undefined, d: CleanupDiscard): unknown {
+    if (!expect) throw apiError("invalid_params", "cleanup.remove with discard needs expect: what the user confirmed");
+    const w = this.report().repos.flatMap((r) => r.worktrees).find((x) => x.path === path);
+    if (!w) return {};
+    if (d.missing !== w.missing) {
+      if (d.missing) throw apiError("not_missing", `${path}: the folder is there again (a disk mounted again, or the folder restored). Nothing was forgotten.`);
+      throw apiError("worktree_changed", `${path} changed since you confirmed: its folder is gone (a disk unplugged, or the folder moved away)`);
+    }
+    const what: string[] = [];
+    this.recheck(path, { ...expect, agents: w.agents }, what);
+    const agents = this.agentsIn(w);
+    // While an agent confirmed in it still runs there, what it writes until it stops goes with it.
+    const writing = agents.some((a) => d.agents.includes(a.id));
+    if (!writing && d.dirty !== undefined && !w.missing && (w.dirty === undefined || w.dirty > d.dirty))
+      what.push(`${w.dirty ?? "unknown"} uncommitted changes now (${d.dirty} when you confirmed)`);
+    if (w.locked !== undefined && !d.locked) what.push(`it is locked now${w.locked ? ` (${w.locked})` : ""}`);
+    if (w.orphanCommits && !d.orphanCommits) what.push("its detached HEAD's commit is on no branch now");
+    for (const a of agents) if (!d.agents.includes(a.id)) what.push(`agent ${a.name} is in it now`);
+    if (what.length > 0) throw apiError("worktree_changed", `${path} changed since you confirmed: ${what.join("; ")}`, { hint: "Nothing was deleted. Look at it as it is now: the page shows it again." });
+    for (const a of agents) this.env.call("agent.stop", { agentId: a.id, mode: "closePane" });
+    const extra = this.extras.find((x) => x.path === path);
+    if (extra) this.extras = this.extras.filter((x) => x !== extra);
+    else {
+      const ws = this.env.state().workspaces.find((x) => x.worktree?.path === path);
+      if (ws) this.env.call("worktree.remove", { workspaceId: ws.id, force: true, trust: false });
+      else this.env.call("worktree.remove", { workspaceId: "", path, force: true, trust: false });
+    }
+    this.changed();
+    return {};
+  }
+
   /**
    * hostd's `expect` check right before a removal: the worktree is still what the page showed (its row as
-   * this host reports it now). One that is not listed is left to the removal's own checks.
+   * this host reports it now). One that is not listed is left to the removal's own checks. With `into`, what
+   * changed is added there instead of refused.
    */
-  private recheck(path: string, expect: CleanupExpect): void {
+  private recheck(path: string, expect: CleanupExpect, into?: string[]): void {
     const w = this.report().repos.flatMap((r) => r.worktrees).find((x) => x.path === path);
     if (!w) return;
-    const changed: string[] = [];
+    const changed: string[] = into ?? [];
     if (expect.repoRoot !== undefined && w.repoRoot !== undefined && expect.repoRoot !== w.repoRoot) changed.push(`its folder is a checkout of ${w.repoRoot} now, not of ${expect.repoRoot}, where the page listed it`);
     if ((w.branch ?? null) !== (expect.branch ?? null)) changed.push(`it is on ${w.branch ?? "a detached HEAD"} now, not ${expect.branch ?? "a detached HEAD"}`);
     else if ((w.head ?? null) !== (expect.head ?? null)) changed.push(`its HEAD moved from ${expect.head ?? "none"} to ${w.head ?? "none"}`);
@@ -549,7 +671,7 @@ export class DemoCleanup {
     if (w.agents > expect.agents) changed.push("an agent has a pane in it now");
     if (w.workspaceId !== undefined && w.workspaceId !== expect.workspaceId) changed.push("a herdr workspace shows it now");
     if (expect.automationInUse === false && w.automationInUse) changed.push("an automation works in it again (its own worktree, which every run starts in)");
-    if (changed.length > 0) throw apiError("worktree_changed", changed.join("; "), { hint: "Look at it again before removing it." });
+    if (!into && changed.length > 0) throw apiError("worktree_changed", changed.join("; "), { hint: "Look at it again before removing it." });
   }
 
   private remove(path: string, force: boolean, trust: boolean, forget: boolean, expect: CleanupExpect | undefined): unknown {

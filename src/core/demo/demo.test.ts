@@ -1,5 +1,5 @@
 import { describe, expect, test } from "bun:test";
-import type { Answer, AppEvent, Column, SessionSnapshot, TermEvent } from "../gen";
+import type { Answer, AppEvent, Column, PrInfo, PrStatusResult, SessionSnapshot, TermEvent } from "../gen";
 import { agentKey } from "../keys";
 import { reduceEvents } from "../store/reduce";
 import { type CoreEvent, type CoreState, initialCoreState } from "../store/state";
@@ -37,7 +37,7 @@ describe("demo engine", () => {
     expect(r.state.status.forge?.phase).toBe("online");
     const c = columns(r.state, "forge");
     for (const col of ["running", "needs", "review", "done"] as Column[]) expect(c[col].length).toBeGreaterThan(0);
-    expect(c.needs.sort()).toEqual(["cfg", "expenses", "flags", "limits", "onboard", "push", "revert", "toolissue", "triage"]);
+    expect(c.needs.sort()).toEqual(["cfg", "expenses", "flags", "limits", "onboard", "push", "retries", "revert", "toolissue", "triage"]);
     expect(Object.values(r.state.agents).some((a) => a.kind !== "omp")).toBe(true);
   });
 
@@ -387,7 +387,10 @@ describe("demo engine", () => {
     const trusted = await r.call<{ path: string }>("forge", "worktree.create", { cwd: "/home/demo/code/untrusted-fork", branch: "x", existing: false, trust: true });
     expect(trusted.path).toBe("/home/demo/.herdr/worktrees/untrusted-fork/x");
     await expect(r.call("forge", "worktree.create", { cwd: "/home/demo/code/teleflock", branch: "feat/kanban-board", existing: true, trust: false })).rejects.toMatchObject({ message: expect.stringContaining("already used by worktree") });
-    await expect(r.call("forge", "workspace.close", { workspaceId: "w1", group: false })).rejects.toMatchObject({ message: expect.stringContaining("workspace_group_close_required") });
+    // Without `group` the main checkout closes alone; its worktrees stay.
+    await r.call("forge", "workspace.close", { workspaceId: "w1", group: false });
+    r.clock.advance(300);
+    expect(r.state.hosts.forge?.state.workspaces.some((w) => w.id === "w4")).toBe(true);
     await expect(r.call("forge", "worktree.remove", { workspaceId: "w4", force: false, trust: false })).rejects.toMatchObject({ message: expect.stringContaining("dirty_worktree_requires_force") });
   });
 
@@ -445,6 +448,36 @@ describe("demo engine", () => {
     expect(r.state.agents[key]).toMatchObject({ workspaceId: "", parked: { worktree: { path: ws?.worktree?.path } } });
     const st = await r.call<{ pr?: { number: number } }>("forge", "gh.prStatus", { cwd: ws?.worktree?.path });
     expect(st.pr).toMatchObject({ number: 142 });
+  });
+
+  test("omp-plugins is on GitLab: linear's merge request !23 runs its pipeline, merges or squashes only, pinned to its head", async () => {
+    const r = rig();
+    r.clock.advance(2000);
+    const ws = r.state.hosts.forge?.state.workspaces.find((w) => w.id === "w18");
+    const cwd = ws?.worktree?.path ?? "";
+    expect(ws?.repo).toMatchObject({ remoteUrl: "git@gitlab.com:demo/tools/omp-plugins.git", forge: "gitlab", ahead: 0 });
+    // forge's host says where its GitHub repositories are too; linear waits in Review
+    expect(r.state.hosts.forge?.state.workspaces.find((w) => w.id === "w6")?.repo?.forge).toBe("github");
+    expect(r.state.agents[agentKey("forge", "linear")]?.column).toBe("review");
+    const st = await r.call<PrStatusResult>("forge", "gh.prStatus", { cwd });
+    const head = st.pr?.headSha ?? "";
+    expect(st.forge).toBe("gitlab");
+    expect(st.pr).toMatchObject({ number: 23, forge: "gitlab", url: "https://gitlab.com/demo/tools/omp-plugins/-/merge_requests/23", state: "OPEN", mergeState: "BLOCKED", checks: { passed: 6, failed: 0, pending: 2 } });
+    expect(st.pr?.mergeable).toBeUndefined();
+    expect(head).toHaveLength(40);
+    // committed and pushed: Ship stands at the merge request
+    const status = await r.call<{ files: unknown[]; ahead: number }>("forge", "git.status", { cwd });
+    expect([status.files.length, status.ahead]).toEqual([0, 0]);
+    await expect(r.call("forge", "gh.prMerge", { cwd, method: "rebase", deleteBranch: true, head })).rejects.toMatchObject({ code: "invalid_params", message: "GitLab merges with a merge commit or a squash" });
+    await expect(r.call("forge", "gh.prMerge", { cwd, method: "squash", deleteBranch: true, head: "0".repeat(40) })).rejects.toMatchObject({ code: "glab_error", message: expect.stringContaining("SHA does not match") });
+    // the pipeline must succeed first
+    await expect(r.call("forge", "gh.prMerge", { cwd, method: "squash", deleteBranch: true, head })).rejects.toMatchObject({ code: "glab_error" });
+    // a GitLab repository without a merge request still says so; GitHub's answer is unchanged
+    const plain = await r.call<{ workspaceId: string; path: string }>("forge", "worktree.create", { cwd: "/home/demo/code/omp-plugins", branch: "feat/jira-cloud", existing: false });
+    expect(await r.call("forge", "gh.prStatus", { cwd: plain.path })).toEqual({ forge: "gitlab" });
+    const mr = await r.call<PrInfo>("forge", "gh.prCreate", { cwd: plain.path, title: "Jira Cloud", body: "", draft: false });
+    expect(mr).toMatchObject({ forge: "gitlab", url: `https://gitlab.com/demo/tools/omp-plugins/-/merge_requests/${mr.number}` });
+    expect(await r.call("forge", "gh.prStatus", { cwd: "/home/demo/.herdr/worktrees/marketing-site/redesign-hero" })).toEqual({});
   });
 
   test("fs, git and gh answer with plausible data", async () => {
@@ -527,13 +560,21 @@ describe("demo engine", () => {
     r.clock.advance(300);
     expect(ws()).toBeUndefined();
     expect(r.state.agents[agentKey("forge", "kanban")]).toBeUndefined();
-    // Primary with linked worktrees refuses to lose its last pane.
-    await expect(r.call("forge", "pane.close", { paneId: "w3:p1" })).rejects.toMatchObject({ message: expect.stringContaining("workspace_group_close_required") });
-    // A refused tab close (the primary's only tab) leaves its pane and agent untouched.
-    await expect(r.call("forge", "tab.close", { tabId: "w3:t1" })).rejects.toMatchObject({ message: expect.stringContaining("workspace_group_close_required") });
+    // A repository's main checkout (w3, its worktrees w9 and w14 grouped under it) closes alone: the
+    // one Close asks first naming its agent, then closes; the worktrees stay open, grouped under nothing.
+    const linked = () => r.state.hosts.forge?.state.workspaces.filter((w) => w.id === "w9" || w.id === "w14") ?? [];
+    expect(linked().every((w) => w.worktree?.primaryWorkspaceId === "w3")).toBe(true);
+    await expect(r.call("forge", "pane.closeOrAsk", { id: "w3:p1" })).rejects.toMatchObject({ code: "busy" });
+    expect(await r.call("forge", "tab.closeOrAsk", { id: "w3:t1" })).toEqual({ outcome: "confirm", running: [], agents: ["copy"] });
+    expect(await r.call("forge", "tab.closeOrAsk", { id: "w3:t1", stop: true })).toEqual({ outcome: "closed" });
     r.clock.advance(300);
-    expect(r.state.hosts.forge?.state.workspaces.find((w) => w.id === "w3")?.tabs[0]?.panes.map((p) => p.id)).toEqual(["w3:p1"]);
-    expect(r.state.agents[agentKey("forge", "copy")]).toBeDefined();
+    expect(r.state.hosts.forge?.state.workspaces.find((w) => w.id === "w3")).toBeUndefined();
+    expect(r.state.agents[agentKey("forge", "copy")]).toBeUndefined();
+    expect(linked().map((w) => [w.id, w.worktree?.primaryWorkspaceId])).toEqual([
+      ["w9", undefined],
+      ["w14", undefined],
+    ]);
+    expect(await r.call("forge", "tab.closeOrAsk", { id: "w3:t1" })).toEqual({ outcome: "gone" });
     await expect(r.call("forge", "tab.close", { tabId: "nope" })).rejects.toMatchObject({ code: "not_found" });
   });
 

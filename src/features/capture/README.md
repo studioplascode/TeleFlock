@@ -9,15 +9,15 @@ opens) and **Share to TeleFlock** (Android share sheet).
 ```ts
 // prefill.ts — the prefilled-task entry point
 export function openPrefilledTask(task: PrefilledTask, place?: Place): Promise<void>; // Dispatch opens on `place` (or prefillPlace) with the task in its composer draft
-export function prefillPlace(i: PlaceInputs, about?: string): { target; repo: string | null }; // a task about github.com/o/r → a clone of it (current target, the Auto group, else the first host with one); else Dispatch's current target + last repo; repo null = none picked yet
+export function prefillPlace(i: PlaceInputs, about?: string): { target; repo: string | null }; // a task about github.com/o/r (gitlab.com/group/sub/name) → a clone of it (current target, the Auto group, else the first host with one); else Dispatch's current target + last repo; repo null = none picked yet
 export function applyWaiting(target, repo): Promise<void>;  // a task that came in before any repo was picked lands in the first thread picked
 export function moveToAgent(agentKey): void;                // "Send to agent…": what the task added to the Dispatch draft (as edited since) moves to that agent's composer
 export function dismissPrefill(): void; export function revealMain(): void;
 
 // task.ts — pure (capture.test.ts)
 export interface PrefilledTask { text; images: TaskImage[]; source: "share" | "capture"; repo? }
-export function githubRef(text): { repo: "github.com/o/r"; kind: "issue" | "pull"; number } | null;
-export function composeShared({ text?, subject? }): { text; repo? }; // subject leads (without " · GitHub"), never twice; a bare issue/PR link gets "GitHub issue o/r#12"
+export function forgeLink(text): { forge; repo: "github.com/o/r" | "gitlab.com/group/sub/name"; kind: "issue" | "pull"; number } | null; // the first GitHub issue/PR link, or GitLab issue/merge request (`/-/issues/12`, `/-/merge_requests/12`, any host, nested groups)
+export function composeShared({ text?, subject? }): { text; repo? }; // subject leads (without " · GitHub" / " · GitLab"), never twice; a bare link gets "GitHub issue o/r#12" or "GitLab merge request group/sub/name!7"
 export function mergeDraftText(existing, incoming): string;           // appended after a blank line, never twice
 export function imageFilesOf(images): File[];                          // base64 → File, so shares are scaled like pastes (attachImages)
 
@@ -95,15 +95,16 @@ export function QuickCaptureSettings({ index });         // Settings → Quick c
   and fires a `share` plugin event; `androidShare.ts` takes them (`take_shares`, also at start: a
   share can launch the app cold) and calls `openPrefilledTask` with `composeShared`'s text.
   Anything else shared is counted and named in a toast.
-- A shared GitHub issue or pull request link prefers a clone of its repository (learned remotes and
-  live workspaces, as Auto matches them); otherwise Dispatch's last repo. With no repo picked yet,
-  Dispatch asks and the task waits for the first pick.
+- A shared GitHub issue or pull request link, or a GitLab issue or merge request link (gitlab.com or a
+  self-managed host, nested groups: `gitlab.com/group/sub/name`), prefers a clone of its repository
+  (learned remotes and live workspaces, as Auto matches them); otherwise Dispatch's last repo. With no
+  repo picked yet, Dispatch asks and the task waits for the first pick.
 - The banner above the composer says where the task came from and offers **Send to agent…**: a
   picker over every agent (this repository's first, Needs you first) moves what the task added
   (text as edited, its images) into that agent's composer and opens the session, focused.
 
 ## Tests
 
-`bun test src/features/capture` — share text composition, GitHub refs, draft merging, placement
+`bun test src/features/capture` — share text composition, GitHub and GitLab links, draft merging, placement
 (current target, clones, Auto groups, learned remotes), the capture snapshot (targets, offline,
 recents, which questions number keys answer), accelerator recording/parsing/caps and clashes.

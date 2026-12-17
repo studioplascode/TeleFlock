@@ -111,16 +111,52 @@ const CORRECTION_RE = /([\w./-]+),?\s+(?:no,? wait|no no|scratch that|sorry|i me
 /** Where a new request starts. */
 const SENTENCE_RE = /\s+(?=(?:and also|and then|oh and|one more thing|and make sure)\b)|(?<!\band)\s+(?=(?:also|then|plus)\b)/i;
 
+/** An identifier as the words someone says (`DispatchComposer` → "dispatch composer"), lower case. */
+function spoken(term: string): string[] {
+  return term
+    .replace(/([a-z0-9])([A-Z])/g, "$1 $2")
+    .split(/[\s_\-./]+/)
+    .filter(Boolean)
+    .map((w) => w.toLowerCase());
+}
+
+/**
+ * The demo model's use of `<vocabulary>`: a listed name said as words is written as listed (`dispatch composer` →
+ * `DispatchComposer`), and a file named by its name, when one listed file has it and it is not ambiguous, becomes
+ * `@path`. Nothing else is touched.
+ */
+function spell(prompt: string, text: string): string {
+  const section = prompt.includes("<vocabulary>") ? inner(prompt, "vocabulary") : "";
+  const list = (label: string) => (new RegExp(`^${label}: (.*)$`, "m").exec(section)?.[1] ?? "").split(", ").filter(Boolean);
+  const escape = (s: string) => s.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+  let out = text;
+  for (const term of [...list("names"), ...list("typed lately")].sort((a, b) => b.length - a.length)) {
+    const words = spoken(term);
+    if (words.length < 2) continue;
+    out = out.replace(new RegExp(`\\b${words.map(escape).join("[\\s-]+")}\\b`, "gi"), term);
+  }
+  for (const f of list("files")) {
+    const name = f.split("/").pop() ?? "";
+    if (f.endsWith(" (ambiguous)") || !name) continue;
+    out = out.replace(new RegExp(`(^|\\s)${escape(name)}\\b`, "g"), `$1@${f}`);
+  }
+  return out;
+}
+
 /**
  * The demo `ramble` model: the transcript with fillers dropped, one-word self-corrections applied, spoken paths and
  * identifiers written out ("src slash net slash upload dot ts"), and capitalised sentences, split where a new
- * request starts.
+ * request starts; then spelled with the prompt's `<vocabulary>` (`spell`).
  */
 function ramble(prompt: string): string {
+  return spell(prompt, tidy(prompt));
+}
+
+function tidy(prompt: string): string {
   let t = inner(prompt, "transcript")
     .replace(/\s+/g, " ")
     .replace(/\s*\bslash\b\s*/gi, "/")
-    .replace(/\s+dot\s+(?=[a-z]{1,4}\b)/gi, ".")
+    .replace(/\s+(?:dot|punkt)\s+(?=[a-z]{1,4}\b)/gi, ".")
     .trim();
   for (let i = 0; i < 8 && CORRECTION_RE.test(t); i++) t = t.replace(CORRECTION_RE, "$2");
   t = t
@@ -172,12 +208,138 @@ function agentRename(prompt: string): string {
   return `Name: ${name}\nTitle: ${title}`;
 }
 
+/** What a tool's live line does, as the start of a summary line ("edit src/a.ts" → "Editing `src/a.ts`"). */
+const TOOL_VERB: Record<string, string> = {
+  edit: "Editing",
+  write: "Writing",
+  read: "Reading",
+  grep: "Searching for",
+  glob: "Listing",
+  find: "Looking for",
+  bash: "Running",
+  eval: "Running",
+  lsp: "Checking",
+  task: "Running subagents on",
+  browser: "Checking in the browser:",
+};
+/** Commands a live line starts with when the agent runs one. */
+const COMMAND_RE = /^(?:bun|bunx|npm|npx|pnpm|yarn|cargo|go|git|gh|make|pytest|python3?|node|docker|kubectl|terraform|tsc|vitest|jest)\b/;
+/** A live line that says only that the model is busy: nothing to tell. */
+const BUSY_RE = /^(?:thinking|waiting on the model|streaming|working)\W*$/i;
+/** First words of a task that asks for something: its goal reads "To …". */
+const ASK_VERBS: Record<string, true> = Object.fromEntries(
+  [
+    ...Object.keys(VERBS),
+    "build", "plan", "translate", "paginate", "profile", "fuzz", "load-test", "soak-test", "version", "redesign", "backfill", "let", "keep", "speed", "cut", "port",
+    "set", "ship", "test", "document", "migrate", "upgrade", "clean", "design", "draft", "publish", "release", "audit", "benchmark", "measure", "debug", "trace",
+    "collect", "scaffold", "go", "undo", "stream", "rank", "diff", "replay", "probe", "scan", "sweep", "summarize", "summarise", "list", "rewrite", "split", "merge",
+  ].map((w) => [w, true]),
+);
+/** A task that states a problem ("CI takes 6 minutes"): its goal reads "Because …". */
+const PROBLEM_RE = /\b(?:is|are|was|were|takes?|drops?|accepts?|opens?|fails?|flakes?|breaks?|crash(?:es)?|keeps|lacks?|has|have|doesn['’]t|don['’]t|can['’]t|won['’]t|isn['’]t|aren['’]t)\b/i;
+
+/** The first letter lowered, unless the first word is a name (`API`, `JSON`, `GitHub`, `J/K`). */
+function lowerFirst(text: string): string {
+  return /^[A-Z][a-z]/.test(text) ? text.charAt(0).toLowerCase() + text.slice(1) : text;
+}
+
+/**
+ * A live line or a tool call as what the agent is doing: a tool's verb, a command in code, a script, else (`plain`)
+ * the line itself; null for a line that only says the model is busy, or plain text when `plain` is off (a reply
+ * streaming mid-sentence says less than the todo in progress).
+ */
+function doing(raw: string, plain: boolean): string | null {
+  const text = (raw.replace(/^[-↳•\s]+/, "").split(" · ")[0] ?? "").replace(/\s+\((?:running|ok)\)$/, "").trim();
+  if (!text || BUSY_RE.test(text)) return null;
+  if (text.startsWith("#")) return `Running a shell script (${text.replace(/^#+\s*/, "")})`;
+  const [first = "", ...rest] = text.split(/[\s:]+/);
+  const what = text.slice(first.length).replace(/^[\s:]+/, "").trim();
+  const verb = TOOL_VERB[first.toLowerCase()];
+  if (verb && what) return `${verb} ${verb === "Running" || (/[/.]/.test(what) && !/\s/.test(what)) ? `\`${what}\`` : what}`;
+  if (COMMAND_RE.test(text)) return `Running \`${text}\``;
+  if (!plain) return null;
+  return rest.length ? sentenceCase(text.replace(/[.…]+$/, "")) : `Working: ${text}`;
+}
+
+/** Why it works, from its goal or task: "To …" for a request, "Because …" for a problem, else what it is part of. */
+function purpose(task: string): string {
+  // "Spike: stream herdr events over SSE" asks to stream them
+  const text = /^[\w-]+:\s+(\S.*)$/.exec(task.trim())?.[1] ?? task.trim();
+  const title = titleOf(text, 12);
+  const verb = (title.split(/\s+/)[0] ?? "").toLowerCase();
+  if (ASK_VERBS[verb]) return `To ${lowerFirst(title)}`;
+  return PROBLEM_RE.test(title) ? `Because ${lowerFirst(title)}` : `Part of: ${lowerFirst(title)}`;
+}
+
+/**
+ * The demo model's hover-card summary (`agentSummary`, `@/core/ai`'s `agentSummaryPrompt` / `subagentSummaryPrompt`):
+ * what it does now (its question, its live line, its newest tool call, the todo in progress, else its recap), why
+ * (its goal, assignment or first prompt, else its parent's work), and what comes next (the next open todo) or how far
+ * along it is (its own estimate, the todos done).
+ */
+function agentSummary(prompt: string): string {
+  const tag = (name: string) => (prompt.includes(`<${name}>`) ? inner(prompt, name).trim() : "");
+  const facts = `${tag("agent")}\n${tag("subagent")}`;
+  const activity = tag("latest-activity");
+  const todos = tag("todos").split("\n").map((l) => l.trim());
+  const status = `${line(facts, "State") ?? line(facts, "Status") ?? ""} ${line(facts, "Progress") ?? ""}`;
+  const [waiting = "", detail] = tag("waiting-on")
+    .split("\n")
+    .map((l) => l.trim())
+    .filter(Boolean);
+  // an approval: "Allow tool: bash" over the command it wants to run
+  const allow = /^Allow (?:tool: )?(\w+)\s*(.*)$/.exec(waiting);
+  const approval = allow && (allow[2] || detail || allow[1]);
+  const current = todos.find((l) => l.endsWith("(in progress)"))?.replace(/^- \[ \] /, "").replace(/ \(in progress\)$/, "");
+  const lastTool = activity
+    .split("\n")
+    .filter((l) => l.startsWith("- "))
+    .at(-1);
+  const now = line(activity, "Now");
+  const recap = line(activity, "Recap");
+  const state = status.trim();
+  const idle = /^(?:To review|Done|Ended|Failed|Stopped|Waiting for prompt)/.test(state);
+  const sub = !!tag("subagent");
+  // a tool or command it runs, else the todo in progress, else what it writes
+  const tool = idle ? null : ((now && doing(now, false)) ?? (lastTool && doing(lastTool, false)) ?? null);
+  const said = idle || !now ? null : doing(now, true);
+  const first =
+    approval ? `Waiting for your OK to run \`${approval}\``
+    : waiting ? `Waiting for your answer: ${titleOf(waiting, 12)}`
+    : tool ? tool
+    : !idle && current ? `Working on ${lowerFirst(current)}`
+    : said ? said
+    : recap ? (recap.split(/(?<=[.!?])\s/)[0] ?? recap)
+    : /^Failed/.test(state) ? "Stopped with an error before finishing its assignment"
+    : /^Waiting for prompt/.test(state) ? "Waiting for its first prompt"
+    : idle && now ? `Finished: ${lowerFirst(now)}`
+    : idle && sub ? "Finished its assignment and handed the result to its parent"
+    : /^Done/.test(state) ? "Marked done; nothing runs now"
+    : idle ? "Finished its last turn; the result waits for your review"
+    : "Getting started on its task";
+  const why = tag("goal") || tag("assignment") || tag("first-prompt") || tag("parent-work") || line(facts, "Title") || "";
+  const next = todos.find((l) => l.startsWith("- [ ] ") && !l.includes("(in progress)") && !l.includes("(blocked"))?.slice(6);
+  const counts = todos.flatMap((l) => {
+    const m = /\((\d+)\/(\d+) done\)$/.exec(l);
+    return m ? [[Number(m[1]), Number(m[2])] as const] : [];
+  });
+  const [done, total] = counts.reduce<[number, number]>(([d, t], [a, b]) => [d + a, t + b], [0, 0]);
+  const pct = /about (\d+)% done/.exec(status)?.[1];
+  const third =
+    next ? `Next: ${lowerFirst(next)}${total ? ` (${done} of ${total} todos done)` : ""}`
+    : pct ? `About ${pct}% done by its own estimate`
+    : total ? `${done} of ${total} todos done`
+    : "";
+  return [first, why && purpose(why), third].filter(Boolean).join("\n");
+}
+
 /** The demo model's answer for one `ai.complete` task. */
 export function demoAiComplete(task: string, prompt: string): Omit<AiCompleteResult, "ms"> {
   const text =
     task === "branch" ? branch(prompt)
     : task === "agentName" ? agentName(prompt)
     : task === "agentRename" ? agentRename(prompt)
+    : task === "agentSummary" ? agentSummary(prompt)
     : task === "commit" ? commit(prompt)
     : task === "pr" ? pr(prompt)
     : task === "templateName" ? templateName(prompt)

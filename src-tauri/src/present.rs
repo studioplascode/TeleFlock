@@ -116,7 +116,8 @@ pub enum ToastEvent {
 
 pub type Sink = std::sync::Arc<dyn Fn(ToastEvent) + Send + Sync>;
 
-/// "3 running · 2 need you" (tray tooltip, Android keep-alive text).
+/// "3 running · 2 need you" (the tray's tooltip).
+#[cfg(any(desktop, test))]
 pub fn summary(running: u32, needs: u32) -> String {
     match (running, needs) {
         (0, 0) => "All quiet".to_owned(),

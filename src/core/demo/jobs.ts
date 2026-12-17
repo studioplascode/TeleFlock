@@ -1,10 +1,11 @@
 /**
  * Demo background jobs (`jobs.*`) and services (`services.*`): the first omp agent that works runs
  * a test suite in the background (omp's widget counts the tests) and a subagent task, then waits
- * for them; its dev server and omp's shared browser run under the daemon broker.
+ * for them; its dev server and omp's shared browser run under omp's daemon (`DemoServices`).
  */
-import type { Agent, Job, JobsSummary, JobsView, Service, ServiceList, ServiceLogs } from "../gen";
+import type { Agent, Job, JobsSummary, JobsView } from "../gen";
 import { apiError } from "../errors";
+import { DemoServices } from "./services";
 
 const TOTAL_TESTS = 190;
 const HOME = "/home/demo";
@@ -20,10 +21,12 @@ export class DemoJobs {
   private agentId?: string;
   private started = 0;
   private cancelled = new Map<string, number>();
-  private stopped = new Map<string, number>();
   private last = "";
+  private readonly services: DemoServices;
 
-  constructor(private readonly env: Env) {}
+  constructor(private readonly env: Env) {
+    this.services = new DemoServices({ now: () => env.now(), owner: () => this.agentId });
+  }
 
   /** Advance the simulation; the card summary follows. */
   tick(): void {
@@ -61,20 +64,8 @@ export class DemoJobs {
         this.tick();
         return this.view(new Set());
       }
-      case "services.list":
-        return this.services();
-      case "services.logs":
-        return { text: this.logOf(String(p.name)), state: this.services().scopes.flatMap((s) => s.services).find((s) => s.name === p.name)?.state, at: this.env.now() } satisfies ServiceLogs;
-      case "services.stop":
-      case "services.kill":
-      case "services.restart": {
-        const s = this.services().scopes.flatMap((x) => x.services).find((x) => x.name === p.name);
-        if (!s) throw apiError("not_found", `Unknown daemon ${String(p.name)}`);
-        if (method === "services.restart") this.stopped.delete(s.name);
-        else this.stopped.set(s.name, this.env.now());
-        return this.services().scopes.flatMap((x) => x.services).find((x) => x.name === p.name);
-      }
       default:
+        if (method.startsWith("services.")) return this.services.call(method, p);
         throw apiError("unknown_method", `Unknown method ${method}`);
     }
   }
@@ -124,48 +115,5 @@ export class DemoJobs {
     };
     const jobs = [tests, sub].sort((a, b) => Number(a.status !== "running") - Number(b.status !== "running"));
     return { jobs, waiting: jobs.some((j) => j.status === "running") && t > 20_000, at: now };
-  }
-
-  private services(): ServiceList {
-    const now = this.env.now();
-    const svc = (name: string, extra: Partial<Service>): Service => {
-      const stoppedAt = this.stopped.get(name);
-      return {
-        name,
-        id: `demo-${name}`,
-        state: stoppedAt ? "exited" : "ready",
-        createdAt: now - 3_600_000,
-        startedAt: now - 3_600_000,
-        exitedAt: stoppedAt,
-        exitCode: stoppedAt ? 143 : undefined,
-        restartCount: 0,
-        outputBytes: 4_096,
-        persist: false,
-        detached: false,
-        supervised: true,
-        ports: [],
-        ...extra,
-        ...(stoppedAt ? { pid: undefined, ports: [] } : {}),
-      };
-    };
-    return {
-      at: now,
-      scopes: [
-        {
-          kind: "project",
-          runtimeDir: `${HOME}/.omp/run/daemons/6d190fd66d150fe4`,
-          projectDir: `${HOME}/flock/web`,
-          brokerPid: 4100,
-          services: [
-            svc("web", { pid: 4122, owner: undefined, agentId: this.agentId, readyMatch: "  ➜  Local:   http://127.0.0.1:5173/", command: "/bin/bash -l -c bunx vite --host 127.0.0.1 --port 5173", cwd: `${HOME}/flock/web`, ports: [5173] }),
-            svc("omp.browser.headless", { pid: 4130, command: `${HOME}/.omp/puppeteer/chrome --headless=new`, cwd: `${HOME}/flock/web`, ports: [42881] }),
-          ],
-        },
-      ],
-    };
-  }
-
-  private logOf(name: string): string {
-    return name === "web" ? "  VITE v7.1.3  ready in 412 ms\n\n  ➜  Local:   http://127.0.0.1:5173/\n  ➜  press h + enter to show help\n" : "DevTools listening on ws://127.0.0.1:42881/devtools/browser/1126d2ab\n";
   }
 }

@@ -44,9 +44,11 @@ describe("demo resume", () => {
     const r = rig();
     const before = await r.call<SessionSnapshot>("session.open", { agentId: "bench" });
     const users = before.items.filter((i) => i.kind === "user").length;
+    expect(r.state.agents[key("bench")]?.omp?.retryable).toBe(true);
     expect(await r.call<RetryResult>("agent.retry", { agentId: "bench" })).toEqual({ started: true, via: "retry" });
     expect(r.state.agents[key("bench")]?.column).toBe("running");
-    expect(await r.call<RetryResult>("agent.retry", { agentId: "bench" })).toEqual({ started: false, via: "retry" });
+    // F5 while it works, as omp's mid-request F5: the request in flight goes out again; no turn starts over
+    expect(await r.call<RetryResult>("agent.retry", { agentId: "bench" })).toEqual({ started: true, via: "request" });
     r.clock.advance(10_000);
     const after = await r.call<SessionSnapshot>("session.open", { agentId: "bench" });
     expect(after.items.filter((i) => i.kind === "user").length).toBe(users);

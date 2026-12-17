@@ -1,5 +1,5 @@
 import { describe, expect, test } from "bun:test";
-import type { Agent, McpReload, PluginCatalog, PluginList, PluginsChanged, SkillList, SkillSearchResult, SkillsChanged } from "../gen";
+import type { Agent, McpReload, PluginCatalog, PluginList, PluginsChanged, SkillArchive, SkillList, SkillSearchResult, SkillsChanged } from "../gen";
 import { ManualClock } from "./clock";
 import { DemoEngine } from "./engine";
 import { DemoPlugins, type PluginsHostEnv } from "./plugins";
@@ -24,10 +24,11 @@ const EVERY_SESSION: McpReload = { reloaded: 1, queued: 1, restartNeeded: 1, err
 const REPO_SESSIONS: McpReload = { reloaded: 1, queued: 1, restartNeeded: 0, errors: [] };
 const NONE: McpReload = { reloaded: 0, queued: 0, restartNeeded: 0, errors: [] };
 
-/** A forge-like demo host on a manual clock; `knob` plays `?demo&plugins=…`. */
+/** A forge-like demo host on a manual clock; `knob` plays `?demo&plugins=…`; `uploads`: finished uploads by id. */
 function rig(knob: PluginsHostEnv["knob"] = null) {
   const clock = new ManualClock();
-  const plugins = new DemoPlugins({ supported: true, clock, home: HOME, agents: () => AGENTS, ompVersion: () => "18.13.3", knob });
+  const uploads = new Map<string, { path: string; size: number }>();
+  const plugins = new DemoPlugins({ supported: true, clock, home: HOME, agents: () => AGENTS, ompVersion: () => "18.13.3", knob, upload: (id) => uploads.get(id) });
   /** Calls a method and moves the clock past hostd's time for it; a refused call rejects. */
   const call = async <T,>(method: string, params: Record<string, unknown> = {}, ms = 6000): Promise<T> => {
     let answer: Promise<T>;
@@ -39,7 +40,7 @@ function rig(knob: PluginsHostEnv["knob"] = null) {
     clock.advance(ms);
     return answer;
   };
-  return { clock, call };
+  return { clock, call, uploads };
 }
 
 const names = (list: SkillList) => list.skills.map((s) => s.name);
@@ -52,8 +53,10 @@ describe("demo skills", () => {
     const r = rig();
     const list = await r.call<SkillList>("skills.list");
     expect(names(list).sort()).toEqual(
-      ["changelog", "commit-style", "flaky-tests", "frontend-design", "pdf", "release-notes", "review-checklist", "sql-review", "web-research", "xlsx"].sort(),
+      ["brand-voice", "changelog", "commit-style", "flaky-tests", "frontend-design", "pdf", "release-notes", "review-checklist", "sql-review", "web-research", "xlsx"].sort(),
     );
+    expect(skill(list, "brand-voice")?.uploaded?.archive).toBe("brand-voice.skill");
+    expect(list.archives).toBe(true);
     expect(new Set(list.skills.map((s) => s.provider))).toEqual(new Set(["native", "omp-managed", "claude", "codex", "agents", "skillshare", "claude-plugins"]));
     expect(skill(list, "xlsx")?.enabled).toBe(false);
     expect(skill(list, "commit-style")?.hidden).toBe(true);
@@ -160,6 +163,46 @@ describe("demo skills", () => {
     const second = await r.call<SkillSearchResult>("skills.search", { query: "e", page: 2 });
     expect([first.perPage, first.hits.length, first.total]).toEqual([6, 6, first.hits.length + second.hits.length]);
     await expect(r.call("skills.search", { query: " " })).rejects.toMatchObject({ code: "invalid_params" });
+  });
+});
+
+describe("demo skills from an archive", () => {
+  test("an archive's skills: conflicts per scope, a problem, scripts asked about, replace only when asked", async () => {
+    const r = rig();
+    r.uploads.set("up_1", { path: `${HOME}/.teleflock/uploads/2026-12-16/team-skills.zip`, size: 48_000 });
+    const seen = await r.call<SkillArchive>("skills.inspectArchive", { uploadId: "up_1", cwd: REPO });
+    expect(seen.skills.map((s) => [s.name, !!s.problem, s.conflicts.map((c) => c.scope)])).toEqual([
+      ["release-notes", false, ["user"]],
+      ["pdf-forms", false, []],
+      ["api-review", false, []],
+      ["Draft Emails", true, []],
+    ]);
+    expect([seen.archive, seen.leftOut]).toEqual(["team-skills.zip", ["README.md", "LICENSE"]]);
+
+    const where = { uploadId: "up_1", scope: "user" };
+    await expect(r.call("skills.installArchive", { ...where, names: ["pdf-forms"] })).rejects.toMatchObject({ code: "scripts_need_consent", message: expect.stringContaining("pdf-forms ships scripts:\n  scripts/fill_form.py (executable)") });
+    await expect(r.call("skills.installArchive", { ...where, names: ["release-notes"] })).rejects.toMatchObject({ code: "skill_exists" });
+    await expect(r.call("skills.installArchive", { ...where, names: ["Draft Emails"] })).rejects.toMatchObject({ code: "skill_invalid" });
+    // Replacing only what the review showed.
+    const shown = { "release-notes": seen.skills[0]?.conflicts.map((c) => c.path) ?? [] };
+    await expect(r.call("skills.installArchive", { ...where, names: ["release-notes"], replace: true, allowScripts: true })).rejects.toMatchObject({ code: "skill_exists", message: expect.stringContaining("the review didn't show it") });
+    const done = await r.call<SkillsChanged>("skills.installArchive", { ...where, names: ["release-notes", "pdf-forms"], replace: true, replacing: shown, allowScripts: true });
+    expect([done.changes, done.reload]).toEqual([["release-notes: replaced (4 files)", "+ pdf-forms (9 files)"], EVERY_SESSION]);
+    expect(done.list.skills.filter((s) => s.name === "release-notes").map((s) => s.uploaded?.archive)).toEqual(["team-skills.zip"]);
+    expect(skill(done.list, "pdf-forms")).toMatchObject({ provider: "native", level: "user", path: `${HOME}/.omp/agent/skills/pdf-forms/SKILL.md` });
+
+    // Into the project: its own folder, its sessions.
+    const project = await r.call<SkillsChanged>("skills.installArchive", { uploadId: "up_1", scope: "project", cwd: REPO, names: ["api-review"] });
+    expect([skill(project.list, "api-review")?.path, project.reload]).toEqual([`${REPO}/.omp/skills/api-review/SKILL.md`, REPO_SESSIONS]);
+    await expect(r.call("skills.inspectArchive", { uploadId: "up_gone" })).rejects.toMatchObject({ code: "not_found" });
+  });
+
+  test("only uploaded skills are removed, by deleting their folder", async () => {
+    const r = rig();
+    const list = await r.call<SkillList>("skills.list");
+    const gone = await r.call<SkillsChanged>("skills.removeUploaded", { path: skill(list, "brand-voice")?.path });
+    expect([gone.changes, gone.reload, skill(gone.list, "brand-voice")]).toEqual([["- brand-voice"], EVERY_SESSION, undefined]);
+    await expect(r.call("skills.removeUploaded", { path: skill(list, "release-notes")?.path })).rejects.toMatchObject({ code: "invalid_params" });
   });
 });
 

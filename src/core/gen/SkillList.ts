@@ -22,4 +22,8 @@ cwd?: string,
 /**
  * When the registry was asked about newer versions (`updates: true`).
  */
-updatesCheckedAt?: number, ompVersion?: string, };
+updatesCheckedAt?: number, ompVersion?: string, 
+/**
+ * The host installs skills from uploaded archives (`skills.inspectArchive`, hosts ≥ 0.10.0).
+ */
+archives?: boolean, };

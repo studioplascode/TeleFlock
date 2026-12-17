@@ -2,23 +2,24 @@ import { MotionConfig } from "motion/react";
 import { type ReactNode, useLayoutEffect } from "react";
 import { useMediaQuery } from "../lib/hooks";
 import { useWindowActive } from "../lib/windowActive";
-import { type MotionLevel, REDUCED_QUERY, motionAttribute, resolveReduced, useMotionPreference } from "./preference";
+import { type MotionLevel, REDUCED_QUERY, effectivePreference, motionAttribute, resolveReduced, useMotionPreference } from "./preference";
 import { spring } from "./springs";
 
 /**
  * True when motion is *reduced* (Settings → Motion → Reduced, or the OS prefers-reduced-motion):
  * no loops, no tilt, no scrolling heartbeat. The default Calm level is not reduced; ask
- * `useMotionLevel()` when Calm and Lively must differ.
+ * `useMotionLevel()` when Calm and Lively must differ. Like every hook here it follows the level in
+ * force, which may change with the power source (`effectivePreference`).
  */
 export function useCalmMotion(): boolean {
-  const preference = useMotionPreference((s) => s.preference);
+  const preference = useMotionPreference(effectivePreference);
   const systemReduced = useMediaQuery(REDUCED_QUERY);
   return resolveReduced(preference, systemReduced);
 }
 
 /** Resolved motion level, the same value as html[data-motion]: "reduced" | "calm" | "full". */
 export function useMotionLevel(): MotionLevel {
-  const preference = useMotionPreference((s) => s.preference);
+  const preference = useMotionPreference(effectivePreference);
   const systemReduced = useMediaQuery(REDUCED_QUERY);
   return motionAttribute(preference, systemReduced);
 }
@@ -30,7 +31,7 @@ export function useMotionLevel(): MotionLevel {
  * Reduced animates nothing.
  */
 export function useLivelyMotion(): boolean {
-  return useMotionPreference((s) => s.preference) === "full";
+  return useMotionPreference(effectivePreference) === "full";
 }
 
 /**
@@ -40,7 +41,7 @@ export function useLivelyMotion(): boolean {
  * while the window is inactive, transform and layout animations jump to their end as under Reduced.
  */
 export function MotionProvider({ children }: { children: ReactNode }) {
-  const preference = useMotionPreference((s) => s.preference);
+  const preference = useMotionPreference(effectivePreference);
   const systemReduced = useMediaQuery(REDUCED_QUERY);
   const active = useWindowActive();
   const calm = resolveReduced(preference, systemReduced);

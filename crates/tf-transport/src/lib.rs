@@ -7,6 +7,9 @@
 //! * [`HostKind::Local`]: `tokio::process`, no shell.
 //! * [`HostKind::Wsl`]: `wsl.exe -d <distro> --exec …` through the local transport.
 //!
+//! SSH dials through an embedded Tailscale node instead of the OS network when
+//! [`ConnectOptions::tailnet`] is set ([`tailnet`]).
+//!
 //! See `README.md` for the API contract.
 
 use std::net::IpAddr;
@@ -23,13 +26,15 @@ mod error;
 mod local;
 pub mod quote;
 mod ssh;
+pub mod tailnet;
 mod wsl;
 #[cfg(test)]
 mod test_support;
 
-pub use error::TransportError;
+pub use error::{TAILNET_REFUSED, TAILNET_TIMED_OUT, TransportError};
 pub use local::LocalTransport;
 pub use ssh::{SshTransport, check_private_key};
+pub use tailnet::{NodeOptions, NodeState, NodeStatus, TailnetDialer, TailnetNode, TailnetStream};
 pub use wsl::{WslKeepalive, WslTransport, list_distros, parse_distros};
 
 /// A connection to one host.
@@ -215,7 +220,7 @@ pub enum TransportEvent {
 }
 
 /// App-provided connection settings.
-#[derive(Debug, Clone)]
+#[derive(Clone)]
 pub struct ConnectOptions {
     /// OpenSSH-format known_hosts file for host key pinning.
     pub known_hosts: PathBuf,
@@ -241,6 +246,28 @@ pub struct ConnectOptions {
     /// imported key (when the profile has no `key_path`) and the key's passphrase. Debug output
     /// redacts them.
     pub secrets: HostSecrets,
+    /// `Some`: SSH dials through this embedded Tailscale node (no OS DNS or TCP); `None`: through
+    /// the OS network.
+    pub tailnet: Option<Arc<dyn TailnetDialer>>,
+}
+
+impl std::fmt::Debug for ConnectOptions {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("ConnectOptions")
+            .field("known_hosts", &self.known_hosts)
+            .field("host_key_policy", &self.host_key_policy)
+            .field("resolve_timeout", &self.resolve_timeout)
+            .field("connect_timeout", &self.connect_timeout)
+            .field("handshake_timeout", &self.handshake_timeout)
+            .field("auth_timeout", &self.auth_timeout)
+            .field("ping_interval", &self.ping_interval)
+            .field("ping_timeout", &self.ping_timeout)
+            .field("ping_max_misses", &self.ping_max_misses)
+            .field("wsl_start_timeout", &self.wsl_start_timeout)
+            .field("secrets", &self.secrets)
+            .field("tailnet", &self.tailnet.as_ref().map(|_| "TailnetDialer"))
+            .finish()
+    }
 }
 
 impl ConnectOptions {
@@ -257,6 +284,7 @@ impl ConnectOptions {
             ping_max_misses: 3,
             wsl_start_timeout: Duration::from_secs(90),
             secrets: HostSecrets::default(),
+            tailnet: None,
         }
     }
 }

@@ -20,12 +20,28 @@
     </queries>
 
     <application>
-        <!-- Holds the process (and the in-process Rust core + SSH sessions) at foreground
-             priority while keepAlive is on. remoteMessaging has no runtime cap (dataSync: 6 h). -->
+        <!-- Keep me posted: holds the process (and the in-process Rust core, its SSH links and the
+             embedded Tailscale node) at foreground priority, also after TeleFlock is closed from
+             recents. remoteMessaging has no runtime cap (dataSync: 6 h). -->
         <service
-            android:name="dev.teleflock.android.KeepAliveService"
+            android:name="dev.teleflock.android.KeepPostedService"
             android:exported="false"
+            android:stopWithTask="false"
             android:foregroundServiceType="remoteMessaging" />
+        <!-- Quick Settings tile "Keep me posted". Exported for the system only (the permission). -->
+        <service
+            android:name="dev.teleflock.android.KeepPostedTile"
+            android:exported="true"
+            android:icon="@drawable/tf_tile_keep_posted"
+            android:label="Keep me posted"
+            android:permission="android.permission.BIND_QUICK_SETTINGS_TILE">
+            <intent-filter>
+                <action android:name="android.service.quicksettings.action.QS_TILE" />
+            </intent-filter>
+            <meta-data
+                android:name="android.service.quicksettings.TOGGLEABLE_TILE"
+                android:value="true" />
+        </service>
         <!-- Notification buttons and inline replies; explicit intents only. -->
         <receiver
             android:name="dev.teleflock.android.ActionReceiver"

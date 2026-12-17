@@ -11,11 +11,17 @@
 //!   install|uninstall|enable|disable|upgrade|marketplace …`), without a shell or TTY, in the
 //!   project folder or an empty one, one change at a time. Skill switches write omp's
 //!   `disabledExtensions` (`skill:<name>`) through `omp config set`.
+//! - **Skills from an archive** (`archive.rs`): an uploaded `.zip` / `.skill` is read without
+//!   unpacking it, then the chosen skills are unpacked as plain folders in omp's skill folders
+//!   (`<agent dir>/skills`, `<project>/.omp/skills`), checked and swapped into place atomically;
+//!   `frontmatter.rs` reads their SKILL.md as omp does.
 //! - **Running sessions** get installs, updates, removals and plugin switches through omp's
 //!   `/reload-plugins` (`ops/mcp/reload.rs`); omp applies `disabledExtensions` by itself (it
 //!   watches its config file).
 
+mod archive;
 mod cli;
+mod frontmatter;
 mod packages;
 mod skills;
 #[cfg(all(test, unix))]
@@ -61,6 +67,9 @@ pub async fn handle(ctx: &Ctx, req: HostMethod) -> Result<Value, ApiError> {
         HostMethod::SkillsUpdate(p) => to_value(skills::update(ctx, &pl, p).await?),
         HostMethod::SkillsRemove(p) => to_value(skills::remove(ctx, &pl, p).await?),
         HostMethod::SkillsSetEnabled(p) => to_value(skills::set_enabled(ctx, &pl, p).await?),
+        HostMethod::SkillsInspectArchive(p) => to_value(archive::inspect(ctx, &pl, p).await?),
+        HostMethod::SkillsInstallArchive(p) => to_value(archive::install(ctx, &pl, p).await?),
+        HostMethod::SkillsRemoveUploaded(p) => to_value(archive::remove(ctx, &pl, p).await?),
         HostMethod::PluginsListReq(p) => to_value(packages::list(&pl, folder(p.cwd.as_deref())?.as_deref()).await?),
         HostMethod::PluginsDiscover(p) => to_value(packages::discover(&pl, p).await?),
         HostMethod::PluginsInstall(p) => to_value(packages::install(ctx, &pl, p).await?),

@@ -1,23 +1,31 @@
 import { useEffect } from "react";
-import { inSessionScope } from "../context";
-import { retryTurn } from "./actions";
+import { agentKey, getRoute, useUi } from "@/core";
+import { retrySubagent, retryTurn } from "./actions";
+import { resumeTargetAt } from "./target";
 import { isResumeKey } from "./words";
 
 /**
- * omp's retry keys in a session view: F5 and Alt+R while focus is inside an element whose
- * `data-session-root` is this agent's key, or on nothing at all for the route's session
- * (`fallback`). They always `preventDefault()` (the webview never reloads) and run even when the
- * Resume button isn't shown: the answer then says there was nothing to resume, like omp's own F5.
+ * omp's retry keys, F5 and Alt+R, anywhere in the window (mounted once, in `App`): they resume the
+ * agent or subagent focus is on ([`resumeTargetAt`]; else the open session's agent, or the board's
+ * selected card), as omp's F5 does for the session its terminal shows: the failed or stopped turn
+ * runs again, or the provider request in flight is sent again. They `preventDefault()` whenever
+ * they act (the webview never reloads: WebView2 binds F5 to reload) and run even where no Resume
+ * shows: the answer then says why, like omp's "Nothing to retry". A terminal keeps them for the
+ * program in it, the embedded browser keeps F5 for its page (both handle the key themselves).
  */
-export function useResumeKeys(agentKey: string, fallback: boolean): void {
+export function useResumeKeys(): void {
   useEffect(() => {
     const onKey = (e: KeyboardEvent) => {
       if (e.defaultPrevented || e.isComposing || !isResumeKey(e)) return;
-      if (!inSessionScope(e.target instanceof Element ? e.target : null, agentKey, fallback)) return;
+      const route = getRoute();
+      const context = route.name === "agent" ? agentKey(route.hostId, route.agentId) : route.name === "board" ? useUi.getState().selectedKey : null;
+      const t = resumeTargetAt(e.target instanceof Element ? e.target : null, e.key !== "F5", context);
+      if (!t) return;
       e.preventDefault();
-      if (!e.repeat) void retryTurn(agentKey);
+      if (e.repeat) return;
+      void (t.subagent ? retrySubagent(t.key, t.subagent) : retryTurn(t.key));
     };
     window.addEventListener("keydown", onKey);
     return () => window.removeEventListener("keydown", onKey);
-  }, [agentKey, fallback]);
+  }, []);
 }

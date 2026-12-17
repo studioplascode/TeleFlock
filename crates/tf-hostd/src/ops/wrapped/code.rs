@@ -6,7 +6,9 @@
 //!   `user.email` (agents commit as you); commits GitHub made (web merges, squashes) and lock
 //!   files' lines are left out, binary files count no lines;
 //! - pull requests: `gh pr list --state merged --author @me` (the repository's GitHub remote),
-//!   merged within the window.
+//!   merged within the window; a repository on GitLab (architecture §3.41): its merge requests
+//!   merged within the window that the signed-in glab account opened (`glab api`, `GET /user`'s
+//!   username as `author_username`).
 //!
 //! Gathering runs in the background, one at a time per (herdr session, window); its result is
 //! kept [`FRESH`] and shared by every request meanwhile. A request waits [`WAIT`] at most.
@@ -22,6 +24,8 @@ use tf_proto::{Millis, WrappedCode, WrappedCommit, WrappedPr, WrappedRepo};
 use tokio::sync::watch;
 use tokio_util::sync::CancellationToken;
 
+use crate::forge::cli::{self as forge_cli, GlabDown};
+use crate::forge::{self, gitlab};
 use crate::ops::git::{self, RepoTop};
 use crate::util::now_ms;
 
@@ -155,11 +159,17 @@ struct RepoFacts {
 #[derive(Debug, Clone, PartialEq)]
 pub(super) enum PrOutcome {
     Merged(Vec<WrappedPr>),
-    /// The repository has no GitHub remote.
+    /// The repository is on neither GitHub nor GitLab.
     NotGitHub,
     NoGh,
     SignedOut,
     Failed(String),
+    /// On GitLab, and glab is not installed …
+    NoGlab,
+    /// … or not signed in to its host.
+    GlabSignedOut,
+    /// On GitLab, and this lookup failed.
+    GitlabFailed(String),
 }
 
 async fn gather(dirs: &[PathBuf], since: Millis, until: Millis) -> Facts {
@@ -221,8 +231,8 @@ pub(super) fn merge_prs(outcomes: Vec<(String, PrOutcome)>) -> (Option<Vec<Wrapp
     }
     let mut merged: Vec<WrappedPr> = Vec::new();
     let mut answered = false;
-    let (mut no_gh, mut signed_out) = (false, false);
-    let mut failed: Vec<String> = Vec::new();
+    let (mut no_gh, mut signed_out, mut no_glab, mut glab_signed_out) = (false, false, false, false);
+    let (mut failed, mut gitlab_failed): (Vec<String>, Vec<String>) = (Vec::new(), Vec::new());
     for (name, o) in outcomes {
         match o {
             PrOutcome::Merged(prs) => {
@@ -237,20 +247,35 @@ pub(super) fn merge_prs(outcomes: Vec<(String, PrOutcome)>) -> (Option<Vec<Wrapp
             PrOutcome::NoGh => no_gh = true,
             PrOutcome::SignedOut => signed_out = true,
             PrOutcome::Failed(_) => failed.push(name),
+            PrOutcome::NoGlab => no_glab = true,
+            PrOutcome::GlabSignedOut => glab_signed_out = true,
+            PrOutcome::GitlabFailed(_) => gitlab_failed.push(name),
         }
     }
     merged.sort_by(|a, b| b.merged_at.cmp(&a.merged_at).then(a.url.cmp(&b.url)));
     failed.sort();
-    let note = if no_gh {
+    gitlab_failed.sort();
+    let github = if no_gh {
         Some("The GitHub CLI (gh) is not installed on this host: install it and run `gh auth login` to count merged pull requests.".to_string())
     } else if signed_out {
         Some("gh is not signed in on this host: run `gh auth login` there to count merged pull requests.".to_string())
     } else if !failed.is_empty() {
         Some(format!("GitHub did not answer for {}.", failed.join(", ")))
-    } else if !answered {
-        Some("None of the repositories the agents worked in is on GitHub.".to_string())
     } else {
         None
+    };
+    let gitlab = if no_glab {
+        Some("The GitLab CLI (glab) is missing on this host: install it and sign in to GitLab from Host setup to count merged merge requests.".to_string())
+    } else if glab_signed_out {
+        Some("glab is not signed in to GitLab on this host: sign in from Host setup to count merged merge requests.".to_string())
+    } else if !gitlab_failed.is_empty() {
+        Some(format!("GitLab did not answer for {}.", gitlab_failed.join(", ")))
+    } else {
+        None
+    };
+    let note = match (github, gitlab) {
+        (Some(a), Some(b)) => Some(format!("{a} {b}")),
+        (a, b) => a.or(b).or_else(|| (!answered).then(|| "None of the repositories the agents worked in is on GitHub or GitLab.".to_string())),
     };
     (answered.then_some(merged), note)
 }
@@ -313,6 +338,9 @@ pub(super) fn is_lock_file(path: &str) -> bool {
 }
 
 async fn prs(top: &Path, since: Millis, until: Millis, gh: bool) -> PrOutcome {
+    if let Some(repo) = forge::gitlab_repo(top).await {
+        return gitlab_mrs(top, &repo, since, until).await;
+    }
     if !gh {
         return PrOutcome::NoGh;
     }
@@ -322,7 +350,7 @@ async fn prs(top: &Path, since: Millis, until: Millis, gh: bool) -> PrOutcome {
     };
     let search = format!("merged:>={day}");
     let args = ["pr", "list", "--state", "merged", "--author", "@me", "--search", search.as_str(), "--json", "number,title,url,mergedAt", "--limit", "100"];
-    let out = match crate::ops::gh::gh(top, &args, GH_TIMEOUT).await {
+    let out = match crate::forge::cli::gh(top, &args, GH_TIMEOUT).await {
         Ok(o) => o,
         Err(e) => return PrOutcome::Failed(e.message),
     };
@@ -363,6 +391,74 @@ pub(super) fn parse_prs(v: &Value, since: Millis, until: Millis) -> Vec<WrappedP
                 title: p.get("title").and_then(Value::as_str).unwrap_or_default().to_string(),
                 url,
                 merged_at,
+                forge: None,
+            })
+        })
+        .collect()
+}
+
+/// The username of glab's account per GitLab host (`GET /user`), kept [`FRESH`].
+static GITLAB_USERS: LazyLock<Mutex<HashMap<String, (Instant, String)>>> = LazyLock::new(Default::default);
+
+async fn gitlab_user(top: &Path, host: &str) -> Result<String, tf_proto::ApiError> {
+    if let Some((at, user)) = GITLAB_USERS.lock().unwrap_or_else(|p| p.into_inner()).get(host)
+        && at.elapsed() < FRESH
+    {
+        return Ok(user.clone());
+    }
+    let me = gitlab::api(top, host, "user", GH_TIMEOUT).await?;
+    let user = me.get("username").and_then(Value::as_str).filter(|u| !u.is_empty()).map(str::to_string);
+    let user = user.ok_or_else(|| tf_proto::ApiError::new("glab_error", "GitLab did not say who glab is signed in as"))?;
+    GITLAB_USERS.lock().unwrap_or_else(|p| p.into_inner()).insert(host.to_string(), (Instant::now(), user.clone()));
+    Ok(user)
+}
+
+/// The merge requests of `repo` that glab's account opened, merged in `since..until`.
+async fn gitlab_mrs(top: &Path, repo: &forge::Repo, since: Millis, until: Millis) -> PrOutcome {
+    let failure = |e: tf_proto::ApiError| match forge_cli::glab_down(&e) {
+        Some(GlabDown::Missing) => PrOutcome::NoGlab,
+        Some(GlabDown::SignedOut) => PrOutcome::GlabSignedOut,
+        None => PrOutcome::GitlabFailed(e.message),
+    };
+    if let Err(e) = forge_cli::glab_bin() {
+        return failure(e);
+    }
+    let user = match gitlab_user(top, &repo.host).await {
+        Ok(u) => u,
+        Err(e) => return failure(e),
+    };
+    // Merged within the window means updated within it too; a day of slack as GitHub's search.
+    let Some(after) = jiff::Timestamp::from_millisecond(since - DAY_MS).ok().map(|t| t.to_string()) else {
+        return PrOutcome::GitlabFailed("bad window".into());
+    };
+    let path = format!(
+        "projects/{}/merge_requests?state=merged&author_username={}&updated_after={}&order_by=updated_at&sort=desc&per_page=100",
+        repo.project_id(),
+        gitlab::encode(&user),
+        gitlab::encode(&after)
+    );
+    match gitlab::api(top, &repo.host, &path, GH_TIMEOUT).await {
+        Ok(v) => PrOutcome::Merged(parse_mrs(&v, &repo.path, since, until)),
+        Err(e) => failure(e),
+    }
+}
+
+/// Parses GitLab's merge request list, keeping those merged in `since..until`.
+pub(super) fn parse_mrs(v: &Value, repo: &str, since: Millis, until: Millis) -> Vec<WrappedPr> {
+    let Some(list) = v.as_array() else { return vec![] };
+    list.iter()
+        .filter_map(|m| {
+            let merged_at = m.get("merged_at")?.as_str()?.parse::<jiff::Timestamp>().ok()?.as_millisecond();
+            if merged_at < since || merged_at >= until {
+                return None;
+            }
+            Some(WrappedPr {
+                url: m.get("web_url")?.as_str()?.to_string(),
+                number: m.get("iid")?.as_u64()?,
+                title: m.get("title").and_then(Value::as_str).unwrap_or_default().to_string(),
+                repo: repo.to_string(),
+                merged_at,
+                forge: Some(tf_proto::Forge::Gitlab),
             })
         })
         .collect()

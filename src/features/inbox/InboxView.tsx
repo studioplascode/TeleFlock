@@ -3,6 +3,8 @@ import { useRef } from "react";
 import { useInbox, useUi } from "@/core";
 import { AnimatePresence, Button, CardFlight, EmptyState, FlightGroup, Kbd, PageHeader, StatusOrb, cn, fadeRise, useInView, useIsMobile } from "@/design";
 import { DecidedSection } from "@/features/autoAnswer/DecidedForYou";
+import { PullsInboxSection, useWaitingSets } from "@/features/pulls/InboxSection";
+import { PrFeedbackInboxSection, useFeedbackGroups } from "@/features/prFeedback/InboxSection";
 import { useDecisions } from "@/features/autoAnswer/hooks";
 import { openAgent, openAnswerHud, openTerminal } from "@/features/board/agentActions";
 import { QuickAnswer } from "@/features/board/QuickAnswer";
@@ -52,11 +54,15 @@ function InboxItem({ agentKey, index, mobile }: { agentKey: string; index: numbe
 export function InboxView() {
   const keys = useInbox();
   const decided = useDecisions().length;
+  const reviews = useWaitingSets();
+  const feedback = useFeedbackGroups().reduce((n, g) => n + g.items.length, 0);
   const updates = useUpdates();
   const mobile = useIsMobile();
   const setAnswerNext = useUi((s) => s.setAnswerNext);
   const subtitle = [
     keys.length > 0 ? `${keys.length} waiting` : "Nothing waiting",
+    ...(reviews > 0 ? [`${reviews} pull request set${reviews === 1 ? "" : "s"} to review`] : []),
+    ...(feedback > 0 ? [`${feedback} PR comment${feedback === 1 ? "" : "s"}`] : []),
     ...(decided > 0 ? [`${decided} decided for you`] : []),
     updates.length > 0 ? `${updates.length} update${updates.length === 1 ? "" : "s"}` : "no updates",
   ].join(" · ");
@@ -87,6 +93,10 @@ export function InboxView() {
           </motion.div>
         )}
       </section>
+
+      <PullsInboxSection mobile={mobile} />
+
+      <PrFeedbackInboxSection mobile={mobile} />
 
       <DecidedSection mobile={mobile} />
 

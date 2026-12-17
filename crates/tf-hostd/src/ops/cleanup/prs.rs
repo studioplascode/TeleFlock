@@ -1,6 +1,7 @@
 //! Pull requests of worktree branches, through the GitHub CLI (`gh pr view`), as the board's
 //! cards ask `gh.prStatus`: in the checkout, or by branch name from the main worktree when the
-//! checkout is gone.
+//! checkout is gone. A repository on GitLab (architecture §3.41) asks glab for its branch's merge
+//! requests instead, with the same rule for a settled one: it must end at the worktree's HEAD.
 
 use std::path::Path;
 use std::time::Duration;
@@ -8,7 +9,8 @@ use std::time::Duration;
 use serde_json::Value;
 use tf_proto::{CleanupPr, Millis};
 
-use crate::ops::gh;
+use crate::forge::cli::{self as gh, GlabDown};
+use crate::forge::{self, gitlab};
 
 const FIELDS: &str = "number,url,title,state,isDraft,mergedAt,closedAt,headRefOid";
 const TIMEOUT: Duration = Duration::from_secs(45);
@@ -32,8 +34,9 @@ pub(crate) enum Lookup {
     Found(Option<CleanupPr>),
     /// gh can't answer anything on this host (not installed, signed out).
     GhDown(String),
-    /// This repository has no GitHub remote.
-    NotGithub(String),
+    /// Nothing can answer for this repository: it has no GitHub remote, or it is on GitLab and
+    /// glab is missing or signed out.
+    RepoDown(String),
     /// This lookup failed.
     Failed(String),
 }
@@ -42,6 +45,9 @@ pub(crate) enum Lookup {
 /// commit) keeps a settled pull request of an earlier use of the same branch name from being shown
 /// as this worktree's: a merged or closed one only counts when its head commit is the worktree's.
 pub(crate) async fn lookup(dir: &Path, branch: Option<&str>, head: Option<&str>) -> Lookup {
+    if let Some(repo) = forge::gitlab_repo(dir).await {
+        return gitlab_lookup(dir, &repo, branch, head).await;
+    }
     let mut args = vec!["pr", "view"];
     if let Some(b) = branch {
         // gh reads a purely numeric argument as a pull request number, not a branch.
@@ -68,6 +74,26 @@ pub(crate) async fn lookup(dir: &Path, branch: Option<&str>, head: Option<&str>)
     failure(&out.message())
 }
 
+/// [`lookup`] on GitLab: the merge requests of the branch (the checkout's own when `branch` is
+/// not given), an open one first, else a merged or closed one that ends at `head`.
+async fn gitlab_lookup(dir: &Path, repo: &forge::Repo, branch: Option<&str>, head: Option<&str>) -> Lookup {
+    let branch = match branch {
+        Some(b) => b.to_string(),
+        None => match crate::ops::git::git(dir, &["symbolic-ref", "--quiet", "--short", "HEAD"], TIMEOUT).await {
+            Ok(o) if o.ok() => o.line(),
+            Ok(_) => return Lookup::Found(None),
+            Err(e) => return Lookup::Failed(e.message),
+        },
+    };
+    match gitlab::branch_mrs(dir, repo, &branch, TIMEOUT).await {
+        Ok(mrs) => Lookup::Found(gitlab::pick(&mrs, &head.into_iter().collect::<Vec<_>>()).and_then(gitlab::cleanup_pr)),
+        Err(e) => match gh::glab_down(&e) {
+            Some(GlabDown::Missing | GlabDown::SignedOut) => Lookup::RepoDown(e.message),
+            None => Lookup::Failed(e.message.lines().next().unwrap_or_default().to_string()),
+        },
+    }
+}
+
 /// A merged or closed pull request whose head commit is not `head` belongs to an earlier use of
 /// the branch name. Open ones, and answers without either commit, are taken as they are.
 fn is_this_head(v: &Value, state: &str, head: Option<&str>) -> bool {
@@ -89,7 +115,7 @@ pub(crate) fn failure(msg: &str) -> Lookup {
         || lower.contains("no git remotes")
         || lower.contains("not a github")
     {
-        Lookup::NotGithub("no GitHub remote".into())
+        Lookup::RepoDown("no GitHub remote".into())
     } else if lower.contains("gh auth login")
         || lower.contains("not logged into")
         || lower.contains("http 401")
@@ -137,6 +163,7 @@ pub(crate) fn parse(v: &Value) -> Option<CleanupPr> {
         },
         draft: v.get("isDraft").and_then(Value::as_bool).unwrap_or(false),
         state,
+        forge: None,
     })
 }
 
@@ -180,12 +207,12 @@ mod tests {
             failure(
                 "none of the git remotes configured for this repository point to a known GitHub host. To tell gh about a new GitHub host, please use `gh auth login`"
             ),
-            Lookup::NotGithub("no GitHub remote".into()),
+            Lookup::RepoDown("no GitHub remote".into()),
             "one repository without a GitHub remote must not stop the lookups of the others"
         );
         assert_eq!(
             failure("no git remotes found"),
-            Lookup::NotGithub("no GitHub remote".into())
+            Lookup::RepoDown("no GitHub remote".into())
         );
         assert_eq!(
             failure("GraphQL: Something went wrong\nmore"),
@@ -203,6 +230,7 @@ mod tests {
                 state: state.into(),
                 draft: false,
                 closed_at: None,
+                forge: None,
             }))
         };
         assert_eq!(ttl(&pr("MERGED")), 30 * MIN);

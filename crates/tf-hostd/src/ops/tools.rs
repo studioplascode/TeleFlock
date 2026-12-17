@@ -65,7 +65,18 @@ pub async fn handle(ctx: &Ctx, req: HostMethod) -> Result<Value, ApiError> {
             let _ = tokio::time::timeout(REPLY_WITHIN, done.wait_for(|d| *d)).await;
             to_value(ctx.tools.status())
         }
-        HostMethod::HostToolsConfig(p) => to_value(ctx.tools.set_auto(p.auto)),
+        HostMethod::HostToolsConfig(p) => {
+            if p.auto.is_none() && p.restart_idle.is_none() {
+                return Err(ApiError::new("invalid_params", "nothing to change: give auto or restartIdle"));
+            }
+            if let Some(on) = p.restart_idle {
+                ctx.tools.set_restart_idle(on);
+            }
+            match p.auto {
+                Some(auto) => to_value(ctx.tools.set_auto(auto)),
+                None => to_value(ctx.tools.status()),
+            }
+        }
         other => Err(ApiError::new("unknown_method", format!("{} is not a tools method", other.name()))),
     }
 }
@@ -189,9 +200,11 @@ impl Tools {
                     None
                 }
             })
-            .unwrap_or_else(|| ToolUpdates { auto: default_auto, omp: blank("omp"), herdr: blank("herdr"), next_check_at: None });
+            .unwrap_or_else(|| ToolUpdates { auto: default_auto, omp: blank("omp"), herdr: blank("herdr"), next_check_at: None, restart_idle: None });
         status.omp.updating = false;
         status.herdr.updating = false;
+        // On unless the user turned it off (a file from before 0.10.0 has no such setting).
+        status.restart_idle = Some(status.restart_idle != Some(false));
         status.next_check_at = first_check(&status, now_ms());
         let (tx, _) = watch::channel(status);
         Tools(Arc::new(Inner {
@@ -225,6 +238,20 @@ impl Tools {
         self.0.reschedule.notify_one();
         info!(auto, "tool auto-updates switched");
         self.status()
+    }
+
+    /// `host.toolsConfig {restartIdle}`: persists whether an idle agent TeleFlock launched restarts
+    /// onto a newer omp or TeleFlock bridge before it takes its next message (`crate::restart::fresh`).
+    pub fn set_restart_idle(&self, on: bool) -> ToolUpdates {
+        self.0.status.send_modify(|s| s.restart_idle = Some(on));
+        self.persist();
+        info!(on, "restarts of idle agents onto a newer omp switched");
+        self.status()
+    }
+
+    /// Whether idle agents restart onto a newer omp when they are messaged (default on).
+    pub fn restarts_idle(&self) -> bool {
+        self.0.status.borrow().restart_idle != Some(false)
     }
 
     /// Starts a run (or joins the newest one when it covers `scope`). The receiver turns `true`
@@ -1136,7 +1163,7 @@ mod tests {
     #[test]
     fn schedule() {
         let now = 1_000_000_000;
-        let mut s = ToolUpdates { auto: true, omp: blank("omp"), herdr: blank("herdr"), next_check_at: None };
+        let mut s = ToolUpdates { auto: true, omp: blank("omp"), herdr: blank("herdr"), next_check_at: None, restart_idle: None };
         assert_eq!(first_check(&s, now), Some(now + FIRST_DELAY));
         s.omp.checked_at = Some(now - MIN);
         s.herdr.checked_at = Some(now - 2 * MIN);

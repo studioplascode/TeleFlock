@@ -78,9 +78,14 @@ pub async fn handle(ctx: &Ctx, req: HostMethod, client: &ClientHandle) -> Result
             }
         },
         M::SessionDigestGet(p) => to_value(super::digest::get(ctx, &p.agent_id).await?),
+        M::SubagentDigestGet(p) => to_value(super::subagent_digest::get(ctx, p).await?),
+        M::SessionVocabulary(p) => to_value(super::vocabulary::get(ctx, p).await?),
 
-        M::AgentPrompt(p) => unit(prompt(ctx, p, client).await),
+        M::AgentPrompt(p) => unit(prompt_or_restart(ctx, p, client).await),
         M::AgentAbort(p) => unit(abort(ctx, &p.agent_id).await),
+        M::AgentAnswer(p) if tf_proto::is_reply_request(&p.request_id) => unit(crate::replies::answer(ctx, p, client).await),
+        // PR feedback's own requests (`prfb:…`: its notifications, an agent's Needs-you card).
+        M::AgentAnswer(p) if crate::prfeedback::owns(&p.request_id) => unit(crate::prfeedback::answer(ctx, p, client).await),
         M::AgentAnswer(p) => unit(answer(ctx, p).await),
         M::AgentSetModel(p) => unit(set_model(ctx, p).await),
         M::AgentSetThinking(p) => unit(set_thinking(ctx, p).await),
@@ -126,6 +131,7 @@ pub async fn handle(ctx: &Ctx, req: HostMethod, client: &ClientHandle) -> Result
         M::AgentSecretSend(p) => to_value(super::secrets::send(ctx, p, client).await?),
         M::AgentSecrets(p) => to_value(super::secrets::list(ctx, &p.agent_id).await?),
         M::AgentSecretDelete(p) => to_value(super::secrets::delete(ctx, p).await?),
+        M::AgentFollowUpsDone(p) => unit(crate::replies::follow_ups_done(ctx, p)),
         other => Err(ApiError::new("unknown_method", format!("`{}` is not an agent method", other.name()))),
     }
 }
@@ -217,6 +223,7 @@ pub fn push_meta_overlay(ctx: &Ctx, session_id: &str) {
             thinking: b.state.thinking,
             fast: Some(b.state.fast),
             mode: Some(b.state.mode),
+            precise: Some(b.state.precise),
             title: b.state.title.clone(),
             context: b.state.context.clone(),
             queue: Some(b.state.queue.clone()),
@@ -229,16 +236,17 @@ pub fn push_meta_overlay(ctx: &Ctx, session_id: &str) {
     };
     s.set_overlay(overlay);
     if let Some(b) = bridge
-        && s.claim_tree_refresh(&b.state.leaf_id)
+        && s.claim_tree_refresh(&b.state.leaf_id, b.state.tree_rev)
     {
         let handle = ctx.bridge.clone();
         let sid = session_id.to_owned();
+        let legacy_labels = crate::tree_labels::legacy_bridge(&b.bridge_version);
         tokio::spawn(async move {
             let tree = handle.get_tree(&sid).await;
             if let Err(e) = &tree {
                 tracing::debug!(session_id = %sid, "session tree fetch failed: {e:?}");
             }
-            s.set_tree(tree.ok());
+            s.set_tree(tree.ok(), legacy_labels);
         });
     }
 }
@@ -346,7 +354,24 @@ async fn session_image(ctx: &Ctx, p: ImageParams) -> Result<ImageBlob, ApiError>
 
 // ───────────────────────────── collab-first ─────────────────────────────
 
+/// `agent.prompt`: an idle agent on an older omp or bridge than the host's restarts onto them first,
+/// and the message follows once the new omp is live (§3.9, `crate::restart::fresh`).
+pub(crate) async fn prompt_or_restart(ctx: &Ctx, p: PromptParams, client: &ClientHandle) -> Result<(), ApiError> {
+    let Some(p) = before_prompt(ctx, p, client).await? else { return Ok(()) };
+    let Some(p) = crate::restart::fresh::restart_first(ctx, p, client).await? else { return Ok(()) };
+    deliver(ctx, p, client).await
+}
+
+/// A message TeleFlock words itself (a secret's, `ops::secrets`): as `agent.prompt`, but never
+/// after a restart, since what it says was made for the omp that runs now.
 pub(crate) async fn prompt(ctx: &Ctx, p: PromptParams, client: &ClientHandle) -> Result<(), ApiError> {
+    let Some(p) = before_prompt(ctx, p, client).await? else { return Ok(()) };
+    deliver(ctx, p, client).await
+}
+
+/// What every prompt does first: an empty one is refused, a pending auto-resume or restart plan
+/// makes way for the user, and a parked agent resumes with it (`None`: the resume took it).
+async fn before_prompt(ctx: &Ctx, p: PromptParams, client: &ClientHandle) -> Result<Option<PromptParams>, ApiError> {
     if p.text.trim().is_empty() && p.images.is_empty() {
         return Err(ApiError::new("invalid_params", "empty prompt"));
     }
@@ -357,9 +382,19 @@ pub(crate) async fn prompt(ctx: &Ctx, p: PromptParams, client: &ClientHandle) ->
         info!(agent = %p.agent_id, device = %client.info().device, "prompt resumes a parked agent");
         let text = Some(p.text).filter(|t| !t.trim().is_empty());
         resume_parked(ctx, &p.agent_id, None, text, p.images).await?;
-        return Ok(());
+        return Ok(None);
     }
+    Ok(Some(p))
+}
+
+/// Hands a prompt to a live omp agent: its data path (a steer or a follow-up while it works), else
+/// herdr. `agent.prompt` once no resume or restart comes first.
+pub(crate) async fn deliver(ctx: &Ctx, p: PromptParams, client: &ClientHandle) -> Result<(), ApiError> {
     let a = omp_agent(ctx, &p.agent_id)?;
+    // Its omp is being replaced: nothing would take the message (§3.9, `crate::restart::fresh`).
+    if ctx.state.restarting(&p.agent_id) {
+        return Err(ApiError::new("busy", format!("{} is restarting onto a newer omp", a.name)).with_hint("Send it again once it is back").retryable());
+    }
     if a.state == HerdrState::Blocked && a.needs.as_ref().is_some_and(|n| n.answerable) {
         return Err(ApiError::new("agent_blocked", "the agent is waiting for an answer").with_hint("Answer the pending question first"));
     }
@@ -619,6 +654,11 @@ async fn set_fast(ctx: &Ctx, p: ToggleParams) -> Result<(), ApiError> {
 
 async fn set_plan(ctx: &Ctx, p: ToggleParams) -> Result<(), ApiError> {
     if let Some(sid) = bridge_sid(ctx, &p.agent_id) {
+        // omp ≥ 19.6's precise mode excludes plan mode (bridge ≥ 2.10.0 reports it): say so in words,
+        // for every way into plan mode (session chip, palette, `/plan`).
+        if p.on && ctx.bridge.by_session(&sid).is_some_and(|b| b.state.precise) {
+            return Err(ApiError::new("unsupported", "Precise mode is on").with_hint("Leave it first (/precise): plan and precise modes exclude each other"));
+        }
         ctx.bridge.set_plan(&sid, p.on).await.map_err(bridge_err)?;
         push_meta_overlay(ctx, &sid);
         return Ok(());
@@ -935,9 +975,17 @@ async fn archive(ctx: &Ctx, p: ArchiveParams) -> Result<(), ApiError> {
     if let Some(rec) = parked_record(ctx, &p.agent_id) {
         if !p.archived {
             resume_parked(ctx, &p.agent_id, None, None, Vec::new()).await?;
-        } else if rec.ended.is_some() {
-            // Ended without anyone closing it and not brought back: Mark done files it under Done.
-            crate::restart::mark_done(ctx, &p.agent_id);
+        } else {
+            if rec.ended.is_some() {
+                // Ended without anyone closing it and not brought back: Mark done files it under Done.
+                crate::restart::mark_done(ctx, &p.agent_id);
+            }
+            // Off the board for good: its secrets go (§3.38). A card parked before they did keeps none either.
+            let own = super::secrets::own_session(ctx, &p.agent_id, rec.session_id.as_deref());
+            let secrets = super::secrets::forget_agent(ctx, &p.agent_id, own).await;
+            if secrets > 0 {
+                ctx.state.record_activity(&p.agent_id, ActivityKind::Archived, format!("Deleted the secrets of {}", rec.name), Some(super::secrets::deleted_note(secrets)));
+            }
         }
         return Ok(());
     }
@@ -1003,6 +1051,8 @@ async fn park(ctx: &Ctx, agent_id: &str, undo: &CancellationToken) -> Result<(),
     if undo.is_cancelled() {
         return Ok(());
     }
+    // The card's own session, read before the pane goes (an earlier session of the pane is not its).
+    let own_session = super::secrets::own_session(ctx, agent_id, rec.session_id.as_deref());
     ctx.state.park(rec);
     match parked::close_agent(ctx, &a, Some(undo)).await {
         Ok(true) => {}
@@ -1015,7 +1065,13 @@ async fn park(ctx: &Ctx, agent_id: &str, undo: &CancellationToken) -> Result<(),
             return Err(herdr_err(e));
         }
     }
-    ctx.state.record_activity(agent_id, ActivityKind::Stopped, format!("Closed {} (done)", a.name), Some("Pane closed; resume it from Done".into()));
+    // Off the board for good (an Undo before this point kept the agent and its secrets): §3.38.
+    let secrets = super::secrets::forget_agent(ctx, agent_id, own_session).await;
+    let mut detail = String::from("Pane closed; resume it from Done");
+    if secrets > 0 {
+        detail = format!("{detail}. {}", super::secrets::deleted_note(secrets));
+    }
+    ctx.state.record_activity(agent_id, ActivityKind::Stopped, format!("Closed {} (done)", a.name), Some(detail));
     Ok(())
 }
 
@@ -1151,8 +1207,13 @@ async fn reopen_target(ctx: &Ctx, rec: &ParkedRecord) -> Result<LaunchPane, ApiE
             focus: false,
             trust_repository: false,
         };
+        let before = crate::ops::workspace::close::workspace_ids(ctx).await;
         match ctx.herdr.worktree_open(&open).await {
             Ok(o) => {
+                // herdr opens the repository's main checkout with it when none is open: not asked for.
+                if let (Some(before), Some(wt)) = (before, &o.workspace.worktree) {
+                    crate::ops::workspace::close::drop_opened_main_checkout(ctx, before, wt.repo_key.clone());
+                }
                 ctx.state.refresh();
                 return Ok(match o.root_pane.filter(|_| !o.already_open) {
                     Some(p) => LaunchPane::New(p.pane_id),
@@ -1278,7 +1339,8 @@ async fn stop(ctx: &Ctx, p: StopParams) -> Result<(), ApiError> {
             }
         }
         StopMode::ClosePane => {
-            ctx.herdr.pane_close(&a.pane_id).await.map_err(herdr_err)?;
+            // A main checkout's last pane: its workspace closes alone, never its worktree group.
+            crate::ops::workspace::close::close_pane(ctx, &a.pane_id).await.map_err(herdr_err)?;
             ctx.state.refresh();
         }
     }
@@ -2175,6 +2237,251 @@ mod tests {
         for text in ["!", " !! ", "$", "$$ ", "$x", "$$x", "$$$ x", "ls", "", "/plan"] {
             assert_eq!(quick_command(text), None, "{text:?}");
         }
+    }
+
+    /// A herdr that confirms the pane (`pane.get`) and closes it (`pane.close`), on `<dir>/herdr.sock`
+    /// where `Ctx::for_test` looks. Returns the pane ids it was asked to close.
+    #[cfg(unix)]
+    fn herdr_closing(dir: &Path, terminal: &str) -> std::sync::Arc<std::sync::Mutex<Vec<String>>> {
+        use serde_json::{json, Value};
+        use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+
+        let closed = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+        let listener = tokio::net::UnixListener::bind(dir.join("herdr.sock")).unwrap();
+        let (seen, terminal) = (closed.clone(), terminal.to_owned());
+        tokio::spawn(async move {
+            loop {
+                let Ok((stream, _)) = listener.accept().await else { return };
+                let (seen, terminal) = (seen.clone(), terminal.clone());
+                tokio::spawn(async move {
+                    let (r, mut w) = stream.into_split();
+                    let mut lines = BufReader::new(r).lines();
+                    while let Ok(Some(line)) = lines.next_line().await {
+                        let req: Value = serde_json::from_str(&line).unwrap();
+                        let id = req["id"].clone();
+                        let reply = match req["method"].as_str().unwrap_or_default() {
+                            "ping" => json!({"id": id, "result": {"type": "pong", "version": "0.9.5", "protocol": 22}}),
+                            "pane.get" => json!({"id": id, "result": {"type": "pane_info", "pane": {"pane_id": "w1:p1", "terminal_id": terminal, "workspace_id": "w1", "tab_id": "w1:t1"}}}),
+                            // a plain workspace with another pane: the pane closes by itself (`close::close_pane`)
+                            "workspace.get" => json!({"id": id, "result": {"type": "workspace_info", "workspace": {"workspace_id": "w1", "label": "w", "pane_count": 2, "tab_count": 1}}}),
+                            "pane.close" => {
+                                seen.lock().unwrap().push(req["params"]["pane_id"].as_str().unwrap().to_owned());
+                                json!({"id": id, "result": {"type": "ok"}})
+                            }
+                            other => json!({"id": id, "error": {"code": "unknown_method", "message": other}}),
+                        };
+                        w.write_all(format!("{reply}\n").as_bytes()).await.unwrap();
+                    }
+                });
+            }
+        });
+        closed
+    }
+
+    /// A herdr on `<dir>/herdr.sock` that answers only `ping`, recording every method it is asked.
+    #[cfg(unix)]
+    fn herdr_recording(dir: &Path) -> std::sync::Arc<std::sync::Mutex<Vec<String>>> {
+        use serde_json::{json, Value};
+        use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+
+        let asked = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+        let listener = tokio::net::UnixListener::bind(dir.join("herdr.sock")).unwrap();
+        let seen = asked.clone();
+        tokio::spawn(async move {
+            loop {
+                let Ok((stream, _)) = listener.accept().await else { return };
+                let seen = seen.clone();
+                tokio::spawn(async move {
+                    let (r, mut w) = stream.into_split();
+                    let mut lines = BufReader::new(r).lines();
+                    while let Ok(Some(line)) = lines.next_line().await {
+                        let req: Value = serde_json::from_str(&line).unwrap();
+                        let method = req["method"].as_str().unwrap_or_default().to_owned();
+                        let reply = match method.as_str() {
+                            "ping" => json!({"id": req["id"], "result": {"type": "pong", "version": "0.9.5", "protocol": 22}}),
+                            other => json!({"id": req["id"], "error": {"code": "unknown_method", "message": other}}),
+                        };
+                        seen.lock().unwrap().push(method);
+                        w.write_all(format!("{reply}\n").as_bytes()).await.unwrap();
+                    }
+                });
+            }
+        });
+        asked
+    }
+
+    /// Resuming a parked agent whose workspace is gone (§3.7 "Resuming a parked agent"): one that
+    /// ran in a repository's main checkout (its workspace closed alone when it parked, the linked
+    /// worktrees grouped under it stayed) and one that ran in a plain folder each get a new
+    /// workspace at their folder. herdr is asked nothing first: `worktree.open` is for linked
+    /// worktrees only, and the main checkout's old workspace id may name another workspace now.
+    #[cfg(unix)]
+    #[tokio::test(flavor = "multi_thread")]
+    async fn resume_from_a_main_checkout_or_a_plain_folder_opens_a_workspace_at_its_folder() {
+        let td = tempfile::tempdir().unwrap();
+        let asked = herdr_recording(td.path());
+        let (bridge, bridge_dir) = crate::bridge::fake::handle();
+        let persist = crate::state::persist::Persist::load(td.path().join("state.json"));
+        let stopped = CancellationToken::new();
+        stopped.cancel();
+        let omp = crate::omp::OmpHandle::start(0, persist.clone(), stopped, bridge.clone()).await;
+        let state = crate::state::StateHandle::new("lab", persist, omp.clone(), bridge.clone());
+        let ctx = Ctx::for_test("lab", td.path(), state, omp, bridge).await;
+
+        let repo = td.path().join("shop");
+        std::fs::create_dir_all(&repo).unwrap();
+        let git = |args: &[&str]| {
+            let out = std::process::Command::new("git").args(args).current_dir(&repo).output().unwrap();
+            assert!(out.status.success(), "git {args:?}: {}", String::from_utf8_lossy(&out.stderr));
+        };
+        git(&["init", "-q", "-b", "main"]);
+        git(&["-c", "user.name=lab", "-c", "user.email=lab@example.invalid", "commit", "-q", "--allow-empty", "-m", "lab"]);
+        git(&["worktree", "add", "-q", "-b", "fix", "../shop-fix"]);
+        let plain = td.path().join("notes");
+        std::fs::create_dir_all(&plain).unwrap();
+
+        for dir in [&repo, &plain] {
+            let cwd = dir.display().to_string();
+            let rec = ParkedRecord {
+                agent_id: "term_parked".into(),
+                name: "parked".into(),
+                cwd: Some(cwd.clone()),
+                workspace_id: Some("w1".into()),
+                workspace_cwd: Some(cwd.clone()),
+                ..Default::default()
+            };
+            let at = reopen_target(&ctx, &rec).await.unwrap();
+            assert!(matches!(&at, LaunchPane::Target(StartTarget::Cwd { cwd: c, label: None }) if *c == cwd), "{cwd}: {at:?}");
+        }
+        assert!(asked.lock().unwrap().iter().all(|m| m == "ping"), "herdr was asked {:?}", asked.lock().unwrap());
+        let _ = std::fs::remove_dir_all(&bridge_dir);
+    }
+
+    /// An idle, marked-done omp agent `term_done` whose pane ran session `a` and now runs `b` (a
+    /// `/resume`), its bridge on `b`, and a herdr that closes its pane. `others`: more agents (id,
+    /// session) on the board. Secrets stored: one in `a`, one in `b`, one in `elsewhere`.
+    #[cfg(unix)]
+    struct Done {
+        ctx: Arc<Ctx>,
+        state: crate::state::StateHandle,
+        closed: std::sync::Arc<std::sync::Mutex<Vec<String>>>,
+        file: PathBuf,
+        tag: String,
+        _ext: crate::bridge::fake::FakeExt,
+        _dirs: (tempfile::TempDir, std::path::PathBuf),
+    }
+
+    #[cfg(unix)]
+    impl Done {
+        const ID: &'static str = "term_done";
+
+        /// Session ids get a suffix unique to this fixture: the bridge's session file is
+        /// `/tmp/<sid>.jsonl`, which parallel tests must not share.
+        async fn new(a: &str, b: &str, others: &[(&str, &str)]) -> Done {
+            static N: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+            let n = N.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            let tag = format!("{}-{n}", std::process::id());
+            let (a, b) = (format!("{a}-{tag}"), format!("{b}-{tag}"));
+            let (a, b) = (a.as_str(), b.as_str());
+            let others: Vec<(String, String)> = others.iter().map(|(id, sid)| (id.to_string(), format!("{sid}-{tag}"))).collect();
+            use crate::bridge::fake::{handle, FakeExt};
+            use serde_json::json;
+            use tf_herdr::{AgentInfo, AgentSession, AgentSessionKind, AgentStatus, Snapshot};
+
+            let (bridge, bridge_dir) = handle();
+            let td = tempfile::tempdir().unwrap();
+            let closed = herdr_closing(td.path(), Self::ID);
+            let persist = crate::state::persist::Persist::load(td.path().join("state.json"));
+            let stopped = CancellationToken::new();
+            stopped.cancel();
+            let omp = crate::omp::OmpHandle::start(0, persist.clone(), stopped, bridge.clone()).await;
+            let state = crate::state::StateHandle::new("lab", persist, omp.clone(), bridge.clone());
+            let mut ext = FakeExt::connect(&bridge).await;
+            ext.hello_caps(4001, b, "2.10.0", Some(json!({ "live": 1 }))).await;
+            // The bridge names `/tmp/<sid>.jsonl` as its session file (`FakeExt::hello_caps`).
+            let file = PathBuf::from(format!("/tmp/{b}.jsonl"));
+            std::fs::write(&file, "").unwrap();
+            let herdr_agent = |id: &str, pane: &str, sid: &str| AgentInfo {
+                pane_id: pane.into(),
+                terminal_id: id.into(),
+                workspace_id: "w1".into(),
+                tab_id: "w1:t1".into(),
+                name: Some(id.into()),
+                agent: Some("omp".into()),
+                agent_status: AgentStatus::Idle,
+                agent_session: Some(AgentSession { kind: AgentSessionKind::Id, value: sid.into(), ..Default::default() }),
+                cwd: Some("/w".into()),
+                ..Default::default()
+            };
+            // The pane ran `a` first, then `b`.
+            state.rebuild_with(Some(Snapshot { agents: vec![herdr_agent(Self::ID, "w1:p1", a)], ..Default::default() }));
+            let mut agents = vec![herdr_agent(Self::ID, "w1:p1", b)];
+            agents.extend(others.iter().enumerate().map(|(i, (id, sid))| herdr_agent(id, &format!("w1:p{}", i + 2), sid)));
+            state.rebuild_with(Some(Snapshot { agents, ..Default::default() }));
+            assert!(state.set_archived(Self::ID, true));
+            state.rebuild_with(None);
+            let ctx = Ctx::for_test("lab", td.path(), state.clone(), omp, bridge).await;
+            let elsewhere = format!("elsewhere-{tag}");
+            for (sid, name) in [(a, "OLD"), (b, "NEW"), (elsewhere.as_str(), "OTHER")] {
+                crate::secrets::store(&ctx.paths.home, sid, name, b"v", tf_proto::SecretSource::Sent, None, 1).unwrap();
+            }
+            Done { ctx, state, closed, file, tag, _ext: ext, _dirs: (td, bridge_dir) }
+        }
+
+        /// Secrets stored for the fixture's session `sid` (as named in `new`).
+        fn secrets(&self, sid: &str) -> u32 {
+            crate::secrets::count(&self.ctx.paths.home, &format!("{sid}-{}", self.tag))
+        }
+    }
+
+    #[cfg(unix)]
+    impl Drop for Done {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_file(&self.file);
+            let _ = std::fs::remove_dir_all(&self._dirs.1);
+        }
+    }
+
+    /// Mark done's park (§3.38) deletes the card's own session's secrets once herdr closed the pane,
+    /// and only that session's: the pane ran A and now runs B, so B's go and A's stay.
+    #[cfg(unix)]
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_park_deletes_the_cards_own_sessions_secrets_only() {
+        let d = Done::new("s-a", "s-b", &[]).await;
+        assert!(d.state.agent(Done::ID).is_some_and(|a| parked::parkable(&a).is_some()), "done, idle, with a session file");
+        park(&d.ctx, Done::ID, &CancellationToken::new()).await.unwrap();
+        assert_eq!(*d.closed.lock().unwrap(), ["w1:p1"], "herdr closed the pane");
+        assert!(d.state.parked(Done::ID).is_some_and(|r| r.session_id.as_deref().is_some_and(|s| s.starts_with("s-b-"))));
+        assert_eq!((d.secrets("s-b"), d.secrets("s-a"), d.secrets("elsewhere")), (0, 1, 1));
+        let (events, _) = d.state.activity_page(None, 10, Some(Done::ID));
+        assert!(events.iter().any(|e| e.detail.as_deref().is_some_and(|t| t.contains("Its 1 secret was deleted"))), "{events:?}");
+    }
+
+    /// Another board agent that runs the card's session keeps the secrets: they are its too.
+    #[cfg(unix)]
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_park_keeps_secrets_of_a_session_another_agent_runs() {
+        let d = Done::new("s-a", "s-b", &[("term_other", "s-b")]).await;
+        park(&d.ctx, Done::ID, &CancellationToken::new()).await.unwrap();
+        assert_eq!(*d.closed.lock().unwrap(), ["w1:p1"]);
+        assert_eq!((d.secrets("s-b"), d.secrets("s-a")), (1, 1));
+        // A session nobody else names goes (the other agent runs A: A is not this card's anyway).
+        let d = Done::new("s-a", "s-b", &[("term_other", "s-a")]).await;
+        park(&d.ctx, Done::ID, &CancellationToken::new()).await.unwrap();
+        assert_eq!((d.secrets("s-b"), d.secrets("s-a")), (0, 1));
+    }
+
+    /// An Undo within the window, or a close herdr cannot carry out, keeps the secrets.
+    #[cfg(unix)]
+    #[tokio::test(flavor = "multi_thread")]
+    async fn park_keeps_secrets_unless_the_pane_closed() {
+        let d = Done::new("s-a", "s-b", &[]).await;
+        let undone = CancellationToken::new();
+        undone.cancel();
+        park(&d.ctx, Done::ID, &undone).await.unwrap();
+        assert_eq!(d.secrets("s-b"), 1);
+        assert!(d.state.parked(Done::ID).is_none());
+        assert!(d.closed.lock().unwrap().is_empty());
     }
 
     /// `agent.shell` reaches the bridge's `shell` op with the command as typed (trimmed) and

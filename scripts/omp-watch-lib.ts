@@ -1581,63 +1581,397 @@ function closingBrace(masked: string, open: number): number {
   return masked.length;
 }
 
+/** A Rust function of tf-hostd that names omp: its body's span in the blanked source, and its file's string literals. */
+interface OmpFunction {
+  fn: string;
+  line: number;
+  /** The body's `{` and `}`. */
+  brace: number;
+  end: number;
+  masked: string;
+  strings: { value: string; at: number }[];
+  lineOf(at: number): number;
+}
+
+/**
+ * Each Rust function whose doc comment or body names omp. `#[test]` functions and `#[cfg(test)]`
+ * modules are left out; a nested function counts as its outer one.
+ */
+function* ompFunctions(f: SourceFile): Generator<OmpFunction> {
+  const { masked, strings } = lexRust(f.text);
+  const lineStarts = [0];
+  for (let i = f.text.indexOf("\n"); i >= 0; i = f.text.indexOf("\n", i + 1)) lineStarts.push(i + 1);
+  const lineOf = (at: number) => {
+    let lo = 0;
+    let hi = lineStarts.length - 1;
+    while (lo < hi) {
+      const mid = (lo + hi + 1) >> 1;
+      if (lineStarts[mid]! <= at) lo = mid;
+      else hi = mid - 1;
+    }
+    return lo + 1;
+  };
+  const skipped: [number, number][] = [];
+  for (const m of masked.matchAll(/#\[cfg\(test\)\]\s*(?:pub(?:\([^)]*\))?\s+)?mod\s+\w+\s*\{/g)) skipped.push([m.index, closingBrace(masked, m.index + m[0].length - 1)]);
+  let lastEnd = -1;
+  for (const m of masked.matchAll(/\bfn\s+([A-Za-z_]\w*)/g)) {
+    const at = m.index;
+    if (at < lastEnd || skipped.some(([s, e]) => at >= s && at <= e)) continue;
+    // The body: the first `{` outside the signature's parentheses and brackets (`-> [&str; 8]`); `;` first is a declaration.
+    let brace = -1;
+    for (let i = at, depth = 0; i < masked.length; i++) {
+      const c = masked[i];
+      if (c === "(" || c === "[") depth++;
+      else if (c === ")" || c === "]") depth--;
+      else if (depth === 0 && (c === "{" || c === ";")) {
+        if (c === "{") brace = i;
+        break;
+      }
+    }
+    if (brace < 0) continue;
+    const end = closingBrace(masked, brace);
+    lastEnd = end;
+    // The attribute and doc lines right above the function.
+    const head: string[] = [];
+    for (let l = lineOf(at) - 2; l >= 0; l--) {
+      const line = f.text.slice(lineStarts[l], (lineStarts[l + 1] ?? f.text.length + 1) - 1);
+      if (!/^\s*(\/\/\/|\/\/!|#!?\[)/.test(line)) break;
+      head.push(line);
+    }
+    if (head.some((h) => /#\[(?:(?:[\w:]+::)?test\b|cfg\(test\))/.test(h)) || !/\bomp\b/i.test(`${head.join("\n")}\n${f.text.slice(at, end)}`)) continue;
+    yield { fn: m[1]!, line: lineOf(at), brace, end, masked, strings, lineOf };
+  }
+}
+
 /**
  * tf-hostd's omp command lines: each Rust function whose doc comment or body names omp, with the
- * flag-shaped string literals in it (`"--mode"`, `"-e"`, `"--resume=…"`). `#[test]` functions and
- * `#[cfg(test)]` modules are left out; a nested function counts as its outer one.
+ * flag-shaped string literals in it (`"--mode"`, `"-e"`, `"--resume=…"`).
  */
 export function ompCommandLines(files: SourceFile[]): OmpCommandLine[] {
   const out: OmpCommandLine[] = [];
   for (const f of files) {
-    const { masked, strings } = lexRust(f.text);
-    const lineStarts = [0];
-    for (let i = f.text.indexOf("\n"); i >= 0; i = f.text.indexOf("\n", i + 1)) lineStarts.push(i + 1);
-    const lineOf = (at: number) => {
-      let lo = 0;
-      let hi = lineStarts.length - 1;
-      while (lo < hi) {
-        const mid = (lo + hi + 1) >> 1;
-        if (lineStarts[mid]! <= at) lo = mid;
-        else hi = mid - 1;
-      }
-      return lo + 1;
-    };
-    const skipped: [number, number][] = [];
-    for (const m of masked.matchAll(/#\[cfg\(test\)\]\s*(?:pub(?:\([^)]*\))?\s+)?mod\s+\w+\s*\{/g)) skipped.push([m.index, closingBrace(masked, m.index + m[0].length - 1)]);
-    let lastEnd = -1;
-    for (const m of masked.matchAll(/\bfn\s+([A-Za-z_]\w*)/g)) {
-      const at = m.index;
-      if (at < lastEnd || skipped.some(([s, e]) => at >= s && at <= e)) continue;
-      // The body: the first `{` outside the signature's parentheses and brackets (`-> [&str; 8]`); `;` first is a declaration.
-      let brace = -1;
-      for (let i = at, depth = 0; i < masked.length; i++) {
-        const c = masked[i];
-        if (c === "(" || c === "[") depth++;
-        else if (c === ")" || c === "]") depth--;
-        else if (depth === 0 && (c === "{" || c === ";")) {
-          if (c === "{") brace = i;
-          break;
-        }
-      }
-      if (brace < 0) continue;
-      const end = closingBrace(masked, brace);
-      lastEnd = end;
-      // The attribute and doc lines right above the function.
-      const head: string[] = [];
-      for (let l = lineOf(at) - 2; l >= 0; l--) {
-        const line = f.text.slice(lineStarts[l], (lineStarts[l + 1] ?? f.text.length + 1) - 1);
-        if (!/^\s*(\/\/\/|\/\/!|#!?\[)/.test(line)) break;
-        head.push(line);
-      }
-      if (head.some((h) => /#\[(?:(?:[\w:]+::)?test\b|cfg\(test\))/.test(h)) || !/\bomp\b/i.test(`${head.join("\n")}\n${f.text.slice(at, end)}`)) continue;
+    for (const { fn, line, brace, end, strings, lineOf } of ompFunctions(f)) {
       const flags = strings.flatMap((s) => {
         const flag = s.at > brace && s.at < end ? /^(-{1,2}[A-Za-z][\w-]*)(?:=[\s\S]*)?$/.exec(s.value)?.[1] : undefined;
         return flag ? [{ flag, line: lineOf(s.at) }] : [];
       });
-      if (flags.length) out.push({ file: f.path, fn: m[1]!, line: lineOf(at), flags });
+      if (flags.length) out.push({ file: f.path, fn, line, flags });
     }
   }
   return out;
+}
+
+/** A tf-hostd call site running an omp command with `--json`, whose output it parses. */
+export interface OmpJsonCall {
+  file: string;
+  fn: string;
+  /** The `"--json"` literal's line. */
+  line: number;
+  /** omp's subcommand words: `ps`, `ps info`, `config list`. */
+  command: string;
+}
+
+/**
+ * tf-hostd's omp `--json` call sites: in each function naming omp, every `"--json"` literal and the
+ * omp subcommand of its argv: the first of `commands` (omp's `src/commands/` names) among the
+ * literals of the bracketed list holding it (`&["config", "list", "--json"]`), else the last one
+ * before it in the function (an argv built up with `push`), and the next literal when it is a plain
+ * word (`list`, `info`).
+ */
+export function ompJsonCalls(files: SourceFile[], commands: ReadonlySet<string>): OmpJsonCall[] {
+  const out: OmpJsonCall[] = [];
+  for (const f of files) {
+    for (const { fn, brace, end, masked, strings, lineOf } of ompFunctions(f)) {
+      const inBody = strings.filter((s) => s.at > brace && s.at < end);
+      for (const json of inBody.filter((s) => s.value === "--json")) {
+        // The innermost `[` still open before the literal, unless a statement or block boundary comes first.
+        let open = -1;
+        for (let i = json.at - 2, depth = 0; i > brace && open < 0; i--) {
+          const c = masked[i];
+          if (c === "]") depth++;
+          else if (c === "[" && depth-- === 0) open = i;
+          else if (c === ";" || c === "{" || c === "}") break;
+        }
+        const close = open < 0 ? -1 : closingBracket(masked, open);
+        const argv = open < 0 ? inBody.filter((s) => s.at < json.at) : inBody.filter((s) => s.at > open && s.at < close);
+        const first = open < 0 ? argv.findLastIndex((s) => commands.has(s.value)) : argv.findIndex((s) => commands.has(s.value));
+        if (first < 0) continue;
+        const next = argv[first + 1]?.value;
+        const command = next !== undefined && next !== "--json" && /^[a-z][a-z-]*$/.test(next) ? `${argv[first]!.value} ${next}` : argv[first]!.value;
+        out.push({ file: f.path, fn, line: lineOf(json.at), command });
+      }
+    }
+  }
+  return out;
+}
+
+/** The index of the `]` closing the `[` at `open` in blanked Rust source. */
+function closingBracket(masked: string, open: number): number {
+  let depth = 0;
+  for (let i = open; i < masked.length; i++) {
+    if (masked[i] === "[") depth++;
+    else if (masked[i] === "]" && --depth === 0) return i;
+  }
+  return masked.length;
+}
+
+// ── omp's JSON output that tf-hostd parses ──
+
+/** A declaration or function of an omp package. */
+export interface OmpSymbol {
+  /** Package name without its scope; the coding agent when omitted. */
+  package?: string;
+  /** Package-relative source file. */
+  file: string;
+  name: string;
+}
+
+/** An omp command whose `--json` output tf-hostd parses, and what in omp shapes that output. */
+export interface JsonOutput {
+  /** How tf-hostd runs it. */
+  command: string;
+  /** The subcommands it covers (`ps`, `config list`): a call site whose subcommand starts with one of them. */
+  argv: string[];
+  /** tf-hostd's parser: a field counts as read when this file names it (Rust spells it snake_case). */
+  parser: string;
+  area: string;
+  /** Declarations the output carries, and every type their fields name (same file, relative imports). */
+  types?: OmpSymbol[];
+  /** Functions printing an inline shape: the keys of the objects they `JSON.stringify`, else of the object they return. */
+  printers?: OmpSymbol[];
+}
+
+/**
+ * The omp commands whose JSON tf-hostd parses (`--json` call sites in `crates/tf-hostd/src`), and
+ * the omp declarations behind each. A call site no entry covers is reported (`unwatched`), and so
+ * is an entry no call site uses any more.
+ */
+export const JSON_OUTPUTS: readonly JsonOutput[] = [
+  {
+    command: "omp ps --all --json; omp ps stop|kill|restart|info <id> --json",
+    argv: ["ps"],
+    parser: "crates/tf-hostd/src/ops/services.rs",
+    area: "jobs",
+    types: [
+      { file: "src/cli/ps-model.ts", name: "PsBoard" },
+      { file: "src/daemon/daemon-types.ts", name: "UnitSnapshot" },
+    ],
+    printers: [{ file: "src/cli/ps-cli.ts", name: "runAction" }],
+  },
+  {
+    command: "omp config list [--scope global] --json",
+    argv: ["config list"],
+    parser: "crates/tf-hostd/src/ops/omp_config.rs",
+    area: "settings",
+    printers: [{ file: "src/cli/config-cli.ts", name: "printEntries" }],
+  },
+  {
+    command: "omp config get <key> --json",
+    argv: ["config get"],
+    parser: "crates/tf-hostd/src/ops/omp_config.rs",
+    area: "settings",
+    printers: [{ file: "src/cli/config-cli.ts", name: "handleGet" }],
+  },
+  {
+    command: "omp usage [--history] --json",
+    argv: ["usage"],
+    parser: "crates/tf-hostd/src/ops/limits.rs",
+    area: "models",
+    types: [
+      { package: "pi-ai", file: "src/usage.ts", name: "UsageReport" },
+      { package: "pi-ai", file: "src/usage.ts", name: "UsageHistoryEntry" },
+    ],
+    printers: [{ file: "src/cli/usage-cli.ts", name: "runUsageCommand" }],
+  },
+  {
+    command: "omp auth-broker list --json",
+    argv: ["auth-broker list"],
+    parser: "crates/tf-hostd/src/ops/accounts.rs",
+    area: "models",
+    printers: [{ file: "src/cli/auth-broker-cli.ts", name: "runList" }],
+  },
+  {
+    command: "omp models --json",
+    argv: ["models"],
+    parser: "crates/tf-hostd/src/ops/host.rs",
+    area: "models",
+    printers: [
+      { file: "src/cli/models-cli.ts", name: "renderProviderModels" },
+      { file: "src/cli/models-cli.ts", name: "toModelJson" },
+    ],
+  },
+  {
+    command: "omp gc --json [--apply] …",
+    argv: ["gc"],
+    parser: "crates/tf-hostd/src/ops/cleanup/storage.rs",
+    area: "sessions",
+    types: [{ file: "src/cli/gc-cli.ts", name: "GcResult" }],
+  },
+];
+
+/** What one omp version declares behind an output: the declarations and printed shapes found, and the roots it lacks. */
+export interface JsonShape {
+  decls: Decl[];
+  /** Roots and printers (`name`) this version doesn't have. */
+  missing: string[];
+}
+
+/** Type names TypeScript and the platform declare, never followed. */
+const BUILTIN_TYPES: Record<string, true> = Object.fromEntries(
+  ["Array", "ReadonlyArray", "Record", "Partial", "Required", "Readonly", "Pick", "Omit", "Exclude", "Extract", "NonNullable", "ReturnType", "Parameters", "Awaited", "Promise", "Map", "Set", "ReadonlyMap", "ReadonlySet", "Date", "RegExp", "Error", "Uint8Array", "Buffer"].map((n) => [n, true]),
+);
+
+/** A file's relative imports and re-exports: local name → the specifier and the name it has there; `export *` specifiers. */
+interface RelativeBindings {
+  names: Map<string, { from: string; name: string }>;
+  stars: string[];
+}
+
+function relativeBindings(text: string, path: string): RelativeBindings {
+  const names = new Map<string, { from: string; name: string }>();
+  const stars: string[] = [];
+  for (const s of parseSource(text, path)?.body ?? []) {
+    if (s.type === "ImportDeclaration" && s.source.value.startsWith(".")) {
+      for (const sp of s.specifiers) if (sp.type === "ImportSpecifier") names.set(sp.local.name, { from: s.source.value, name: keyName(sp.imported) ?? sp.local.name });
+    } else if (s.type === "ExportNamedDeclaration" && s.source?.value.startsWith(".")) {
+      for (const sp of s.specifiers) if (sp.type === "ExportSpecifier") names.set(keyName(sp.exported) ?? sp.local.name, { from: s.source.value, name: sp.local.name });
+    } else if (s.type === "ExportAllDeclaration" && s.source.value.startsWith(".")) stars.push(s.source.value);
+  }
+  return { names, stars };
+}
+
+/**
+ * The declarations behind `roots` in one omp version: each root and every type its fields, variants
+ * and aliases name, resolved in the declaring file, then through its relative imports and re-exports
+ * (transitively); names declared elsewhere (another package, the platform) are not followed. `read`
+ * gives a package file's text (undefined when it doesn't exist). Declarations keep their package in
+ * `file` (`pi-ai/src/usage.ts`) outside the coding agent.
+ */
+export function typeClosure(roots: readonly OmpSymbol[], read: (pkg: string, file: string) => string | undefined): JsonShape {
+  type Loaded = { decls: Map<string, Decl>; bindings: RelativeBindings } | undefined;
+  const files = new Map<string, Loaded>();
+  const load = (pkg: string, file: string): Loaded => {
+    const id = `${pkg}:${file}`;
+    if (files.has(id)) return files.get(id);
+    const text = read(pkg, file);
+    const shown = pkg === "pi-coding-agent" ? file : `${pkg}/${file}`;
+    const loaded = text === undefined ? undefined : { decls: new Map(extractDecls(text, shown, { exportedOnly: false }).map((d) => [d.name, d])), bindings: relativeBindings(text, file) };
+    files.set(id, loaded);
+    return loaded;
+  };
+  // `./x.js`, `../a/b` → the package file it names.
+  const target = (pkg: string, from: string, spec: string): string | undefined => {
+    const parts = from.split("/").slice(0, -1);
+    for (const p of spec.replace(/\.(js|ts|tsx)$/, "").split("/")) {
+      if (p === "..") parts.pop();
+      else if (p !== ".") parts.push(p);
+    }
+    const stem = parts.join("/");
+    return [`${stem}.ts`, `${stem}.tsx`, `${stem}/index.ts`].find((f) => load(pkg, f) !== undefined);
+  };
+  const resolve = (pkg: string, file: string, name: string, depth = 0): { decl: Decl; file: string } | undefined => {
+    const loaded = load(pkg, file);
+    if (!loaded || depth > 8) return undefined;
+    const decl = loaded.decls.get(name);
+    if (decl) return { decl, file };
+    const bound = loaded.bindings.names.get(name);
+    const via = bound && target(pkg, file, bound.from);
+    if (bound && via) return resolve(pkg, via, bound.name, depth + 1);
+    for (const star of loaded.bindings.stars) {
+      const starred = target(pkg, file, star);
+      const found = starred && resolve(pkg, starred, name, depth + 1);
+      if (found) return found;
+    }
+    return undefined;
+  };
+  const decls = new Map<string, Decl>();
+  const missing: string[] = [];
+  const queue = roots.map((r) => ({ pkg: r.package ?? "pi-coding-agent", file: r.file, name: r.name, root: true }));
+  for (let item = queue.shift(); item; item = queue.shift()) {
+    const found = resolve(item.pkg, item.file, item.name);
+    if (!found) {
+      if (item.root) missing.push(item.name);
+      continue;
+    }
+    if (decls.has(found.decl.name)) continue;
+    decls.set(found.decl.name, found.decl);
+    const d = found.decl;
+    const named = [...(d.members ?? []).filter((m) => !m.method).map((m) => m.type), ...(d.variants ?? []), ...(d.extends ?? []), d.value ?? ""].join(" ");
+    for (const m of named.matchAll(/\b[A-Z][A-Za-z0-9_]*\b/g)) if (BUILTIN_TYPES[m[0]] !== true) queue.push({ pkg: item.pkg, file: found.file, name: m[0], root: false });
+  }
+  return { decls: [...decls.values()], missing };
+}
+
+/** Members of an object literal: `key: value` (the value's source as the type), `...spread`. */
+function objectMembers(obj: t.ObjectExpression, text: string): Member[] {
+  return obj.properties.flatMap((p): Member[] => {
+    if (p.type === "SpreadElement") return [{ name: `...${sourceOf(text, p.argument, 80)}`, optional: false, type: "spread" }];
+    const name = keyName(p.key, p.computed);
+    if (!name) return [];
+    return [{ name, optional: false, type: p.type === "ObjectMethod" ? "method" : sourceOf(text, p.value, 160) }];
+  });
+}
+
+/**
+ * The members of an object an expression evaluates to, where its source says: an object literal; a
+ * conditional's both branches; `xs.map(x => ({…}))`; a variable of the function, by its annotation
+ * or its initializer. Undefined for anything else.
+ */
+function shapeMembers(node: t.Node | null | undefined, fn: t.Node, text: string, depth = 0): Member[] | undefined {
+  const n = unwrap(node);
+  if (!n || depth > 4) return undefined;
+  if (n.type === "ObjectExpression") return objectMembers(n, text);
+  if (n.type === "ConditionalExpression") {
+    const both = [...(shapeMembers(n.consequent, fn, text, depth + 1) ?? []), ...(shapeMembers(n.alternate, fn, text, depth + 1) ?? [])];
+    return both.length ? uniqueBy(both, (m) => m.name) : undefined;
+  }
+  if (n.type === "CallExpression" && n.callee.type === "MemberExpression" && keyName(n.callee.property) === "map") {
+    const f = unwrap(n.arguments[0]);
+    return f && isFunction(f) ? shapeMembers(returned(f), fn, text, depth + 1) : undefined;
+  }
+  if (n.type === "Identifier") {
+    let shape: Member[] | undefined;
+    walk(fn, (x) => {
+      if (shape || x.type !== "VariableDeclarator" || x.id.type !== "Identifier" || x.id.name !== n.name) return;
+      const annotation = x.id.typeAnnotation?.type === "TSTypeAnnotation" ? x.id.typeAnnotation.typeAnnotation : undefined;
+      shape = annotation ? [{ name: "(type)", optional: false, type: sourceOf(text, annotation, 400) }] : shapeMembers(x.init, fn, text, depth + 1);
+    });
+    return shape;
+  }
+  return undefined;
+}
+
+/**
+ * The JSON a function prints, by its source: one declaration per `JSON.stringify(…)` in it
+ * (`fn() JSON`, then `#2`, `#3`, … in source order) with the members of the object it prints, else
+ * one for the object it returns (`fn() returns`). Undefined when the file has no such function.
+ */
+export function printedShapes(text: string, file: string, fn: string): Decl[] | undefined {
+  const program = parseSource(text, file);
+  if (!program) return undefined;
+  let found: t.Function | undefined;
+  walk(program, (n) => {
+    if (found) return false;
+    const named =
+      (n.type === "FunctionDeclaration" && n.id?.name === fn) ||
+      ((n.type === "ClassMethod" || n.type === "ObjectMethod") && keyName(n.key, n.computed) === fn) ||
+      (n.type === "VariableDeclarator" && n.id.type === "Identifier" && n.id.name === fn && !!n.init && isFunction(unwrap(n.init) ?? n.init));
+    if (!named) return;
+    found = (n.type === "VariableDeclarator" ? unwrap(n.init) : n) as t.Function;
+    return false;
+  });
+  if (!found) return undefined;
+  const body = found;
+  const out: Decl[] = [];
+  walk(body, (n) => {
+    if (n.type !== "CallExpression" || n.callee.type !== "MemberExpression" || n.callee.object.type !== "Identifier" || n.callee.object.name !== "JSON" || keyName(n.callee.property) !== "stringify") return;
+    const members = shapeMembers(n.arguments[0], body, text);
+    out.push({ name: `${fn}() JSON${out.length ? ` #${out.length + 1}` : ""}`, kind: "type", file, ...(members ? { members } : { value: sourceOf(text, n.arguments[0], 200) }) });
+    return false;
+  });
+  if (out.length) return out;
+  const members = shapeMembers(returned(body), body, text);
+  return [{ name: `${fn}() returns`, kind: "type", file, ...(members ? { members } : { value: sourceOf(text, returned(body), 200) }) }];
 }
 
 // ───────────────────────────── diffs ─────────────────────────────
@@ -1990,7 +2324,7 @@ export function identifiersOf(spans: string[]): string[] {
 
 // ───────────────────────────── findings and scoring ─────────────────────────────
 
-export type Section = "changelog" | "commands" | "settings" | "tools" | "details" | "extension" | "imports" | "signatures" | "cli" | "natives" | "wire" | "rpc" | "areas" | "usage";
+export type Section = "changelog" | "commands" | "settings" | "tools" | "details" | "extension" | "imports" | "signatures" | "cli" | "json" | "natives" | "wire" | "rpc" | "areas" | "usage";
 export type Why = "gap" | "risk" | "matched?" | "info";
 
 export interface Finding {
@@ -2003,7 +2337,9 @@ export interface Finding {
    * something omp doesn't have), `missing` (a module or name TeleFlock imports that omp no longer
    * exports), `mismatch` (TeleFlock's app and hostd catalogs disagree), `fatal` (omp refuses TeleFlock's
    * extension or tf-hostd's command line outright), `signature` (a declaration TeleFlock calls takes
-   * other parameters), `retyped` (same parameters, other types).
+   * other parameters), `retyped` (same parameters, other types), `reshaped` (JSON tf-hostd parses gets
+   * its shape from a declaration or printer the older omp didn't have), `unwatched` (tf-hostd parses
+   * an omp command's JSON that the report doesn't compare).
    */
   change: string;
   /** One Markdown line. */
@@ -2025,9 +2361,24 @@ export interface Finding {
 }
 
 const ADDITIONS: Record<string, true> = { Added: true, added: true, extended: true, uncovered: true };
-const RISKS: Record<string, true> = { Breaking: true, Removed: true, removed: true, Deprecated: true, Changed: true, changed: true, missing: true, stale: true, mismatch: true, fatal: true, signature: true, retyped: true };
+const RISKS: Record<string, true> = {
+  Breaking: true,
+  Removed: true,
+  removed: true,
+  Deprecated: true,
+  Changed: true,
+  changed: true,
+  missing: true,
+  stale: true,
+  mismatch: true,
+  fatal: true,
+  signature: true,
+  retyped: true,
+  reshaped: true,
+  unwatched: true,
+};
 /** TeleFlock's own references that omp broke are risks whatever the cross-reference says. */
-const ALWAYS_RISK: Record<string, true> = { missing: true, stale: true, mismatch: true, fatal: true, signature: true, retyped: true };
+const ALWAYS_RISK: Record<string, true> = { missing: true, stale: true, mismatch: true, fatal: true, signature: true, retyped: true, reshaped: true, unwatched: true };
 const KIND_SCORE: Record<string, number> = {
   Breaking: 4,
   Added: 4,
@@ -2037,6 +2388,8 @@ const KIND_SCORE: Record<string, number> = {
   fatal: 12,
   missing: 9,
   signature: 8,
+  reshaped: 8,
+  unwatched: 6,
   retyped: 3,
   stale: 3,
   mismatch: 3,
@@ -2060,12 +2413,13 @@ const PACKAGE_WEIGHT: Record<string, number> = { "pi-coding-agent": 0, "pi-wire"
 
 /**
  * score = change (Breaking/Added 4, Removed 3, Changed/Deprecated/Security 2, Fixed/Other 1,
- * reworded 0; `fatal` 12, `missing` 9, `signature` 8, `retyped`/`stale`/`mismatch` 3, `uncovered` 2) + area weight (0–3) + audience
+ * reworded 0; `fatal` 12, `missing` 9, `signature`/`reshaped` 8, `unwatched` 6, `retyped`/`stale`/`mismatch` 3, `uncovered` 2) + area weight (0–3) + audience
  * (user/api +1, internal −3) + the changelog's package (coding agent and pi-wire 0, pi-agent-core and
  * pi-ai −2, pi-tui −3) + cross-reference: an addition TeleFlock doesn't mention yet is a gap (+3 not
  * found, +2 partial, −2 referenced), a change or removal of something TeleFlock uses is a risk (+3
  * referenced, +2 partial, −1 not found), a fix of something it uses +1. Structural additions get −2:
- * the changelog names what matters, the rest is the long tail.
+ * the changelog names what matters, the rest is the long tail; a field added to JSON tf-hostd parses
+ * another −3, as it breaks nothing.
  */
 export function scoreOf(f: Pick<Finding, "section" | "change" | "area" | "audience" | "xref" | "package">): { score: number; why: Why } {
   const s = f.xref.status;
@@ -2073,7 +2427,7 @@ export function scoreOf(f: Pick<Finding, "section" | "change" | "area" | "audien
   if (f.section === "changelog" && f.package) score += Object.hasOwn(PACKAGE_WEIGHT, f.package) ? PACKAGE_WEIGHT[f.package]! : -1;
   let why: Why = "info";
   if (ADDITIONS[f.change] === true) {
-    score += (s === "not found" ? 3 : s === "partial" ? 2 : s === "referenced" ? -2 : 0) + (f.section !== "changelog" && f.change === "added" ? -2 : 0);
+    score += (s === "not found" ? 3 : s === "partial" ? 2 : s === "referenced" ? -2 : 0) + (f.section !== "changelog" && f.change === "added" ? -2 : 0) + (f.section === "json" ? -3 : 0);
     why = s === "not found" || s === "partial" ? "gap" : s === "referenced" ? "matched?" : "info";
   } else if (RISKS[f.change] === true) {
     score += s === "referenced" ? 3 : s === "partial" ? 2 : s === "not found" ? -1 : 0;
@@ -2084,7 +2438,7 @@ export function scoreOf(f: Pick<Finding, "section" | "change" | "area" | "audien
 
 export const finding = (f: Omit<Finding, "score" | "why">): Finding => ({ ...f, ...scoreOf(f) });
 
-const FIRST_KINDS: Record<string, number> = { fatal: -3, missing: -2, signature: -1 };
+const FIRST_KINDS: Record<string, number> = { fatal: -3, missing: -2, signature: -1, reshaped: -1 };
 const kindRank = (change: string): number => {
   const i = KIND_ORDER.indexOf((change.charAt(0).toUpperCase() + change.slice(1)) as ChangeKind);
   return Object.hasOwn(FIRST_KINDS, change) ? FIRST_KINDS[change]! : i < 0 ? KIND_ORDER.length : i;
@@ -2291,6 +2645,16 @@ export interface SignatureCheck {
   after?: Signature;
 }
 
+/** The `--json` outputs tf-hostd parses, as each compared version shapes them. */
+export interface JsonInput {
+  outputs: readonly JsonOutput[];
+  /** By {@link JsonOutput.command}. */
+  before: Record<string, JsonShape>;
+  after: Record<string, JsonShape>;
+  /** tf-hostd's omp `--json` call sites. */
+  calls: OmpJsonCall[];
+}
+
 export interface ReportInput {
   meta: ReportMeta;
   changelogs: { package: string; releases: ChangelogRelease[] }[];
@@ -2299,6 +2663,7 @@ export interface ReportInput {
   teleflock: TeleFlockSide;
   imports: ImportCheck[];
   signatures?: SignatureCheck[];
+  json?: JsonInput;
   /** How many candidates lead the report (default 40). */
   top?: number;
 }
@@ -2322,6 +2687,7 @@ export function buildReport(input: ReportInput): Report {
     toolsSection(before, after, look),
     extensionSection(before, after, look, teleflock.uses),
     usageSection(input),
+    ...(input.json ? [jsonSection(input.json, before.version, after.version, teleflock.index)] : []),
     wireSection(before, after, look),
     areasSection(before, after, look),
   ];
@@ -2693,6 +3059,76 @@ function usageSection(input: ReportInput): ReportSection {
           : `omp ${after.version} has no \`src/cli/args.ts\` to check tf-hostd's command lines against.`,
         findings: cli?.findings ?? [],
       },
+    ],
+  };
+}
+
+/** The output entry covering a call site: one of its subcommands begins the call's. */
+const covering = (outputs: readonly JsonOutput[], call: OmpJsonCall): JsonOutput | undefined => outputs.find((o) => o.argv.some((a) => call.command === a || call.command.startsWith(`${a} `)));
+
+/**
+ * omp's JSON that tf-hostd parses: per output, its declarations and printed shapes diffed between
+ * the versions (a removed or retyped field the parser names is a risk), roots and printers that
+ * appeared or vanished, and tf-hostd's call sites no entry covers.
+ */
+function jsonSection(json: JsonInput, since: string, to: string, index: CorpusIndex): ReportSection {
+  const fields: Finding[] = [];
+  const outputs: Finding[] = [];
+  for (const o of json.outputs) {
+    const before = json.before[o.command] ?? { decls: [], missing: [] };
+    const after = json.after[o.command] ?? { decls: [], missing: [] };
+    const parser = index.files.indexOf(o.parser);
+    // A field is read when tf-hostd's parser names it (as written, or snake_case in Rust).
+    const read: Look = (ids) => {
+      const id = ids[0] ?? "";
+      const found = parser >= 0 && variantsOf(id).some((v) => index.postings.get(v)?.includes(parser));
+      return { status: found ? "referenced" : "not found", hits: [{ id, strength: "strong", files: found ? [o.parser] : [], count: found ? 1 : 0 }] };
+    };
+    const base = { section: "json" as const, area: o.area, audience: "api" as const, ids: [], xref: NO_XREF };
+    const roots = [...(o.types ?? []).map((r) => ({ ...r, printer: false })), ...(o.printers ?? []).map((r) => ({ ...r, printer: true }))];
+    for (const r of roots) {
+      const where = `${r.package ? `${r.package}/` : ""}${r.file}`;
+      const what = r.printer ? `\`${r.name}\` (${where}), which prints \`${o.command}\`` : `\`${r.name}\` (${where}), the type of \`${o.command}\``;
+      const [was, is] = [!before.missing.includes(r.name), !after.missing.includes(r.name)];
+      const key = `json:${o.argv[0]}#${r.name}`;
+      if (was && !is) outputs.push(finding({ ...base, key, change: "missing", title: `${what}, is gone in omp ${to}`, detail: ["the output changed or moved: read omp's new code and update tf-hostd's parser and `JSON_OUTPUTS`"], where }));
+      else if (!was && is) outputs.push(finding({ ...base, key, change: "reshaped", title: `${what}, is new in omp ${to} (not in ${since}): the output has a new shape`, detail: ["check what the older omp printed; tf-hostd must read both"], where }));
+      else if (!was && !is) outputs.push(finding({ ...base, key, change: "stale", title: `\`JSON_OUTPUTS\` names ${what}, which neither omp ${since} nor ${to} has`, where }));
+    }
+    // Roots appear and vanish above; the types they name, and their fields, here.
+    const isRoot = (d: Decl) => roots.some((r) => d.name === r.name || d.name.startsWith(`${r.name}() `));
+    const diff = diffDecls(before.decls, after.decls);
+    const { decls, members } = declFindings("json", { ...diff, added: diff.added.filter((d) => !isRoot(d)), removed: diff.removed.filter((d) => !isRoot(d)) }, read, { area: () => o.area, audience: "api" });
+    fields.push(...[...members, ...decls].map((f) => ({ ...f, key: `${f.key}@${o.argv[0]}`, title: `${f.title} — \`${o.command}\`` })));
+  }
+  const unwatched = new Map<string, OmpJsonCall[]>();
+  for (const call of json.calls) if (!covering(json.outputs, call)) unwatched.set(call.command, [...(unwatched.get(call.command) ?? []), call]);
+  for (const [command, calls] of unwatched)
+    outputs.push(
+      finding({
+        key: `json:unwatched:${command}`,
+        section: "json",
+        change: "unwatched",
+        title: `tf-hostd parses \`omp ${command} --json\`, which this report doesn't compare: add it to \`JSON_OUTPUTS\` (\`scripts/omp-watch-lib.ts\`)`,
+        detail: [calls.map((c) => `\`${c.fn}\` ${c.file}:${c.line}`).join(", ")],
+        where: `src/commands/${command.split(" ")[0]}.ts`,
+        area: "platform",
+        audience: "api",
+        ids: [],
+        xref: NO_XREF,
+      }),
+    );
+  for (const o of json.outputs)
+    if (!json.calls.some((c) => covering([o], c)))
+      outputs.push(finding({ key: `json:stale:${o.argv[0]}`, section: "json", change: "stale", title: `\`JSON_OUTPUTS\` lists \`${o.command}\`, which tf-hostd no longer runs: drop it`, where: o.parser, area: o.area, audience: "api", ids: [], xref: NO_XREF }));
+  const watched = json.outputs.map((o) => `\`${o.command}\` (${[...(o.types ?? []), ...(o.printers ?? [])].map((r) => `\`${r.name}\``).join(", ")})`);
+  return {
+    id: "json",
+    title: "omp's JSON that tf-hostd parses",
+    intro: `What omp prints for the ${json.outputs.length} commands whose JSON tf-hostd parses, compared between the versions: ${watched.join("; ")}. Each output's declarations with the types their fields name (followed through relative imports), and the keys of the objects its printers \`JSON.stringify\` (\`fn() JSON\`, else \`fn() returns\`). A field the parser names (camelCase, or snake_case in Rust) that changed or went is a risk; an added one breaks nothing. ${json.calls.length} \`--json\` call sites in \`crates/tf-hostd/src\`.`,
+    lists: [
+      { title: "Fields and types of the outputs", findings: fields },
+      { title: "Outputs: their declarations, printers and tf-hostd's call sites", findings: outputs },
     ],
   };
 }

@@ -1,7 +1,7 @@
 import { describe, expect, test } from "bun:test";
 import type { McpList, McpServer, McpServerDraft, McpTestResult, Workspace } from "@/core/gen";
 import {
-  applyTemplateInput,
+  applyFill,
   definedIn,
   draftFromForm,
   dropScheme,
@@ -14,6 +14,7 @@ import {
   formEndpoint,
   formFromDraft,
   headerRow,
+  initialValues,
   joinArgs,
   kvRow,
   lastGoodCheck,
@@ -117,21 +118,60 @@ describe("templates", () => {
 
   test("the folder input becomes an argument (with ~ expanded) and blank removes it", () => {
     const fs = MCP_TEMPLATES.find((t) => t.id === "filesystem");
-    const input = fs?.inputs?.[0];
-    if (!fs || !input) throw new Error("filesystem template");
+    if (!fs) throw new Error("filesystem template");
     const form = formFromDraft(fs.server, fs.name, "user");
-    const set = applyTemplateInput(form, input, "~/My Code", "/home/me");
+    const set = applyFill(form, fs, { folder: "~/My Code" }, "/home/me");
     expect(splitArgs(set.argsText).args).toEqual(["-y", "@modelcontextprotocol/server-filesystem", "/home/me/My Code"]);
-    expect(splitArgs(applyTemplateInput(set, input, "", "/home/me").argsText).args).toHaveLength(2);
+    expect(splitArgs(applyFill(set, fs, { folder: "" }, "/home/me").argsText).args).toHaveLength(2);
   });
 
   test("the GitHub token becomes a bearer header", () => {
     const gh = MCP_TEMPLATES.find((t) => t.id === "github");
-    const input = gh?.inputs?.[0];
-    if (!gh || !input) throw new Error("github template");
-    const form = applyTemplateInput(formFromDraft(gh.server, gh.name, "user"), input, "github_pat_123", undefined);
+    if (!gh) throw new Error("github template");
+    const blank = applyFill(formFromDraft(gh.server, gh.name, "user"), gh, initialValues(gh));
+    // Still to type: the row waits behind its scheme.
+    expect(blank.headers.map((h) => [h.key, h.prefix, h.value])).toEqual([["Authorization", "Bearer ", ""]]);
+    const form = applyFill(blank, gh, { token: "github_pat_123" });
     expect(form.headers).toHaveLength(1);
     expect(draftFromForm(form).draft?.headers).toEqual([{ key: "Authorization", value: "Bearer github_pat_123", secret: true }]);
+  });
+
+  test("inputs fill groups of arguments, env variables, headers and the URL", () => {
+    const t = {
+      inputs: [
+        { id: "port", label: "--port" },
+        { id: "dirs", label: "Dirs", repeated: true, path: true },
+        { id: "ro", label: "--read-only", toggle: true },
+        { id: "token", label: "TOKEN", secret: true },
+        { id: "tenant", label: "Tenant", required: true },
+      ],
+      fill: {
+        args: [{ words: ["-y"] }, { words: ["--port", "{port}"] }, { words: ["--dir", "{dirs}"] }, { words: ["--read-only"], uses: ["ro"] }, { words: ["{unknown}"] }],
+        env: [{ key: "API_TOKEN", value: "{token}", secret: true, optional: true }],
+        headers: [{ key: "Authorization", prefix: "Bearer ", value: "{token}", optional: true }],
+        url: "https://{tenant}.example.com/mcp",
+      },
+    };
+    const base = { ...emptyForm("user"), env: [kvRow({ key: "KEEP", value: "1" })] };
+    const empty = applyFill(base, t, {}, "/h");
+    // Blank optional inputs leave their arguments, variable and header out; `{unknown}` isn't an input.
+    expect(splitArgs(empty.argsText).args).toEqual(["-y", "{unknown}"]);
+    expect(empty.env.map((r) => r.key)).toEqual(["KEEP"]);
+    expect(empty.headers).toEqual([]);
+    expect(empty.url).toBe("https://.example.com/mcp");
+    const full = applyFill(base, t, { port: " 8080 ", dirs: "~/a '~/b c'", ro: "true", token: "s3cret", tenant: "acme" }, "/h");
+    expect(splitArgs(full.argsText).args).toEqual(["-y", "--port", "8080", "--dir", "/h/a", "--dir", "/h/b c", "--read-only", "{unknown}"]);
+    expect(full.env.map((r) => [r.key, r.value, r.secret])).toEqual([
+      ["KEEP", "1", false],
+      ["API_TOKEN", "s3cret", true],
+    ]);
+    expect(draftFromForm({ ...full, name: "x", transport: "http" }).draft?.headers).toEqual([{ key: "Authorization", value: "Bearer s3cret", secret: true }]);
+    expect(full.url).toBe("https://acme.example.com/mcp");
+    // Arguments edited by hand are kept; the rest still follows the inputs.
+    const edited = { ...full, argsText: "--my own" };
+    const kept = applyFill(edited, t, { token: "other", tenant: "acme" }, "/h", true);
+    expect(kept.argsText).toBe("--my own");
+    expect(kept.env.find((r) => r.key === "API_TOKEN")?.value).toBe("other");
   });
 });
 
@@ -239,10 +279,9 @@ describe("editor form ⇄ draft", () => {
 
     test("a template's token pasted with its scheme is not doubled", () => {
       const gh = MCP_TEMPLATES.find((t) => t.id === "github");
-      const input = gh?.inputs?.[0];
-      if (!gh || !input) throw new Error("github template");
+      if (!gh) throw new Error("github template");
       const form = formFromDraft(gh.server, gh.name, "user");
-      expect(draftFromForm(applyTemplateInput(form, input, "Bearer github_pat_1", undefined)).draft?.headers[0]?.value).toBe("Bearer github_pat_1");
+      expect(draftFromForm(applyFill(form, gh, { token: "Bearer github_pat_1" })).draft?.headers[0]?.value).toBe("Bearer github_pat_1");
     });
   });
 
@@ -322,6 +361,21 @@ describe("the same server twice", () => {
     for (const [cmd, args] of pypi) expect(endpointKey(stdio(cmd, args))).toBe(fetch);
     // An npm and a PyPI package of one name are different programs.
     expect(endpointKey(stdio("npx", ["mcp-server-fetch"]))).not.toBe(fetch);
+  });
+
+  test("a container matches by its image, without tag or digest; a .NET tool by its package", () => {
+    const image = endpointKey(stdio("docker", ["run", "-i", "--rm", "ghcr.io/github/github-mcp-server:2.3.0"]));
+    expect(image).toBe("oci ghcr.io/github/github-mcp-server");
+    const same: [string, string[]][] = [
+      ["docker", ["run", "-i", "--rm", "-e", "GITHUB_PERSONAL_ACCESS_TOKEN", "-p", "127.0.0.1:8085:8085", "ghcr.io/github/github-mcp-server", "stdio"]],
+      ["podman", ["run", "--rm", "-i", "--env=X=1", "ghcr.io/github/github-mcp-server@sha256:abc"]],
+      ["/usr/bin/docker", ["container", "run", "-i", "GHCR.io/github/github-mcp-server:latest"]],
+    ];
+    for (const [cmd, args] of same) expect(endpointKey(stdio(cmd, args))).toBe(image);
+    expect(endpointKey(stdio("docker", ["run", "-i", "localhost:5000/tools/mcp"]))).toBe("oci localhost:5000/tools/mcp");
+    expect(endpointKey(stdio("docker", ["ps"]))?.startsWith("cmd ")).toBe(true);
+    expect(endpointKey(stdio("dnx", ["NuGet.Mcp.Server@1.2.0", "--yes"]))).toBe("nuget nuget.mcp.server");
+    expect(endpointKind(stdio("docker", ["run", "-i", "img"]))).toBe("package");
   });
 
   test("Smithery servers match by id; other commands by their whole line and folder", () => {

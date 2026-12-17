@@ -1,21 +1,27 @@
-//! `gh.*` methods: pull request status, create and merge through the GitHub CLI; its sign-in
-//! (`gh.authStatus`, `gh.authStart`) lives in [`crate::ops::gh_auth`].
+//! `gh.*` methods: pull request status, create and merge for the board's cards and Review's
+//! Ship panel, through the GitHub CLI, or through the GitLab CLI for a repository on GitLab
+//! (architecture §3.41: its merge request in the same shapes, `forge: gitlab`). Their sign-ins
+//! live in [`crate::ops::gh_auth`] (`gh.authStatus`, `gh.authStart`) and
+//! [`crate::forge::glab_auth`] (`glab.authStatus`, `glab.authStart`).
 
-use std::path::{Path, PathBuf};
+use std::path::Path;
 use std::time::Duration;
 
 use serde_json::Value;
-use tf_proto::{ApiError, ChecksSummary, Empty, HostMethod, MergeMethod, PrCreateParams, PrInfo, PrMergeParams, PrStatusResult};
+use tf_proto::{ApiError, ChecksSummary, Empty, Forge, HostMethod, MergeMethod, PrCreateParams, PrInfo, PrMergeParams, PrStatusResult};
 
 use crate::clients::ClientHandle;
+use crate::forge::cli::{gh, gh_failure, glab, glab_failure, is_no_pr};
+use crate::forge::{self, gitlab, Repo};
 use crate::ops::fs::resolve_path;
-use crate::ops::git::{self, CmdOut};
+use crate::ops::git;
 use crate::ops::gh_auth;
 use crate::ops::{to_value, Ctx};
 
 const PR_FIELDS: &str = "number,url,title,state,isDraft,mergeable,statusCheckRollup,mergeStateStatus,baseRefName";
 const GH_TIMEOUT: Duration = Duration::from_secs(60);
 const GH_SLOW: Duration = Duration::from_secs(180);
+const QUICK: Duration = Duration::from_secs(10);
 
 pub async fn handle(ctx: &Ctx, req: HostMethod, _client: &ClientHandle) -> Result<Value, ApiError> {
     match req {
@@ -26,48 +32,6 @@ pub async fn handle(ctx: &Ctx, req: HostMethod, _client: &ClientHandle) -> Resul
         HostMethod::GhAuthStart(p) => to_value(gh_auth::auth_start(ctx, p).await?),
         other => Err(ApiError::new("unknown_method", format!("{} is not a gh method", other.name()))),
     }
-}
-
-fn gh_bin() -> Result<PathBuf, ApiError> {
-    git::resolve_bin("gh").ok_or_else(gh_auth::no_gh)
-}
-
-pub(crate) async fn gh(cwd: &Path, args: &[&str], timeout: Duration) -> Result<CmdOut, ApiError> {
-    let bin = gh_bin()?;
-    let env = [("GH_PROMPT_DISABLED", "1"), ("GH_NO_UPDATE_NOTIFIER", "1"), ("NO_COLOR", "1"), ("GIT_TERMINAL_PROMPT", "0"), ("LC_ALL", "C")];
-    git::run_cmd(&bin, args, Some(cwd), &env, None, timeout).await.map_err(|e| match e.kind() {
-        std::io::ErrorKind::TimedOut => ApiError::new("timeout", format!("gh {} timed out", args.first().unwrap_or(&""))).retryable(),
-        _ => ApiError::new("gh_error", format!("failed to run gh: {e}")),
-    })
-}
-
-/// Maps a failed gh run to `gh_error` with a hint for the common causes.
-pub(crate) fn gh_failure(out: &CmdOut) -> ApiError {
-    let msg = out.message();
-    let lower = msg.to_lowercase();
-    let err = ApiError::new("gh_error", if msg.is_empty() { format!("gh failed (exit {})", out.code) } else { msg.clone() });
-    if lower.contains("gh auth login") || lower.contains("not logged into") || lower.contains("authentication") || lower.contains("http 401") {
-        err.with_hint("gh is not signed in on this host. Sign in from Host setup in the app (or run `gh auth login` on the host, or set GH_TOKEN for the daemon).")
-    } else if lower.contains("not a git repository") {
-        err.with_hint("This folder is not inside a git repository.")
-    } else if lower.contains("none of the git remotes") || lower.contains("no git remotes") || lower.contains("could not determine") {
-        err.with_hint("This repository has no GitHub remote. Add one with `git remote add origin <url>`.")
-    } else if lower.contains("must first push") || lower.contains("push the current branch") || lower.contains("no commits between") {
-        err.with_hint("Push the branch (with at least one commit beyond the base) before creating a pull request.")
-    } else if lower.contains("already exists") {
-        err.with_hint("A pull request for this branch already exists.")
-    } else if lower.contains("not mergeable") || lower.contains("merge conflict") {
-        err.with_hint("The pull request has conflicts or failing required checks.")
-    } else if lower.contains("could not resolve to a pullrequest") || lower.contains("no pull requests found") {
-        err.with_hint("There is no pull request for this branch yet.")
-    } else {
-        err
-    }
-}
-
-pub(crate) fn is_no_pr(out: &CmdOut) -> bool {
-    let m = out.message().to_lowercase();
-    m.contains("no pull requests found") || m.contains("could not resolve to a pullrequest") || m.contains("no open pull requests")
 }
 
 /// Parses `gh pr view --json` with [`PR_FIELDS`].
@@ -103,6 +67,8 @@ pub(crate) fn parse_pr(v: &Value) -> Option<PrInfo> {
         checks,
         merge_state: v.get("mergeStateStatus").and_then(Value::as_str).filter(|s| !s.is_empty()).map(str::to_string),
         base_ref: v.get("baseRefName").and_then(Value::as_str).filter(|s| !s.is_empty()).map(str::to_string),
+        forge: None,
+        head_sha: v.get("headRefOid").and_then(Value::as_str).filter(|s| !s.is_empty()).map(str::to_string),
     })
 }
 
@@ -111,7 +77,8 @@ async fn view(cwd: &Path, selector: Option<&str>) -> Result<Option<PrInfo>, ApiE
     if let Some(s) = selector {
         args.push(s);
     }
-    args.extend(["--json", PR_FIELDS]);
+    let fields = format!("{PR_FIELDS},headRefOid");
+    args.extend(["--json", fields.as_str()]);
     let out = gh(cwd, &args, GH_TIMEOUT).await?;
     if !out.ok() {
         return if is_no_pr(&out) { Ok(None) } else { Err(gh_failure(&out)) };
@@ -122,7 +89,10 @@ async fn view(cwd: &Path, selector: Option<&str>) -> Result<Option<PrInfo>, ApiE
 
 pub async fn pr_status(cwd: &Path) -> Result<PrStatusResult, ApiError> {
     let root = git::toplevel(cwd).await?;
-    Ok(PrStatusResult { pr: view(&root, None).await? })
+    if let Some(repo) = forge::gitlab_repo(&root).await {
+        return Ok(PrStatusResult { pr: mr_status(&root, &repo).await?, forge: Some(Forge::Gitlab) });
+    }
+    Ok(PrStatusResult { pr: view(&root, None).await?, forge: None })
 }
 
 pub async fn pr_create(p: &PrCreateParams) -> Result<PrInfo, ApiError> {
@@ -130,6 +100,9 @@ pub async fn pr_create(p: &PrCreateParams) -> Result<PrInfo, ApiError> {
         return Err(ApiError::new("invalid_params", "pull request title is empty"));
     }
     let root = git::toplevel(&resolve_path(&p.cwd)?).await?;
+    if let Some(repo) = forge::gitlab_repo(&root).await {
+        return mr_create(&root, &repo, p).await;
+    }
     let mut args = vec!["pr", "create", "--title", p.title.trim(), "--body", p.body.as_str()];
     if p.draft {
         args.push("--draft");
@@ -152,6 +125,9 @@ pub async fn pr_create(p: &PrCreateParams) -> Result<PrInfo, ApiError> {
 
 pub async fn pr_merge(p: &PrMergeParams) -> Result<Empty, ApiError> {
     let root = git::toplevel(&resolve_path(&p.cwd)?).await?;
+    if let Some(repo) = forge::gitlab_repo(&root).await {
+        return mr_merge(&root, &repo, p).await;
+    }
     let method = match p.method {
         MergeMethod::Merge => "--merge",
         MergeMethod::Squash => "--squash",
@@ -160,6 +136,9 @@ pub async fn pr_merge(p: &PrMergeParams) -> Result<Empty, ApiError> {
     let mut args = vec!["pr", "merge", method];
     if p.delete_branch {
         args.push("--delete-branch");
+    }
+    if let Some(head) = p.head.as_deref().filter(|h| !h.is_empty()) {
+        args.extend(["--match-head-commit", head]);
     }
     let out = gh(&root, &args, GH_SLOW).await?;
     if !out.ok() {
@@ -175,6 +154,129 @@ pub async fn pr_merge(p: &PrMergeParams) -> Result<Empty, ApiError> {
     Ok(Empty {})
 }
 
+// ───────────────────────────── GitLab ─────────────────────────────
+
+/// The checkout's branch and the commits a settled merge request of it may end at: HEAD and the
+/// branch's remote-tracking ref (a merge that rebased the branch on GitLab ends at the rebased
+/// head, which a fetch brings).
+async fn branch_heads(root: &Path, repo: &Repo) -> Result<Option<(String, Vec<String>)>, ApiError> {
+    let head = git::git(root, &["symbolic-ref", "--quiet", "--short", "HEAD"], QUICK).await?;
+    if !head.ok() {
+        return Ok(None);
+    }
+    let branch = head.line();
+    let tracking = format!("refs/remotes/{}/{branch}", repo.remote);
+    let upstream_args = ["rev-parse", "--verify", "--quiet", tracking.as_str()];
+    let (sha, upstream) = tokio::join!(git::git(root, &["rev-parse", "--verify", "--quiet", "HEAD"], QUICK), git::git(root, &upstream_args, QUICK));
+    let heads = [sha, upstream].into_iter().filter_map(|o| o.ok().filter(|o| o.ok()).map(|o| o.line())).filter(|s| !s.is_empty()).collect();
+    Ok(Some((branch, heads)))
+}
+
+/// The branch's merge request: an open one, read whole with its pipeline's checks; else a merged
+/// or closed one that ends at the checkout's head ([`gitlab::pick`]).
+async fn mr_status(root: &Path, repo: &Repo) -> Result<Option<PrInfo>, ApiError> {
+    let Some((branch, heads)) = branch_heads(root, repo).await? else { return Ok(None) };
+    let mrs = gitlab::branch_mrs(root, repo, &branch, gitlab::API_TIMEOUT).await?;
+    let heads: Vec<&str> = heads.iter().map(String::as_str).collect();
+    let Some(found) = gitlab::pick(&mrs, &heads) else { return Ok(None) };
+    if found.get("state").and_then(Value::as_str) != Some("opened") {
+        return Ok(gitlab::pr_info(found, None));
+    }
+    let (Some(project), Some(iid)) = (found.get("project_id").and_then(Value::as_u64), found.get("iid").and_then(Value::as_u64)) else {
+        return Ok(gitlab::pr_info(found, None));
+    };
+    let full = gitlab::mr(root, &repo.host, &project.to_string(), iid, gitlab::API_TIMEOUT).await?;
+    let checks = gitlab::head_checks(root, &repo.host, &full, gitlab::API_TIMEOUT).await?;
+    Ok(gitlab::pr_info(&full, checks))
+}
+
+/// The open merge request of the checkout's branch, read whole.
+async fn open_mr(root: &Path, repo: &Repo) -> Result<Value, ApiError> {
+    let none = || ApiError::new("glab_error", "there is no open merge request for this branch").with_hint("Create one first.");
+    let Some((branch, _)) = branch_heads(root, repo).await? else { return Err(none()) };
+    let mrs = gitlab::branch_mrs(root, repo, &branch, gitlab::API_TIMEOUT).await?;
+    let found = mrs.iter().find(|m| m.get("state").and_then(Value::as_str) == Some("opened")).ok_or_else(none)?;
+    let project = found.get("project_id").and_then(Value::as_u64).ok_or_else(none)?;
+    let iid = found.get("iid").and_then(Value::as_u64).ok_or_else(none)?;
+    gitlab::mr(root, &repo.host, &project.to_string(), iid, gitlab::API_TIMEOUT).await
+}
+
+/// `glab mr create` for the checkout's branch: title, description, draft, target branch (else
+/// the project's default), never pushing (as gh, the branch must be on the remote first).
+async fn mr_create(root: &Path, repo: &Repo, p: &PrCreateParams) -> Result<PrInfo, ApiError> {
+    let Some((branch, _)) = branch_heads(root, repo).await? else {
+        return Err(ApiError::new("invalid_params", "the checkout is not on a branch").with_hint("Check out a branch before creating a merge request."));
+    };
+    let target = repo.glab_arg();
+    // glab opens an editor for a description of `-`; Markdown shows `\-` as that dash.
+    let body = if p.body.trim() == "-" { "\\-" } else { p.body.as_str() };
+    let mut args = vec!["mr", "create", "--title", p.title.trim(), "--description", body, "--source-branch", branch.as_str(), "--yes", "-R", target.as_str()];
+    if p.draft {
+        args.push("--draft");
+    }
+    if let Some(base) = p.base.as_deref().filter(|b| !b.trim().is_empty()) {
+        args.extend(["--target-branch", base]);
+    }
+    let out = glab(root, &args, GH_SLOW).await?;
+    if !out.ok() {
+        let mut err = glab_failure(&out, &repo.host);
+        let lower = out.message().to_lowercase();
+        if lower.contains("push") || lower.contains("source branch") && lower.contains("not") || lower.contains("does not exist") {
+            err.hint = Some("Push the branch (with at least one commit beyond the target) before creating a merge request.".into());
+        }
+        return Err(err);
+    }
+    // glab prints the new merge request's address (`…/-/merge_requests/<iid>`).
+    let printed = format!("{}\n{}", out.stdout_str(), out.stderr);
+    let iid = printed.split_whitespace().find_map(|w| match forge::remote::change_url(w) {
+        Some((Forge::Gitlab, _, _, n)) => Some(n),
+        _ => None,
+    });
+    let read_back = match iid {
+        Some(iid) => gitlab::mr(root, &repo.host, &repo.project_id(), iid, gitlab::API_TIMEOUT).await.ok(),
+        None => open_mr(root, repo).await.ok(),
+    };
+    match read_back {
+        Some(mr) => {
+            let checks = gitlab::head_checks(root, &repo.host, &mr, gitlab::API_TIMEOUT).await.unwrap_or(None);
+            gitlab::pr_info(&mr, checks).ok_or_else(|| ApiError::new("glab_error", "unexpected glab answer"))
+        }
+        None => Err(ApiError::new("glab_error", "the merge request was created but could not be read back").with_hint(printed.trim().to_string())),
+    }
+}
+
+/// `glab mr merge` of the branch's open merge request: merge or squash (GitLab's project merge
+/// method decides how), the source branch removed on request, pinned to the head the user saw.
+/// Never waits for the pipeline instead of merging (`--auto-merge=false`): the Ship panel merges
+/// now or says why not.
+async fn mr_merge(root: &Path, repo: &Repo, p: &PrMergeParams) -> Result<Empty, ApiError> {
+    if p.method == MergeMethod::Rebase {
+        return Err(ApiError::new("invalid_params", "GitLab merges with a merge commit or a squash")
+            .with_hint("Pick Merge or Squash: the project's merge method (merge commit, semi-linear, fast-forward) decides the rest."));
+    }
+    let mr = open_mr(root, repo).await?;
+    let iid = mr.get("iid").and_then(Value::as_u64).unwrap_or_default().to_string();
+    let head = p.head.clone().filter(|h| !h.is_empty()).or_else(|| mr.get("sha").and_then(Value::as_str).map(str::to_string));
+    let target = repo.glab_arg();
+    let mut args = vec!["mr", "merge", iid.as_str(), "-R", target.as_str(), "--yes"];
+    if p.method == MergeMethod::Squash {
+        args.push("--squash");
+    }
+    if p.delete_branch {
+        args.push("--remove-source-branch");
+    }
+    if let Some(head) = head.as_deref() {
+        args.extend(["--sha", head]);
+    }
+    let auto_flag = gitlab::auto_merge_off(root).await;
+    args.extend(auto_flag.iter().map(String::as_str));
+    let out = glab(root, &args, GH_SLOW).await?;
+    if !out.ok() {
+        return Err(glab_failure(&out, &repo.host));
+    }
+    Ok(Empty {})
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -184,7 +286,7 @@ mod tests {
     fn parses_pr_view_json() {
         let v = json!({
             "number": 42, "url": "https://github.com/o/r/pull/42", "title": "Add thing", "state": "OPEN",
-            "isDraft": true, "mergeable": "CONFLICTING", "mergeStateStatus": "DIRTY", "baseRefName": "main",
+            "isDraft": true, "mergeable": "CONFLICTING", "mergeStateStatus": "DIRTY", "baseRefName": "main", "headRefOid": "abc123",
             "statusCheckRollup": [
                 {"__typename": "CheckRun", "status": "COMPLETED", "conclusion": "SUCCESS"},
                 {"__typename": "CheckRun", "status": "COMPLETED", "conclusion": "FAILURE"},
@@ -198,18 +300,10 @@ mod tests {
         assert_eq!(pr.number, 42);
         assert!(pr.draft);
         assert_eq!(pr.mergeable, Some(false));
-        assert_eq!((pr.merge_state.as_deref(), pr.base_ref.as_deref()), (Some("DIRTY"), Some("main")));
+        assert_eq!((pr.merge_state.as_deref(), pr.base_ref.as_deref(), pr.head_sha.as_deref(), pr.forge), (Some("DIRTY"), Some("main"), Some("abc123"), None));
         assert_eq!(pr.checks, Some(ChecksSummary { passed: 3, failed: 1, pending: 2 }));
         let none = parse_pr(&json!({"number": 1, "url": "u", "title": "t", "state": "MERGED", "isDraft": false, "mergeable": "UNKNOWN", "statusCheckRollup": []})).unwrap();
         assert_eq!((none.mergeable, none.checks, none.merge_state, none.base_ref), (None, None, None, None));
-    }
-
-    #[test]
-    fn failure_hints() {
-        let out = |s: &str| CmdOut { code: 1, stdout: vec![], stderr: s.into() };
-        assert!(gh_failure(&out("To get started with GitHub CLI, please run:  gh auth login")).hint.unwrap().contains("gh auth login"));
-        assert!(is_no_pr(&out("no pull requests found for branch \"feat\"")));
-        assert!(gh_failure(&out("aborted: you must first push the current branch to a remote, or use the --head flag")).hint.is_some());
     }
 
     #[tokio::test]

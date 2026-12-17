@@ -1,7 +1,9 @@
 import { apiError } from "../errors";
 import type { Agent, AgentSpec, BestOf, BestOfList, BestOfParams, BestOfVariant, NotifyKind, WorktreeCreated } from "../gen";
+import { checkPolicy } from "./autoAnswer";
 import type { DemoClock } from "./clock";
 import { HOME, repoForPath } from "./data";
+import { agentOmpOf } from "./roleModels";
 
 /** What the simulated best-of watcher needs from its demo host. */
 export interface BestOfHostEnv {
@@ -24,19 +26,68 @@ export const JUDGE_START_MS = 1200;
 const NEVER_WORKED_MS = 10 * 60_000;
 /** Checks in a row a variant's agent is gone before it counts as done. */
 const GONE_CHECKS = 2;
+/** Checks in a row that must find every variant done before the judge starts. */
+const READY_CHECKS = 2;
+/** Judge starts tried before a best of fails (a retryable failure waits for the next). */
+const JUDGE_ATTEMPTS = 5;
 /** Ended best-ofs kept, newest first (waiting ones always stay). */
 const ENDED_CAP = 50;
 /** Attempts at a free judge branch (`fanout/<slug>/best`, `-2`, …). */
 const BRANCH_ATTEMPTS = 5;
 const SLUG_MAX = 64;
-/** Slug chars in the judge's name seed `<slug>-best`, so herdr's 32 hold a `-N` suffix. */
-const NAME_SLUG = 23;
+/** Longest judge name seed `<slug>-best`, so herdr's 32 hold a `-N` suffix. */
+const NAME_SEED = 28;
 
 /** What the watcher knows of one variant's agent. */
-interface Seen {
+interface Track {
   worked: boolean;
   gone: number;
-  done: boolean;
+}
+
+/** What hostd's watcher keeps of a waiting best of beside the `BestOf`. */
+interface Watch {
+  tracks: Track[];
+  /** Checks in a row that found every variant done. */
+  ready: number;
+  /** Judge starts that failed. */
+  failures: number;
+}
+
+/** How the board shows a variant's agent (tf-hostd's `Seen`); `worked`: idle after it completed a turn. */
+type Seen = "gone" | "working" | "blocked" | "finished" | "idle" | "worked";
+
+/** tf-hostd's `seen`: how the board shows a variant's agent (absent: gone). */
+function look(a: Agent | undefined): Seen {
+  if (!a) return "gone";
+  if (a.parked) {
+    // Mark done, or an ended card dismissed to Done; an omp that ended mid-turn comes back where it stopped.
+    if (!a.parked.ended) return "finished";
+    if (a.parked.ended.turn !== "idle") return "blocked";
+  }
+  if (a.state === "working" || a.column === "running") return "working";
+  if (a.state === "blocked" || a.column === "needs" || a.autoResume?.root) return "blocked";
+  if (a.archived) return "finished";
+  return a.turns > 0 ? "worked" : "idle";
+}
+
+/** tf-hostd's `step`: whether a variant is done on this check. */
+function step(t: Track, seen: Seen, waited: number): boolean {
+  if (seen === "gone") {
+    t.gone = Math.min(t.gone + 1, GONE_CHECKS);
+    return t.gone >= GONE_CHECKS;
+  }
+  t.gone = 0;
+  if (seen === "working") t.worked = true;
+  if (seen === "working" || seen === "blocked") return false;
+  if (seen === "finished") return true;
+  t.worked ||= seen === "worked";
+  return t.worked || waited >= NEVER_WORKED_MS;
+}
+
+/** tf-hostd's `check_launch_model`: `provider/id`, or one of omp's model roles as `@<role>`; its words otherwise. */
+function checkLaunchModel(model: string): void {
+  if (model.startsWith("@") ? /^@[A-Za-z][A-Za-z0-9_-]{0,31}$/.test(model) : /^[^\s/]+\/\S+$/.test(model)) return;
+  throw apiError("invalid_params", `model must be \`provider/id\`${model.startsWith("@") ? " or `@<role>`" : ""}, got \`${model}\``);
 }
 
 /** tf-hostd's `valid_slug`: a fan-out name a branch (`fanout/<slug>/…`) can carry. */
@@ -60,30 +111,46 @@ function validate(p: BestOfParams): void {
     if (!(v.branch ?? "").trim()) throw bad(`variant \`${v.key}\` has no branch`);
     if (!(v.path ?? "").trim()) throw bad(`variant \`${v.key}\` has no folder`);
   }
+  // The judge's own settings, as a launch checks them.
+  const judge = p.judge ?? { kind: "omp", plan: false };
+  try {
+    if (judge.model !== undefined) checkLaunchModel(judge.model);
+    agentOmpOf(judge);
+    if (judge.autoAnswer) checkPolicy(judge.autoAnswer);
+  } catch (e) {
+    const err = e as { message?: string };
+    throw bad(`judge: ${err.message ?? String(e)}`);
+  }
 }
 
-/** tf-hostd's `derive_handle` for the judge's seed `<slug>-best`: the first name no agent has (`-2`, … after it). */
+/**
+ * tf-hostd's judge name (`bestof::judge_seed`, then `derive_handle`): the slug lowercased, runs of other characters
+ * than letters, digits and `_` as `-`, `a-` before a slug that starts with no letter, cut at a word boundary so
+ * `-best` fits; the first one no agent has (`-2`, … after it).
+ */
 function judgeName(slug: string, taken: ReadonlySet<string>): string {
-  const seed = `${slug.slice(0, NAME_SLUG).replace(/[-._]+$/, "")}-best`;
-  let base = seed
+  let name = slug
     .toLowerCase()
-    .replace(/[^a-z0-9_-]/g, "-")
+    .replace(/[^a-z0-9_]+/g, "-")
     .replace(/^-+|-+$/g, "");
-  if (!/^[a-z]/.test(base)) base = `a-${base}`;
-  base = base.slice(0, 28).replace(/-+$/, "");
+  if (!/^[a-z]/.test(name)) name = `a-${name}`;
+  const max = NAME_SEED - "-best".length;
+  if (name.length > max) name = name.slice(0, max + 1).replace(/-?[^-]*$/, "") || name.slice(0, max).replace(/-+$/, "");
+  const base = `${name}-best`;
   if (!taken.has(base)) return base;
   for (let n = 2; ; n++) if (!taken.has(`${base}-${n}`)) return `${base}-${n}`;
 }
 
 /**
- * tf-hostd's best of a fan-out for the demo (`fanout.bestOf`, hosts ≥ 0.9.11, `bestof.rs`): a registered
+ * tf-hostd's best of a fan-out for the demo (`fanout.bestOf`, hosts ≥ 0.10.0, `bestof.rs`): a registered
  * best of waits until every variant's agent is done (gone from the board on two checks in a row, or
- * neither working nor blocked after it was seen working), then makes `fanout/<slug>/best` from the
- * variants' base through the host's own `worktree.create` and starts the judge agent there.
+ * neither working nor blocked after it was seen working) on two checks in a row, then makes
+ * `fanout/<slug>/best` from the variants' base through the host's own `worktree.create` and starts the
+ * judge agent there. Variants registered later join it while it waits.
  */
 export class DemoBestOf {
   private items: BestOf[] = [];
-  private readonly seen = new Map<string, Seen[]>();
+  private readonly watches = new Map<string, Watch>();
   /** Each waiting best of's judge spec and trust (not part of `BestOf`). */
   private readonly judges = new Map<string, { spec: AgentSpec; trust: boolean }>();
   /** Best-ofs whose judge is starting now. */
@@ -116,13 +183,27 @@ export class DemoBestOf {
   private register(p: BestOfParams): BestOf {
     validate(p);
     const cwd = this.repoFolder(p.cwd ?? "");
-    // Idempotent, as hostd: a waiting or started best of of the same folder, fan-out and variant branches answers
-    // (a failed or cancelled one doesn't count: the fan-out registers anew).
-    const branches = p.variants.map((v) => v.branch).sort().join("\n");
-    const same = this.items.find(
-      (x) => (x.status === "waiting" || x.status === "started") && x.cwd === cwd && x.slug === p.slug && x.variants.map((v) => v.branch).sort().join("\n") === branches,
-    );
-    if (same) return structuredClone(same);
+    // As hostd's `known`: a waiting or started best of of the same folder and fan-out whose variants (key, branch and
+    // agent) hold these answers (a retry); one whose variants these hold and more takes them in while it waits. Other
+    // agents on the same branches are another run, and a failed or cancelled one doesn't count: those register anew.
+    const run = (v: BestOfVariant) => `${v.key}\n${v.branch}\n${v.agentId ?? ""}`;
+    const wanted = new Set(p.variants.map(run));
+    for (const x of this.items) {
+      if ((x.status !== "waiting" && x.status !== "started") || x.cwd !== cwd || x.slug !== p.slug) continue;
+      const have = new Set(x.variants.map(run));
+      if ([...wanted].every((r) => have.has(r))) return structuredClone(x);
+      if (![...have].every((r) => wanted.has(r))) continue;
+      if (x.status !== "waiting") return structuredClone(x);
+      if (this.starting.has(x.id)) throw apiError("busy", "its judge is starting now", { retryable: true });
+      const watch = this.watches.get(x.id);
+      for (const v of p.variants) {
+        if (have.has(run(v))) continue;
+        x.variants.push({ ...v });
+        watch?.tracks.push({ worked: false, gone: 0 });
+      }
+      if (watch) watch.ready = 0;
+      return structuredClone(x);
+    }
     const base = p.base?.trim();
     const b: BestOf = {
       id: `bo-${this.nextId++}`,
@@ -137,10 +218,7 @@ export class DemoBestOf {
     };
     this.items = [b, ...this.items];
     this.prune();
-    this.seen.set(
-      b.id,
-      b.variants.map(() => ({ worked: false, gone: 0, done: false })),
-    );
+    this.watches.set(b.id, { tracks: b.variants.map(() => ({ worked: false, gone: 0 })), ready: 0, failures: 0 });
     // hostd's judge: the app's model, thinking, plan, roles and decide for me; kind, name and prompt are its own.
     this.judges.set(b.id, { spec: { ...p.judge, kind: "omp", name: undefined, prompt: undefined, command: undefined, images: undefined }, trust: !!p.trust });
     this.watch();
@@ -176,7 +254,7 @@ export class DemoBestOf {
   }
 
   private forget(id: string): void {
-    this.seen.delete(id);
+    this.watches.delete(id);
     this.judges.delete(id);
     if (!this.items.some((x) => x.status === "waiting" && !this.starting.has(x.id))) {
       this.stopWatch?.();
@@ -188,28 +266,19 @@ export class DemoBestOf {
     this.stopWatch ??= this.env.clock.every(BEST_OF_WATCH_MS, () => this.check());
   }
 
-  /** One watcher pass: counts the variants done; a best of whose variants all are starts its judge. */
+  /** One watcher pass: counts the variants done; a best of whose variants all were on two passes in a row starts its judge. */
   private check(): void {
     const agents = this.env.agents();
     const now = this.env.clock.now();
     for (const b of this.items) {
-      const seen = this.seen.get(b.id);
-      if (b.status !== "waiting" || !seen || this.starting.has(b.id)) continue;
-      b.variants.forEach((v, i) => {
-        const s = seen[i] as Seen;
-        if (s.done) return;
-        const a = agents.find((x) => (v.agentId ? x.id === v.agentId : x.cwd === v.path));
-        if (!a) {
-          s.gone += 1;
-          s.done = s.gone >= GONE_CHECKS;
-          return;
-        }
-        s.gone = 0;
-        if (a.state === "working") s.worked = true;
-        else if (a.state !== "blocked" && (s.worked || now - b.createdAt >= NEVER_WORKED_MS)) s.done = true;
-      });
-      b.done = seen.filter((s) => s.done).length;
-      if (b.done < b.variants.length) continue;
+      const watch = this.watches.get(b.id);
+      if (b.status !== "waiting" || !watch || this.starting.has(b.id)) continue;
+      b.done = b.variants.filter((v, i) => {
+        const t = (watch.tracks[i] ??= { worked: false, gone: 0 });
+        return step(t, look(agents.find((x) => (v.agentId ? x.id === v.agentId : x.cwd === v.path))), now - b.createdAt);
+      }).length;
+      watch.ready = b.done < b.variants.length ? 0 : watch.ready + 1;
+      if (watch.ready < READY_CHECKS) continue;
       // Starts in the background, as hostd's `launch`: cancelling meanwhile is refused.
       this.starting.add(b.id);
       this.env.clock.after(JUDGE_START_MS, () => this.startJudge(b));
@@ -218,13 +287,21 @@ export class DemoBestOf {
 
   private startJudge(b: BestOf): void {
     const judge = this.judges.get(b.id);
+    const watch = this.watches.get(b.id);
     try {
       const made = this.makeWorktree(b, judge);
       Object.assign(b, { status: "started", branch: made.branch, path: made.path, workspaceId: made.workspaceId, agentId: made.agent?.agentId });
     } catch (e) {
-      const err = e as { message?: string; hint?: string };
+      const err = e as { message?: string; hint?: string; retryable?: boolean };
+      const failures = (watch?.failures ?? 0) + 1;
+      // One that can pass (a busy shell, herdr away) is tried again once every variant is found done again.
+      if (watch && err.retryable && failures < JUDGE_ATTEMPTS) {
+        Object.assign(watch, { failures, ready: 0 });
+        this.starting.delete(b.id);
+        return;
+      }
       b.status = "failed";
-      b.error = err.hint ? `${err.message} (${err.hint})` : (err.message ?? String(e));
+      b.error = `${err.hint ? `${err.message} (${err.hint})` : (err.message ?? String(e))}${failures > 1 ? ` (tried ${failures} times)` : ""}`;
     }
     b.endedAt = this.env.clock.now();
     this.starting.delete(b.id);

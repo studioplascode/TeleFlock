@@ -5,6 +5,7 @@ import type { BrowserAttachment } from "@/core/gen";
 import { Button, cn, DropdownMenu, DropdownMenuContent, DropdownMenuItem, DropdownMenuLabel, DropdownMenuSeparator, DropdownMenuTrigger, IconButton, Tooltip } from "@/design";
 import { handBack, lendTab, lockTab, startBrowser, stopBrowser, takeOver } from "./actions";
 import { browserController, useBrowserUi } from "./controller";
+import { ExtensionsMenu, PinnedExtensions } from "./Extensions";
 import { addressToUrl, nextZoom } from "./input";
 import { useToolbarItems } from "./observe";
 import { lockToggle, type TabOwner } from "./owners";
@@ -27,7 +28,7 @@ interface ToolbarProps {
   onFullscreen(): void;
 }
 
-/** Back, Forward, Reload/Stop, the address bar, zoom, the lock for agents, the owner's controls, other features' items and the menu. */
+/** Back, Forward, Reload/Stop, the address bar, zoom, the lock for agents, the owner's controls, other features' items, the pinned extensions and the Extensions menu, and the menu. */
 export function Toolbar({ tab, owner, drives, headed, compact, attachments, shareTabs, locked, fullscreen, onFullscreen }: ToolbarProps) {
   const ctl = browserController();
   const zoom = useBrowserUi((s) => (tab ? (s.zoom[tab.id] ?? 1) : 1));
@@ -63,6 +64,8 @@ export function Toolbar({ tab, owner, drives, headed, compact, attachments, shar
       {items.map(({ id: key, component: Item }) => (
         <Item key={key} tabId={id} compact={compact} />
       ))}
+      <PinnedExtensions drives={drives} compact={compact} />
+      <ExtensionsMenu drives={drives} />
       <IconButton label={fullscreen ? "Exit fullscreen" : "Fullscreen"} size="sm" onClick={onFullscreen}>
         {fullscreen ? <Minimize2 /> : <Maximize2 />}
       </IconButton>

@@ -58,6 +58,8 @@ pub async fn handle(ctx: &Ctx, req: HostMethod, _client: &ClientHandle) -> Resul
         HostMethod::OmpSettingsGet(p) => to_value(settings(&Omp::from_ctx(ctx)?, p.refresh.unwrap_or(false)).await?),
         HostMethod::OmpSettingsSet(p) => to_value(set(&Omp::from_ctx(ctx)?, &p.changes).await?),
         HostMethod::OmpSettingValuesGet(p) => to_value(setting_values(&Omp::from_ctx(ctx)?, &p.keys).await?),
+        HostMethod::OmpRecommendApply(p) => to_value(crate::ops::omp_recommend::apply(&OmpAt::from_ctx(ctx)?, &p.key).await?),
+        HostMethod::OmpRecommendDecline(p) => to_value(crate::ops::omp_recommend::decline(&ctx.paths, &p.key).await?),
         other => Err(ApiError::new("unknown_method", format!("{} is not an omp method", other.name()))),
     }
 }
@@ -77,10 +79,14 @@ struct Omp {
 
 impl Omp {
     fn from_ctx(ctx: &Ctx) -> Result<Self, ApiError> {
+        Self::from_paths(&ctx.paths)
+    }
+
+    fn from_paths(paths: &crate::paths::Paths) -> Result<Self, ApiError> {
         let bin = omp_bin().ok_or_else(|| {
             ApiError::new("omp_error", "omp is not installed on this host").with_hint("Install omp (oh-my-pi) and make sure `omp` is on PATH or in ~/.local/bin.")
         })?;
-        Ok(Self { bin, ext: ctx.paths.ext.clone(), cache_dir: ctx.paths.home.join("cache"), run_dir: ctx.paths.run.clone(), agent_dir: None })
+        Ok(Self { bin, ext: paths.ext.clone(), cache_dir: paths.home.join("cache"), run_dir: paths.run.clone(), agent_dir: None })
     }
 
     fn env(&self) -> Vec<(&str, &str)> {
@@ -283,6 +289,9 @@ static VALUES: LazyLock<std::sync::Mutex<Option<ValuesCache>>> = LazyLock::new(|
 static VALUES_GEN: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 /// Serializes writes (each `omp config set` rewrites config.yml).
 static WRITES: LazyLock<tokio::sync::Mutex<()>> = LazyLock::new(|| tokio::sync::Mutex::new(()));
+/// Tests that fill or drop [`VALUES`] (one cache for the whole process) run one at a time.
+#[cfg(test)]
+pub(crate) static VALUES_TESTS: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
 
 fn drop_values() {
     let mut cache = VALUES.lock().unwrap_or_else(|p| p.into_inner());
@@ -325,6 +334,7 @@ pub(crate) async fn set_json(ctx: &Ctx, key: &str, value: &Value) -> Result<(), 
     let _writing = WRITES.lock().await;
     let written = write_via_cli(&omp, &[Write::Set(key, value.to_string())]).await;
     drop_values();
+    crate::ops::omp_recommend::nudge();
     written
 }
 
@@ -462,7 +472,13 @@ fn pick_values(entries: &Entries, keys: &[String]) -> BTreeMap<String, Value> {
 }
 
 async fn settings(omp: &Omp, refresh: bool) -> Result<OmpSettings, ApiError> {
-    let (schema, entries) = tokio::join!(schema(omp, refresh), values(omp, refresh));
+    settings_with(omp, refresh, refresh).await
+}
+
+/// [`settings`], reading omp's schema again with `refresh_schema` and its values with
+/// `refresh_values`.
+async fn settings_with(omp: &Omp, refresh_schema: bool, refresh_values: bool) -> Result<OmpSettings, ApiError> {
+    let (schema, entries) = tokio::join!(schema(omp, refresh_schema), values(omp, refresh_values));
     let entries = entries?;
     let config_path = Some(omp.config_path().display().to_string());
     match schema {
@@ -676,19 +692,50 @@ async fn set(omp: &Omp, changes: &[OmpSettingChange]) -> Result<OmpSettings, Api
     if changes.iter().any(|c| c.key == "modelRoles") {
         crate::ops::host::invalidate_models().await;
     }
-    written?;
-    settings(omp, false).await
+    if let Err(e) = written {
+        // Earlier changes of the batch may have landed: TeleFlock's recommendations look again.
+        crate::ops::omp_recommend::nudge();
+        return Err(e);
+    }
+    let after = settings(omp, false).await?;
+    crate::ops::omp_recommend::observed(&after);
+    Ok(after)
 }
 
-// ───────────────────────────── for `ops/hostsync` ─────────────────────────────
+// ───────────────────────── for `ops/hostsync`, `ops/omp_recommend` ─────────────────────────
 
-/// The daemon's omp config for another module (`ops/hostsync`). Shares the settings page's caches
-/// and write lock.
+/// The daemon's omp config for another module (`ops/hostsync`, `ops/omp_recommend`). Shares the
+/// settings page's caches and write lock.
 pub(crate) struct OmpAt(Omp);
 
 impl OmpAt {
     pub(crate) fn from_ctx(ctx: &Ctx) -> Result<OmpAt, ApiError> {
         Omp::from_ctx(ctx).map(OmpAt)
+    }
+
+    pub(crate) fn from_paths(paths: &crate::paths::Paths) -> Result<OmpAt, ApiError> {
+        Omp::from_paths(paths).map(OmpAt)
+    }
+
+    /// A stand-in omp `bin` with every file under `dir` (agent dir, cache, run dir) and a companion
+    /// extension without one-shot modes there (no schema: `source: "cli"`).
+    #[cfg(test)]
+    pub(crate) fn for_test(bin: PathBuf, dir: &Path) -> OmpAt {
+        let ext = dir.join("ext.ts");
+        std::fs::write(&ext, "// no one-shot modes").unwrap();
+        OmpAt(Omp { bin, ext, cache_dir: dir.join("cache"), run_dir: dir.join("run"), agent_dir: Some(dir.join("agent")) })
+    }
+
+    /// [`Self::settings`] with omp's values read again (`omp config list`; the schema from its
+    /// cache): what changed in config.yml shows at once, not after the values cache expires.
+    pub(crate) async fn settings_reread(&self) -> Result<OmpSettings, ApiError> {
+        settings_with(&self.0, false, true).await
+    }
+
+    /// Writes `changes` as `omp.settingsSet` does (omp validates; its message comes back as
+    /// `invalid_params`) and answers omp's settings after them.
+    pub(crate) async fn set(&self, changes: &[OmpSettingChange]) -> Result<OmpSettings, ApiError> {
+        set(&self.0, changes).await
     }
 
     pub(crate) fn bin(&self) -> &Path {
@@ -749,6 +796,7 @@ impl OmpAt {
             });
         }
         drop_values();
+        crate::ops::omp_recommend::nudge();
         if changes.iter().any(|c| c.key == "modelRoles") {
             crate::ops::host::invalidate_models().await;
         }
@@ -993,6 +1041,7 @@ sleep 5
     #[cfg(unix)]
     #[tokio::test]
     async fn a_list_older_than_a_write_is_not_cached() {
+        let _serial = VALUES_TESTS.lock().await;
         let td = tempfile::tempdir().unwrap();
         let omp = fake_omp(td.path(), "sleep 0.4\necho '{\"a\":{\"value\":1,\"type\":\"number\",\"description\":\"\"}}'\n");
         // A write lands while `config list` runs: its (old) answer is used, not cached.

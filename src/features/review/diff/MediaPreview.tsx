@@ -16,6 +16,8 @@ export interface MediaView {
   root: string | undefined;
   /** The diff's base (`GitDiffResult.base`): old versions are read from it. */
   base?: string;
+  /** The revision new versions are read from (a pull request's head); absent: the working tree. */
+  head?: string;
   /** Counts the diff's reloads: a working-tree file the patch names no blob id for is read again after one. */
   epoch: number;
 }
@@ -31,6 +33,7 @@ function sourceOf(file: DiffFile, side: Side, media: MediaView): MediaSource {
     const rev = baseRev(media.base ?? "HEAD");
     return { side, root, path: file.oldPath ?? file.path, rev, stamp: rev };
   }
+  if (media.head) return { side, root, path: file.path, rev: media.head, stamp: media.head };
   const oid = file.oids?.new;
   // A blob id names the bytes; without one (untracked files) any reload may have changed them.
   return { side, root, path: file.path, stamp: oid && /[1-9a-f]/.test(oid) ? oid : `epoch ${media.epoch}` };

@@ -620,7 +620,7 @@ async function bridgedOmp19(hostd: Hostd) {
 		await until(() => btwGates.length > 0);
 		btwGates.shift()!.resolve();
 	};
-	return { session, composer, queue, overlays, submitted, newSessions, btw, custom, answerBtw };
+	return { session, ctx, composer, queue, overlays, submitted, newSessions, btw, custom, answerBtw };
 }
 
 describe("the TUI operations on omp 19.3", () => {
@@ -646,6 +646,27 @@ describe("the TUI operations on omp 19.3", () => {
 		expect(omp.composer.text()).toBe(draft);
 		// Nothing borrowed `ctx.ui.custom`: omp ≥ 19.2's host is no TUI.
 		expect(omp.custom).toHaveLength(0);
+	});
+
+	test("slash {idleOnly} types the command only while no turn runs and nothing is queued (2.10.0)", async () => {
+		const hostd = await startHostd();
+		const omp = await bridgedOmp19(hostd);
+		const before = omp.submitted.length;
+		const exit = { command: "/exit", idleOnly: true };
+		omp.ctx.isIdle = () => false;
+		expect((await hostd.request("slash", exit)).error).toMatchObject({ code: "busy" });
+		omp.ctx.isIdle = () => true;
+		omp.queue.followUp.push("after this");
+		expect((await hostd.request("slash", exit)).error).toMatchObject({ code: "busy" });
+		omp.queue.followUp.length = 0;
+		omp.ctx.hasPendingMessages = () => true;
+		expect((await hostd.request("slash", exit)).error).toMatchObject({ code: "busy" });
+		expect(omp.submitted).toHaveLength(before);
+		// Without the flag a command goes through as before; with it, once the session is idle.
+		expect((await hostd.request("slash", { command: "/fast on" })).result).toEqual({ settled: true });
+		omp.ctx.hasPendingMessages = () => false;
+		expect((await hostd.request("slash", { command: "/fast off", idleOnly: true })).result).toEqual({ settled: true });
+		expect(omp.submitted.slice(before).map(([text]) => text)).toEqual(["/fast on", "/fast off"]);
 	});
 
 	test("btw: omp's own /btw answers, streamed from its ephemeral turn; a follow-up goes through the history sheet's model", async () => {

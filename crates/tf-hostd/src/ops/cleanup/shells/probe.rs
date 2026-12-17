@@ -11,11 +11,12 @@
 //! there, so nothing counts as idle), and the janitor watches the screen instead of the
 //! terminal's times.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 
 use tf_herdr::ProcessInfo;
 
 use super::rules::Probe;
+use crate::herdr_health::idle::{is_shell, runs_jobs_inside};
 
 /// Process names that live as long as the shell and run nothing of the user's (powerlevel10k's
 /// gitstatusd, as in `herdr_health::idle`).
@@ -90,6 +91,89 @@ impl System {
             jobs: self.ps.as_deref().and_then(|rows| ps_jobs(rows, shell_pid)),
             quiet_since: None,
         }
+    }
+
+    /// What runs in a pane besides its shell waiting at its prompt, as a close names it
+    /// (`ops::workspace::close`), from the same facts as the checks above and herdr's
+    /// `pane.process_info` (`info`): the pane's own program when it is no shell, the job in front
+    /// of the shell (its command line), then the shell's background jobs and the other programs on
+    /// its terminal (gitstatusd excepted), each once. Empty: an idle shell. `None`: that can't be
+    /// told (herdr names no shell or foreground, the processes can't be listed, as on Windows, or
+    /// the shell runs jobs inside itself).
+    pub fn running(&self, info: &ProcessInfo) -> Option<Vec<String>> {
+        let shell = info.shell_pid?;
+        let front = info.foreground_process_group_id.and_then(|g| u32::try_from(g).ok())?;
+        let named = |pid: u32| info.foreground_processes.iter().find(|p| p.pid == pid).map(|p| p.name.clone()).filter(|n| !n.is_empty());
+        let own = self.name_of(shell).or_else(|| named(shell))?;
+        let mut out: Vec<String> = Vec::new();
+        if !is_shell(&own) {
+            out.push(self.label(shell).unwrap_or(own));
+            return Some(out);
+        }
+        if runs_jobs_inside(&own) {
+            return None;
+        }
+        if front != shell {
+            // herdr's foreground job: its group leader's command line, else its first process's.
+            let leader = info.foreground_processes.iter().find(|p| p.pid == front).or_else(|| info.foreground_processes.first());
+            out.push(leader.and_then(|p| crate::state::procs::job_text(if p.cmdline.trim().is_empty() { &p.name } else { &p.cmdline })).unwrap_or_else(|| "a command".to_string()));
+        }
+        let in_front: HashSet<u32> = info.foreground_processes.iter().map(|p| p.pid).chain([shell, front]).collect();
+        out.extend(self.behind(shell, &in_front)?);
+        let mut seen = HashSet::new();
+        out.retain(|l| seen.insert(l.clone()));
+        Some(out)
+    }
+
+    /// The name of a process (`comm`), from `/proc` or `ps`.
+    fn name_of(&self, pid: u32) -> Option<String> {
+        if let Some(stat) = std::fs::read_to_string(format!("/proc/{pid}/stat")).ok().and_then(|s| crate::state::procs::parse_stat(&s)) {
+            return Some(stat.comm);
+        }
+        let row = self.ps.as_deref()?.iter().find(|r| r.pid == pid)?;
+        Some(row.comm.rsplit('/').next().unwrap_or(&row.comm).to_string())
+    }
+
+    /// How a process is named to the user: its command line where `/proc` has it, else its name.
+    fn label(&self, pid: u32) -> Option<String> {
+        crate::state::procs::read_cmdline(pid).or_else(|| self.name_of(pid))
+    }
+
+    /// The shell's background jobs and the other programs on its terminal, not counting the shell,
+    /// the processes `in_front` and prompt helpers. `None`: they can't be listed.
+    #[cfg(target_os = "linux")]
+    fn behind(&self, shell: u32, in_front: &HashSet<u32>) -> Option<Vec<String>> {
+        let stat = crate::state::procs::parse_stat(&std::fs::read_to_string(format!("/proc/{shell}/stat")).ok()?)?;
+        let kids = crate::herdr_health::idle::children(shell)?;
+        let on_tty = self.by_tty.as_ref()?.get(&stat.tty_nr).filter(|_| stat.tty_nr != 0);
+        let mut out = Vec::new();
+        let listed = kids.into_iter().map(|pid| (pid, true)).chain(on_tty.into_iter().flatten().map(|(pid, _)| (*pid, false)));
+        for (pid, child) in listed {
+            if in_front.contains(&pid) {
+                continue;
+            }
+            match std::fs::read_to_string(format!("/proc/{pid}/stat")).ok().and_then(|s| crate::state::procs::parse_stat(&s)) {
+                Some(s) if s.exited() || helper(&s.comm) => {}
+                Some(s) => out.push(self.label(pid).unwrap_or(s.comm)),
+                // A child of the shell that can't be read (another user's `sudo … &` under `/proc`
+                // mounted `hidepid=2`) may run anything; one of the terminal's gone by now ran out.
+                None if child => out.push("a background job".to_string()),
+                None => {}
+            }
+        }
+        Some(out)
+    }
+
+    #[cfg(not(target_os = "linux"))]
+    fn behind(&self, shell: u32, in_front: &HashSet<u32>) -> Option<Vec<String>> {
+        let rows = self.ps.as_deref()?;
+        let tty = rows.iter().find(|r| r.pid == shell)?.tty.as_deref();
+        Some(
+            rows.iter()
+                .filter(|r| (r.ppid == shell || (tty.is_some() && r.tty.as_deref() == tty)) && !in_front.contains(&r.pid) && !helper(&r.comm))
+                .map(|r| r.comm.rsplit('/').next().unwrap_or(&r.comm).to_string())
+                .collect(),
+        )
     }
 }
 

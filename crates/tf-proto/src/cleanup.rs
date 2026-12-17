@@ -10,6 +10,11 @@
 //!   not locked and a detached HEAD holds no commit only it knows (`force` for those and for
 //!   uncommitted changes), and (0.9.6) that it is still what the page showed (`expect`). The
 //!   branch is always kept. `forget` only drops git's record of a folder that is gone.
+//! * A group's "Delete all" (0.10.0, `CleanupReport.deleteAll`): `cleanup.plan` asks each worktree
+//!   of the group what deleting it whatever its state loses, now (uncommitted changes, commits on
+//!   no branch, files git ignores, agents in it, a lock, a folder already gone); `cleanup.remove`
+//!   with `discard` then deletes each one as confirmed: its agents stopped first, past its lock,
+//!   its changes discarded, and refused (`worktree_changed`) when it changed since.
 //! * `cleanup.storage` / `cleanup.storageRun`: omp's own storage maintenance (`omp gc`), limited to
 //!   what is not a session: unreferenced blobs, database WAL files, filesystem compression of idle
 //!   session files. Sessions are never archived or deleted here.
@@ -63,6 +68,11 @@ wire_struct! {
         pub background: Option<CleanupBackground>,
         /// What the last finished scan looked at and what it had to work out again (hosts ≥ 0.9.6).
         pub stats: Option<CleanupScanStats>,
+        /// The host deletes a whole group whatever its state (hosts ≥ 0.10.0): `cleanup.plan`, and
+        /// `cleanup.remove` with `discard`. The page offers each group's "Delete all".
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        #[ts(as = "Option<bool>", optional)]
+        pub delete_all: bool,
     }
 }
 
@@ -228,6 +238,8 @@ wire_struct! {
         pub draft: bool,
         /// When it was merged or closed.
         pub closed_at: Option<Millis>,
+        /// `gitlab`: a merge request (`number` is its `!iid`). Absent: GitHub.
+        pub forge: Option<crate::forge::Forge>,
     }
 }
 
@@ -336,6 +348,99 @@ wire_struct! {
         /// 0.9.7) an automation works in it again as its own worktree (its row in the report is
         /// refreshed then). Uncommitted changes need `force` either way.
         pub expect: Option<CleanupExpect>,
+        /// Delete it whatever its state, as the user confirmed for a group's "Delete all" (hosts ≥
+        /// 0.10.0, `CleanupReport.deleteAll`; older hosts ignore it): what goes with it. Needs
+        /// `expect` (its `pr` and `staleBefore` don't apply); `force` and `forget` are implied (a
+        /// folder that was gone is forgotten). The host refuses (`worktree_changed`) what it was
+        /// not confirmed on: more uncommitted changes, a lock, commits on no branch, another agent
+        /// in it, a folder back where one was gone (`not_missing`), besides what `expect` checks.
+        pub discard: Option<CleanupDiscard>,
+    }
+}
+
+wire_struct! {
+    /// What the user confirmed losing with one worktree of a group's "Delete all"
+    /// (`CleanupRemoveParams.discard`), from its `cleanup.plan` entry.
+    pub struct CleanupDiscard {
+        /// Its uncommitted changes (changed and untracked files) as confirmed; absent when git
+        /// couldn't tell then. More now refuses, unless one of the agents confirmed in it
+        /// (`agents`) still runs in it: what it writes until it stops goes with it.
+        pub dirty: Option<u32>,
+        /// Its detached HEAD's commits on no branch, tag or remote branch go with it.
+        #[serde(default)]
+        pub orphan_commits: bool,
+        /// It was locked (`git worktree lock`): deleted past the lock (put back when the removal
+        /// fails).
+        #[serde(default)]
+        pub locked: bool,
+        /// Its folder was gone: only git's record of it is dropped (as Forget).
+        #[serde(default)]
+        pub missing: bool,
+        /// The agents on the board in it the user confirmed stopping (`CleanupPlanAgent.agentId`):
+        /// each is stopped (its pane closed) right before the removal.
+        #[serde(default)]
+        pub agents: Vec<String>,
+    }
+}
+
+wire_struct! {
+    /// `cleanup.plan` (hosts ≥ 0.10.0): what deleting these worktrees whatever their state loses,
+    /// asked of each one now (a group's "Delete all" confirms it before anything runs). At most
+    /// 500.
+    pub struct CleanupPlanParams {
+        pub worktrees: Vec<CleanupPlanRef>,
+    }
+}
+
+wire_struct! {
+    pub struct CleanupPlanRef {
+        pub path: String,
+        /// The repository the page listed it under (`CleanupWorktree.repoRoot`): a folder that is
+        /// another repository's checkout now is left out (`worktree_changed`).
+        pub repo_root: Option<String>,
+    }
+}
+
+wire_struct! {
+    pub struct CleanupPlan {
+        /// One per worktree asked, in that order.
+        pub worktrees: Vec<CleanupPlanned>,
+    }
+}
+
+wire_struct! {
+    /// One worktree as it is now, with what deleting it loses.
+    pub struct CleanupPlanned {
+        pub path: String,
+        /// Its row as it is now: git and the board asked again (its row in the report is refreshed
+        /// with it); size, pull request and owner as the report had them. Absent when it is gone or
+        /// can't be deleted here (`error`).
+        pub worktree: Option<CleanupWorktree>,
+        /// What git ignores in it (`.env.local`, `node_modules/`; a folder git ignores whole is one
+        /// entry), files first, at most 12; absent when git couldn't list them in time.
+        pub ignored: Option<Vec<String>>,
+        /// Entries git ignores beyond those.
+        #[serde(default)]
+        pub ignored_more: u32,
+        /// The agents on the board in it now (not parked): "Delete all" stops them first.
+        #[serde(default)]
+        pub agents: Vec<CleanupPlanAgent>,
+        /// git no longer lists it and its folder is gone: nothing left to delete.
+        #[serde(default)]
+        pub gone: bool,
+        /// Why it is not deleted here: a repository's main checkout or a folder that is no linked
+        /// worktree (`not_git_repo`), another repository's checkout now (`worktree_changed`), a
+        /// repository owned by another user (`untrusted_repo`: Delete on its row asks to trust it).
+        pub error: Option<ApiError>,
+    }
+}
+
+wire_struct! {
+    /// An agent on the board in a worktree that "Delete all" stops first.
+    pub struct CleanupPlanAgent {
+        pub agent_id: String,
+        pub name: String,
+        pub state: HerdrState,
     }
 }
 
@@ -654,7 +759,7 @@ mod tests {
         let scan: CleanupScanParams = serde_json::from_value(serde_json::json!({ "refresh": false, "waitMs": 1500 })).unwrap();
         assert!(!scan.latest && !scan.refresh && scan.wait_ms == Some(1500));
         let old: CleanupRemoveParams = serde_json::from_value(serde_json::json!({ "path": "/w", "force": false, "trust": false })).unwrap();
-        assert!(!old.forget && old.expect.is_none());
+        assert!(!old.forget && old.expect.is_none() && old.discard.is_none());
         let new = CleanupRemoveParams {
             path: "/w".into(),
             force: false,
@@ -671,6 +776,7 @@ mod tests {
                 automation_in_use: Some(false),
                 repo_root: Some("/r".into()),
             }),
+            discard: None,
         };
         let v = serde_json::to_value(&new).unwrap();
         assert_eq!((v["forget"].as_bool(), v["expect"]["head"].as_str(), v["expect"]["unpushed"].as_u64()), (Some(true), Some("abc1234"), Some(2)));
@@ -680,5 +786,19 @@ mod tests {
         let local: CleanupExpect = serde_json::from_value(serde_json::json!({ "head": "abc1234", "agents": 0 })).unwrap();
         assert!(local.pr.is_none() && local.automation_in_use.is_none() && local.repo_root.is_none());
         assert_eq!(serde_json::to_value(CleanupScanKind::Background).unwrap(), "background");
+    }
+
+    /// A 0.10.0 "Delete all" removal: `discard` with what was confirmed; the fields it leaves out
+    /// default to nothing confirmed. Older hosts' reports have no `deleteAll`.
+    #[test]
+    fn a_discarding_removal_round_trips() {
+        let d: CleanupDiscard = serde_json::from_value(serde_json::json!({ "dirty": 3, "agents": ["term_4"] })).unwrap();
+        assert_eq!(d, CleanupDiscard { dirty: Some(3), orphan_commits: false, locked: false, missing: false, agents: vec!["term_4".into()] });
+        let v = serde_json::to_value(CleanupDiscard { dirty: None, orphan_commits: true, locked: true, missing: false, agents: Vec::new() }).unwrap();
+        assert_eq!((v.get("dirty"), v["orphanCommits"].as_bool(), v["locked"].as_bool()), (None, Some(true), Some(true)));
+        let old: CleanupReport = serde_json::from_value(serde_json::json!({ "scanning": false, "repos": [] })).unwrap();
+        assert!(!old.delete_all);
+        let planned: CleanupPlanned = serde_json::from_value(serde_json::json!({ "path": "/w", "gone": true })).unwrap();
+        assert!(planned.gone && planned.ignored.is_none() && planned.agents.is_empty() && planned.ignored_more == 0);
     }
 }

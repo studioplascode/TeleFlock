@@ -57,6 +57,13 @@ function fixtures(agent: Agent, now: number, items: readonly TranscriptItem[]): 
     },
     { kind: "agent", name: "0-Explore/0-Explore.1-Grep.md", mtime: ago(26), body: "3 hits for `cacheVersion` (all in tests).\n" },
   ];
+  // omp's tool-output spill files: one numbered `local://<N>.log` per truncated tool result.
+  const spills = [
+    "$ bun test src/board\n✓ 212 pass\n✗ 3 fail\n  lanes.test.ts:88 expected 4 received 5\n",
+    "$ git diff --stat\n src/features/board/lanes.ts | 14 +++++++---\n 1 file changed, 9 insertions(+), 5 deletions(-)\n",
+    "src/features/board/Lane.tsx:31: QUIET_AFTER_MS\nsrc/features/board/lanes.ts:12: QUIET_AFTER_MS\n",
+  ];
+  spills.forEach((body, n) => out.push({ kind: "local", name: `${n}.log`, mtime: ago(30 - n * 6), body }));
   if (agent.turns > 3)
     out.push({ kind: "handoff", name: "handoff-2026-10-29T07-12-44-210Z.md", mtime: ago(70), body: `# Handoff\n\nWorking on: ${topic}.\n\nDone: plan approved, parser updated.\nNext: migrate the cache, then the UI.\n` });
   // What it presented: each finished `present` call's snapshot and the files copied with it, written as the call ended.

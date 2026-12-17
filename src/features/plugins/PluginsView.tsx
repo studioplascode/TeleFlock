@@ -1,8 +1,9 @@
-import { ArrowUpCircle, CircleAlert, FolderGit2, Globe2, Package, Puzzle, RefreshCw, RotateCw, Server, Sparkles, Store } from "lucide-react";
-import { type ReactNode, useCallback, useEffect, useMemo, useState } from "react";
+import { ArrowUpCircle, CircleAlert, FileArchive, FolderGit2, Globe2, Package, Puzzle, RefreshCw, RotateCw, Server, Sparkles, Store, Upload } from "lucide-react";
+import { type DragEvent, type ReactNode, useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { navigate, useCore, useHostIds, useHosts, useWorkspaces } from "@/core";
+import { dragHasFiles, transferFiles } from "@/core/clipboardImages";
 import type { ApiError, SkillInfo } from "@/core/gen";
-import { Button, cn, EmptyState, formatAge, IconButton, PageHeader, Select, type SelectOption, Skeleton, Spinner, toast, useIsMobile, useNow } from "@/design";
+import { Button, cn, EmptyState, formatAge, IconButton, isAndroid, PageHeader, Select, type SelectOption, Skeleton, Spinner, toast, useIsMobile, useNow } from "@/design";
 import { ToolUpdatesRow } from "@/features/hosts/ToolUpdates";
 import { plural, projectFolders } from "@/features/mcp/model";
 import { Banner, OutdatedHost } from "@/features/mcp/parts";
@@ -12,11 +13,12 @@ import { VIEWS } from "@/features/shell/vocab";
 import { confirmAction } from "@/features/workspace/shared/overlays";
 import { basename, tildify } from "@/features/workspace/shared/paths";
 import { GetMore, type MoreTab } from "./GetMore";
-import { type AnyPlugin, errorLine, groupSkills, isMarketplacePlugin, pendingUpdates, pluginKey, pluginRef, runningSessions, SKILL_GROUPS, type SkillItem } from "./model";
+import { type AnyPlugin, errorLine, groupSkills, isMarketplacePlugin, pendingUpdates, pickArchive, pluginKey, pluginRef, runningSessions, SKILL_GROUPS, type SkillItem } from "./model";
 import { GroupHeader } from "./parts";
 import { type PluginAction, PluginRow } from "./PluginRow";
 import { type SkillAction, SkillRow } from "./SkillRow";
 import { type PluginsSection, usePluginsPrefs } from "./store";
+import { useSkillUpload } from "./UploadSkill";
 import { skillSwitchKey, usePlugins } from "./usePlugins";
 
 const ALL = "__all__";
@@ -161,6 +163,25 @@ function SectionError({ error, what, hostId, hostName, cwd, onRetry, onAllProjec
   );
 }
 
+/** The Skills section's first row: upload a skill archive (the button opens the file picker; a drop anywhere on the page works too). */
+function UploadBar({ enabled, hostName, mobile, onPick }: { enabled: boolean; hostName: string; mobile: boolean; onPick(): void }) {
+  return (
+    <div className={cn("flex items-center gap-3 rounded-lg bg-ink/[0.022] px-3.5 py-2.5 shadow-hairline", mobile && "flex-col items-stretch gap-2")}>
+      <span className="flex min-w-0 flex-1 items-start gap-2.5">
+        <FileArchive className="mt-px size-4 shrink-0 text-mute-2" aria-hidden />
+        <span className="text-xs text-mute">
+          {enabled
+            ? `Got a skill as a .zip or .skill? Upload it with its references and scripts${mobile ? "" : ", or drop it anywhere on this page"}: you review what it holds before it's installed.`
+            : `The TeleFlock daemon on ${hostName} is too old to install skills from an archive: reconnect the host to update it.`}
+        </span>
+      </span>
+      <Button size="sm" variant="secondary" icon={<Upload />} onClick={onPick} disabled={!enabled} className={mobile ? "w-full" : "shrink-0"}>
+        Upload skill (.zip)
+      </Button>
+    </div>
+  );
+}
+
 function RowsSkeleton({ label }: { label: string }) {
   return (
     <div className="flex flex-col gap-2" aria-busy aria-label={label}>
@@ -239,10 +260,34 @@ export function PluginsView({ hostId: routeHost }: { hostId?: string }) {
     [setSection],
   );
 
+  const upload = useSkillUpload({ hostId, hostName, cwd, projectName, home, q, onShow: (key) => show("skills", key) });
+  const fileInput = useRef<HTMLInputElement>(null);
+  const [dropping, setDropping] = useState(false);
+
   const { skillChange, pluginChange, setSkillEnabled, setPluginEnabled } = q;
   const onSkillAction = useCallback(
     (action: SkillAction, item: SkillItem) => {
       const r = item.registry;
+      const s = item.skill;
+      if (!r && s?.uploaded && action === "remove") {
+        const folder = s.path.replace(/[\\/]SKILL\.md$/i, "");
+        void confirmAction({
+          title: `Remove “${s.name}”?`,
+          body: `Its folder ${tildify(folder, home)} is deleted; ${s.level === "project" ? "sessions in this project drop" : "running sessions drop"} the skill. Uploading the archive again brings it back.`,
+          confirmLabel: "Remove",
+          danger: true,
+        }).then((ok) => {
+          if (!ok) return;
+          void skillChange((h) => h.call("skills.removeUploaded", { path: s.path, ...(cwd ? { cwd } : {}) }), {
+            busy: [{ key: item.key, label: "Removing…" }],
+            title: `Removed “${s.name}”`,
+            failTitle: `Couldn't remove “${s.name}”`,
+            change: "remove",
+            lines: true,
+          });
+        });
+        return;
+      }
       if (!r) return;
       const where = { ...(cwd ? { cwd } : {}), id: r.id, scope: r.scope };
       if (action === "remove") {
@@ -273,7 +318,7 @@ export function PluginsView({ hostId: routeHost }: { hostId?: string }) {
         lines: true,
       });
     },
-    [cwd, skillChange],
+    [cwd, home, skillChange],
   );
   const onPluginAction = useCallback(
     (action: PluginAction, p: AnyPlugin) => {
@@ -321,6 +366,27 @@ export function PluginsView({ hostId: routeHost }: { hostId?: string }) {
     ...folders.map((f) => ({ value: f.path, label: f.label, hint: f.hint, icon: <FolderGit2 /> })),
   ];
   const ready = !!hostId && online && !q.outdated;
+  // A host whose skill list doesn't say it takes archives predates them (tf-hostd < 0.10.0).
+  const canUpload = ready && !!skills?.archives;
+  const pickFile = () => fileInput.current?.click();
+  const onDragOver = (e: DragEvent) => {
+    if (!canUpload || !dragHasFiles(e.dataTransfer)) return;
+    e.preventDefault();
+    e.dataTransfer.dropEffect = "copy";
+    setDropping(true);
+  };
+  const onDragLeave = (e: DragEvent) => {
+    if (!e.currentTarget.contains(e.relatedTarget as Node | null)) setDropping(false);
+  };
+  const onDrop = (e: DragEvent) => {
+    setDropping(false);
+    if (!canUpload || !dragHasFiles(e.dataTransfer)) return;
+    e.preventDefault();
+    const file = pickArchive(transferFiles(e.dataTransfer));
+    if (!file) return;
+    setSection("skills");
+    upload.open(file);
+  };
   const scopePicker = ready && folders.length > 0 && (
     <Select aria-label="Project" value={cwd ?? ALL} onValueChange={(v) => setFolder(hostId, v === ALL ? undefined : v)} options={scopeOptions} className={cn("h-9", mobile ? "w-full" : "w-60")} />
   );
@@ -400,23 +466,31 @@ export function PluginsView({ hostId: routeHost }: { hostId?: string }) {
         <EmptyState
           icon={<Sparkles />}
           title="No skills yet"
-          description="A skill tells omp how to do one kind of task your way: a folder with a SKILL.md in ~/.omp/agent/skills, a package from the registry, or one that comes with a plugin."
+          description="A skill tells omp how to do one kind of task your way: a folder with a SKILL.md in ~/.omp/agent/skills, a package from the registry, a .zip you upload, or one that comes with a plugin."
           action={
-            <Button
-              variant="primary"
-              icon={<Package />}
-              onClick={() => {
-                setMoreTab("registry");
-                setSection("more");
-              }}
-            >
-              Find skills
-            </Button>
+            <div className="flex flex-wrap justify-center gap-2">
+              <Button
+                variant="primary"
+                icon={<Package />}
+                onClick={() => {
+                  setMoreTab("registry");
+                  setSection("more");
+                }}
+              >
+                Find skills
+              </Button>
+              {canUpload && (
+                <Button variant="secondary" icon={<Upload />} onClick={pickFile}>
+                  Upload skill (.zip)
+                </Button>
+              )}
+            </div>
           }
           className="mt-4"
         />
       ) : (
         <div className="flex flex-col gap-5">
+          <UploadBar enabled={canUpload} hostName={hostName} mobile={mobile} onPick={pickFile} />
           <Warnings warnings={skills.warnings} />
           {SKILL_GROUPS.map(
             (g) =>
@@ -521,10 +595,37 @@ export function PluginsView({ hostId: routeHost }: { hostId?: string }) {
       Update all ({updates.total})
     </Button>
   );
+  // The archive picker (no `accept` on Android: a type list there hides `.skill` files) and what follows a pick or a drop.
+  const uploads = (
+    <>
+      <input
+        ref={fileInput}
+        type="file"
+        hidden
+        accept={isAndroid ? undefined : ".zip,.skill,application/zip"}
+        onChange={(e) => {
+          const file = e.target.files?.[0];
+          e.target.value = "";
+          if (file) upload.open(file);
+        }}
+      />
+      {upload.sheet}
+      {dropping && (
+        <div className="pointer-events-none absolute inset-2 z-20 grid place-items-center rounded-xl border-2 border-dashed border-accent/60 bg-accent/[0.05]" aria-hidden>
+          <span className="flex flex-col items-center gap-1.5 rounded-lg glass px-6 py-4 text-center">
+            <FileArchive className="size-6 text-accent-hi" />
+            <span className="text-sm font-bold text-ink">Drop the .zip or .skill to install its skills</span>
+            <span className="text-xs text-mute">You see what it holds before anything is installed.</span>
+          </span>
+        </div>
+      )}
+    </>
+  );
 
   if (mobile) {
     return (
-      <div className="flex min-h-full flex-col">
+      <div className="relative flex min-h-full flex-col" onDragOver={onDragOver} onDragLeave={onDragLeave} onDrop={onDrop}>
+        {uploads}
         <MobileHeader
           title={VIEWS.plugins.label}
           subtitle={hostName}
@@ -532,6 +633,11 @@ export function PluginsView({ hostId: routeHost }: { hostId?: string }) {
           actions={
             ready ? (
               <>
+                {canUpload && (
+                  <IconButton label="Upload skill (.zip)" size="lg" onClick={pickFile}>
+                    <Upload />
+                  </IconButton>
+                )}
                 <IconButton label="Check for updates" size="lg" onClick={q.checkUpdates} disabled={working || (!skills && !plugins)}>
                   {q.running === "check" ? <Spinner size={18} /> : <RefreshCw />}
                 </IconButton>
@@ -554,30 +660,33 @@ export function PluginsView({ hostId: routeHost }: { hostId?: string }) {
   }
 
   return (
-    <OmpAreaFrame current="plugins" hostId={hostId} mobile={false}>
-      <PageHeader
-        kicker={
-          <span className="inline-flex items-center gap-1.5">
-            <Puzzle className="size-3" /> {hostName || "Host"}
-          </span>
-        }
-        title={VIEWS.plugins.label}
-        description="What omp sessions on this host load: skills, plugins from marketplaces, npm and git. Install, update, switch on or off."
-        actions={
-          <div className="flex flex-wrap items-center gap-2">
-            {hostPicker}
-            {ready && (
-              <Button variant="ghost" icon={<RotateCw />} onClick={q.reloadSessions} title="Run /reload-plugins in the running omp sessions">
-                Reload sessions
-              </Button>
-            )}
-            {ready && checkButton}
-            {ready && updateAllButton}
-          </div>
-        }
-      />
-      {toolbar}
-      {body}
-    </OmpAreaFrame>
+    <div className="relative min-h-full" onDragOver={onDragOver} onDragLeave={onDragLeave} onDrop={onDrop}>
+      {uploads}
+      <OmpAreaFrame current="plugins" hostId={hostId} mobile={false}>
+        <PageHeader
+          kicker={
+            <span className="inline-flex items-center gap-1.5">
+              <Puzzle className="size-3" /> {hostName || "Host"}
+            </span>
+          }
+          title={VIEWS.plugins.label}
+          description="What omp sessions on this host load: skills, plugins from marketplaces, npm and git. Install, update, switch on or off."
+          actions={
+            <div className="flex flex-wrap items-center gap-2">
+              {hostPicker}
+              {ready && (
+                <Button variant="ghost" icon={<RotateCw />} onClick={q.reloadSessions} title="Run /reload-plugins in the running omp sessions">
+                  Reload sessions
+                </Button>
+              )}
+              {ready && checkButton}
+              {ready && updateAllButton}
+            </div>
+          }
+        />
+        {toolbar}
+        {body}
+      </OmpAreaFrame>
+    </div>
   );
 }

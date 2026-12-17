@@ -1,0 +1,9 @@
+- Signing into 127.0.0.1:8443
+          
+   ERROR  
+          
+  Could not sign in!                                                                                                  
+  glab's built-in OAuth application is missing on 127.0.0.1:8443 (the instance doesn't have it yet, or an             
+  administrator removed it); set 'client_id' first with `glab config set client_id <client_id> -g --host              
+  127.0.0.1:8443`.                                                                                                    
+

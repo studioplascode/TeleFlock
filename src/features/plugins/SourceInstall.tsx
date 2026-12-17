@@ -51,7 +51,8 @@ export function SourceInstall({ cwd, projectName, list, q, onInstalled }: { cwd?
     <div className="flex flex-col gap-3">
       <p className="px-0.5 text-xs text-mute">
         An npm package (<code className="font-mono text-ink-2">my-plugin</code>, <code className="font-mono text-ink-2">@scope/pkg@1.2</code>), a git repository (
-        <code className="font-mono text-ink-2">github:user/repo</code>, an https URL with <code className="font-mono text-ink-2">#ref</code>), a folder on the host, or{" "}
+        <code className="font-mono text-ink-2">github:user/repo</code>, <code className="font-mono text-ink-2">gitlab:group/project</code>, an https URL with{" "}
+        <code className="font-mono text-ink-2">#ref</code>), a folder on the host, or{" "}
         <code className="font-mono text-ink-2">name@marketplace</code>.
       </p>
       <form

@@ -1,12 +1,12 @@
 import { afterEach, beforeEach, describe, expect, test } from "bun:test";
-import { DEMO_BROWSER_TABS, DEMO_BROWSER_WS, openDemoAgentTab, resetDemoAgentTabs } from "@/core/demo/browserTabs";
+import { DEMO_BROWSER_TABS, DEMO_BROWSER_WS, DEMO_NIGHT_MODE, DEMO_PASS, DEMO_TRANSLATE, type DemoExtension, openDemoAgentTab, resetDemoAgentTabs, triggerDemoExtensionAction } from "@/core/demo/browserTabs";
 import { ManualClock } from "@/core/demo/clock";
 import { CdpConnection } from "../cdp/connection";
 import type { CdpEvent, CdpEvents, KeyEventParams, MouseButtonName } from "../cdp/protocol";
-import { FAVICON_SCRIPT, SELECTION_SCRIPT, cursorScript, elementScript, measureScript } from "../cdp/scripts";
+import { FAVICON_SCRIPT, SELECTION_SCRIPT, STORE_BINDING, STORE_HOOK_SCRIPT, cursorScript, elementScript, measureScript } from "../cdp/scripts";
 import type { ElementInfo, Measured } from "../observe";
 import { configureDemoBrowser, demoAgentStep, demoSocket, resetDemoBrowser } from "./fakeBrowser";
-import { type FrameRequest, type PageState, approxMeasure, defaultMemory, findHit, freshState, layoutPage, pageFor } from "./pages";
+import { DEMO_PASS_PASSWORD, type FrameRequest, type PageState, approxMeasure, defaultMemory, findHit, freshState, layoutPage, pageFor, popupPage, storeUrl } from "./pages";
 
 const EVENTS = [
   "Target.targetCreated",
@@ -25,6 +25,7 @@ const EVENTS = [
   "Browser.downloadWillBegin",
   "Browser.downloadProgress",
   "Runtime.consoleAPICalled",
+  "Runtime.bindingCalled",
   "Network.requestWillBeSent",
   "Network.responseReceived",
   "Network.loadingFinished",
@@ -106,6 +107,15 @@ function spot(url: string, id: string, viewport = { width: 1280, height: 800 }, 
   const page = pageFor(url, defaultMemory());
   const hit = findHit(layoutPage(page, { ...freshState(page), ...patch }, viewport, approxMeasure), id);
   if (!hit) throw new Error(`${url} has no ${id}`);
+  return { x: hit.rect.x + hit.rect.width / 2, y: hit.rect.y + hit.rect.height / 2 };
+}
+
+/** The centre of an element of an extension's popup acting on a tab at `tabUrl`, laid out at the popup's size. */
+function popupSpot(ext: DemoExtension, tabUrl: string, id: string): { x: number; y: number } {
+  if (!ext.popup) throw new Error(`${ext.name} has no popup`);
+  const page = popupPage(ext, `chrome-extension://${ext.id}/${ext.popup.page}`, tabUrl, defaultMemory());
+  const hit = findHit(layoutPage(page, freshState(page), ext.popup, approxMeasure), id);
+  if (!hit) throw new Error(`${ext.name}'s popup has no ${id}`);
   return { x: hit.rect.x + hit.rect.width / 2, y: hit.rect.y + hit.rect.height / 2 };
 }
 
@@ -607,5 +617,151 @@ describe("demo fake browser", () => {
     const g = await a.attach(targetId);
     expect(demoAgentStep(targetId)).toBe(true);
     expect((await a.texts(g)).scrollY).toBe(140);
+  });
+
+  test("an extension's button opens its popup: an other target, its page right after, a window of its own at its own size; Fill fills its tab's sign-in form and closes it", async () => {
+    const a = await client();
+    await a.conn.send("Target.setDiscoverTargets", { discover: true });
+    const { targetId: tab } = await a.conn.send("Target.createTarget", { url: "https://mail.example.com/" });
+    const ts = await a.attach(tab);
+    await a.conn.send("Page.startScreencast", { format: "jpeg" }, ts);
+    await flush();
+    expect(triggerDemoExtensionAction({ extensionId: DEMO_PASS.id, targetId: tab })).toBe(true);
+    await flush();
+    const popup = a.of("Target.targetCreated").at(-1)?.targetInfo.targetId ?? "";
+    const url = `chrome-extension://${DEMO_PASS.id}/popup.html`;
+    expect(a.events.filter((e) => e.method.startsWith("Target.") && JSON.stringify(e.params).includes(popup)).map((e) => [e.method, e.params])).toEqual([
+      ["Target.targetCreated", { targetInfo: { targetId: popup, type: "other", title: "", url: "", attached: false, browserContextId: "demo-context" } }],
+      ["Target.targetInfoChanged", { targetInfo: { targetId: popup, type: "page", title: "Example Pass", url, attached: false, browserContextId: "demo-context" } }],
+    ]);
+    expect((await a.conn.send("Target.getTargets", {})).targetInfos.find((i) => i.targetId === popup)).toMatchObject({ type: "page", url });
+
+    const ps = await a.attach(popup);
+    await expect(a.conn.send("Emulation.setDeviceMetricsOverride", { width: 800, height: 600, deviceScaleFactor: 2, mobile: false }, ps)).rejects.toMatchObject({
+      code: -32000,
+      message: "Emulation.setDeviceMetricsOverride: Target does not support metrics override",
+    });
+    await a.conn.send("Page.startScreencast", { format: "jpeg" }, ps);
+    await flush();
+    expect(a.of("Page.screencastFrame", ps).map((f) => [f.metadata.deviceWidth, f.metadata.deviceHeight])).toEqual([[360, 420]]);
+    const shown = (await a.texts(ps)).texts;
+    for (const text of ["Example Pass", "1 login for mail.example.com", "ada@example.com", "Fill"]) expect(shown).toContain(text);
+
+    // Fill: the tab gets the login (its screencast goes on: the popup took no window's place), then the popup closes itself.
+    await a.conn.send("Page.screencastFrameAck", { sessionId: 1 }, ts);
+    await a.click(ps, popupSpot(DEMO_PASS, "https://mail.example.com/", "fill"));
+    await flush();
+    expect(a.of("Page.screencastFrame", ts)).toHaveLength(2);
+    const filled = (await a.texts(ts)).texts;
+    expect(filled).toContain("ada@example.com");
+    expect(filled).toContain("•".repeat(DEMO_PASS_PASSWORD.length));
+    expect(a.of("Target.targetDestroyed")).toEqual([]);
+    clock.advance(0);
+    expect(a.of("Target.targetDestroyed")).toEqual([{ targetId: popup }]);
+    expect(a.of("Target.detachedFromTarget")).toEqual([{ sessionId: ps, targetId: popup }]);
+    expect((await a.conn.send("Target.getTargets", {})).targetInfos.map((i) => i.targetId)).toEqual([...DEMO_BROWSER_TABS.map((t) => t.targetId), tab]);
+  });
+
+  test("elsewhere the popup has no login; a button without a popup only clicks; a popup goes with closeTarget, leaving the windows as they were, or when its window shows another tab", async () => {
+    const a = await client();
+    await a.conn.send("Target.setDiscoverTargets", { discover: true });
+    const start = await a.attach("demo-tab-start");
+    await a.conn.send("Page.startScreencast", { format: "jpeg" }, start);
+    await flush();
+    expect(triggerDemoExtensionAction({ extensionId: DEMO_NIGHT_MODE.id, targetId: "demo-tab-start" })).toBe(true);
+    expect(triggerDemoExtensionAction({ extensionId: DEMO_PASS.id, targetId: "demo-tab-gone" })).toBe(false);
+    await flush();
+    expect(a.of("Target.targetCreated")).toHaveLength(DEMO_BROWSER_TABS.length);
+
+    // `Extensions.triggerAction`, as a client of the browser sends it.
+    const ws = demoSocket(DEMO_BROWSER_WS);
+    const replies: unknown[] = [];
+    ws.onmessage = (ev) => replies.push(JSON.parse(String(ev.data)) as unknown);
+    await flush();
+    ws.send(JSON.stringify({ id: 1, method: "Extensions.triggerAction", params: { id: DEMO_PASS.id, targetId: "demo-tab-start" } }));
+    ws.send(JSON.stringify({ id: 2, method: "Extensions.triggerAction", params: { id: "a".repeat(32), targetId: "demo-tab-start" } }));
+    await flush();
+    expect(replies).toMatchObject([{ id: 1, result: {} }, { id: 2, error: { code: -32000 } }]);
+    const popup = a.of("Target.targetCreated").at(-1)?.targetInfo.targetId ?? "";
+    const ps = await a.attach(popup);
+    const shown = (await a.texts(ps)).texts;
+    expect(shown).toContain("No logins for start.teleflock.demo");
+    expect(shown).not.toContain("Fill");
+
+    expect(await a.conn.send("Target.closeTarget", { targetId: popup })).toEqual({ success: true });
+    expect(a.of("Target.targetDestroyed")).toEqual([{ targetId: popup }]);
+    expect(a.of("Target.detachedFromTarget")).toEqual([{ sessionId: ps, targetId: popup }]);
+    // The user's window still shows its tab: it paints on.
+    await a.conn.send("Page.screencastFrameAck", { sessionId: 1 }, start);
+    const tile = spot("https://start.teleflock.demo/", "tile-docs");
+    await a.conn.send("Input.dispatchMouseEvent", { type: "mouseMoved", x: tile.x, y: tile.y, modifiers: 0, button: "none", buttons: 0, clickCount: 0 }, start);
+    await flush();
+    expect(a.of("Page.screencastFrame", start)).toHaveLength(2);
+
+    triggerDemoExtensionAction({ extensionId: DEMO_TRANSLATE.id, targetId: "demo-tab-start" });
+    await flush();
+    const again = a.of("Target.targetCreated").at(-1)?.targetInfo.targetId ?? "";
+    expect(a.of("Target.targetInfoChanged").at(-1)?.targetInfo).toMatchObject({ targetId: again, url: `chrome-extension://${DEMO_TRANSLATE.id}/popup.html` });
+    await a.conn.send("Target.activateTarget", { targetId: "demo-tab-mail" });
+    expect(a.of("Target.targetDestroyed").at(-1)).toEqual({ targetId: again });
+  });
+
+  test("the Chrome Web Store: Add to Chrome reaches the panel's binding only where the store hook runs; else the store waits", async () => {
+    const a = await client();
+    const home = "https://chromewebstore.google.com/category/extensions";
+    const pass = storeUrl(DEMO_PASS);
+    expect(pageFor(`https://chromewebstore.google.com/detail/${DEMO_PASS.id}`, defaultMemory()).title).toBe("Example Pass - Chrome Web Store");
+    const { targetId } = await a.conn.send("Target.createTarget", { url: home });
+    const s = await a.attach(targetId);
+    await a.click(s, spot(home, "extension-example-pass"));
+    clock.advance(350);
+    expect(a.of("Page.frameNavigated", s).map((e) => e.frame.url)).toEqual([pass]);
+    const add = spot(pass, "add-to-chrome");
+    const called = () => a.of("Runtime.bindingCalled", s).map((e) => [e.name, e.payload, e.executionContextId]);
+    for (const text of ["Example Pass", "Offered by example.com · 4.8 ★ · 120,000 users", "Add to Chrome"]) expect((await a.texts(s)).texts).toContain(text);
+    await a.click(s, add);
+    expect((await a.texts(s)).texts).toContain("Waiting for Chrome…");
+
+    // The binding alone does nothing: the hook must run in the page.
+    await a.conn.send("Runtime.enable", {}, s);
+    await a.conn.send("Runtime.addBinding", { name: STORE_BINDING }, s);
+    await a.conn.send("Page.reload", {}, s);
+    clock.advance(350);
+    await a.click(s, add);
+    expect(called()).toEqual([]);
+    expect((await a.texts(s)).texts).toContain("Waiting for Chrome…");
+
+    // Run at once and in every new document of the tab, the hook names the extension to the panel, and the store stays as it was.
+    await a.conn.send("Page.reload", {}, s);
+    clock.advance(350);
+    expect((await a.conn.send("Page.addScriptToEvaluateOnNewDocument", { source: STORE_HOOK_SCRIPT, runImmediately: true }, s)).identifier).not.toBe("");
+    await a.click(s, add);
+    expect(called()).toEqual([[STORE_BINDING, JSON.stringify({ id: DEMO_PASS.id }), 1]]);
+    expect((await a.texts(s)).texts).not.toContain("Waiting for Chrome…");
+    // Another page of the store: to the sessions with the binding and Runtime enabled.
+    const b = await client();
+    const sb = await b.attach(targetId);
+    await b.conn.send("Runtime.addBinding", { name: STORE_BINDING }, sb);
+    const translate = storeUrl(DEMO_TRANSLATE);
+    await a.conn.send("Page.navigate", { url: translate }, s);
+    clock.advance(350);
+    await a.click(s, spot(translate, "add-to-chrome"));
+    expect(called().map((c) => c[1])).toEqual([JSON.stringify({ id: DEMO_PASS.id }), JSON.stringify({ id: DEMO_TRANSLATE.id })]);
+    expect(b.of("Runtime.bindingCalled")).toEqual([]);
+
+    // Evaluated, the hook is in that document only.
+    const night = storeUrl(DEMO_NIGHT_MODE);
+    const { targetId: other } = await a.conn.send("Target.createTarget", { url: night });
+    const o = await a.attach(other);
+    await a.conn.send("Runtime.enable", {}, o);
+    await a.conn.send("Runtime.addBinding", { name: STORE_BINDING }, o);
+    await a.conn.send("Runtime.evaluate", { expression: STORE_HOOK_SCRIPT }, o);
+    await a.click(o, spot(night, "add-to-chrome"));
+    expect(a.of("Runtime.bindingCalled", o)).toHaveLength(1);
+    await a.conn.send("Page.reload", {}, o);
+    clock.advance(350);
+    await a.click(o, spot(night, "add-to-chrome"));
+    expect(a.of("Runtime.bindingCalled", o)).toHaveLength(1);
+    expect((await a.texts(o)).texts).toContain("Waiting for Chrome…");
   });
 });

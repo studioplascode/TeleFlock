@@ -21,6 +21,8 @@ export interface ToolSpec {
   files?: ChangedFile[];
   /** Task tool: subagents that run in parallel during `ms`. */
   subagents?: SubagentSpec[];
+  /** omp's async task: the turn goes on while the call runs; its card stays live until `ms` have passed. */
+  background?: boolean;
   /** Produce no events while running (quiet detection). */
   silent?: boolean;
   /** `present` (bridge ≥ 2.3.0): the document it showed the user, on the finished row (`ToolItem.artifact`). */
@@ -50,6 +52,8 @@ export interface SubagentSpec {
   children?: SubagentSpec[];
   /** A nested subagent's start, ms into its parent's run (default 0). */
   after?: number;
+  /** Its context tokens when the run ends (default ~47K); above its model's window it is a model omp lists too small (luna: 272K). */
+  contextEnd?: number;
 }
 
 /** A subagent → parent IRC message, optionally answered by the parent (`write agent://<name>`). */
@@ -414,6 +418,7 @@ export function poolTurn(): Step[] {
                 after: 1_500,
                 ms: 26_000,
                 model: "luna",
+                contextEnd: 294_000,
                 lines: ["spawning one bench per size", "size=64 refused by staging", "size=16 and size=32 measured", "sweep done: 16 is the knee"],
                 children: [
                   { name: "Size16", description: "Bench a 16-connection pool for 10 s", after: 1_000, ms: 14_000, model: "luna", lines: ["go test -bench 'Pool/16' -benchtime 10s", "p99 18ms at 1.2k RPS"] },
@@ -429,6 +434,7 @@ export function poolTurn(): Step[] {
             description: "Check for session-level state that breaks pooling",
             ms: 21_000,
             model: "luna",
+            contextEnd: 376_242,
             lines: ["grep SET LOCAL / advisory locks", "2 handlers use SET search_path", "both can switch to schema-qualified names"],
             irc: [
               {
@@ -974,7 +980,7 @@ export function subagentRow(sub: TaskSub, startedAt: number, now: number): Subag
   const done = p >= 1;
   const lineIdx = Math.min(spec.lines.length - 1, Math.floor(p * spec.lines.length));
   const window = SUB_WINDOW[spec.model ?? ""] ?? 200_000;
-  const contextTokens = Math.floor(6_400 + p * 41_000);
+  const contextTokens = Math.floor(6_400 + p * ((spec.contextEnd ?? 47_400) - 6_400));
   const estimate = done ? undefined : completionEstimate(spec, p);
   return {
     id: sub.id,
@@ -984,7 +990,8 @@ export function subagentRow(sub: TaskSub, startedAt: number, now: number): Subag
     startedAt,
     endedAt: done ? startedAt + spec.ms : undefined,
     model: spec.model,
-    line: spec.lines[lineIdx],
+    // An empty line is no current intent (a subagent thinking between its tool calls).
+    line: spec.lines[lineIdx] || undefined,
     completionPct: estimate?.pct,
     completionAt: estimate && startedAt + Math.round(estimate.at * spec.ms),
     context: { tokens: contextTokens, window, pct: (contextTokens / window) * 100 },

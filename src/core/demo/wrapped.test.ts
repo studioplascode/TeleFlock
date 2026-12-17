@@ -47,7 +47,10 @@ describe("demo host.wrapped", () => {
     const by = Object.fromEntries(card.stats.map((s) => [s.key, s]));
     expect(by.fastest?.value).toBe("gpt-6-luna");
     expect(by.crew?.value).toBe("Worker");
-    expect(by.prs?.value).toBe("6");
+    // six pull requests and omp-plugins' merge request on GitLab
+    expect(by.prs?.value).toBe("7");
+    expect(f.prs?.filter((p) => p.forge === "gitlab").map((p) => [p.number, p.url])).toEqual([[19, "https://gitlab.com/demo/tools/omp-plugins/-/merge_requests/19"]]);
+    expect(f.forges).toEqual(["github", "gitlab"]);
     expect(by.overnight?.empty).toBe(false);
     expect(card.hero.empty).toBe(false);
   });

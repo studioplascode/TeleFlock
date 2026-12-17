@@ -11,7 +11,7 @@ use tf_proto::{
     SkillSearchResult, SkillUpdateParams, SkillsChanged,
 };
 
-use super::{apply, cli, decode, no_reload, scope_folder, Plugins};
+use super::{apply, archive, cli, decode, no_reload, scope_folder, Plugins};
 use crate::ops::mcp::{folder, reload};
 use crate::ops::{omp_config, Ctx};
 
@@ -24,10 +24,9 @@ const SEARCH_TIMEOUT: Duration = Duration::from_secs(25);
 const INSTALL_TIMEOUT: Duration = Duration::from_secs(240);
 const REMOVE_TIMEOUT: Duration = Duration::from_secs(60);
 
-/// The setting omp switches skills off with (`skill:<name>` entries).
+/// The setting omp switches skills off with (`skill:<name>` entries); rule switches write it too
+/// (`ops::rules::DISABLED_EXTENSIONS` makes them take turns).
 const DISABLED: &str = "disabledExtensions";
-/// Switches read, change and write that one setting: one at a time.
-static SWITCHES: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
 
 /// The last update check per list folder (`""`: user level): when, and what the registry said.
 type Checks = HashMap<String, (Millis, Vec<RegistrySkill>)>;
@@ -66,6 +65,7 @@ pub(super) async fn list(pl: &Plugins, folder: Option<&Path>, updates: bool) -> 
     let mut list: SkillList = decode(answer, "skill list")?;
     list.cwd = folder.map(|f| f.to_string_lossy().into_owned());
     list.omp_version = version;
+    archive::mark_uploaded(&mut list);
     let mut checks = CHECKS.lock().unwrap_or_else(|p| p.into_inner());
     match list.updates_checked_at {
         Some(at) if updates => {
@@ -130,7 +130,7 @@ async fn change(ctx: &Ctx, pl: &Plugins, scope: InstallScope, cwd: Option<&str>,
 
 /// The list after a change, and the reload of the sessions it concerns (`reload`: `Some(folder)`,
 /// `Some(None)` = every session).
-async fn answer(ctx: &Ctx, pl: &Plugins, shown: Option<PathBuf>, reload: Option<Option<PathBuf>>, changes: Vec<String>, note: Option<String>) -> Result<SkillsChanged, ApiError> {
+pub(super) async fn answer(ctx: &Ctx, pl: &Plugins, shown: Option<PathBuf>, reload: Option<Option<PathBuf>>, changes: Vec<String>, note: Option<String>) -> Result<SkillsChanged, ApiError> {
     let (list, reload) = tokio::join!(list(pl, shown.as_deref(), false), async {
         match &reload {
             Some(folder) => reload::reload_plugins(ctx, folder.as_deref()).await,
@@ -195,7 +195,7 @@ pub(super) async fn set_enabled(ctx: &Ctx, pl: &Plugins, p: SkillEnableParams) -
     let shown = folder(p.cwd.as_deref())?;
     {
         // Its own lock, not `CHANGES`: an install can hold that for minutes, and this is a config write.
-        let _one = SWITCHES.lock().await;
+        let _one = crate::ops::rules::DISABLED_EXTENSIONS.lock().await;
         let current = omp_config::global_value(ctx, DISABLED, true).await?;
         let current = current.as_ref().and_then(Value::as_array).cloned().unwrap_or_default();
         if let Some(next) = switched(&current, name, p.enabled) {

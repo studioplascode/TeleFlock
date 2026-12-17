@@ -636,6 +636,7 @@ mod tests {
             started_at: None,
             agent_chat: None,
             secrets: None,
+            precise: None,
         }
     }
 
@@ -968,6 +969,18 @@ mod tests {
         assert_eq!(rebuilt, other);
         f.unsubscribe("c1", "a");
         assert!(f.tree.is_none(), "nobody holds a tree any more");
+    }
+
+    /// A relabelled node (hostd's relabel, omp's step caption) with the leaf and the node count
+    /// unchanged goes out as a patch of that node alone.
+    #[test]
+    fn a_label_only_change_is_a_patch_of_that_node() {
+        let node = |id: &str, label: &str| TreeNode { id: id.into(), parent_id: None, kind: TreeNodeKind::Assistant, label: label.into(), at: 1, on_path: true, children: 0 };
+        let old = TreeInfo { nodes: vec![node("a", "[tool calls]"), node("b", "hi")], leaf_id: Some("b".into()) };
+        let new = TreeInfo { nodes: vec![node("a", "Reading the docs"), node("b", "hi")], leaf_id: Some("b".into()) };
+        let (upsert, remove) = tree_patch(Some(&old), &new);
+        assert_eq!((upsert.iter().map(|n| n.id.as_str()).collect::<Vec<_>>(), remove.len()), (vec!["a"], 0));
+        assert_eq!(upsert[0].label, "Reading the docs");
     }
 
     /// Tree patches rebuild the new tree exactly, node order included (reordered trees fall back

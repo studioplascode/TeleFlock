@@ -1,6 +1,7 @@
 //! `session.find` and `search.*`: find in one session's transcript, full-text search over every
-//! omp session file, and the read-only rows of a session file (architecture §3.27; matching,
-//! caps and cancellation: `crate::find`).
+//! omp session file (the scan, `search.start`, and the session index, `search.query`), and the
+//! read-only rows of a session file (architecture §3.27; matching, caps, cancellation and the
+//! index: `crate::find`).
 
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
@@ -8,10 +9,11 @@ use std::sync::{Arc, LazyLock};
 use std::time::{Duration, UNIX_EPOCH};
 
 use serde_json::Value;
-use tf_proto::{ApiError, Empty, HistoryPage, HostMethod, PastSession, SearchPage, SearchPollParams, SearchStartParams, SessionFindParams, SessionFindResult, SessionHistoryParams, SessionReadParams, SessionRows, ShellScript, TranscriptItem};
+use tf_proto::{ApiError, Empty, HistoryPage, HostMethod, PastSession, SearchPage, SearchPollParams, SearchQueryParams, SearchResults, SearchStartParams, SessionFindParams, SessionFindResult, SessionHistoryParams, SessionReadParams, SessionRows, ShellScript, TranscriptItem};
 
 use crate::clients::ClientHandle;
 use crate::find::files;
+use crate::find::index::{self, query as index_query, walk::Roots};
 use crate::find::rows::{self, FIND_DEFAULT, FIND_MAX};
 use crate::find::search::{Candidate, Searches, Spec, BYTES_MAX, LIMIT_DEFAULT, LIMIT_MAX, TIME_MAX};
 use crate::find::text::Needle;
@@ -35,6 +37,7 @@ pub async fn handle(ctx: &Ctx, req: HostMethod, client: &ClientHandle) -> Result
             to_value(Empty {})
         }
         HostMethod::SearchRead(p) => to_value(read(ctx, p).await?),
+        HostMethod::SearchQuery(p) => to_value(query(ctx, p).await?),
         other => Err(ApiError::new("unknown_method", format!("`{}` is not a search method", other.name()))),
     }
 }
@@ -72,6 +75,27 @@ async fn start(ctx: &Ctx, p: SearchStartParams, client: &ClientHandle) -> Result
         client_gone: Box::new(move || gone.is_closed()),
     };
     Ok(SEARCHES.start(client.id(), spec, wait(p.wait_ms)).await)
+}
+
+/// `search.query`: ranked hits from the session index, at once, with how far the index is.
+async fn query(ctx: &Ctx, p: SearchQueryParams) -> Result<SearchResults, ApiError> {
+    if p.query.trim().is_empty() {
+        return Err(ApiError::new("invalid_params", "nothing to search for"));
+    }
+    let cwd = match p.cwd.as_deref().filter(|c| !c.trim().is_empty()) {
+        Some(c) => Some(resolve_path(c)?),
+        None => None,
+    };
+    let limit = p.limit.map_or(index_query::LIMIT_DEFAULT, |l| l as usize).clamp(1, index_query::LIMIT_MAX);
+    let idx = index::get().ok_or_else(|| ApiError::new("unavailable", "the session index is not running"))?;
+    let live = live_sessions(ctx);
+    tokio::task::spawn_blocking(move || {
+        let titles = session_titles();
+        let ask = index_query::Ask { query: &p.query, cwd: cwd.as_deref(), limit, live: &live, titles: &titles, now: crate::util::now_ms() };
+        idx.search(&ask)
+    })
+    .await
+    .map_err(join_err)?
 }
 
 async fn poll(p: SearchPollParams) -> Result<SearchPage, ApiError> {
@@ -130,16 +154,20 @@ pub(crate) fn candidates(dir: &Path, cwd: Option<&Path>, live: &HashMap<String, 
 }
 
 async fn read(ctx: &Ctx, p: SessionReadParams) -> Result<SessionRows, ApiError> {
-    let root = omp_agent_dir().join("sessions");
+    let roots = Roots::of(&omp_agent_dir());
     let (path, mut rows) = tokio::task::spawn_blocking(move || {
-        let path = files::session_file(&root, &p.file)?;
+        // omp's sessions folder and its archive; elsewhere only a file the session index holds.
+        let known = |f: &str| index::get().is_some_and(|i| i.known(f).is_some());
+        let path = files::session_file(&[&roots.sessions, &roots.archive], &p.file, &known)?;
         let rows = files::rows(&path).map_err(|e| io_error(e, &path))?;
         files::window(&rows, &p).map(|rows| (path, rows))
     })
     .await
     .map_err(join_err)??;
     // Bash rows get omp's script view of their saved traces (bridge 2.8.0, `crate::shellviz`).
-    crate::shellviz::fill_from_file(&ctx.bridge, None, &ctx.paths.home, &path, &mut rows.items).await;
+    if !files::is_gz(&path) {
+        crate::shellviz::fill_from_file(&ctx.bridge, None, &ctx.paths.home, &path, &mut rows.items).await;
+    }
     Ok(rows)
 }
 

@@ -531,6 +531,49 @@ async fn controls_take_the_path_that_serves_the_session() {
     relay.shutdown().await;
 }
 
+/// Decide for me declines a dialog nobody could answer (§3.23): a bridge with `caps.unreachable`
+/// gets the reason along with the decline, so the agent reads it; an older bridge gets the plain
+/// decline, and the caller tells the agent itself.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_decline_carries_why_to_a_bridge_that_takes_it() {
+    let (bridge, _) = fake_bridge::handle();
+    let mut ext = FakeExt::connect(&bridge).await;
+    let pid = std::process::id();
+    ext.hello_caps(pid, "s1", "2.10.0", Some(caps())).await;
+    let dir = tempfile::tempdir().unwrap();
+    session_file(dir.path(), "s1", "hi");
+    let s = Arc::new(OmpSession::new("s1", pid, &Persist::load(dir.path().join("state.json")), bridge.clone()));
+    let approval = |req: u64| json!({ "t": "ui-request", "request": { "kind": "select", "title": "Allow ana to notify your devices: hi?", "options": ["Allow once", "Allow for this session", "Deny"], "reqId": req } });
+    let serve = |caps: Value| {
+        let mut st = s.lock();
+        st.transport = Transport::Bridge { token: next_token(), caps: serde_json::from_value(caps).unwrap() };
+        st.set_link(LinkStatus::live(LinkVia::Bridge));
+    };
+    let cancel = Answer { choices: vec![], text: None, cancel: true, chat: false, back: false, skip: false, finish: false, decline: false };
+
+    let mut with = caps();
+    with["unreachable"] = json!(true);
+    serve(with);
+    s.lock().replica.apply(&GuestEvent::Frame(HostFrame::from_value(approval(7))), now_ms());
+    let (req, told) = via_bridge(&mut ext, json!({}), {
+        let (s, cancel) = (s.clone(), cancel.clone());
+        async move { s.decline("7", &cancel, "nobody could be reached").await }
+    })
+    .await;
+    assert!(told.unwrap(), "the bridge tells the agent");
+    assert_eq!((&req["op"], &req["params"]), (&json!("uiResponse"), &json!({ "reqId": 7, "value": null, "unreachable": "nobody could be reached" })));
+
+    serve(caps());
+    s.lock().replica.apply(&GuestEvent::Frame(HostFrame::from_value(approval(8))), now_ms());
+    let (req, told) = via_bridge(&mut ext, json!({}), {
+        let s = s.clone();
+        async move { s.decline("8", &cancel, "nobody could be reached").await }
+    })
+    .await;
+    assert!(!told.unwrap(), "an older bridge cannot say why: the caller does");
+    assert_eq!(req["params"], json!({ "reqId": 8, "value": null }));
+}
+
 #[tokio::test(flavor = "multi_thread")]
 async fn a_resync_mid_turn_and_a_session_switch_through_the_driver() {
     // The recorded run of `fixture::FEED_2` replayed by the scripted extension, with omp's

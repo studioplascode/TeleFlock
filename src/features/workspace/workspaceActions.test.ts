@@ -1,7 +1,8 @@
 import { describe, expect, test } from "bun:test";
 import type { AgentView, HostEntry } from "@/core";
 import { coreStore } from "@/core/store/store";
-import { cardsLeaveSentence, cardsLeaving } from "./workspaceActions";
+import type { CloseParams, CloseResult } from "@/core/gen";
+import { type CloseDeps, type CloseTarget, cardsLeaveSentence, cardsLeaving, closeConfirmText, runClose } from "./workspaceActions";
 
 const CHECKOUT = "/home/demo/.herdr/worktrees/teleflock/fix-reconnect";
 
@@ -38,6 +39,88 @@ function withBoard<T>(version: string | undefined, agents: AgentView[], run: () 
     coreStore.setState({ hosts: before.hosts, agents: before.agents });
   }
 }
+
+/** A host answering `answers` in turn (an Error rejects), recording calls; the user says `yes` to a confirm. */
+function closeRig(answers: (CloseResult | Error)[], yes = true) {
+  const log: string[] = [];
+  const deps: CloseDeps = {
+    call: async (method: string, params: CloseParams) => {
+      log.push(`${method} ${params.id}${params.stop ? " stop" : ""}`);
+      const a = answers.shift();
+      if (!a || a instanceof Error) throw a ?? new Error("no answer");
+      return a;
+    },
+    confirm: async (o) => {
+      log.push(`confirm: ${o.title} / ${o.body} [${o.confirmLabel}]`);
+      return yes;
+    },
+    closed: (title, description) => void log.push(`toast: ${title}${description ? ` (${description})` : ""}`),
+    failed: (title, e) => void log.push(`failed: ${title}: ${e instanceof Error ? e.message : String(e)}`),
+    legacy: async () => {
+      log.push("legacy");
+      return true;
+    },
+  };
+  return { deps, log };
+}
+
+const apiErr = (code: string, message: string) => Object.assign(new Error(message), { code, message });
+const BASH: CloseTarget = { kind: "pane", id: "w1:p1", name: "bash" };
+
+describe("one Close", () => {
+  test("an idle shell closes at once, no confirm", async () => {
+    const { deps, log } = closeRig([{ outcome: "closed" }]);
+    expect(await runClose(BASH, deps)).toBe(true);
+    expect(log).toEqual(["pane.closeOrAsk w1:p1", "toast: Closed bash"]);
+  });
+
+  test("main · bash: the host closes the main checkout alone; the app says its worktrees stay", async () => {
+    const { deps, log } = closeRig([{ outcome: "closed" }]);
+    await runClose({ kind: "workspace", id: "w1", name: "ordista", worktrees: 2 }, deps);
+    expect(log).toEqual(["workspace.closeOrAsk w1", "toast: Closed ordista (Its worktrees stay open.)"]);
+  });
+
+  test("a running command: one plain confirm naming it, then stop and close", async () => {
+    const { deps, log } = closeRig([{ outcome: "confirm", running: ["npm run dev"] }, { outcome: "closed" }]);
+    expect(await runClose(BASH, deps)).toBe(true);
+    expect(log).toEqual(["pane.closeOrAsk w1:p1", "confirm: npm run dev is running here / Stop it and close bash? [Stop and close]", "pane.closeOrAsk w1:p1 stop", "toast: Closed bash"]);
+  });
+
+  test("declining the confirm stops nothing", async () => {
+    const { deps, log } = closeRig([{ outcome: "confirm", running: ["vim notes.md"] }], false);
+    expect(await runClose(BASH, deps)).toBe(false);
+    expect(log.filter((l) => l.startsWith("pane."))).toEqual(["pane.closeOrAsk w1:p1"]);
+  });
+
+  test("an agent's pane is refused in plain words, never killed", async () => {
+    const { deps, log } = closeRig([apiErr("busy", "fix is working in this pane.")]);
+    expect(await runClose(BASH, deps)).toBe(false);
+    expect(log).toEqual(["pane.closeOrAsk w1:p1", "failed: Couldn't close bash: fix is working in this pane."]);
+  });
+
+  test("a host before 0.10.0 closes the way apps did then", async () => {
+    const { deps, log } = closeRig([apiErr("unknown_method", "unknown method `pane.closeOrAsk`")]);
+    expect(await runClose(BASH, deps)).toBe(true);
+    expect(log).toEqual(["pane.closeOrAsk w1:p1", "legacy"]);
+  });
+
+  test("gone already", async () => {
+    const { deps, log } = closeRig([{ outcome: "gone" }]);
+    expect(await runClose({ kind: "tab", id: "w1:t2", name: "tab dev" }, deps)).toBe(true);
+    expect(log).toEqual(["tab.closeOrAsk w1:t2", "toast: Tab dev was closed already"]);
+  });
+
+  test("the confirm's words: agents, programs, both, and nothing that can be told", () => {
+    const ws: CloseTarget = { kind: "workspace", id: "w1", name: "ordista", worktrees: 1 };
+    expect(closeConfirmText(ws, { agents: ["fix-login"] })).toEqual({ title: "fix-login is working here", body: "Stop it and close ordista? Its worktree stays open.", confirmLabel: "Stop and close" });
+    expect(closeConfirmText({ kind: "tab", id: "t", name: "tab dev" }, { agents: ["a", "b"], running: ["npm run dev"] }).title).toBe("a and b are working here, and npm run dev is running");
+    expect(closeConfirmText(BASH, { running: ["sleep 1000", "npm run dev"] })).toMatchObject({ title: "sleep 1000 and npm run dev are running here", body: "Stop them and close bash?" });
+    expect(closeConfirmText(BASH, { unsure: true })).toEqual({ title: "Something may be running in bash", body: "What runs there can't be told on this host. Close bash anyway?", confirmLabel: "Close anyway" });
+    expect(closeConfirmText(BASH, { running: ["x".repeat(80)] }).title).toBe(`${"x".repeat(47)}… is running here`);
+    // a shell named after the command it runs isn't named twice
+    expect(closeConfirmText({ kind: "pane", id: "w1:p2", name: "npm run dev" }, { running: ["npm run dev"] })).toMatchObject({ title: "npm run dev is running here", body: "Stop it and close?" });
+  });
+});
 
 describe("the cards a removed worktree takes off the board", () => {
   const board = [

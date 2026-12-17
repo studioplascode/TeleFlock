@@ -37,17 +37,22 @@ import { LANE_BY_COLUMN } from "./lanes";
 import { AutoResumeBadge } from "./AutoResumeBadge";
 import { AgentHeartbeat, AgentOrb, ConnectLinkButton, ContextMeter, LiveLine, QuietChip, SubagentsDone, TpsSparkline, useQuiet } from "./LiveBits";
 import { ParkedChip } from "./ParkedChip";
+import { FeedbackChip } from "@/features/prFeedback/FeedbackChip";
 import { RetryLine } from "./RetryLine";
 import { retryOf } from "./retry";
 import { RestingLine } from "./RecapLine";
 import { QuickAnswer } from "./QuickAnswer";
+import { FollowUpsChip } from "@/features/replies/FollowUps";
+import { restingLine } from "./recap";
 import { RepoTag } from "./RepoTag";
+import { BranchIssueChip } from "@/features/refs/OriginChip";
 import { useShipMemo } from "./shipMemo";
 import { PrProbe, shippedWords, useShippedPr } from "./worktreePr";
 import { JobsMeter, WaitingForJobs } from "./JobsMeter";
 import { ProgressChip } from "./ProgressChip";
 import { LoadChip } from "./LoadChip";
 import { useNotableLoad } from "@/features/hosts/agentLoad";
+import { RadarChip, useHasRadar } from "@/features/radar/RadarChip";
 
 const NUDGE_EVERY_MS = 20_000;
 
@@ -172,8 +177,8 @@ function StateTime({ agent, state, stale, herdr, className }: { agent: Agent & {
 }
 
 /**
- * "Delete worktree…" for a Review/Done card whose linked worktree's pull request is merged or closed
- * (`useShippedPr`; the card's `PrProbe` asks gh). Renders nothing until then.
+ * "Delete worktree…" for a Review/Done card whose linked worktree's pull request (a GitLab merge request) is
+ * merged or closed (`useShippedPr`; the card's `PrProbe` asks gh.prStatus). Renders nothing until then.
  */
 function DeleteWorktreeButton({ agentKey, andDone }: { agentKey: string; andDone: boolean }) {
   const pr = useShippedPr(agentKey);
@@ -207,12 +212,27 @@ function ReviewBody({ agent, agentKey }: { agent: Agent & { hostId: string }; ag
   const stage = dirty > 0 ? 0 : ahead > 0 ? 1 : (memo?.stage ?? 0);
   const ticket = agent.parked?.ended && agent.autoResume ? ticketActions(agent.autoResume, { ended: agent.parked.ended }) : null;
   const stop = (e: { stopPropagation(): void }) => e.stopPropagation();
+  // Suggested replies the host is not sure about (§6.31): the card stays here, with its question once.
+  const asked = agent.replies && !agent.replies.sure ? agent.replies.ask.question : null;
   return (
     <>
       <RestingLine agent={agent} className="mt-2" />
+      {asked && (
+        <>
+          {!restingLine(agent)?.text.includes(asked) && (
+            <p className="mt-2 line-clamp-2 text-xs font-semibold wrap-break-word text-ink-2">
+              “<Ticks text={asked} className="text-[0.9em]" />”
+            </p>
+          )}
+          <QuickAnswer agentKey={agentKey} replies appearance="card" className="mt-2" max={4} chat={false} />
+        </>
+      )}
+      <div className="mt-2 flex empty:hidden">
+        <FollowUpsChip agentKey={agentKey} />
+      </div>
       {memo?.pr !== undefined && (
         <div className="mt-2 w-36" title={`Ship: ${memo.next}`}>
-          <ShipStepper stage={stage} blocked={memo.blocked && stage === memo.stage} dots />
+          <ShipStepper stage={stage} blocked={memo.blocked && stage === memo.stage} dots forge={repo?.forge} />
         </div>
       )}
       <div className="mt-2.5 flex flex-wrap gap-1.5" onClick={stop} onPointerDown={stop}>
@@ -293,6 +313,8 @@ export function AgentCard({ agentKey, lane, selected = false, picked = false, fl
   const burst = useArrival(agentKey, lane, floating);
   // its processes take a notable share of the host (CPU or memory): a meter says how much
   const heavy = useNotableLoad(agentKey);
+  // its worktree's changes meet another agent's, or main moved under it (collision radar)
+  const radar = useHasRadar(agentKey);
   if (!agent) return null;
 
   // the lane leads the host state during an optimistic drop
@@ -390,7 +412,8 @@ export function AgentCard({ agentKey, lane, selected = false, picked = false, fl
       <>
         <RestingLine agent={agent} lines={1} className="mt-1.5" />
         {/* collapses while there's nothing to offer */}
-        <div className="mt-2.5 flex empty:hidden" onClick={stop} onPointerDown={stop}>
+        <div className="mt-2.5 flex flex-wrap gap-1.5 empty:hidden" onClick={stop} onPointerDown={stop}>
+          <FollowUpsChip agentKey={agentKey} />
           <DeleteWorktreeButton agentKey={agentKey} andDone={false} />
         </div>
       </>
@@ -400,15 +423,16 @@ export function AgentCard({ agentKey, lane, selected = false, picked = false, fl
   const model = omp?.model;
   const thinking = omp?.thinking && omp.thinking !== "off" ? omp.thinking : undefined;
   const meters =
-    omp?.progress || omp?.context || subPct != null || omp?.jobs?.running || heavy || diff || omp?.link === "notShared" || model || thinking ? (
+    omp?.progress || omp?.context || subPct != null || omp?.jobs?.running || heavy || diff || radar || omp?.link === "notShared" || model || thinking ? (
       // fixed order; wraps onto a second line on narrow cards instead of hiding anything
       <div className="mt-2.5 flex min-w-0 flex-wrap items-center gap-x-2.5 gap-y-1 border-t border-line pt-2">
         <ProgressChip agentKey={agentKey} />
-        {omp?.context && <ContextMeter pct={omp.context.pct} />}
+        {omp?.context && <ContextMeter ctx={omp.context} model={omp.model?.id} />}
         {subPct != null && <SubagentsDone pct={subPct} live={subs} />}
         {omp?.jobs && <JobsMeter jobs={omp.jobs} />}
         {heavy && <LoadChip agentKey={agentKey} />}
         {diff && <DiffStat {...diff} muted={lane === "done"} />}
+        {radar && <RadarChip agentKey={agentKey} />}
         <ConnectLinkButton agentKey={agentKey} />
         {model && (
           <Tooltip content="Model">
@@ -489,9 +513,11 @@ export function AgentCard({ agentKey, lane, selected = false, picked = false, fl
               </span>
             )}
             {agent.parked && <ParkedChip agentKey={agentKey} />}
+            <FeedbackChip agentKey={agentKey} />
             <AutoResumeBadge agentKey={agentKey} />
             {multiHost && <HostTag hostId={agent.hostId} />}
             <RepoTag hostId={agent.hostId} repo={agent.repo} branch={agent.branch} cwd={agent.cwd} chat={chat} sunset={isHero} />
+            {!chat && <BranchIssueChip agentKey={agentKey} branch={agent.branch} />}
           </div>
           <h4 className={cn("mt-0.5 font-sans leading-snug font-bold wrap-break-word text-ink", lane === "done" ? "line-clamp-1 text-xs" : "line-clamp-2 text-sm")}>
             {agent.title || (fresh ? "New session" : agent.name)}

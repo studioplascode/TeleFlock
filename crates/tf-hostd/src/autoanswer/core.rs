@@ -11,12 +11,26 @@
 //! Every answer it sent becomes a review item ([`Decided`]): kept with the session's data until
 //! someone marks it reviewed on any device, [`DECISION_KEEP_MS`] at most and the newest
 //! [`DECISIONS_MAX`] (reviewed ones make room first).
+//!
+//! A request decide for me cannot answer ([`declinable`]: approvals, confirmations, browser and
+//! secret requests, free-text inputs, asks without ★) gets a countdown too, under the same policy,
+//! whose clock runs only while no app is connected: when it runs out the request is declined and
+//! the agent told the user could not be reached. What each agent could not get waits in a [`Note`]
+//! until an app is connected again, then goes to the agent once ([`Core::notes_due`]).
+//!
+//! While the user is away ([`AwayWindow`], `host.awaySet`) no app counts: every clock runs as with
+//! none connected and notes wait for the window's end. Which requests are answered or declined
+//! never changes. The window ends by itself at `until` ([`Core::away_tick`]); the clocks that ran
+//! only because of it stand again from then.
 
 use std::collections::{BTreeMap, HashSet};
 
 use serde::{Deserialize, Serialize};
 
-use tf_proto::autoanswer::{AgentAutoAnswer, AutoAnswer, AutoAnswerCountdown, AutoAnswerSource, AutoAnswerStatus, AutoDecision, AUTO_ANSWER_MAX_SECS};
+use tf_proto::autoanswer::{
+    AUTO_ANSWER_MAX_SECS, AWAY_MAX_SECS, AWAY_MIN_SECS, AWAY_PLAN_MAX, AgentAutoAnswer, AutoAnswer, AutoAnswerCountdown, AutoAnswerSource, AutoAnswerStatus, AutoDecision, AwayInfo,
+    AwayPlanItem, AwayWindow,
+};
 use tf_proto::model::{Agent, LinkState, NeedsKind};
 use tf_proto::{ApiError, Millis};
 
@@ -36,6 +50,9 @@ pub const SWEEP_GRACE_MS: Millis = 5 * 60_000;
 pub const DECISIONS_MAX: usize = 200;
 /// A review item is kept this long after its answer, reviewed or not.
 pub const DECISION_KEEP_MS: Millis = 30 * 24 * 3600 * 1000;
+/// An Away window that ended stays published this long, so every device's "While you were away"
+/// finds it and its plan.
+pub const AWAY_KEEP_MS: Millis = 24 * 3600 * 1000;
 
 const MAX_MS: i64 = AUTO_ANSWER_MAX_SECS as i64 * 1000;
 
@@ -51,7 +68,74 @@ pub struct SessionData {
     pub pending: BTreeMap<String, Countdown>,
     /// Questions decide for me answered, oldest first (review items, §3.23 "Review").
     pub decisions: Vec<Decided>,
+    /// Agent id → what it could not get while nobody was connected, to tell it once an app is.
+    pub notes: BTreeMap<String, Note>,
+    /// "Away until" (`host.awaySet`): the window that holds, or the last one for
+    /// [`AWAY_KEEP_MS`] after it ended.
+    pub away: Option<AwayWindow>,
 }
+
+/// A request decide for me cannot answer, which it declines once nobody could be reached: how the
+/// decline is sent, and how the agent and the user hear of it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum Declinable {
+    /// omp's tool and `cfg://` approvals, TeleFlock's agent-tool approvals: denied.
+    Approval,
+    /// A Yes / No confirmation: no.
+    Confirm,
+    /// `use_user_browser`: `browserAnswer` not allowed.
+    Browser,
+    /// `request_secret`: declined.
+    Secret,
+    /// A free-text input: cancelled.
+    Input,
+    /// An ask without ★: cancelled.
+    Ask,
+}
+
+/// What an agent could not get while nobody was connected (§3.23 "Unreachable"): it hears of it
+/// once an app is connected again, in one message.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", default)]
+pub struct Note {
+    /// What was declined, oldest first ("the approval “…”", "your request for the secret TOKEN").
+    pub items: Vec<String>,
+    /// The first `sending` items are handed out for delivery. Saved before they go out: after a
+    /// restart they count as delivered (they may have reached the agent), so none goes twice.
+    pub sending: usize,
+    /// After a delivery that failed for a passing reason: the next attempt.
+    pub retry_at: Option<Millis>,
+    /// Last time the board showed the agent (not saved for this alone).
+    pub seen_at: Millis,
+    /// Something was declined while the user was away (an Away window held), not only while
+    /// nobody was connected: the note says so.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub away: bool,
+}
+
+/// A note to deliver: everything `agent_id` could not get since its last note.
+#[derive(Debug, Clone, PartialEq)]
+pub struct NoteFire {
+    pub agent_id: String,
+    pub items: Vec<String>,
+    /// Some of it was declined while the user was away.
+    pub away: bool,
+}
+
+/// How a note's delivery went.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum NoteOutcome {
+    /// The agent has it.
+    Delivered,
+    /// Its link is down (or a similar passing reason): try again while an app is connected.
+    Retry,
+    /// The agent is gone, parked, or cannot take it: dropped.
+    Gone,
+}
+
+/// Items a note keeps besides those handed out (the newest).
+pub const NOTE_ITEMS_MAX: usize = 20;
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -109,9 +193,14 @@ pub struct Countdown {
     /// A delivery runs right now (never saved: a restart tries again).
     #[serde(skip)]
     pub in_flight: bool,
+    /// A request decide for me cannot answer: declined when the wait ran out with no app
+    /// connected (its clock runs only then), never answered.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub decline: Option<Declinable>,
 }
 
-/// A question that qualifies (an answerable omp `ask` with a ★ recommended option) and its answer.
+/// A question that qualifies (an answerable omp `ask` with a ★ recommended option) and its answer,
+/// or (`decline`) a request decide for me declines once nobody could be reached.
 #[derive(Debug, Clone, PartialEq)]
 pub struct Question {
     pub request_id: String,
@@ -122,6 +211,7 @@ pub struct Question {
     pub text: Option<String>,
     /// The answer is the one the question already had, not ★.
     pub earlier: bool,
+    pub decline: Option<Declinable>,
 }
 
 /// The question of `agent` decide-for-me may answer: an answerable `ask` (never approvals, plan
@@ -138,6 +228,10 @@ pub fn qualifying(agent: &Agent) -> Option<Question> {
         return None;
     }
     let request_id = n.request_id.clone()?;
+    // A suggested reply (§3.42) is the user's own message to the agent, never decided for them.
+    if tf_proto::is_reply_request(&request_id) {
+        return None;
+    }
     let rec: Vec<_> = n.options.iter().filter(|o| o.recommended).take(if n.multi { usize::MAX } else { 1 }).collect();
     if rec.is_empty() {
         return None;
@@ -153,6 +247,7 @@ pub fn qualifying(agent: &Agent) -> Option<Question> {
                 labels: step.choices.iter().map(label).chain(text.clone()).collect(),
                 text,
                 earlier: true,
+                decline: None,
             });
         }
     }
@@ -163,7 +258,33 @@ pub fn qualifying(agent: &Agent) -> Option<Question> {
         labels: rec.iter().map(|o| o.label.clone()).collect(),
         text: None,
         earlier: false,
+        decline: None,
     })
+}
+
+/// The request of `agent` decide for me cannot answer but declines once nobody could be reached:
+/// any answerable omp request that does not qualify ([`qualifying`]): approvals of every kind,
+/// confirmations, browser and secret requests, free-text inputs, asks without ★. Never a plan
+/// review, a terminal-only prompt or wait (`answerable: false`, `blocked`) or an error.
+pub fn declinable(agent: &Agent) -> Option<Question> {
+    if agent.kind != "omp" || agent.parked.is_some() || qualifying(agent).is_some() {
+        return None;
+    }
+    let n = agent.needs.as_ref().filter(|n| n.answerable && !n.request_id.as_deref().is_some_and(tf_proto::is_reply_request))?;
+    let kind = if n.browser {
+        Declinable::Browser
+    } else if n.secret.is_some() {
+        Declinable::Secret
+    } else {
+        match n.kind {
+            NeedsKind::Approval => Declinable::Approval,
+            NeedsKind::Confirm => Declinable::Confirm,
+            NeedsKind::Input => Declinable::Input,
+            NeedsKind::Ask => Declinable::Ask,
+            NeedsKind::PlanReview | NeedsKind::Blocked | NeedsKind::Error => return None,
+        }
+    };
+    Some(Question { request_id: n.request_id.clone()?, question: n.question.clone(), ids: Vec::new(), labels: Vec::new(), text: None, earlier: false, decline: Some(kind) })
 }
 
 /// A countdown that fell due: answer `request_id` of `agent_id` with `picks` (and `text`).
@@ -180,6 +301,8 @@ pub struct Fire {
     pub source: AutoAnswerSource,
     /// The wait that ran out (the policy's plus postponements).
     pub waited_ms: i64,
+    /// Decline the request instead of answering it: nobody could be reached.
+    pub decline: Option<Declinable>,
 }
 
 /// How a delivery went.
@@ -219,7 +342,23 @@ impl Core {
         // Review items past their time go at once (a daemon that was down for weeks), and are
         // saved that way.
         let expired = trim(&mut data.decisions, now);
-        Self { data, restored, started: now, changes: u64::from(expired), saved: 0, clients: false }
+        // Items a note had handed out when tf-hostd stopped may have reached the agent: they never
+        // go again.
+        let mut handed = false;
+        data.notes.retain(|_, n| {
+            if n.sending > 0 {
+                n.items.drain(..n.sending.min(n.items.len()));
+                n.sending = 0;
+                handed = true;
+            }
+            n.seen_at = now;
+            !n.items.is_empty()
+        });
+        let mut core = Self { data, restored, started: now, changes: u64::from(expired || handed), saved: 0, clients: false };
+        // A window that ran out while tf-hostd was down ended at its `until`: the clocks that ran
+        // only because of it stop there.
+        core.away_tick(now, true);
+        core
     }
 
     pub fn data(&self) -> &SessionData {
@@ -268,9 +407,84 @@ impl Core {
         self.effective(agent_id).filter(|(p, _)| p.enabled)
     }
 
-    /// An app counts as connected (or tf-hostd started too recently to tell).
+    /// An app counts as connected (or tf-hostd started too recently to tell), unless the user is
+    /// away: then none does, and every clock runs as with no app connected.
     pub fn apps(&self, now: Millis, has_clients: bool) -> bool {
-        has_clients || now - self.started < START_GRACE_MS
+        self.away_until(now).is_none() && (has_clients || now - self.started < START_GRACE_MS)
+    }
+
+    // ───────────────────────────── away ─────────────────────────────
+
+    /// When the Away window that holds at `now` ends: set, not ended, `until` still ahead.
+    pub fn away_until(&self, now: Millis) -> Option<Millis> {
+        self.data.away.as_ref().filter(|w| w.ended_at.is_none() && now < w.until).map(|w| w.until)
+    }
+
+    /// `HostInfo.away`: the window that holds, or the last one for [`AWAY_KEEP_MS`] after it ended.
+    pub fn away_info(&self) -> AwayInfo {
+        AwayInfo { window: self.data.away.clone() }
+    }
+
+    /// `host.awaySet` from device `by`: away for the next `secs` seconds (a window that holds keeps
+    /// its id and start and gets the new end; `plan` replaces its plan when given), or (`None`)
+    /// back now: the window that holds ends. The clocks start or stop at once.
+    pub fn set_away(&mut self, secs: Option<u32>, plan: Option<Vec<AwayPlanItem>>, by: &str, id: impl FnOnce() -> String, now: Millis, has_clients: bool) -> Result<(), ApiError> {
+        // A window that ran out but was not seen to end yet ends at its `until` first.
+        self.away_tick(now, has_clients);
+        let holds = self.away_until(now).is_some();
+        match secs {
+            Some(secs) => {
+                if !(AWAY_MIN_SECS..=AWAY_MAX_SECS).contains(&secs) {
+                    return Err(ApiError::new("invalid_params", format!("away for {AWAY_MIN_SECS}–{AWAY_MAX_SECS} seconds (1 minute to 24 hours), not {secs}")));
+                }
+                let until = now + secs as i64 * 1000;
+                let plan = plan.map(clip_plan);
+                match self.data.away.as_mut().filter(|_| holds) {
+                    Some(w) => {
+                        w.until = until;
+                        w.by = by.to_string();
+                        if let Some(plan) = plan {
+                            w.plan = plan;
+                        }
+                    }
+                    None => self.data.away = Some(AwayWindow { id: id(), since: now, until, ended_at: None, by: by.to_string(), ended_by: None, plan: plan.unwrap_or_default() }),
+                }
+            }
+            None => match self.data.away.as_mut().filter(|_| holds) {
+                Some(w) => {
+                    w.ended_at = Some(now);
+                    w.ended_by = Some(by.to_string());
+                }
+                None => return Ok(()),
+            },
+        }
+        self.touch(true);
+        self.presence(now, has_clients);
+        Ok(())
+    }
+
+    /// Ends the window whose `until` passed (the clocks that ran only because of it stop at
+    /// `until`, and a due answer an app could now give stands again), and drops a window that
+    /// ended over [`AWAY_KEEP_MS`] ago. True when anything changed.
+    pub fn away_tick(&mut self, now: Millis, has_clients: bool) -> bool {
+        let Some(w) = self.data.away.as_mut() else {
+            return false;
+        };
+        match w.ended_at {
+            None if now >= w.until => {
+                let until = w.until;
+                w.ended_at = Some(until);
+                self.touch(true);
+                self.presence(until, has_clients);
+                true
+            }
+            Some(ended) if now - ended >= AWAY_KEEP_MS => {
+                self.data.away = None;
+                self.touch(true);
+                true
+            }
+            _ => false,
+        }
     }
 
     pub fn set_default(&mut self, policy: AutoAnswer, now: Millis, has_clients: bool) {
@@ -295,8 +509,9 @@ impl Core {
     pub fn forget(&mut self, agent_id: &str) {
         let a = self.data.agents.remove(agent_id).is_some();
         let p = self.data.pending.remove(agent_id).is_some();
+        let n = self.data.notes.remove(agent_id).is_some();
         self.restored.remove(agent_id);
-        self.touch(a || p);
+        self.touch(a || p || n);
     }
 
     /// The board built `agent`: starts, keeps or drops its countdown and returns what the agent
@@ -305,17 +520,22 @@ impl Core {
         if agent.kind != "omp" {
             return None;
         }
+        // A parked agent is not there to hear what it could not get.
+        if agent.parked.is_some() {
+            let dropped = self.data.notes.remove(&agent.id).is_some();
+            self.touch(dropped);
+        } else if let Some(n) = self.data.notes.get_mut(&agent.id) {
+            n.seen_at = now;
+        }
         let effective = self.effective(&agent.id);
         self.clients = has_clients;
         let apps = self.apps(now, has_clients);
-        match (effective.as_ref().filter(|(p, _)| p.enabled), qualifying(agent)) {
+        // An app would hold the clocks that want none, but the user is away.
+        let away = self.away_until(now).is_some() && (has_clients || now - self.started < START_GRACE_MS);
+        match (effective.as_ref().filter(|(p, _)| p.enabled), qualifying(agent).or_else(|| declinable(agent))) {
             (Some((p, _)), Some(q)) => {
                 let restored = self.restored.remove(&agent.id);
-                let same = self
-                    .data
-                    .pending
-                    .get(&agent.id)
-                    .is_some_and(|e| e.request_id == q.request_id || (restored && e.question == q.question && e.picks == q.ids));
+                let same = self.data.pending.get(&agent.id).is_some_and(|e| e.decline == q.decline && (e.request_id == q.request_id || (restored && e.question == q.question && e.picks == q.ids)));
                 if same {
                     let e = self.data.pending.get_mut(&agent.id).expect("checked above");
                     e.seen_at = now;
@@ -323,7 +543,7 @@ impl Core {
                     if adopted {
                         e.request_id = q.request_id;
                     }
-                    let stood = p.only_when_no_app && apps && stands_down(e);
+                    let stood = no_app_only(e, p) && apps && stands_down(e);
                     let run = runs(e, p, apps);
                     let changed = set_running(e, run, now) || stood;
                     self.touch(adopted || changed);
@@ -337,6 +557,7 @@ impl Core {
                         earlier: q.earlier,
                         since: now,
                         seen_at: now,
+                        decline: q.decline,
                         ..Default::default()
                     };
                     let run = runs(&e, p, apps);
@@ -364,8 +585,14 @@ impl Core {
         }
         let (policy, source) = effective?;
         let shown = agent.needs.as_ref().and_then(|n| n.request_id.as_deref());
-        let countdown = self.data.pending.get(&agent.id).filter(|e| Some(e.request_id.as_str()) == shown).map(|e| view(e, &policy));
-        Some(AgentAutoAnswer { policy, source, countdown })
+        let current = self.data.pending.get(&agent.id).filter(|e| Some(e.request_id.as_str()) == shown);
+        // A decline goes apart: apps before 0.10.0 would show it as a pick.
+        let (decline, countdown) = match current {
+            Some(e) if e.decline.is_some() => (Some(view(e, &policy, away)), None),
+            Some(e) => (None, Some(view(e, &policy, away && no_app_only(e, &policy)))),
+            None => (None, None),
+        };
+        Some(AgentAutoAnswer { policy, source, countdown, decline })
     }
 
     /// Starts or stops every clock for the current presence of apps (and drops countdowns whose
@@ -386,7 +613,7 @@ impl Core {
             // It fell due while nobody was there (or an answer is waiting for its retry) and an
             // app is here now: that is not the time to answer. The clock stands at the full wait
             // and the answer follows the moment no app is connected again.
-            if p.only_when_no_app && apps && stands_down(e) {
+            if no_app_only(e, &p) && apps && stands_down(e) {
                 changed = true;
             }
             let run = runs(e, &p, apps);
@@ -402,7 +629,9 @@ impl Core {
         let mut out = Vec::new();
         let ids: Vec<String> = self.data.pending.keys().cloned().collect();
         for id in ids {
-            let Some((p, source)) = self.enabled(&id) else { continue };
+            let Some((p, source)) = self.enabled(&id) else {
+                continue;
+            };
             let apps = self.apps(now, self.clients);
             let restored = self.restored.contains(&id);
             let e = self.data.pending.get_mut(&id).expect("listed above");
@@ -411,7 +640,7 @@ impl Core {
             }
             // The policy is asked again at every delivery, retries included: a countdown that fell
             // due once is no standing permission.
-            if p.only_when_no_app && apps && stands_down(e) {
+            if no_app_only(e, &p) && apps && stands_down(e) {
                 self.changes += 1;
                 continue;
             }
@@ -442,6 +671,7 @@ impl Core {
                 question: e.question.clone(),
                 source,
                 waited_ms: budget(e, &p),
+                decline: e.decline,
             });
         }
         out
@@ -449,7 +679,9 @@ impl Core {
 
     /// Records how the delivery of `fire` went.
     pub fn fired(&mut self, fire: &Fire, outcome: Outcome, now: Millis) {
-        let Some(e) = self.data.pending.get_mut(&fire.agent_id).filter(|e| e.request_id == fire.request_id) else { return };
+        let Some(e) = self.data.pending.get_mut(&fire.agent_id).filter(|e| e.request_id == fire.request_id) else {
+            return;
+        };
         e.in_flight = false;
         match outcome {
             Outcome::Answered => e.answered = true,
@@ -469,11 +701,12 @@ impl Core {
         self.touch(true);
     }
 
-    /// Whether the policy allows delivering `fire` now (asked right before every delivery).
+    /// Whether the policy allows delivering `fire` now (asked right before every delivery): a
+    /// decline only while no app is connected.
     pub fn permitted(&mut self, fire: &Fire, now: Millis, has_clients: bool) -> bool {
         self.clients = has_clients;
         let apps = self.apps(now, has_clients);
-        self.enabled(&fire.agent_id).is_some_and(|(p, _)| !(p.only_when_no_app && apps))
+        self.enabled(&fire.agent_id).is_some_and(|(p, _)| !((p.only_when_no_app || fire.decline.is_some()) && apps))
     }
 
     /// When something next falls due or needs another look (a retry, the end of the start
@@ -482,7 +715,9 @@ impl Core {
         let mut next: Option<Millis> = None;
         let mut at = |t: Millis| next = Some(next.map_or(t, |n| n.min(t)));
         for (id, e) in &self.data.pending {
-            let Some((p, _)) = self.enabled(id) else { continue };
+            let Some((p, _)) = self.enabled(id) else {
+                continue;
+            };
             if e.answered || e.cancelled || e.in_flight {
                 continue;
             }
@@ -492,9 +727,19 @@ impl Core {
                 }
             } else if let Some(rs) = e.running_since {
                 at(rs + budget(e, &p) - e.elapsed_ms);
-            } else if p.only_when_no_app && now - self.started < START_GRACE_MS {
+            } else if no_app_only(e, &p) && now - self.started < START_GRACE_MS {
                 at(self.started + START_GRACE_MS);
             }
+        }
+        // Notes go out while an app is connected and the user is not away.
+        if self.clients && self.away_until(now).is_none() {
+            for n in self.data.notes.values().filter(|n| n.sending == 0 && !n.items.is_empty()) {
+                at(n.retry_at.unwrap_or(now));
+            }
+        }
+        // The window ends by itself.
+        if let Some(until) = self.away_until(now) {
+            at(until);
         }
         next
     }
@@ -527,7 +772,9 @@ impl Core {
         if secs == 0 || secs > AUTO_ANSWER_MAX_SECS {
             return Err(ApiError::new("invalid_params", format!("postpone by 1–{AUTO_ANSWER_MAX_SECS} seconds")));
         }
-        let Some((p, _)) = self.enabled(agent_id) else { return Err(self.entry_mut(agent_id, request_id).err().unwrap_or_else(off)) };
+        let Some((p, _)) = self.enabled(agent_id) else {
+            return Err(self.entry_mut(agent_id, request_id).err().unwrap_or_else(off));
+        };
         let apps = self.apps(now, has_clients);
         let e = self.entry_mut(agent_id, request_id)?;
         if e.answered || e.in_flight {
@@ -551,13 +798,76 @@ impl Core {
     /// parked ones included): countdowns not seen for [`STALE_MS`], own policies set over
     /// [`SWEEP_GRACE_MS`] ago.
     pub fn sweep(&mut self, keep: &HashSet<String>, now: Millis) -> usize {
-        let before = self.data.pending.len() + self.data.agents.len();
+        let before = self.data.pending.len() + self.data.agents.len() + self.data.notes.len();
         self.data.pending.retain(|id, e| keep.contains(id) || now - e.seen_at < STALE_MS);
         self.data.agents.retain(|id, o| keep.contains(id) || now - o.at < SWEEP_GRACE_MS);
+        self.data.notes.retain(|id, n| keep.contains(id) || n.sending > 0 || now - n.seen_at < STALE_MS);
         self.restored.retain(|id| self.data.pending.contains_key(id));
-        let gone = before - self.data.pending.len() - self.data.agents.len();
+        let gone = before - self.data.pending.len() - self.data.agents.len() - self.data.notes.len();
         self.touch(gone > 0);
         gone
+    }
+
+    // ───────────────────────────── notes ─────────────────────────────
+
+    /// `agent_id` could not get `item` (declined: nobody could be reached; `away`: while the user
+    /// was away); it hears of it once an app is connected again and the user is not away.
+    pub fn add_note(&mut self, agent_id: &str, item: String, away: bool, now: Millis) {
+        let n = self.data.notes.entry(agent_id.to_string()).or_default();
+        n.items.push(item);
+        n.seen_at = now;
+        n.away |= away;
+        // The oldest go first, never one handed out already (`sending` accounts for those).
+        let over = (n.items.len() - n.sending).saturating_sub(NOTE_ITEMS_MAX);
+        n.items.drain(n.sending..n.sending + over);
+        self.touch(true);
+    }
+
+    /// The notes to deliver now: only while an app is connected (tf-hostd's start grace does not
+    /// count: nobody is there yet) and the user is not away (an app may stay connected then). Each
+    /// is handed out once until [`Core::note_done`] reports back; save before sending them (a note
+    /// handed out when tf-hostd stops is never sent again).
+    pub fn notes_due(&mut self, now: Millis, has_clients: bool) -> Vec<NoteFire> {
+        self.clients = has_clients;
+        if !has_clients || self.away_until(now).is_some() {
+            return Vec::new();
+        }
+        let mut out = Vec::new();
+        for (id, n) in &mut self.data.notes {
+            if n.sending > 0 || n.items.is_empty() || n.retry_at.is_some_and(|t| t > now) {
+                continue;
+            }
+            n.sending = n.items.len();
+            n.retry_at = None;
+            out.push(NoteFire { agent_id: id.clone(), items: n.items.clone(), away: n.away });
+        }
+        self.touch(!out.is_empty());
+        out
+    }
+
+    /// Records how the delivery of `fire` went.
+    pub fn note_done(&mut self, fire: &NoteFire, outcome: NoteOutcome, now: Millis) {
+        let Some(n) = self.data.notes.get_mut(&fire.agent_id) else {
+            return;
+        };
+        match outcome {
+            NoteOutcome::Delivered => {
+                n.items.drain(..n.sending.min(n.items.len()));
+                n.sending = 0;
+                // What was declined since it was handed out waits for the next connection.
+                if n.items.is_empty() {
+                    self.data.notes.remove(&fire.agent_id);
+                }
+            }
+            NoteOutcome::Retry => {
+                n.sending = 0;
+                n.retry_at = Some(now + RETRY_MS);
+            }
+            NoteOutcome::Gone => {
+                self.data.notes.remove(&fire.agent_id);
+            }
+        }
+        self.touch(true);
     }
 
     // ───────────────────────────── review items ─────────────────────────────
@@ -569,11 +879,13 @@ impl Core {
         self.touch(true);
     }
 
-    /// The review items nobody marked reviewed yet, oldest first (`HostInfo.decisions`).
-    pub fn decisions(&self) -> Vec<AutoDecision> {
+    /// The review items nobody marked reviewed yet, oldest first: the answers sent
+    /// (`HostInfo.decisions`), and the requests declined while nobody was connected
+    /// (`HostInfo.declines`).
+    pub fn review_items(&self) -> (Vec<AutoDecision>, Vec<AutoDecision>) {
         let mut out: Vec<AutoDecision> = self.data.decisions.iter().filter(|d| d.reviewed_at.is_none()).map(|d| d.decision.clone()).collect();
         out.sort_by_key(|d| d.at);
-        out
+        out.into_iter().partition(|d| !d.declined)
     }
 
     /// `host.autoAnswerReview`: marks the items `ids` (with `all`: every one) reviewed on device
@@ -602,6 +914,17 @@ fn off() -> ApiError {
     ApiError::new("not_found", "decide for me is off for this agent")
 }
 
+/// A plan as the window keeps it: at most [`AWAY_PLAN_MAX`] items, every text clipped.
+fn clip_plan(mut plan: Vec<AwayPlanItem>) -> Vec<AwayPlanItem> {
+    plan.truncate(AWAY_PLAN_MAX);
+    for item in &mut plan {
+        item.kind = crate::util::clip(&item.kind, 24);
+        item.label = crate::util::clip(&item.label, 200);
+        item.agent_id = item.agent_id.as_deref().map(|id| crate::util::clip(id, 200));
+    }
+    plan
+}
+
 /// Keeps the review items younger than [`DECISION_KEEP_MS`] and at most [`DECISIONS_MAX`] of
 /// them: past the cap the oldest reviewed ones go first, then the oldest unreviewed. True when
 /// any went.
@@ -625,9 +948,15 @@ fn budget(e: &Countdown, p: &AutoAnswer) -> i64 {
     p.after_secs as i64 * 1000 + e.extra_ms
 }
 
+/// The clock of `e` stands while an app is connected: the policy says so, or it declines (a
+/// request is declined only when nobody can be reached).
+fn no_app_only(e: &Countdown, p: &AutoAnswer) -> bool {
+    p.only_when_no_app || e.decline.is_some()
+}
+
 /// Whether the clock of `e` runs under `p`.
 fn runs(e: &Countdown, p: &AutoAnswer, apps: bool) -> bool {
-    !e.cancelled && !e.answered && e.due_at.is_none() && !(p.only_when_no_app && apps)
+    !e.cancelled && !e.answered && e.due_at.is_none() && !(no_app_only(e, p) && apps)
 }
 
 /// A countdown that fell due, and whose answer is not being delivered right now, stands again
@@ -658,9 +987,10 @@ fn set_running(e: &mut Countdown, run: bool, now: Millis) -> bool {
     }
 }
 
-/// What the board shows of a countdown. Stable while nothing changes (a running clock shows its
-/// deadline, a standing one what is left), so rebuilds patch nothing in between.
-fn view(e: &Countdown, p: &AutoAnswer) -> AutoAnswerCountdown {
+/// What the board shows of a countdown (`away`: it counts only because the user is away). Stable
+/// while nothing changes (a running clock shows its deadline, a standing one what is left), so
+/// rebuilds patch nothing in between.
+fn view(e: &Countdown, p: &AutoAnswer, away: bool) -> AutoAnswerCountdown {
     let left = budget(e, p) - e.elapsed_ms;
     let (status, deadline, remaining_ms) = if e.answered || e.in_flight || e.due_at.is_some() {
         (AutoAnswerStatus::Answering, e.due_at, None)
@@ -671,7 +1001,8 @@ fn view(e: &Countdown, p: &AutoAnswer) -> AutoAnswerCountdown {
     } else {
         (AutoAnswerStatus::WaitingForNoApp, None, Some(left.max(0)))
     };
-    AutoAnswerCountdown { request_id: e.request_id.clone(), status, deadline, remaining_ms, picks: e.labels.clone(), earlier: e.earlier }
+    let away = away && matches!(status, AutoAnswerStatus::Counting | AutoAnswerStatus::Answering);
+    AutoAnswerCountdown { request_id: e.request_id.clone(), status, deadline, remaining_ms, picks: e.labels.clone(), earlier: e.earlier, decline: e.decline.is_some(), away }
 }
 
 /// A review item for tests: ★ "Use SQLite" of "Which database?", notification `n-<id>`.
@@ -690,6 +1021,8 @@ pub(crate) fn sample_decision(id: &str, at: Millis) -> AutoDecision {
         multi: false,
         text: None,
         earlier: false,
+        declined: false,
+        away: false,
         at,
         waited_ms: 20 * 60_000,
         source: AutoAnswerSource::Host,
@@ -804,39 +1137,214 @@ mod tests {
         assert_eq!(c.observe(&claude, T0, false), None);
     }
 
+    /// What decide for me does with each request: answers an ask with ★; declines, once nobody
+    /// could be reached, every other request an app can answer (approvals, confirmations, browser
+    /// and secret requests, free-text inputs, asks without ★); leaves plan reviews, terminal-only
+    /// prompts and waits alone. Answers and declines show apart (`countdown`, `decline`).
     #[test]
-    fn only_recommended_asks_qualify() {
-        let mut c = core_with(policy(1, false));
+    fn which_requests_are_answered_declined_or_left_alone() {
+        let kind_of = |n: NeedsYou| {
+            let a = live("a1", Some(n));
+            (qualifying(&a).is_some(), declinable(&a).and_then(|q| q.decline))
+        };
         let rec = |kind| needs(kind, "1", vec![opt("Approve", true), opt("Deny", false)], false);
-        for kind in [NeedsKind::Approval, NeedsKind::PlanReview, NeedsKind::Confirm, NeedsKind::Input, NeedsKind::Blocked] {
-            let v = c.observe(&live("a1", Some(rec(kind))), T0, false).unwrap();
-            assert_eq!(v.countdown, None, "{kind:?} must never be answered");
-        }
+        assert_eq!(kind_of(ask("1")), (true, None));
+        assert_eq!(kind_of(rec(NeedsKind::Approval)), (false, Some(Declinable::Approval)), "an approval's ★ is never picked");
+        assert_eq!(kind_of(rec(NeedsKind::Confirm)), (false, Some(Declinable::Confirm)));
+        assert_eq!(kind_of(needs(NeedsKind::Input, "1", vec![], false)), (false, Some(Declinable::Input)));
         // An ask without a recommendation.
-        let plain = needs(NeedsKind::Ask, "2", vec![opt("A", false), opt("B", false)], false);
-        assert_eq!(c.observe(&live("a1", Some(plain)), T0, false).unwrap().countdown, None);
-        // Terminal-only prompts (not answerable in the app).
-        let mut term = ask("3");
-        term.answerable = false;
-        assert_eq!(c.observe(&live("a1", Some(term)), T0, false).unwrap().countdown, None);
-        assert!(c.data().pending.is_empty());
-        assert!(c.due(T0 + 10 * MIN).is_empty());
-        // A parked agent has no questions.
-        let mut parked = live("a1", Some(ask("4")));
-        parked.parked = Some(serde_json::from_value(json!({ "at": 0, "sessionFile": "/s.jsonl" })).unwrap());
-        assert_eq!(c.observe(&parked, T0, false).unwrap().countdown, None);
-        // A secret request: whatever its kind and options say, nothing here may answer it.
+        assert_eq!(kind_of(needs(NeedsKind::Ask, "2", vec![opt("A", false), opt("B", false)], false)), (false, Some(Declinable::Ask)));
+        // A secret request, whatever its kind and options say: declined, never answered.
         let mut secret = ask("5");
         secret.secret = Some(tf_proto::SecretAsk { name: Some("TOKEN".into()), reason: None, multiline: false });
-        assert!(qualifying(&live("a1", Some(secret.clone()))).is_none());
-        assert_eq!(c.observe(&live("a1", Some(secret)), T0, false).unwrap().countdown, None);
-        // A `<booldeck>` card has no ★: decide for me leaves it to the user, also when Back (undo)
+        assert_eq!(kind_of(secret), (false, Some(Declinable::Secret)));
+        let browser = NeedsYou { browser: true, ..needs(NeedsKind::Confirm, "browser-1", vec![opt("Allow", false), opt("Deny", false)], false) };
+        assert_eq!(kind_of(browser), (false, Some(Declinable::Browser)));
+        // A `<booldeck>` card has no ★: declined like any ask without one, also when Back (undo)
         // brought it up again with the side it had.
         let mut card = needs(NeedsKind::Ask, "6", vec![opt("Yes", false), opt("No", false)], false);
         let side = tf_proto::SwipeCard { yes: "Yes".into(), no: "No".into(), content: None };
-        card.step = Some(AskStep { index: 1, total: 3, can_back: true, choices: vec!["No".into()], text: None, can_skip: true, can_finish: true, answered: Some(1), can_decline: false, card: Some(side) });
-        assert!(qualifying(&live("a1", Some(card.clone()))).is_none());
-        assert_eq!(c.observe(&live("a1", Some(card)), T0, false).unwrap().countdown, None);
+        card.step =
+            Some(AskStep { index: 1, total: 3, can_back: true, choices: vec!["No".into()], text: None, can_skip: true, can_finish: true, answered: Some(1), can_decline: false, card: Some(side) });
+        assert_eq!(kind_of(card), (false, Some(Declinable::Ask)));
+        // Left alone: plan reviews, terminal-only waits and prompts, errors.
+        for kind in [NeedsKind::PlanReview, NeedsKind::Blocked, NeedsKind::Error] {
+            assert_eq!(kind_of(rec(kind)), (false, None), "{kind:?}");
+        }
+        let mut term = rec(NeedsKind::Approval);
+        term.answerable = false;
+        assert_eq!(kind_of(term), (false, None));
+        // A suggested reply (§3.42) is the user's own message: never answered, never declined,
+        // even with a ★ among its replies.
+        assert_eq!(kind_of(ask("reply:3f2a9c")), (false, None));
+        assert_eq!(kind_of(needs(NeedsKind::Ask, "reply:3f2a9d", vec![opt("Yes, go ahead", false), opt("No, stop here", false)], false)), (false, None));
+        let mut c = core_with(policy(1, false));
+        // A parked agent has no requests; a non-omp agent takes no part.
+        let mut parked = live("a1", Some(rec(NeedsKind::Approval)));
+        parked.parked = Some(serde_json::from_value(json!({ "at": 0, "sessionFile": "/s.jsonl" })).unwrap());
+        assert_eq!(declinable(&parked), None);
+        let v = c.observe(&parked, T0, false).unwrap();
+        assert_eq!((v.countdown, v.decline), (None, None));
+        let mut claude = live("a1", Some(rec(NeedsKind::Approval)));
+        claude.kind = "claude".into();
+        assert_eq!(c.observe(&claude, T0, false), None);
+        assert!(c.data().pending.is_empty());
+        // The board: an ask's countdown in `countdown`, a decline's in `decline` (apps before
+        // 0.10.0 would show it as a pick).
+        let v = c.observe(&live("a1", Some(ask("7"))), T0, false).unwrap();
+        assert!(v.countdown.is_some() && v.decline.is_none());
+        let v = c.observe(&live("a1", Some(rec(NeedsKind::Approval))), T0, false).unwrap();
+        let d = v.decline.expect("a decline countdown");
+        assert!(v.countdown.is_none() && d.decline && d.picks.is_empty());
+        assert_eq!((d.status, d.deadline), (AutoAnswerStatus::Counting, Some(T0 + MIN)));
+        let f = c.due(T0 + MIN).remove(0);
+        assert_eq!((f.decline, f.picks.is_empty()), (Some(Declinable::Approval), true));
+    }
+
+    /// A decline counts only while no app is connected, whatever the policy's own rule says: an
+    /// app could answer it. An ask under the same policy counts with apps connected.
+    #[test]
+    fn a_decline_counts_only_while_no_app_is_connected() {
+        let mut c = core_with(policy(20, false));
+        let approval = live("a1", Some(needs(NeedsKind::Approval, "9", vec![opt("Approve", true), opt("Deny", false)], false)));
+        let decline = |c: &mut Core, now, apps| c.observe(&approval, now, apps).and_then(|v| v.decline).expect("a decline countdown");
+        // Asked while an app is connected: it stands at the full wait.
+        let d = decline(&mut c, T0, true);
+        assert_eq!((d.status, d.remaining_ms), (AutoAnswerStatus::WaitingForNoApp, Some(20 * MIN)));
+        assert!(c.due(T0 + 60 * MIN).is_empty());
+        // The ask of another agent counts meanwhile.
+        assert_eq!(countdown(&mut c, &live("a2", Some(ask("7"))), T0, true).status, AutoAnswerStatus::Counting);
+        // No app from +30: due at +50, and only then.
+        c.presence(T0 + 30 * MIN, false);
+        assert_eq!(decline(&mut c, T0 + 31 * MIN, false).deadline, Some(T0 + 50 * MIN));
+        // An app drops by at +40 (10 left): the clock stands until it is gone again.
+        c.presence(T0 + 40 * MIN, true);
+        assert_eq!(decline(&mut c, T0 + 45 * MIN, true).remaining_ms, Some(10 * MIN));
+        let fires = c.due(T0 + 45 * MIN);
+        assert!(fires.iter().all(|f| f.agent_id == "a2"), "only the ask: {fires:?}");
+        c.presence(T0 + 50 * MIN, false);
+        assert!(c.due(T0 + 60 * MIN - 1).is_empty());
+        let f = c.due(T0 + 60 * MIN).remove(0);
+        assert_eq!((f.agent_id.as_str(), f.decline, f.waited_ms), ("a1", Some(Declinable::Approval), 20 * MIN));
+        // Every delivery asks again: an app that connected meanwhile holds it.
+        assert!(!c.permitted(&f, T0 + 60 * MIN, true));
+        assert!(c.permitted(&f, T0 + 60 * MIN, false));
+        c.fired(&f, Outcome::Hold, T0 + 60 * MIN);
+        assert_eq!(decline(&mut c, T0 + 61 * MIN, true).status, AutoAnswerStatus::WaitingForNoApp);
+        // tf-hostd's start grace counts as an app: nothing is declined right after a restart.
+        let mut c = Core::new(SessionData::default(), T0);
+        c.set_default(policy(1, false), T0, false);
+        assert_eq!(decline(&mut c, T0 + 1_000, false).status, AutoAnswerStatus::WaitingForNoApp);
+        assert_eq!(c.next_wake(T0 + 1_000), Some(T0 + START_GRACE_MS));
+    }
+
+    /// Decide for me off (the host default, or the agent's own `enabled: false`): nothing is
+    /// declined, a pending decline goes away.
+    #[test]
+    fn a_policy_that_is_off_declines_nothing() {
+        let approval = live("a1", Some(needs(NeedsKind::Approval, "9", vec![opt("Approve", true), opt("Deny", false)], false)));
+        let mut c = Core::new(SessionData::default(), 0);
+        assert_eq!(c.observe(&approval, T0, false), None);
+        c.set_default(policy(1, false), T0, false);
+        assert!(c.observe(&approval, T0, false).unwrap().decline.is_some());
+        c.set_own("a1", Some(AutoAnswer { enabled: false, ..policy(1, false) }), T0 + 1, false);
+        assert!(c.data().pending.is_empty());
+        let v = c.observe(&approval, T0 + 2, false).unwrap();
+        assert_eq!((v.countdown, v.decline), (None, None));
+        assert!(c.due(T0 + 60 * MIN).is_empty());
+    }
+
+    /// What an agent could not get while nobody was connected goes to it once an app is: all of
+    /// it in one note, once; a note that could not go waits for the next attempt; one handed out
+    /// when tf-hostd stopped never goes again; one not handed out yet survives the restart.
+    #[test]
+    fn a_note_goes_out_once_when_an_app_connects() {
+        let mut c = core_with(policy(1, false));
+        c.add_note("a1", "the approval “A”".into(), false, T0);
+        c.add_note("a1", "your request for the secret TOKEN".into(), false, T0 + 1);
+        // Nobody to tell yet.
+        assert!(c.notes_due(T0 + 2, false).is_empty());
+        assert_eq!(c.next_wake(T0 + 2), None);
+        // An app connects: one note with both, handed out once.
+        let n = c.notes_due(T0 + 3, true);
+        assert_eq!(n, [NoteFire { agent_id: "a1".into(), items: vec!["the approval “A”".into(), "your request for the secret TOKEN".into()], away: false }]);
+        assert!(c.notes_due(T0 + 4, true).is_empty(), "in flight");
+        // The agent waits for an answer: it goes again later, while an app is connected.
+        c.note_done(&n[0], NoteOutcome::Retry, T0 + 5);
+        assert!(c.notes_due(T0 + 5 + RETRY_MS - 1, true).is_empty());
+        assert_eq!(c.next_wake(T0 + 6), Some(T0 + 5 + RETRY_MS));
+        let n = c.notes_due(T0 + 5 + RETRY_MS, true);
+        assert_eq!(n[0].items.len(), 2);
+        // Delivered: never again.
+        c.note_done(&n[0], NoteOutcome::Delivered, T0 + 6 + RETRY_MS);
+        assert!(c.data().notes.is_empty());
+        assert!(c.notes_due(T0 + MIN, true).is_empty());
+        // Declined while one was on its way: the next note has only that one.
+        c.add_note("a1", "the confirmation “B”".into(), false, T0 + MIN);
+        let n = c.notes_due(T0 + MIN, true);
+        c.add_note("a1", "your question “C”".into(), false, T0 + MIN + 1);
+        c.note_done(&n[0], NoteOutcome::Delivered, T0 + MIN + 2);
+        assert_eq!(c.notes_due(T0 + MIN + 3, true)[0].items, ["your question “C”"]);
+        // Gone (the agent ended): dropped.
+        let n = NoteFire { agent_id: "a1".into(), items: vec![], away: false };
+        c.note_done(&n, NoteOutcome::Gone, T0 + MIN + 4);
+        assert!(c.data().notes.is_empty());
+
+        // A restart: a note not handed out yet survives it; one handed out does not go again.
+        let mut c = core_with(policy(1, false));
+        c.add_note("a1", "the approval “A”".into(), false, T0);
+        c.add_note("a2", "the approval “B”".into(), false, T0);
+        let saved: SessionData = serde_json::from_str(&serde_json::to_string(&c.take_dirty().unwrap()).unwrap()).unwrap();
+        let mut back = Core::new(saved, T0 + MIN);
+        let n = back.notes_due(T0 + MIN, true);
+        assert_eq!(n.iter().map(|n| n.agent_id.as_str()).collect::<Vec<_>>(), ["a1", "a2"]);
+        // Handed out, saved (the worker saves before sending), then tf-hostd stopped.
+        let saved: SessionData = serde_json::from_str(&serde_json::to_string(&back.take_dirty().unwrap()).unwrap()).unwrap();
+        let mut again = Core::new(saved, T0 + 2 * MIN);
+        assert!(again.notes_due(T0 + 2 * MIN, true).is_empty(), "never twice");
+        assert!(again.data().notes.is_empty() && again.is_dirty());
+    }
+
+    /// Notes of agents gone from the board go with them; a parked agent hears nothing.
+    #[test]
+    fn notes_of_gone_or_parked_agents_are_dropped() {
+        let mut c = core_with(policy(1, false));
+        c.add_note("gone", "x".into(), false, T0);
+        c.add_note("p", "y".into(), false, T0);
+        let mut parked = live("p", None);
+        parked.parked = Some(serde_json::from_value(json!({ "at": 0, "sessionFile": "/s.jsonl" })).unwrap());
+        c.observe(&parked, T0 + 1, false);
+        assert!(!c.data().notes.contains_key("p"));
+        assert_eq!(c.sweep(&HashSet::new(), T0 + STALE_MS - 1), 0);
+        assert_eq!(c.sweep(&HashSet::new(), T0 + STALE_MS), 1);
+        assert!(c.data().notes.is_empty());
+    }
+
+    /// A declined request is a review item of its own list (`HostInfo.declines`), reviewed like
+    /// the answers.
+    #[test]
+    fn declines_are_review_items_apart_from_the_answers() {
+        let mut c = core_with(policy(20, false));
+        c.decided(sample_decision("d1", T0), T0);
+        c.decided(AutoDecision { declined: true, ..sample_decision("x1", T0 + 1) }, T0 + 1);
+        let (answers, declines) = c.review_items();
+        assert_eq!((answers.len(), answers[0].id.as_str(), declines.len(), declines[0].id.as_str()), (1, "d1", 1, "x1"));
+        c.review(&["x1".into()], false, T0 + 2, "Desk");
+        assert!(c.review_items().1.is_empty());
+    }
+
+    /// A decline countdown keeps what it is across a restart and adopts its request again.
+    #[test]
+    fn a_decline_countdown_survives_a_restart() {
+        let mut c = core_with(policy(20, false));
+        let approval = |req: &str| live("a1", Some(needs(NeedsKind::Approval, req, vec![opt("Approve", true), opt("Deny", false)], false)));
+        c.observe(&approval("9"), T0, false);
+        let saved: SessionData = serde_json::from_str(&serde_json::to_string(&c.take_dirty().unwrap()).unwrap()).unwrap();
+        let mut c = Core::new(saved, T0 + 30 * MIN);
+        let d = c.observe(&approval("12"), T0 + 30 * MIN + START_GRACE_MS, false).and_then(|v| v.decline).expect("adopted");
+        assert_eq!(d.request_id, "12");
+        let f = c.due(T0 + 30 * MIN + START_GRACE_MS).remove(0);
+        assert_eq!((f.request_id.as_str(), f.decline), ("12", Some(Declinable::Approval)));
     }
 
     #[test]
@@ -855,7 +1363,18 @@ mod tests {
     fn a_question_with_an_earlier_answer_gets_that_answer() {
         let with = |req: &str, choices: &[&str], text: Option<&str>| {
             let mut n = ask(req);
-            n.step = Some(AskStep { index: 1, total: 3, can_back: true, choices: choices.iter().map(|c| c.to_string()).collect(), text: text.map(str::to_owned), can_skip: false, can_finish: false, answered: None, can_decline: false, card: None });
+            n.step = Some(AskStep {
+                index: 1,
+                total: 3,
+                can_back: true,
+                choices: choices.iter().map(|c| c.to_string()).collect(),
+                text: text.map(str::to_owned),
+                can_skip: false,
+                can_finish: false,
+                answered: None,
+                can_decline: false,
+                card: None,
+            });
             live("a1", Some(n))
         };
         let mut c = core_with(policy(20, false));
@@ -1146,7 +1665,7 @@ mod tests {
         let mut c = core_with(policy(20, false));
         c.decided(sample_decision("d1", T0), T0);
         c.decided(sample_decision("d2", T0 + MIN), T0 + MIN);
-        let ids = |c: &Core| c.decisions().into_iter().map(|d| d.id).collect::<Vec<_>>();
+        let ids = |c: &Core| c.review_items().0.into_iter().map(|d| d.id).collect::<Vec<_>>();
         assert_eq!(ids(&c), ["d1", "d2"]);
         // Saved with the session's data, and there after a restart.
         let saved: SessionData = serde_json::from_str(&serde_json::to_string(&c.take_dirty().unwrap()).unwrap()).unwrap();
@@ -1165,7 +1684,7 @@ mod tests {
         let mut c = Core::new(c.take_dirty().unwrap(), T0 + 5 * MIN);
         assert_eq!(ids(&c), ["d2"]);
         assert_eq!(c.review(&[], true, T0 + 6 * MIN, "Desk").len(), 1);
-        assert!(c.decisions().is_empty());
+        assert!(c.review_items().0.is_empty());
     }
 
     #[test]
@@ -1180,10 +1699,10 @@ mod tests {
         c.decided(sample_decision("new2", T0 + 401), T0 + 401);
         assert_eq!(c.data().decisions.len(), DECISIONS_MAX);
         assert!(c.data().decisions.iter().all(|d| d.reviewed_at.is_none()));
-        assert_eq!(c.decisions()[0].id, "d0");
+        assert_eq!(c.review_items().0[0].id, "d0");
         // Then the oldest unreviewed one goes.
         c.decided(sample_decision("new3", T0 + 402), T0 + 402);
-        let list = c.decisions();
+        let list = c.review_items().0;
         assert_eq!((list.len(), list[0].id.as_str(), list[DECISIONS_MAX - 1].id.as_str()), (DECISIONS_MAX, "d1", "new3"));
         // Unreviewed or not, an item is kept 30 days.
         let mut c = core_with(policy(20, false));
@@ -1191,10 +1710,210 @@ mod tests {
         c.decided(sample_decision("young", T0 + DECISION_KEEP_MS / 2), T0 + DECISION_KEEP_MS / 2);
         assert!(!c.expire_decisions(T0 + DECISION_KEEP_MS - 1));
         assert!(c.expire_decisions(T0 + DECISION_KEEP_MS));
-        assert_eq!(c.decisions().into_iter().map(|d| d.id).collect::<Vec<_>>(), ["young"]);
+        assert_eq!(c.review_items().0.into_iter().map(|d| d.id).collect::<Vec<_>>(), ["young"]);
         // A daemon that was down past their time drops them at start, and saves that.
         c.take_dirty();
         let c = Core::new(c.data().clone(), T0 + 2 * DECISION_KEEP_MS);
-        assert!(c.decisions().is_empty() && c.is_dirty());
+        assert!(c.review_items().0.is_empty() && c.is_dirty());
+    }
+
+    // ───────────────────────────── away ─────────────────────────────
+
+    fn away(c: &mut Core, mins: u32, now: Millis, apps: bool) {
+        c.set_away(Some(mins * 60), None, "Pixel", || "w1".into(), now, apps).unwrap();
+    }
+
+    fn approval(req: &str) -> NeedsYou {
+        needs(NeedsKind::Approval, req, vec![opt("Approve", true), opt("Deny", false)], false)
+    }
+
+    /// The phone stays connected all night: an only-when-no-app policy would never pick, and no
+    /// request would ever be declined. Away until lets both clocks run although it is connected,
+    /// and every delivery asks again: allowed while the window holds.
+    #[test]
+    fn away_lets_both_clocks_run_while_an_app_stays_connected() {
+        let mut c = core_with(policy(20, true));
+        let q = live("a1", Some(ask("7")));
+        let ok = live("a2", Some(approval("9")));
+        assert_eq!(countdown(&mut c, &q, T0, true).status, AutoAnswerStatus::WaitingForNoApp);
+        let d = c.observe(&ok, T0, true).and_then(|v| v.decline).unwrap();
+        assert_eq!(d.status, AutoAnswerStatus::WaitingForNoApp);
+        // Away for 8 h from +5 min, the phone still connected: both count from there, flagged.
+        away(&mut c, 8 * 60, T0 + 5 * MIN, true);
+        let cd = countdown(&mut c, &q, T0 + 6 * MIN, true);
+        assert_eq!((cd.status, cd.deadline, cd.away), (AutoAnswerStatus::Counting, Some(T0 + 25 * MIN), true));
+        let d = c.observe(&ok, T0 + 6 * MIN, true).and_then(|v| v.decline).unwrap();
+        assert_eq!((d.status, d.deadline, d.away), (AutoAnswerStatus::Counting, Some(T0 + 25 * MIN), true));
+        assert_eq!(c.next_wake(T0 + 6 * MIN), Some(T0 + 25 * MIN));
+        let fires = c.due(T0 + 25 * MIN);
+        assert_eq!(fires.len(), 2);
+        for f in &fires {
+            assert!(c.permitted(f, T0 + 25 * MIN, true), "allowed with the phone connected while away: {f:?}");
+        }
+        // The ★ question is answered with its pick; the approval is declined, never approved.
+        let pick = fires.iter().find(|f| f.agent_id == "a1").unwrap();
+        assert_eq!((pick.picks.as_slice(), pick.decline), (&["Use SQLite (Recommended)".to_string()][..], None));
+        let no = fires.iter().find(|f| f.agent_id == "a2").unwrap();
+        assert_eq!((no.picks.is_empty(), no.decline), (true, Some(Declinable::Approval)));
+    }
+
+    /// What decide for me never takes stays untouched in the window: a plan review gets no
+    /// countdown, a policy that is off stays off.
+    #[test]
+    fn away_never_answers_a_plan_review_or_acts_without_a_policy() {
+        let mut c = core_with(policy(1, true));
+        away(&mut c, 60, T0, true);
+        let plan = live("a1", Some(needs(NeedsKind::PlanReview, "3", vec![opt("Approve", true), opt("Reject", false)], false)));
+        let v = c.observe(&plan, T0, true).unwrap();
+        assert_eq!((v.countdown, v.decline), (None, None));
+        assert!(c.due(T0 + 50 * MIN).is_empty());
+        let mut off = Core::new(SessionData::default(), 0);
+        away(&mut off, 60, T0, true);
+        assert_eq!(off.observe(&live("a1", Some(ask("7"))), T0, true), None);
+        assert!(off.due(T0 + 50 * MIN).is_empty());
+    }
+
+    /// The window ends by itself at `until`: the clocks that ran only because of it stand from
+    /// there with what was left, and an answer that fell due is held while the phone is connected.
+    #[test]
+    fn the_window_ends_by_itself_and_its_clocks_stand_again() {
+        let mut c = core_with(policy(20, true));
+        let q = live("a1", Some(ask("7")));
+        countdown(&mut c, &q, T0, true);
+        away(&mut c, 10, T0, true);
+        assert_eq!(c.next_wake(T0 + MIN), Some(T0 + 10 * MIN));
+        // The worker wakes a little late: the clock stopped at `until`, 10 min counted.
+        assert!(c.away_tick(T0 + 10 * MIN + 2_000, true));
+        let w = c.away_info().window.unwrap();
+        assert_eq!((w.ended_at, w.ended_by.as_deref()), (Some(T0 + 10 * MIN), None));
+        let cd = countdown(&mut c, &q, T0 + 11 * MIN, true);
+        assert_eq!((cd.status, cd.remaining_ms, cd.away), (AutoAnswerStatus::WaitingForNoApp, Some(10 * MIN), false));
+        assert!(c.due(T0 + 60 * MIN).is_empty(), "not answered outside the window while the phone is connected");
+        // A due answer not yet delivered when the window is ended early stands again.
+        let mut c = core_with(policy(20, true));
+        countdown(&mut c, &q, T0, true);
+        away(&mut c, 60, T0, true);
+        let f = c.due(T0 + 20 * MIN).remove(0);
+        c.set_away(None, None, "Desk", || unreachable!(), T0 + 20 * MIN, true).unwrap();
+        assert_eq!(c.away_info().window.unwrap().ended_by.as_deref(), Some("Desk"));
+        assert!(!c.permitted(&f, T0 + 20 * MIN, true), "back: the phone could answer it");
+        c.fired(&f, Outcome::Hold, T0 + 20 * MIN);
+        let cd = countdown(&mut c, &q, T0 + 21 * MIN, true);
+        assert_eq!((cd.status, cd.remaining_ms), (AutoAnswerStatus::WaitingForNoApp, Some(0)));
+        assert!(c.due(T0 + 30 * MIN).is_empty());
+        // With no app connected it goes the moment the phone is gone, as it always did.
+        c.presence(T0 + 30 * MIN, false);
+        assert_eq!(c.due(T0 + 30 * MIN).len(), 1);
+    }
+
+    /// The agents hear the user is back only once the window ended: a note never goes out while
+    /// the user is away, however long an app is connected, and the worker does not spin on it.
+    #[test]
+    fn notes_wait_for_the_end_of_the_window() {
+        let mut c = core_with(policy(20, true));
+        away(&mut c, 30, T0, true);
+        c.add_note("a1", "the approval “A”".into(), true, T0 + 20 * MIN);
+        assert!(c.notes_due(T0 + 21 * MIN, true).is_empty());
+        assert_eq!(c.next_wake(T0 + 21 * MIN), Some(T0 + 30 * MIN), "no wake for the note before the window ends");
+        c.away_tick(T0 + 30 * MIN, true);
+        let n = c.notes_due(T0 + 30 * MIN, true);
+        assert_eq!(n, [NoteFire { agent_id: "a1".into(), items: vec!["the approval “A”".into()], away: true }]);
+    }
+
+    /// `host.awaySet`: 1 min to 24 h; setting it again keeps the window and moves its end, a plan
+    /// given replaces the plan (clipped); back now ends it, once.
+    #[test]
+    fn setting_moving_and_ending_the_window() {
+        let mut c = core_with(policy(20, true));
+        for secs in [0, 59, AWAY_MAX_SECS + 1] {
+            assert_eq!(c.set_away(Some(secs), None, "Desk", || "x".into(), T0, true).unwrap_err().code, "invalid_params");
+        }
+        assert_eq!(c.away_info().window, None);
+        let item = |label: &str| AwayPlanItem { kind: "prompt".into(), agent_id: Some("a1".into()), label: label.into(), fixed: false };
+        let plan: Vec<AwayPlanItem> = (0..AWAY_PLAN_MAX + 5).map(|i| item(&format!("stall {i}"))).collect();
+        c.set_away(Some(3600), Some(plan), "Desk", || "w1".into(), T0, true).unwrap();
+        let w = c.away_info().window.unwrap();
+        assert_eq!((w.id.as_str(), w.since, w.until, w.by.as_str(), w.plan.len()), ("w1", T0, T0 + 60 * MIN, "Desk", AWAY_PLAN_MAX));
+        // Again from the phone: same window, new end; no plan given keeps the plan.
+        c.set_away(Some(7200), None, "Pixel", || "w2".into(), T0 + 10 * MIN, true).unwrap();
+        let w = c.away_info().window.unwrap();
+        assert_eq!((w.id.as_str(), w.since, w.until, w.by.as_str(), w.plan.len()), ("w1", T0, T0 + 130 * MIN, "Pixel", AWAY_PLAN_MAX));
+        c.set_away(Some(7200), Some(vec![item(&"x".repeat(500))]), "Pixel", || "w2".into(), T0 + 11 * MIN, true).unwrap();
+        assert!(c.away_info().window.unwrap().plan[0].label.chars().count() <= 200);
+        // Back now.
+        c.set_away(None, None, "Desk", || unreachable!(), T0 + 20 * MIN, true).unwrap();
+        let w = c.away_info().window.unwrap();
+        assert_eq!((w.ended_at, w.ended_by.as_deref()), (Some(T0 + 20 * MIN), Some("Desk")));
+        assert_eq!(c.away_until(T0 + 21 * MIN), None);
+        // Nothing holds any more: back now changes nothing; a new window is a new one.
+        c.take_dirty();
+        c.set_away(None, None, "Pixel", || unreachable!(), T0 + 21 * MIN, true).unwrap();
+        assert!(!c.is_dirty());
+        c.set_away(Some(600), None, "Pixel", || "w3".into(), T0 + 22 * MIN, true).unwrap();
+        let w = c.away_info().window.unwrap();
+        assert_eq!((w.id.as_str(), w.since, w.ended_at, w.plan.len()), ("w3", T0 + 22 * MIN, None, 0));
+    }
+
+    /// The window is saved with the session: a restart keeps it (and no start grace holds its
+    /// clocks: an app would not count anyway); one that ran out while tf-hostd was down ended at
+    /// its `until`, and an ended window is dropped a day later.
+    #[test]
+    fn the_window_survives_a_restart_and_ends_while_down() {
+        let mut c = core_with(policy(20, true));
+        away(&mut c, 60, T0, true);
+        let mut c = Core::new(c.data().clone(), T0 + 5 * MIN);
+        assert_eq!(c.away_until(T0 + 5 * MIN), Some(T0 + 60 * MIN));
+        let cd = countdown(&mut c, &live("a1", Some(ask("7"))), T0 + 5 * MIN + 1_000, true);
+        assert_eq!((cd.status, cd.away), (AutoAnswerStatus::Counting, true));
+        let c = Core::new(c.data().clone(), T0 + 90 * MIN);
+        let w = c.away_info().window.unwrap();
+        assert_eq!(w.ended_at, Some(T0 + 60 * MIN));
+        assert!(c.is_dirty());
+        let mut c = Core::new(c.data().clone(), T0 + 90 * MIN);
+        assert!(!c.away_tick(T0 + 60 * MIN + AWAY_KEEP_MS - 1, true));
+        assert!(c.away_tick(T0 + 60 * MIN + AWAY_KEEP_MS, true));
+        assert_eq!(c.away_info().window, None);
+    }
+
+    /// The board flags a countdown as away only while the window is what lets it count.
+    #[test]
+    fn the_away_flag_shows_only_what_counts_because_of_the_window() {
+        let mut c = core_with(policy(20, false));
+        away(&mut c, 60, T0, true);
+        // Counts with an app anyway: not because of the window.
+        assert!(!countdown(&mut c, &live("a1", Some(ask("7"))), T0, true).away);
+        // A decline counts only because of it, while an app is connected.
+        assert!(c.observe(&live("a2", Some(approval("9"))), T0, true).and_then(|v| v.decline).unwrap().away);
+        assert!(!c.observe(&live("a2", Some(approval("9"))), T0 + MIN, false).and_then(|v| v.decline).unwrap().away);
+        // Cancelled: nothing counts.
+        c.cancel("a2", "9", T0 + 2 * MIN).unwrap();
+        assert!(!c.observe(&live("a2", Some(approval("9"))), T0 + 2 * MIN, true).and_then(|v| v.decline).unwrap().away);
+    }
+
+    /// A select with omp's permission mark (`approval: true`: omp ≥ 19.5.1's `approval` dialog
+    /// option, its collab-aware permission selects; bridge 2.10.0) is an approval as the replica maps
+    /// it: never answered, whatever its labels read (a ★ included), only declined; without the mark
+    /// the same select is an ask decide for me answers with its ★.
+    #[test]
+    fn an_approval_flagged_select_is_only_declined() {
+        use tf_collab::frame::HostFrame;
+        use tf_collab::guest::GuestEvent;
+        use tf_collab::replica::Replica;
+        let needs_of = |approval: &str| {
+            let line = format!(
+                r#"{{"t":"ui-request","request":{{"reqId":7,"kind":"select","title":"Deploy to production?","options":["Deploy (Recommended)","Not now"]{approval}}}}}"#
+            );
+            let mut rep = Replica::new("a1");
+            rep.apply(&GuestEvent::Frame(HostFrame::parse(line.as_bytes()).unwrap()), T0);
+            rep.needs()
+        };
+        for mark in [r#","approval":true"#, r#","approval":"yes""#] {
+            let agent = live("a1", needs_of(mark));
+            assert_eq!(agent.needs.as_ref().map(|n| n.kind), Some(NeedsKind::Approval), "{mark}");
+            assert_eq!(qualifying(&agent), None, "{mark}: its ★ is never picked");
+            assert_eq!(declinable(&agent).and_then(|q| q.decline), Some(Declinable::Approval), "{mark}");
+        }
+        let ask = live("a1", needs_of(""));
+        assert_eq!(qualifying(&ask).map(|q| q.ids), Some(vec!["Deploy (Recommended)".to_string()]));
     }
 }

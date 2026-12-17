@@ -1,7 +1,8 @@
 import { describe, expect, test } from "bun:test";
-import type { FindHit, PastSession, SearchPage, SessionFindResult, SessionRows, TranscriptItem } from "../gen";
+import type { FindHit, PastSession, SearchPage, SearchResults, SessionFindResult, SessionRows, TranscriptItem } from "../gen";
 import { ManualClock } from "./clock";
 import { DemoEngine } from "./engine";
+import { hash } from "./rng";
 import { DemoSearch } from "./search";
 
 const NOW = 1_800_000_000_000;
@@ -120,8 +121,58 @@ describe("demo search", () => {
   test("a host that predates search leaves every method to unknown_method", () => {
     const { search } = fixture(false);
     expect(search.call("search.start", { query: "x" })).toBeUndefined();
+    expect(search.call("search.query", { query: "x" })).toBeUndefined();
     expect(search.call("session.find", { agentId: "live", query: "x" })).toBeUndefined();
     expect(search.call("host.sessions", {})).toBeUndefined();
+  });
+});
+
+describe("demo session index (search.query)", () => {
+  /** Seeded sessions, newest first; the third one has a subagent transcript (its file hashes to 0 mod 3). */
+  function rig() {
+    let t = NOW;
+    const sub = Array.from({ length: 200 }, (_, i) => `/s/sub-${i}.jsonl`).find((f) => hash(f) % 3 === 0) as string;
+    const plain = Array.from({ length: 200 }, (_, i) => `/s/plain-${i}.jsonl`).filter((f) => hash(f) % 3 !== 0);
+    const sessions: PastSession[] = [
+      { file: plain[0] as string, id: "N1", title: "Pricing page copy", cwd: "/home/demo/code/marketing-site", updatedAt: NOW - 60_000, messages: 12, live: false },
+      { file: plain[1] as string, id: "N2", title: "Release notes", cwd: "/home/demo/code/teleflock", updatedAt: NOW - 3_600_000, messages: 12, live: false },
+      { file: sub, id: "N3", title: "Reconnect keeps the session id", cwd: "/home/demo/code/teleflock", updatedAt: NOW - 2 * 86_400_000, messages: 12, live: false },
+      { file: plain[2] as string, id: "N4", title: "Old benchmark", cwd: "/home/demo/code/teleflock", updatedAt: NOW - 60 * 86_400_000, messages: 12, live: false },
+    ];
+    const search = new DemoSearch({ now: () => t, supported: () => true, sessions: () => sessions, rows: () => undefined });
+    const query = (p: Record<string, unknown>) => search.call("search.query", p) as SearchResults;
+    return { query, sessions, sub, read: (p: Record<string, unknown>) => search.call("search.read", p) as SessionRows, later: (ms: number) => (t += ms) };
+  }
+
+  test("the index reads the newest sessions first, then all of them", () => {
+    const { query, later } = rig();
+    const first = query({ query: "the" });
+    expect(first.index).toMatchObject({ building: true, sessions: 2, sessionsTotal: 4, filesTotal: 5 });
+    expect(first.hits.every((h) => ["N1", "N2"].includes(h.session.id))).toBe(true);
+    later(40_000);
+    const done = query({ query: "the" });
+    expect(done.index).toMatchObject({ building: false, sessions: 4, files: 5 });
+    expect(done.hits.length).toBeGreaterThan(first.hits.length);
+  });
+
+  test("hits rank by score, title words count, snippets mark the query and name their transcript", () => {
+    const { query, read, sub, later } = rig();
+    query({ query: "warm" });
+    later(40_000);
+    const r = query({ query: "reconnect" });
+    expect(r.hits[0]?.session.id).toBe("N3");
+    expect(r.hits.every((h, i, all) => i === 0 || (all[i - 1]?.score ?? 0) >= (h.score ?? 0))).toBe(true);
+    // A word only its subagent's transcript holds: the snippet says which transcript, and it opens.
+    const calls = query({ query: "call sites" });
+    const hit = calls.hits.find((h) => h.session.id === "N3");
+    const sn = hit?.snippets.find((s) => s.transcript === "Explore");
+    expect(sn).toMatchObject({ file: `${sub.replace(/\.jsonl$/, "")}/Explore.jsonl`, hit: "call sites" });
+    const rows = read({ file: sn?.file, around: sn?.rowId });
+    expect(rows.items.some((i) => i.id === sn?.rowId)).toBe(true);
+    // Words are prefixes, all of them in one row; cwd scopes; an empty query is refused.
+    expect(query({ query: "handsh relay" }).hits.map((h) => h.session.id)).toEqual(["N3"]);
+    expect(query({ query: "the", cwd: "/home/demo/code/marketing-site" }).hits.map((h) => h.session.id)).toEqual(["N1"]);
+    expect(() => query({ query: " " })).toThrow();
   });
 });
 

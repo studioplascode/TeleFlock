@@ -34,6 +34,9 @@ pub(super) struct Target {
     pub info: Value,
     /// When the monitor first heard of it (`Registry::seq`).
     pub seq: u64,
+    /// A page's address when the monitor first heard of it (none for a target that was not a
+    /// page then, or had no address yet): where a tab opened at an address started.
+    pub first: Option<String>,
 }
 
 /// A page an agent opened, or a user's page lent to one.
@@ -159,14 +162,15 @@ impl Registry {
             self.owned.insert(id.to_string(), Owned { who, lent: false, taken_over: false, active_at: None });
             self.shown();
         }
-        let seq = match self.targets.get(id) {
-            Some(t) => t.seq,
+        let (seq, first) = match self.targets.get(id) {
+            Some(t) => (t.seq, t.first.clone()),
             None => {
                 self.seq += 1;
-                self.seq
+                let url = s(info, "url").filter(|u| kind == "page" && !u.is_empty());
+                (self.seq, url.map(String::from))
             }
         };
-        self.targets.insert(id.to_string(), Target { kind: kind.to_string(), opener, info: info.clone(), seq });
+        self.targets.insert(id.to_string(), Target { kind: kind.to_string(), opener, info: info.clone(), seq, first });
         // A prerendered page activated: it is its tab's page now.
         if s(info, "subtype").is_none_or(str::is_empty)
             && let Some(tab) = self.standby.remove(id)
@@ -405,6 +409,55 @@ impl Registry {
             .filter_map(|(id, _)| self.targets.get(id))
             .max_by_key(|t| t.seq)
             .and_then(|t| s(&t.info, "url"))
+    }
+
+    /// The pages the browser's tabs show (target id, address), but the agents' own (lent and
+    /// taken-over ones are the user's to keep), in the order the monitor heard of them: what the
+    /// user has open. `None` until the monitor reported every target.
+    pub fn user_tabs(&self) -> Option<Vec<(String, String)>> {
+        if !self.synced {
+            return None;
+        }
+        let mut pages: Vec<(u64, &str, &str)> = self
+            .child_tab
+            .keys()
+            .filter(|page| self.owned.get(*page).is_none_or(|o| o.lent || o.taken_over))
+            .filter_map(|page| self.targets.get(page).map(|t| (page, t)))
+            .filter(|(_, t)| t.kind == "page")
+            .map(|(page, t)| (t.seq, page.as_str(), s(&t.info, "url").unwrap_or_default()))
+            .collect();
+        pages.sort_by_key(|(seq, ..)| *seq);
+        Some(pages.into_iter().map(|(_, page, url)| (page.to_string(), url.to_string())).collect())
+    }
+
+    /// How many targets the monitor heard of so far, and the ones there are now: where
+    /// [`Self::opened_since`] counts from.
+    pub fn count(&self) -> (u64, HashSet<String>) {
+        (self.seq, self.targets.keys().cloned().collect())
+    }
+
+    /// The pages of the user's tabs the monitor first heard of after `since` (`count` then) as
+    /// pages with an address already, that no page opened: tabs opened at an address by the
+    /// browser itself or an extension (`chrome.tabs.create`), `(page, that first address)`. Not
+    /// agents' pages, nor pages an agent's `Target.createTarget` still on its way may have opened;
+    /// none while the monitor is not synced.
+    pub fn opened_since(&self, since: u64) -> Vec<(String, String)> {
+        if !self.synced {
+            return Vec::new();
+        }
+        let pending = self.creating.values().flatten().min().copied();
+        let mut pages: Vec<(u64, String, String)> = self
+            .child_tab
+            .keys()
+            .filter(|page| !self.owned.contains_key(*page))
+            .filter_map(|page| {
+                let t = self.targets.get(page)?;
+                let fresh = t.seq > since && t.kind == "page" && t.opener.is_none() && pending.is_none_or(|p| t.seq <= p);
+                Some((t.seq, page.clone(), t.first.clone().filter(|_| fresh)?))
+            })
+            .collect();
+        pages.sort_by_key(|(seq, ..)| *seq);
+        pages.into_iter().map(|(_, page, url)| (page, url)).collect()
     }
 
     /// The live tabs agents opened, but the ones lent to them and the ones the user took over

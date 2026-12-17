@@ -45,6 +45,8 @@ pub enum Call {
     Activity { agent: Option<Agent>, limit: usize },
     /// `titled`: the agent gave the title (else it is the caller's name and the message's start).
     Notify { title: String, message: String, titled: bool },
+    /// `present_pull_requests` (bridge 2.10.0): a set of pull requests for the user to review (§3.40).
+    Pulls(Box<crate::ops::pulls::Present>),
 }
 
 /// Where a dispatched agent starts.
@@ -462,6 +464,7 @@ impl Call {
                 let title = given.unwrap_or_else(|| format!("{}: {}", c.agent.name, clip(message.lines().next().unwrap_or(""), 100)));
                 Ok(Call::Notify { title, message, titled })
             }
+            "pulls" => Ok(Call::Pulls(Box::new(crate::ops::pulls::Present::prepare(c, p).await?))),
             other => Err(ApiError::new("unknown_method", format!("TeleFlock has no agent tool method `{other}`"))),
         }
     }
@@ -472,6 +475,8 @@ impl Call {
             Self::Dispatch(_) => Group::Dispatch,
             Self::Automation(_) => Group::Automations,
             Self::Notify { .. } => Group::Notify,
+            // Showing the user something to review, as `present` does: no approval by default.
+            Self::Pulls(_) => Group::Read,
         }
     }
 
@@ -484,6 +489,7 @@ impl Call {
             Self::Usage { .. } => "teleflock_usage",
             Self::Activity { .. } => "teleflock_activity",
             Self::Notify { .. } => "teleflock_notify",
+            Self::Pulls(_) => "present_pull_requests",
         }
     }
 
@@ -493,6 +499,7 @@ impl Call {
             Self::Dispatch(d) => Some(format!("start an agent {}: “{}”", d.where_words(), clip(&d.task, 100))),
             Self::Automation(ch) => Some(ch.words()),
             Self::Notify { title, .. } => Some(format!("notify you: “{}”", clip(title, 100))),
+            Self::Pulls(p) => Some(format!("present {} for review", p.words())),
             _ => None,
         }
     }
@@ -512,6 +519,7 @@ impl Call {
             }
             Self::Notify { title, message, titled: true } => format!("Allow {who} to notify your devices: “{title}” — “{}”?", clip(message, 200)),
             Self::Notify { message, .. } => format!("Allow {who} to notify your devices: “{}”?", clip(message, 240)),
+            Self::Pulls(p) => format!("Allow {who} to present {} for your review?", p.words()),
             _ => format!("Allow {who} to read TeleFlock?"),
         }
     }
@@ -547,6 +555,7 @@ impl Call {
                 let text = text::activity(&events, more, now, &tz);
                 Ok(Reply::read(text, json!({ "events": events, "hasMore": more })))
             }
+            Self::Pulls(p) => crate::ops::pulls::present(c, *p, how).await,
             Self::Notify { title, message, .. } => Ok(Reply {
                 text: format!("Sent the user's devices a notification: “{title}”."),
                 details: json!({ "title": title, "message": message }),

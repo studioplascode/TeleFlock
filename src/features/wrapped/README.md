@@ -41,8 +41,10 @@ export function posterPng(card: WrappedCard): Promise<Blob>;
 - **Lines changed**: added + removed lines of your non-merge commits in the week (commit time), on any
   branch of the repositories the agents worked in. Lock files and GitHub's merge and squash commits
   are left out; a commit two hosts both have counts once.
-- **PRs merged**: your pull requests merged in the week in those repositories (`gh` on each host). A
-  dash means no host could ask GitHub (the note says why), not zero.
+- **PRs merged**: your pull requests merged in the week in those repositories (`gh` on each host), and
+  your merge requests in the GitLab ones (`glab`, hosts ≥ 0.10.0; a merge request without a title shows as
+  `!12`). A dash means no host could ask GitHub or GitLab (the note says why, and the card names the forge
+  that could not answer), not zero.
 - **Longest overnight streak**: the longest stretch with an agent working (pauses up to 10 minutes,
   across hosts) that overlaps a night, 00:00–06:00 local.
 - **Fastest model**: the highest average output speed (omp's tokens per second per request) among

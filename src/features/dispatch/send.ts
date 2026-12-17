@@ -8,6 +8,7 @@ import { basename } from "@/features/workspace/shared/paths";
 import { ROLE_MODEL_MIN_HOSTD, roleOf } from "@/features/agentRoles/mainModel";
 import { autoTarget, findGroupRepo, groupHosts, groupOf, groupRepos } from "./auto";
 import type { FirstCommand } from "./commands";
+import type { DispatchIssue } from "./issues";
 import { type DispatchEntry, type DispatchOptions, dispatchTask, entryHost, entryRepo, pendingByHost, threadKey } from "./store";
 import { branchNamesTaken, CHAT_CHOICE, recentRepos, threadBase } from "./thread";
 
@@ -232,6 +233,8 @@ export interface SendRequest {
   branches?: BranchList;
   /** What the base reads as until the host resolved it (Auto: the next host's base). */
   baseHint?: { shown: string; param?: string };
+  /** The issues the task works on (`#142`): their text goes with its first prompt, a task on one is named after it. */
+  issues?: readonly DispatchIssue[];
 }
 
 export type SendPlan =
@@ -335,7 +338,11 @@ export function planSend(w: DispatchWorld, req: SendRequest): SendPlan {
   const agents = (w.states[to]?.agents ?? []).map((a) => a.name);
   // A chat or a task in the folder itself has no branch list or base: its name is deduped against the host's agents (and dispatches).
   if (chat || inPlace) {
-    return { ok: true, hostId: to, args: { key, hostId: to, repo: root, prompt: req.prompt, command, images, uploads: req.uploads, placed, options: req.options, taken: agents, ...(inPlace ? { inPlace } : {}) } };
+    return {
+      ok: true,
+      hostId: to,
+      args: { key, hostId: to, repo: root, prompt: req.prompt, command, images, uploads: req.uploads, placed, options: req.options, taken: agents, issues: req.issues, ...(inPlace ? { inPlace } : {}) },
+    };
   }
   const stored = w.dispatch.bases[key];
   const legacy = w.dispatch.legacyBases[key] === true;
@@ -359,8 +366,26 @@ export function planSend(w: DispatchWorld, req: SendRequest): SendPlan {
       taken: list ? [...branchNamesTaken(list.branches), ...agents] : agents,
       // Without the host's own branch list, the name and the base are settled on the host itself.
       resolveBase: list ? undefined : { stored, legacy },
+      issues: req.issues,
     },
   };
+}
+
+/**
+ * Where each of `reqs` would go when sent one after another: each counts as on its way to the host picked for
+ * it (Auto spreads them as the sends will). Pure, like `planSend`.
+ */
+export function planSpread(w: DispatchWorld, reqs: readonly SendRequest[]): SendPlan[] {
+  let world = w;
+  return reqs.map((req, i) => {
+    const plan = planSend(world, req);
+    if (plan.ok) {
+      const k = threadKey(req.target, req.repo);
+      const onItsWay: DispatchEntry = { id: `spread-${i}`, prompt: "", createdAt: Date.now(), branch: "", name: "", options: req.options, phase: "naming", hostId: plan.hostId };
+      world = { ...world, dispatch: { ...world.dispatch, threads: { ...world.dispatch.threads, [k]: [...(world.dispatch.threads[k] ?? []), onItsWay] } } };
+    }
+    return plan;
+  });
 }
 
 /** `planSend`, then the send itself: the entry joins the thread and its worktree (in place, or a chat: its agent) is created in the background. */

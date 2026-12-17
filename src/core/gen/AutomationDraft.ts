@@ -9,12 +9,13 @@ import type { ThinkingLevel } from "./ThinkingLevel";
  */
 export type AutomationDraft = { id?: string, name: string, enabled: boolean, 
 /**
- * Without `triggers` (apps before 0.9.11): its schedule trigger (`""`: none); its other
- * triggers stay as saved.
+ * Without `triggers` (apps before 0.10.0): its first schedule trigger (`""`: none), the one
+ * `Automation.schedule` showed them; its other triggers, other schedules included, stay as
+ * saved.
  */
 schedule: string, 
 /**
- * Its triggers (apps ≥ 0.9.11, to hosts whose `AutomationList.triggerKinds` lists them);
+ * Its triggers (apps ≥ 0.10.0, to hosts whose `AutomationList.triggerKinds` lists them);
  * they decide over `schedule`.
  */
 triggers?: Array<AutomationTriggerSpec>, cwd: string, 

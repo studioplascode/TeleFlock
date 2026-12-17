@@ -1,22 +1,25 @@
 # features/cleanup (owner: Janitor)
 
 The Cleanup page: one host's linked git worktrees with what deciding whether to delete them takes, bulk
-"Delete merged/closed" and "Prune stale", and omp's own storage cleanup limited to what is not a session.
+"Delete merged/closed" and "Prune stale", each group's "Delete all" whatever their state, and omp's own storage
+cleanup limited to what is not a session.
 Route `#/cleanup[/:hostId]` (`{ name: "cleanup", hostId? }`); phone More, palette view "Cleanup", the host
 card's Disk tile ("Clean up ›") and ⋯ menu, and the board's low-disk notice. Host side: architecture §3.17.
 
 ## Files
 
 ```ts
-// CleanupView.tsx — route screen (desktop + phone): disk tile, the two bulk tiles, automation and agent groups (or repos) with their rows, omp storage
-// AgentSection.tsx — one main agent's worktrees: header (state, count, size, used, Open, Delete N), paged rows
-// AutomationSection.tsx — one automation's worktrees: header (name, count, size, used, Automations, Delete N), its own worktree first, paged rows naming the run's agent
+// CleanupView.tsx — route screen (desktop + phone): disk tile, the two bulk tiles, automation and agent groups (or repos, each with Delete all) with their rows, omp storage, Delete all's results
+// AgentSection.tsx — one main agent's worktrees: header (state, count, size, used, Open, Delete N, Delete all N), paged rows
+// AutomationSection.tsx — one automation's worktrees: header (name, count, size, used, Automations, Delete N, Delete all N), its own worktree first, paged rows naming the run's agent
 // groups.ts — groupByAutomation / groupByOwner / automationKey / ownerLabel / OWNER_STATE (classify.test.ts)
 export function CleanupView(props: { hostId?: string }): JSX.Element;
 // WorktreeRow.tsx — one worktree: kind chip, branch, path, last agent, PR, created/used, changes, size, Delete / Forget (Forget off on hosts before 0.9.6)
 // StorageSection.tsx — omp storage: sessions kept (measured only), Check (dry run), per-category picks, Apply, last apply
 // LowDiskNotice.tsx — board notice row (Notices.tsx, kind "disk"): host low on disk → Clean up…; hidden for a day or until worse
-// actions.tsx — removeOne (confirm, naming the cards that leave the board with it (`cardsLeaving`) → cleanup.remove, with `expect` / `forget` on hosts ≥ 0.9.6: a worktree that changed is confirmed again with its current row, a folder back is offered for Delete; force / trust asked separately), removeMany (confirm the exact list, one at a time, never force; a changed worktree is listed as not removed)
+// actions.tsx — removeOne (confirm, naming the cards that leave the board with it (`cardsLeaving`) → cleanup.remove, with `expect` / `forget` on hosts ≥ 0.9.6: a worktree that changed is confirmed again with its current row, a folder back is offered for Delete; force / trust asked separately), removeMany (confirm the exact list, one at a time, never force; a changed worktree is listed as not removed), deleteAll (a group's Delete all: cleanup.plan → confirm everything that goes, again when something is lost for good → cleanup.remove {discard} one at a time)
+// deleteAll.ts — deletesAll / lossesOf / planDeleteAll / totalsWords / discardOf / expectForAll / whyNot / outcomeTitle: Delete all's plan and summary (deleteAll.test.ts)
+// DeleteAllDialogs.tsx — DeleteAllButton (a group header's "Delete all N…"), DeleteAllList / GraveList (the two confirms' bodies), DeleteAllResults (each worktree's result)
 // background.ts — revalidates / followsScan / expectOf / backgroundNote: hosts that keep their report fresh by themselves (background.test.ts)
 // classify.ts — classify / holdOf / bulkSet / totals / sortForPage (classify.test.ts)
 // disk.ts — diskLevel / showDiskNotice (classify.test.ts)
@@ -28,8 +31,8 @@ export function CleanupView(props: { hostId?: string }): JSX.Element;
 ## Host methods
 
 `cleanup.worktrees` (CleanupScanParams → CleanupReport), `cleanup.remove` (CleanupRemoveParams → Empty),
-`cleanup.storage` (CleanupStorageParams → CleanupStorage), `cleanup.storageRun` (CleanupStorageRunParams →
-CleanupStorage). Types in `@/core/gen` (`crates/tf-proto/src/cleanup.rs`). An `unknown_method` answer means
+`cleanup.plan` (CleanupPlanParams → CleanupPlan, hosts ≥ 0.10.0), `cleanup.storage` (CleanupStorageParams →
+CleanupStorage), `cleanup.storageRun` (CleanupStorageRunParams → CleanupStorage). Types in `@/core/gen` (`crates/tf-proto/src/cleanup.rs`). An `unknown_method` answer means
 the host's tf-hostd predates the page ("Update TeleFlock on <host>").
 
 ## Behaviour
@@ -38,7 +41,9 @@ the host's tf-hostd predates the page ("Update TeleFlock on <host>").
   gone, only git's record is left), `merged` / `closed` (its pull request), `open` (open PR: never stale),
   `stale` (no known PR, no herdr workspace, no agent, untouched for the chosen days: 3/7/14/30/60/90, default
   14; "untouched" is `activeAt`, else `createdAt`), `active`. A worktree without a known PR (gh missing or
-  signed out, no GitHub remote) is judged by age alone; the page says why PRs are unknown.
+  signed out, no GitHub remote; for a GitLab repository glab missing or signed out) is judged by age alone;
+  the page says why PRs are unknown. A GitLab repository's rows show its merge requests (`!41`, "MR open";
+  hosts ≥ 0.10.0, `CleanupPr.forge`), and its header says "merge requests unknown (…)" with glab's reason.
 - **Holds**: bulk actions leave out `busy`, `locked`, `orphan` (detached HEAD on a commit no ref contains) and
   `dirty` (uncommitted changes) worktrees and list them as left alone. One at a time, a dirty or orphan one
   goes after a second, explicit "Force remove"; busy and locked ones have no Delete. hostd checks all of it
@@ -95,6 +100,23 @@ the host's tf-hostd predates the page ("Update TeleFlock on <host>").
   merged: the automation still works there. One it no longer uses (another mode or folder) is "former own worktree"
   and goes like any other. Elsewhere (by repository) rows say "made by the automation …" or "own worktree of the
   automation …".
+- **Delete all** (hosts ≥ 0.10.0, `CleanupReport.deleteAll`; older hosts show it off: "Update TeleFlock on <host>…"):
+  every group's header (an agent's, "No agent", an automation's, a repository's in "By repository") has "Delete all
+  N…", which takes every worktree of the group whatever its state: uncommitted changes, commits not pushed, a
+  detached HEAD's commits on no branch, no pull request, stale, locked, a folder already gone (its record goes, as
+  Forget), an automation's own worktree, and agents working in them (stopped first: their pane closes). It asks the
+  host what each one is right now (`cleanup.plan`, "Checking…" on the button), then confirms exactly that
+  (`deleteAll.ts` `planDeleteAll`): per worktree its branch, path and size and what goes with it, the gravest first
+  (agents stopped, uncommitted changes, commits on no branch, its lock, a folder already gone; then the files git
+  ignores, by name: `.env.local`, `node_modules/`; commits not pushed, which stay on the kept branch; its herdr
+  workspace; done cards that leave the board), with the totals, and what it leaves out with why (a repository's
+  main checkout or a folder that is no linked worktree is never deleted; another repository's checkout now; one
+  already gone). When anything is lost for good or someone's work stops it asks a second time, listing just that
+  ("This can't be undone"). Then one `cleanup.remove {discard, expect}` at a time (`discardOf`: what was confirmed
+  losing, `expectForAll`: the facts it showed), "Removing 2/7…" on the button and the rows dimmed, one failure not
+  stopping the rest: the host checks each worktree again right before and keeps one that changed since the confirm
+  (a commit, more changes, another agent in it, a lock, a folder back). The page refreshes and a dialog lists each
+  worktree's result ("deleted, 1.2 GB, 1 agent stopped", "not removed: changed since you confirmed: …").
 - **Report**: hosts ≥ 0.9.6 keep the report fresh by themselves (`CleanupReport.background`): a scan every
   30 min and a minute or two after a worktree, workspace or agent changed, below the agents' work, reusing what
   did not change. The page asks with `latest` and is answered from that report at once; a scan starts only
@@ -136,13 +158,17 @@ forge plays a 0.9.6 host. It lists its workspaces' worktrees, the parked agents'
 seeded ones only git knows: stale, gone, locked (external SSD), closed with 3 changes, a detached HEAD with
 unsaved commits, a merged docs fix, and automation worktrees: the nightly audit's run worktrees (merged, PR open,
 2 uncommitted changes), the weekly triage's own worktree (in use, its pull request merged) and a run worktree from
-before it had one, and a run worktree of the deleted "Lockfile refresh". Attribution is hostd's join: the host's
+before it had one, and a run worktree of the deleted "Lockfile refresh"; and what kanban (working in its own
+worktree) left behind: one worktree of every state (4 changes and 2 commits not pushed, a detached HEAD with unsaved
+commits, a locked one, a folder already gone), so its group's Delete all shows them all. Attribution is hostd's join: the host's
 `automation.list` (runs, own worktrees) and the seeded ledger entries. It starts with the report of a
 background pass 12 minutes ago (sizes and pull requests filled in, quiet `stats`), so the page is answered
 at once ("Updated in the background · scanned 12m ago"); a short background pass runs every 30 minutes of
 demo time and 90 s after a removal. Rescan, a report older than 30 minutes, or an ask without `latest` and
 a report over a minute old runs the 1.8 s scan. `cleanup.remove` keeps hostd's checks, refuses a stale
-`expect` (`worktree_changed`) and Forget of a folder that is there (`not_missing`; only try-yjs is gone). The
+`expect` (`worktree_changed`) and Forget of a folder that is there (`not_missing`; only try-yjs and kanban's spike
+are gone); `cleanup.plan` names what git ignores by repository, and `cleanup.remove {discard}` stops the agents in a
+worktree (`agent.stop`) and deletes it whatever its state, refusing what it was not confirmed on. The
 omp storage check finds 23 blobs and 6 MB of WAL (compression unsupported, as on Linux) and an apply empties
 what it was given. studio-pc's tf-hostd predates the page and its disk is nearly full, so the board's
 low-disk notice shows once it is online. Reloading the page shows the last report at once with

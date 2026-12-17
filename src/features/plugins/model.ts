@@ -2,9 +2,27 @@
  * Pure helpers of the Skills & plugins page: skills grouped by where they come from (registry
  * installs joined with the skill they unpack to), plugin keys and refs, pending updates, the
  * scripts listing omp refuses an install with, install-spec and marketplace-source kinds, catalog
- * filtering and "installed" marks, change lines for toasts, and list sharing for memoized rows.
+ * filtering and "installed" marks, change lines for toasts, list sharing for memoized rows, and
+ * skills from an uploaded archive (which file, what the review installs and replaces).
  */
-import type { Agent, ApiError, CatalogPlugin, InstallScope, MarketplacePlugin, McpReload, PackagePlugin, PluginList, RegistrySkill, SkillInfo, SkillList, SkillSearchHit } from "@/core/gen";
+import type {
+  Agent,
+  ApiError,
+  ArchiveConflict,
+  ArchiveSkill,
+  CatalogPlugin,
+  InstallScope,
+  MarketplacePlugin,
+  McpReload,
+  PackagePlugin,
+  PluginList,
+  RegistrySkill,
+  SkillArchive,
+  SkillInfo,
+  SkillList,
+  SkillSearchHit,
+} from "@/core/gen";
+import { formatBytes } from "@/core/upload";
 import { plural } from "@/features/mcp/model";
 
 // ---------------------------------------------------------------- skills
@@ -77,7 +95,8 @@ export function groupSkills(list: Pick<SkillList, "skills" | "registry">): Recor
 }
 
 /** The source chip of a skill row; null where the group already says it (omp's folders, the registry). */
-export function skillSource(s: Pick<SkillInfo, "provider" | "providerName" | "plugin">): string | null {
+export function skillSource(s: Pick<SkillInfo, "provider" | "providerName" | "plugin" | "uploaded">): string | null {
+  if (s.uploaded) return "Uploaded";
   switch (s.provider) {
     case "native":
     case "skillshare":
@@ -107,6 +126,95 @@ export function registryNeed(r: Pick<RegistrySkill, "stored" | "version" | "upda
 /** The registry's latest version when the install's range keeps it out ("2.0.0" outside `^1.2.0`). */
 export function latestOutsideRange(r: Pick<RegistrySkill, "latest" | "version" | "update">): string | null {
   return r.latest && r.latest !== r.version && r.latest !== r.update ? r.latest : null;
+}
+
+// ---------------------------------------------------------------- skills from an archive
+
+/** Largest archive a host installs skills from (tf-hostd `ops::plugins::archive::LIMITS.archive`). */
+export const MAX_SKILL_ARCHIVE = 64 * 1024 * 1024;
+
+/** A `.zip`, or Claude's `.skill` (a zip with the skill folder in it). */
+export function isSkillArchive(name: string): boolean {
+  return /\.(zip|skill)$/i.test(name.trim());
+}
+
+/** The archive among picked or dropped files: the first `.zip` / `.skill`, else the first file (which then says why it can't be used). */
+export function pickArchive<T extends { name: string }>(files: readonly T[]): T | undefined {
+  return files.find((f) => isSkillArchive(f.name)) ?? files[0];
+}
+
+/** Why a file can't be uploaded as a skill archive, or null. */
+export function archiveFileProblem(f: { name: string; size: number }): string | null {
+  const name = f.name || "That file";
+  if (!isSkillArchive(f.name)) return `${name} isn't a .zip or .skill file`;
+  if (f.size === 0) return `${name} is empty`;
+  if (f.size > MAX_SKILL_ARCHIVE) return `${name} is ${formatBytes(f.size)}; a skill archive can be up to ${formatBytes(MAX_SKILL_ARCHIVE)}`;
+  return null;
+}
+
+/** The folders installing `skill` into `scope` replaces. */
+export function replacedIn(skill: Pick<ArchiveSkill, "conflicts">, scope: InstallScope): ArchiveConflict[] {
+  return skill.conflicts.filter((c) => c.scope === scope);
+}
+
+/** The review's first picks: every skill of the archive that can be installed. */
+export function defaultPicks(a: Pick<SkillArchive, "skills">): Set<string> {
+  return new Set(a.skills.filter((s) => !s.problem).map((s) => s.name));
+}
+
+export interface ArchivePlan {
+  /** The `ArchiveSkill.name`s to install, in the archive's order. */
+  names: string[];
+  /** Folders it replaces in the scope. */
+  replaces: ArchiveConflict[];
+  /** Those folders per skill (`SkillArchiveInstallParams.replacing`): the host refuses when it finds others. */
+  replacing: Record<string, string[]>;
+  /** The files installing asks about (executables, anything under `scripts/`), with their skill. */
+  scripts: { skill: string; path: string; executable: boolean }[];
+  files: number;
+  bytes: number;
+}
+
+/** What installing the picked skills of an archive into `scope` does (skills with a problem are never picked). */
+export function archivePlan(a: Pick<SkillArchive, "skills">, picks: ReadonlySet<string>, scope: InstallScope): ArchivePlan {
+  const chosen = a.skills.filter((s) => !s.problem && picks.has(s.name));
+  return {
+    names: chosen.map((s) => s.name),
+    replaces: chosen.flatMap((s) => replacedIn(s, scope)),
+    replacing: Object.fromEntries(chosen.map((s) => [s.name, replacedIn(s, scope).map((c) => c.path)])),
+    scripts: chosen.flatMap((s) => s.scripts.map((f) => ({ skill: s.name, path: f.path, executable: f.executable }))),
+    files: chosen.reduce((n, s) => n + s.files, 0),
+    bytes: chosen.reduce((n, s) => n + s.bytes, 0),
+  };
+}
+
+/** The review's main button: "Install", "Install 3 skills", "Replace and install", "… with scripts". */
+export function installLabel(plan: Pick<ArchivePlan, "names" | "replaces" | "scripts">): string {
+  const verb = plan.replaces.length > 0 ? "Replace and install" : "Install";
+  const count = plan.names.length > 1 ? ` ${plural(plan.names.length, "skill")}` : "";
+  return `${verb}${count}${plan.scripts.length > 0 ? " with scripts" : ""}`;
+}
+
+/**
+ * Skills the page lists under `name` (bare or namespaced, `<ns>/name`) other than the folders the
+ * install replaces: omp then lists one of them under a namespaced name.
+ */
+export function nameTwins(name: string, list: Pick<SkillList, "skills"> | undefined, replaced: readonly Pick<ArchiveConflict, "path">[]): SkillInfo[] {
+  const key = name.toLowerCase();
+  const gone = new Set(replaced.map((c) => c.path.replace(/[\\/]+$/, "")));
+  // A skill's folder: its SKILL.md path without the file (`/` or `\` hosts).
+  return (list?.skills ?? []).filter((s) => (s.name.split("/").pop() ?? s.name).toLowerCase() === key && !gone.has(s.path.replace(/[\\/]SKILL\.md$/i, "")));
+}
+
+/** The row of a skill an archive install put in place (the toast's "Show"). */
+export function uploadedKey(list: Pick<SkillList, "skills">, name: string, scope: InstallScope): string | undefined {
+  const s = list.skills.find((x) => !!x.uploaded && levelScope(x.level) === scope && (x.name === name || x.name.endsWith(`/${name}`)));
+  return s ? skillKey(s) : undefined;
+}
+
+/** "pdf.skill · 1.2 MB · 2 skills". */
+export function archiveSummary(a: Pick<SkillArchive, "archive" | "size" | "skills">): string {
+  return [a.archive, formatBytes(a.size), plural(a.skills.length, "skill")].join(" · ");
 }
 
 // ---------------------------------------------------------------- plugins

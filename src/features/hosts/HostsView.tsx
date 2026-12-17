@@ -29,8 +29,9 @@ import { HostSyncMenuItem } from "@/features/hostSync/entry";
 import { errorMessage } from "@/features/shell/errors";
 import { useHealthHistory } from "@/features/shell/healthHistory";
 import { MobileHeader } from "@/features/shell/MobileHeader";
-import { connSummary, PHASE_LABEL, PHASE_STATUS } from "@/features/shell/status";
+import { PHASE_STATUS, phaseLabel } from "@/features/shell/status";
 import { OMP_PAGES, VIEWS } from "@/features/shell/vocab";
+import { hostConnLine } from "./appTailnet";
 import { ConnStatusCard, disconnect } from "./ConnStatusCard";
 import { hostAccent, KIND_META, kindBadge, normalizeGroup, profileAddress } from "./kinds";
 import { SetupChecklist } from "./SetupChecklist";
@@ -189,7 +190,7 @@ function HostCard({ profile, status, index }: { profile: HostProfile; status: Co
             style={{ background: `linear-gradient(135deg, ${hostAccent(profile.color)}, rgb(255 255 255 / 0.08))` }}
           >
             <Kind />
-            <StatusOrb status={PHASE_STATUS[phase]} size={10} className="absolute -right-1 -bottom-1 rounded-full ring-3 ring-tile-2" label={PHASE_LABEL[phase]} />
+            <StatusOrb status={PHASE_STATUS[phase]} size={10} className="absolute -right-1 -bottom-1 rounded-full ring-3 ring-tile-2" label={phaseLabel(status)} />
           </span>
           <div className="min-w-0 flex-1">
             <div className="flex min-w-0 flex-wrap items-center gap-x-2 gap-y-1">
@@ -200,7 +201,7 @@ function HostCard({ profile, status, index }: { profile: HostProfile; status: Co
             <div className="mt-0.5 flex min-w-0 flex-wrap items-center gap-x-2 text-xs text-mute">
               <span className="max-w-full min-w-0 truncate font-mono">{profileAddress(profile)}</span>
               <span aria-hidden>·</span>
-              <span className={cn("font-semibold", online ? "text-done" : phase === "error" ? "text-error" : phase === "authRequired" || phase === "hostKey" ? "text-sun-2" : "text-mute")}>{connSummary(status)}</span>
+              <span className={cn("font-semibold", online ? "text-done" : phase === "error" ? "text-error" : phase === "authRequired" || phase === "hostKey" ? "text-sun-2" : "text-mute")}>{hostConnLine(status)}</span>
             </div>
           </div>
           {active && (

@@ -465,7 +465,7 @@ export const DEFAULT_SETTINGS: Settings = {
   notifyFinished: true,
   notifyErrors: true,
   notifySound: false,
-  keepAlive: true,
+  keepPosted: false,
   terminalFontSize: 13,
   defaultPlan: false,
   deviceName: "TeleFlock",

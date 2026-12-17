@@ -38,46 +38,6 @@ import java.io.File
 import java.security.MessageDigest
 
 @InvokeArg
-class KeepAliveArgs {
-    var title: String = "TeleFlock"
-    var text: String = "Connected"
-}
-
-@InvokeArg
-class ButtonArg {
-    lateinit var id: String
-    lateinit var title: String
-    var destructive: Boolean = false
-}
-
-@InvokeArg
-class NotifyArgs {
-    var id: Int = 0
-    lateinit var tag: String
-    lateinit var hostId: String
-    lateinit var notificationId: String
-    /** needs | finished | error | info */
-    var category: String = "info"
-    lateinit var title: String
-    var body: String = ""
-    var subText: String? = null
-    var openUrl: String? = null
-    var buttons: Array<ButtonArg> = arrayOf()
-    var reply: Boolean = false
-    var replyLabel: String? = null
-    var silent: Boolean = false
-    var sound: Boolean = true
-    var `when`: Long = 0
-}
-
-@InvokeArg
-class RetractArgs {
-    var id: Int = 0
-    lateinit var tag: String
-    lateinit var notificationId: String
-}
-
-@InvokeArg
 class HapticArgs {
     var kind: String = "tick"
 }
@@ -133,6 +93,8 @@ class InstallApkArgs {
 class StartDictationArgs {
     /** Receives the session's events (see [Dictation]); its id names the session. */
     lateinit var channel: Channel
+    /** Words the recognizer should favour (Android 13+). */
+    var biasing: List<String>? = null
 }
 
 @InvokeArg
@@ -150,7 +112,7 @@ class DictationArgs {
 class TeleFlockPlugin(private val firstActivity: Activity) : Plugin(firstActivity) {
     /**
      * The activity in front. Tauri creates plugins once, with the process's first activity, but
-     * the keep-alive service can keep the process running after that one is destroyed, and the
+     * Keep me posted's service can keep the process running after that one is destroyed, and the
      * launcher's next activity takes over (permission prompts, settings screens, haptics).
      */
     private val activity: Activity
@@ -161,12 +123,19 @@ class TeleFlockPlugin(private val firstActivity: Activity) : Plugin(firstActivit
     override fun load(webView: WebView) {
         Notifications.ensureChannels(activity)
         watchNetwork(activity.applicationContext)
-        // A share that launched the app cold.
-        activity.intent?.let { if (Share.isShare(it)) acceptShare(it) }
+        // A share, or the Keep me posted tile, that launched the app cold.
+        activity.intent?.let { onLaunch(it) }
     }
 
     override fun onNewIntent(intent: Intent) {
+        onLaunch(intent)
+    }
+
+    private fun onLaunch(intent: Intent) {
         if (Share.isShare(intent)) acceptShare(intent)
+        // The tile could not turn Keep me posted on by itself; the app does it now. On a cold
+        // start this comes before the core is set up: the app's sink keeps it until then.
+        if (KeepPostedTile.isRequest(intent)) RustBridge.keepPosted(true)
     }
 
     /** Reads the share, then tells the page (`share` event); the page takes it with `take_shares`. */
@@ -193,46 +162,8 @@ class TeleFlockPlugin(private val firstActivity: Activity) : Plugin(firstActivit
         dictation.cancel(0)
     }
 
-    // ── keep-alive ────────────────────────────────────────────────────────────────────────────
-
-    @Command
-    fun startKeepAlive(invoke: Invoke) {
-        val a = invoke.parseArgs(KeepAliveArgs::class.java)
-        try {
-            KeepAliveService.start(activity, a.title, a.text)
-            invoke.resolve()
-        } catch (e: Exception) { // ForegroundServiceStartNotAllowedException (31+), SecurityException (34+)
-            invoke.reject(e.message ?: "failed to start the foreground service", "FGS_START", e)
-        }
-    }
-
-    @Command
-    fun updateKeepAlive(invoke: Invoke) {
-        val a = invoke.parseArgs(KeepAliveArgs::class.java)
-        KeepAliveService.update(activity, a.title, a.text)
-        invoke.resolve()
-    }
-
-    @Command
-    fun stopKeepAlive(invoke: Invoke) {
-        KeepAliveService.stop(activity)
-        invoke.resolve()
-    }
-
     // ── notifications ─────────────────────────────────────────────────────────────────────────
-
-    @Command
-    fun showNotification(invoke: Invoke) {
-        Notifications.post(activity, invoke.parseArgs(NotifyArgs::class.java))
-        invoke.resolve()
-    }
-
-    @Command
-    fun retract(invoke: Invoke) {
-        val a = invoke.parseArgs(RetractArgs::class.java)
-        Notifications.retract(activity, a.tag, a.id, a.notificationId)
-        invoke.resolve()
-    }
+    // Posting and retracting go straight from Rust to Kotlin ([RustCalls]): no activity needed.
 
     private fun notificationState(): String {
         if (Build.VERSION.SDK_INT < 33) {
@@ -349,7 +280,7 @@ class TeleFlockPlugin(private val firstActivity: Activity) : Plugin(firstActivit
             return
         }
         try {
-            dictation.start(a.channel)
+            dictation.start(a.channel, a.biasing.orEmpty())
             invoke.resolve()
         } catch (e: RuntimeException) {
             invoke.reject(e.message ?: "couldn't start speech recognition", "START_FAILED", e)
@@ -376,6 +307,7 @@ class TeleFlockPlugin(private val firstActivity: Activity) : Plugin(firstActivit
         val pm = activity.getSystemService(PowerManager::class.java)
         val r = JSObject()
         r.put("ignoringOptimizations", pm?.isIgnoringBatteryOptimizations(activity.packageName) ?: false)
+        r.put("powerSave", pm?.isPowerSaveMode ?: false)
         invoke.resolve(r)
     }
 

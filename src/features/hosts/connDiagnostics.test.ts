@@ -41,4 +41,10 @@ describe("connDiagnostics", () => {
     expect(text).not.toContain("attempt");
     expect(connDiagnostics({ status: failed })).toContain("Host: unknown");
   });
+
+  test("a connection through Tailscale in TeleFlock says so", () => {
+    const status: ConnStatus = { phase: "error", since: 0, attempt: 1, appTailnet: true, error: { code: "transport.tailnetNotReady", message: "Tailscale in TeleFlock isn't signed in", retryable: false } };
+    expect(connDiagnostics({ status })).toContain("Route: Tailscale (in TeleFlock)\nError: transport.tailnetNotReady\n");
+    expect(connDiagnostics({ status: failed })).not.toContain("Route:");
+  });
 });

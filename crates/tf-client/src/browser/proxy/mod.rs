@@ -37,7 +37,7 @@ mod served;
 #[cfg(test)]
 mod tests;
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, Weak};
 use std::time::Duration;
@@ -230,6 +230,57 @@ impl CdpProxy {
     /// When `who` last sent the browser a command (at most every ~2 s).
     pub(crate) fn active_at(&self, who: &AttachKey) -> Option<Millis> {
         self.reg.lock().unwrap().active_at(who)
+    }
+
+    /// The pages the user's tabs show (target id, address; every tab's page but the agents' own),
+    /// in the order the browser reported them; `None` until the proxy's connection reported them
+    /// all.
+    pub(crate) fn user_tabs(&self) -> Option<Vec<(String, String)>> {
+        self.reg.lock().unwrap().user_tabs()
+    }
+
+    /// Bumped on every change the browser reports (targets, owners, addresses).
+    pub(crate) fn target_changes(&self) -> watch::Receiver<u64> {
+        self.internal_changes()
+    }
+
+    /// Connects the proxy's own connection to the browser now (it knows the targets from then on),
+    /// and waits (at most `limit`) until it reported every target there is.
+    pub(crate) async fn watch_targets(&self, limit: Duration) {
+        self.ensure_monitor();
+        self.wait_synced(limit).await;
+    }
+
+    /// One of the app core's own commands to the browser target (on the proxy's connection).
+    pub(crate) async fn command(&self, method: &str, params: Value) -> Result<Value, String> {
+        self.call(method, params).await
+    }
+
+    /// Opens a tab of the user's at `url` (the user's window, as `Target.createTarget` places it),
+    /// its page target id. While it is on its way, agents do not get to see new pages yet.
+    pub(crate) async fn open_user_tab(&self, url: &str) -> Result<String, String> {
+        self.with_reg(|r| r.creating(0));
+        let r = self.call("Target.createTarget", json!({ "url": url })).await;
+        self.with_reg(|r| r.created(0));
+        r?.get("targetId").and_then(Value::as_str).map(String::from).ok_or_else(|| "the browser opened no tab".into())
+    }
+
+    /// How many targets the proxy's connection heard of, and the ones there are now: where
+    /// [`Self::opened_since`] counts from.
+    pub(crate) fn target_count(&self) -> (u64, HashSet<String>) {
+        self.reg.lock().unwrap().count()
+    }
+
+    /// The user's tabs opened at an address since `since` ([`Self::target_count`]) that no page
+    /// opened (the browser or an extension opened them), with that address.
+    pub(crate) fn opened_since(&self, since: u64) -> Vec<(String, String)> {
+        self.reg.lock().unwrap().opened_since(since)
+    }
+
+    /// The tab target that shows `page` (Chrome's `tab` target, what `Extensions.triggerAction`
+    /// takes), once the proxy's connection knows it.
+    pub(crate) fn tab_of(&self, page: &str) -> Option<String> {
+        self.reg.lock().unwrap().tab_of(page).map(String::from)
     }
 
     // ───────────────────────────── inside ─────────────────────────────

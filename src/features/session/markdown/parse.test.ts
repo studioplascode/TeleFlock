@@ -1,5 +1,5 @@
 import { describe, expect, test } from "bun:test";
-import { type Block, type Inline, parseBlocks, parseInline } from "./parse";
+import { type Block, definedTags, type Inline, parseBlocks, parseInline, streamingShown, type TreeNode } from "./parse";
 
 const maths = (src: string) => parseInline(src).filter((n): n is Extract<Inline, { t: "math" }> => n.t === "math");
 const text = (src: string) =>
@@ -232,9 +232,17 @@ describe("block structure", () => {
   });
 
   test("nested lists and quotes", () => {
-    const [list, quote] = parseBlocks("- a\n  - b\n    - c\n\n> q\n> > r");
-    expect(list).toMatchObject({ t: "list", items: [{ blocks: [{ t: "p", text: "a" }, { t: "list", items: [{ blocks: [{ text: "b" }] }, { blocks: [{ text: "c" }] }] }] }] });
+    const [list, quote] = parseBlocks("- a\n  - b\n    - c\n  - d\n\n> q\n> > r");
+    expect(list).toMatchObject({
+      t: "list",
+      items: [{ blocks: [{ t: "p", text: "a" }, { t: "list", items: [{ blocks: [{ text: "b" }, { t: "list", items: [{ blocks: [{ text: "c" }] }] }] }, { blocks: [{ text: "d" }] }] }] }],
+    });
     expect(quote).toMatchObject({ t: "quote", blocks: [{ t: "p", text: "q" }, { t: "quote", blocks: [{ t: "p", text: "r" }] }] });
+  });
+
+  test("a list item's continuation lines lose its content indent, no more: nested lists and code keep theirs", () => {
+    expect(parseBlocks("1. one\n   - sub\n2. two")).toMatchObject([{ t: "list", ordered: true, items: [{ blocks: [{ text: "one" }, { t: "list", ordered: false }] }, { blocks: [{ text: "two" }] }] }]);
+    expect(parseBlocks("- code:\n  ```py\n  if x:\n      y()\n  ```")).toMatchObject([{ t: "list", items: [{ blocks: [{ t: "p" }, { t: "code", code: "if x:\n    y()" }] }] }]);
   });
 
   test("U+2028 is an ordinary character, not the end of a line", () => {
@@ -258,15 +266,313 @@ describe("block structure", () => {
   });
 });
 
-/** What `Markdown` reads from a text: its blocks, then the inline text of every paragraph, heading and table cell in them. */
+/** The text of every paragraph in `blocks`, rich blocks' bodies included. */
+function paragraphs(blocks: Block[]): string[] {
+  const out: string[] = [];
+  const nodes = (list: TreeNode[]) => {
+    for (const n of list) {
+      out.push(n.label);
+      walk(n.blocks);
+      nodes(n.children);
+    }
+  };
+  const walk = (list: Block[]) => {
+    for (const b of list) {
+      if (b.t === "p") out.push(b.text);
+      else if (b.t === "quote" || b.t === "callout" || b.t === "fold" || b.t === "div") walk(b.blocks);
+      else if (b.t === "list") for (const item of b.items) walk(item.blocks);
+      else if (b.t === "group") for (const p of b.panels) walk(p.blocks);
+      else if (b.t === "steps") for (const s of b.items) walk(s.blocks);
+      else if (b.t === "stats") for (const s of b.tiles) out.push(s.value, s.label);
+      else if (b.t === "tree") nodes(b.nodes);
+    }
+  };
+  walk(blocks);
+  return out;
+}
+
+/** Block kinds, a rich block's name and its body's kinds in brackets: `note(p,list)`, `tabs[A(p)|B(code)]`. */
+function outline(blocks: Block[]): string {
+  return blocks
+    .map((b) => {
+      switch (b.t) {
+        case "callout":
+          return `${b.kind}(${outline(b.blocks)})`;
+        case "fold":
+          return `fold(${outline(b.blocks)})`;
+        case "div":
+          return `${b.name}(${outline(b.blocks)})`;
+        case "group":
+          return `${b.kind}[${b.panels.map((p) => `${p.title}(${outline(p.blocks)})`).join("|")}]`;
+        case "quote":
+          return `quote(${outline(b.blocks)})`;
+        default:
+          return b.t;
+      }
+    })
+    .join(",");
+}
+
+describe("omp's rich blocks: `:::name Title` … `:::`", () => {
+  test("the reported case: `:::stats` is a block of tiles, and its closer never glues onto the last item", () => {
+    const blocks = parseBlocks("The bundle after the split:\n\n:::stats\n- 412 kB → 298 kB · bundle\n- 12 · files changed\n:::\nDone.");
+    expect(outline(blocks)).toBe("p,stats(stats),p");
+    expect(blocks[1]).toMatchObject({ t: "div", name: "stats", closed: true, blocks: [{ t: "stats", tiles: [{ value: "298 kB", before: "412 kB", label: "bundle" }, { value: "12", label: "files changed" }] }] });
+    expect(paragraphs(blocks).filter((s) => s.includes(":::"))).toEqual([]);
+    // A list and a paragraph end at a `:::` line, also one that closes nothing (dropped, never shown).
+    expect(outline(parseBlocks("- a\n- b\n:::\nafter"))).toBe("list,p");
+    expect(paragraphs(parseBlocks("- a\n- b\n:::\nafter"))).toEqual(["a", "b", "after"]);
+    expect(outline(parseBlocks("Intro:\n:::note\nx\n:::"))).toBe("p,note(p)");
+  });
+
+  test("callouts: each name and alias (any case), a title with `[…]` taken off, any Markdown in the body", () => {
+    const names: [string, string][] = [
+      ["note", "note"],
+      ["info", "note"],
+      ["tip", "tip"],
+      ["hint", "tip"],
+      ["important", "important"],
+      ["warning", "warning"],
+      ["warn", "warning"],
+      ["caution", "caution"],
+      ["danger", "caution"],
+      ["error", "caution"],
+      ["insight", "insight"],
+      ["NOTE", "note"],
+      ["Warning", "warning"],
+    ];
+    for (const [name, kind] of names) {
+      expect(parseBlocks(`:::${name} [Heads up]\n- **a**\n\n\`\`\`ts\nx\n\`\`\`\n:::`)).toMatchObject([{ t: "callout", kind, title: "Heads up", closed: true, blocks: [{ t: "list" }, { t: "code", lang: "ts", code: "x" }] }]);
+    }
+    expect(parseBlocks("::: tip Shorter build\nbody\n:::")).toMatchObject([{ t: "callout", kind: "tip", title: "Shorter build" }]);
+    expect(parseBlocks(":::warning[Data loss]\nbody\n:::")).toMatchObject([{ t: "callout", kind: "warning", title: "Data loss" }]);
+    expect(parseBlocks(":::note\n:::")).toMatchObject([{ t: "callout", kind: "note", title: "", blocks: [], closed: true }]);
+    // Not an opener: a name glued to other text, a digit, more than three spaces before it.
+    for (const line of [":::note:", ":::5", "    :::note", "::note", "::: {.note}"]) expect(parseBlocks(line).map((b) => b.t)).toEqual(["p"]);
+  });
+
+  test("a fold: `details` and its alias `fold`, the title as its summary", () => {
+    expect(parseBlocks(":::details Full test log\n```\nok 1\n```\n:::")).toMatchObject([{ t: "fold", title: "Full test log", expanded: false, closed: true, blocks: [{ t: "code" }] }]);
+    expect(parseBlocks(":::fold\nx\n:::")).toMatchObject([{ t: "fold", title: "", blocks: [{ t: "p", text: "x" }] }]);
+  });
+
+  test("groups: tabs of `tab`, columns of `column`, cards (`grid`) of `card`; blocks before the first member and after a member join its panel", () => {
+    expect(parseBlocks("::::tabs Install\n:::tab npm\n`npm i x`\n:::\n:::tab [bun]\n`bun add x`\n:::\n::::")).toMatchObject([
+      { t: "group", kind: "tabs", title: "Install", closed: true, panels: [{ title: "npm", blocks: [{ t: "p" }] }, { title: "bun", blocks: [{ t: "p" }] }] },
+    ]);
+    expect(outline(parseBlocks("::::columns\nlead\n:::column Before\na\n:::\nbetween\n:::column After\nb\n:::\n::::"))).toBe("columns[Before(p,p,p)|After(p)]");
+    expect(paragraphs(parseBlocks("::::columns\nlead\n:::column Before\na\n:::\nbetween\n:::column After\nb\n:::\n::::"))).toEqual(["lead", "a", "between", "b"]);
+    expect(outline(parseBlocks("::::grid\n:::card Fast\nx\n:::\n:::card Small\ny\n:::\n::::"))).toBe("cards[Fast(p)|Small(p)]");
+    // Each panel keeps its own source: its opener to its closer.
+    const [group] = parseBlocks("::::tabs\n:::tab A\na\n:::\n:::tab B\nb\n:::\n::::");
+    expect(group?.t === "group" && group.panels.map((p) => p.src)).toEqual([":::tab A\na\n:::", ":::tab B\nb\n:::"]);
+    // A member of another group inside one forms its own; a group without members shows its body.
+    expect(outline(parseBlocks("::::tabs\n:::tab A\n:::card C\nc\n:::\n:::\n::::"))).toBe("tabs[A(cards[C(p)])]");
+    expect(outline(parseBlocks(":::columns\njust text\n:::"))).toBe("columns(p)");
+  });
+
+  test("consecutive sibling `tab`, `column` or `card` blocks outside a group form one; anything but blank lines between them splits it", () => {
+    expect(outline(parseBlocks(":::tab A\na\n:::\n\n:::tab B\nb\n:::\n\nafter"))).toBe("tabs[A(p)|B(p)],p");
+    expect(outline(parseBlocks(":::column L\nl\n:::\ntext\n:::column R\nr\n:::"))).toBe("columns[L(p)],p,columns[R(p)]");
+    expect(outline(parseBlocks(":::card Solo\nx\n:::"))).toBe("cards[Solo(p)]");
+    expect(outline(parseBlocks(":::tab A\na\n:::\n:::card B\nb\n:::"))).toBe("tabs[A(p)],cards[B(p)]");
+    // An unclosed member takes the rest: nothing after it can join.
+    expect(outline(parseBlocks(":::tab A\na\n\n:::tab B\nb"))).toBe("tabs[A(p,tabs[B(p)])]");
+  });
+
+  test("steps (`timeline`): `✓` `✗` `○` (and `✔` `✘` `[x]` `[!]` `[ ]`, task boxes) as statuses, the mark off the text, numbered through the block", () => {
+    const [div] = parseBlocks(":::timeline\n- ✓ Reproduced it\n- ✗ First fix\n- ○ Soak test\n- [x] Task box\n- [ ] Open box\n- [!] Broke\n- No mark\n\nThen:\n\n1. ✔ more\n2. ✘ again\n:::");
+    expect(div).toMatchObject({ t: "div", name: "steps", blocks: [{ t: "steps", start: 1 }, { t: "p", text: "Then:" }, { t: "steps", start: 8 }] });
+    const steps = div?.t === "div" ? div.blocks.flatMap((b) => (b.t === "steps" ? b.items : [])) : [];
+    expect(steps.map((s) => s.status)).toEqual(["done", "failed", "pending", "done", "pending", "failed", "pending", "done", "failed"]);
+    expect(steps[0]?.blocks).toMatchObject([{ t: "p", text: "Reproduced it" }]);
+    expect(steps[6]?.blocks).toMatchObject([{ t: "p", text: "No mark" }]);
+    // A mark alone (the rest of the step still streaming in) already counts.
+    expect(parseBlocks(":::steps\n- ✓")).toMatchObject([{ blocks: [{ t: "steps", items: [{ status: "done", blocks: [] }] }] }]);
+  });
+
+  test("stats (`metrics`): `value · label` and `before → after · label` tiles, with the change in percent", () => {
+    const [div] = parseBlocks(
+      ":::metrics\n- 412 kB → 298 kB · bundle size\n- 1.9s -> 0.8s · cold start\n- **12** · files\n- 99.9% · uptime · last 30 days\n- 7\n- 0 → 5 · errors\n- v1 → v2 · version\n- 100 → 100.2 · flat\n- 3 →\n- 12 ·\n:::",
+    );
+    expect(div?.t === "div" && div.blocks[0]?.t === "stats" && div.blocks[0].tiles).toEqual([
+      { before: "412 kB", value: "298 kB", label: "bundle size", delta: -28 },
+      { before: "1.9s", value: "0.8s", label: "cold start", delta: -58 },
+      { value: "**12**", label: "files" },
+      { value: "99.9% · uptime", label: "last 30 days" },
+      { value: "7", label: "" },
+      { before: "0", value: "5", label: "errors" },
+      { before: "v1", value: "v2", label: "version" },
+      { before: "100", value: "100.2", label: "flat" },
+      // Still streaming: the new value and the label have not arrived yet.
+      { before: "3", value: "", label: "" },
+      { value: "12", label: "" },
+    ]);
+  });
+
+  test("tree: a nested list's items as nodes; one ending in `/` or with children is a folder", () => {
+    const [div] = parseBlocks(":::tree\n- src/\n  - markdown\n    - parse.ts\n  - empty/\n- README.md · *the entry*\n:::");
+    const node = (n: TreeNode): unknown => ({ [n.label]: n.dir ? n.children.map(node) : "file" });
+    expect(div?.t === "div" && div.blocks[0]?.t === "tree" && div.blocks[0].nodes.map(node)).toEqual([{ "src/": [{ markdown: [{ "parse.ts": "file" }] }, { "empty/": [] }] }, { "README.md · *the entry*": "file" }]);
+  });
+
+  test("a name outside the vocabulary shows its title and body; a closer that closes nothing is dropped", () => {
+    expect(parseBlocks(":::aside Side note\nbody **text**\n:::\nafter")).toMatchObject([{ t: "div", name: "aside", title: "Side note", blocks: [{ t: "p", text: "body **text**" }], closed: true }, { t: "p", text: "after" }]);
+    expect(outline(parseBlocks("text\n:::\n\n:::::\nmore"))).toBe("p,p");
+  });
+});
+
+describe("rich blocks: closers, nesting, fences, streaming", () => {
+  test("a closer closes the innermost block opened with exactly as many colons, else the innermost opened with fewer", () => {
+    expect(outline(parseBlocks("::::note\n:::tip\na\n:::\nb\n::::"))).toBe("note(tip(p),p)");
+    // The note's own count closes it, though `::::aside` inside is still open.
+    expect(outline(parseBlocks(":::note\n::::aside\nx\n:::\ny"))).toBe("note(aside(p)),p");
+    // Fewer colons than every block open closes nothing.
+    expect(parseBlocks("::::note\n:::::tip\nx\n:::\ny\n::::")).toMatchObject([{ t: "callout", kind: "note", closed: true, blocks: [{ t: "callout", kind: "tip", closed: false, blocks: [{ text: "x" }, { text: "y" }] }] }]);
+    expect(parseBlocks("::::note\n:::tip\nx\n::::\nafter")).toMatchObject([{ kind: "note", closed: true, blocks: [{ kind: "tip", closed: false }] }, { t: "p", text: "after" }]);
+    // More colons than any closes the innermost (fewer than it): the tip.
+    expect(parseBlocks(":::note\n:::tip\nx\n:::::\nafter")).toMatchObject([{ kind: "note", closed: false, blocks: [{ kind: "tip", closed: true }, { t: "p", text: "after" }] }]);
+  });
+
+  test("an opener outside the vocabulary nests, so its closer stays its own", () => {
+    expect(outline(parseBlocks(":::note\n:::aside\nx\n:::\ny\n:::\nafter"))).toBe("note(aside(p),p),p");
+  });
+
+  test("an opener-looking line that is no block where it stands (in a list item) leaves the blocks after it ending as their own closers say", () => {
+    // `::::r` is the list item's: `::::` after `:::q` closes `q` (fewer colons), as omp's scan of `q` reads it, though `r` sat open between.
+    expect(parseBlocks("::::outer\n- item\n  ::::r\n:::q\n::::\nx\n::::")).toMatchObject([
+      { t: "div", name: "outer", closed: true, blocks: [{ t: "list" }, { t: "div", name: "q", blocks: [], closed: true }, { t: "p", text: "x" }] },
+    ]);
+  });
+
+  test("colon lines inside fenced code are code", () => {
+    expect(parseBlocks(":::note\n```md\n:::tip\n:::\n```\n:::")).toMatchObject([{ t: "callout", closed: true, blocks: [{ t: "code", lang: "md", code: ":::tip\n:::", open: false }] }]);
+    expect(parseBlocks(":::note\n~~~\n:::\n~~~\n:::")).toMatchObject([{ t: "callout", closed: true, blocks: [{ t: "code", code: ":::" }] }]);
+    // A fence still open hides the closer, as while it streams.
+    expect(parseBlocks(":::note\n```\ncode\n:::")).toMatchObject([{ t: "callout", closed: false, blocks: [{ t: "code", open: true, code: "code\n:::" }] }]);
+  });
+
+  test("an unclosed block runs to the end of its container", () => {
+    expect(outline(parseBlocks(":::note\nfirst\n\n- a"))).toBe("note(p,list)");
+    expect(outline(parseBlocks("> :::tip\n> in the quote\n\nafter"))).toBe("quote(tip(p)),p");
+    const [list] = parseBlocks("- item\n  :::warning\n  careful\n- next");
+    expect(list?.t === "list" && list.items.map((i) => outline(i.blocks))).toEqual(["p,warning(p)", "p"]);
+  });
+
+  test("streaming: a block shows as what it is once its opener line has ended, never as text first, and keeps its layout", () => {
+    /** Each change of the outline over a text arriving a character at a time. */
+    const arrival = (doc: string): string[] => {
+      const seen: string[] = [];
+      for (let n = 1; n <= doc.length; n++) {
+        const shape = outline(parseBlocks(streamingShown(doc.slice(0, n))));
+        if (seen.at(-1) !== shape) seen.push(shape);
+      }
+      return seen;
+    };
+    expect(arrival(":::stats\n- 412 kB → 298 kB · bundle\n- 12 · files\n:::\nDone.")).toEqual(["", "stats()", "stats(stats)", "stats(stats),p"]);
+    expect(arrival(":::note Heads up\nRead **this**.\n:::")).toEqual(["", "note()", "note(p)"]);
+    expect(arrival(":::tab A\na\n:::\n:::tab B\nb\n:::")).toEqual(["", "tabs[A()]", "tabs[A(p)]", "tabs[A(p)|B()]", "tabs[A(p)|B(p)]"]);
+    expect(arrival("> [!WARNING] Careful\n> body")).toEqual(["", "warning()", "warning(p)"]);
+    expect(arrival("<details><summary>Log</summary>\nline\n</details>")).toEqual(["", "fold()", "fold(p)"]);
+  });
+
+  test("what a streaming text holds back: a last line that may still become an opener, a closer, an alert or a `<details>`", () => {
+    for (const tail of [":", ":::", ":::not", ":::tab B", "  :::", ">", "> ", "> [", "> [!NO", "<", "<det", "</details", "<details>", "<details><summary>Lo", "<summary>Log", "-", "  *", "12."]) {
+      expect(streamingShown(`a\n${tail}`)).toBe("a\n");
+    }
+    for (const tail of ["foo", "> quote", "> [x", "<b>bold", "<details><summary>Log</summary>", ":::note\n", "- ✓ step"]) expect(streamingShown(`a\n${tail}`)).toBe(`a\n${tail}`);
+    expect(streamingShown(":::")).toBe("");
+  });
+});
+
+describe("rich blocks: GitHub/Obsidian alerts and HTML `<details>`", () => {
+  test("`> [!KIND] Title`: a callout for a callout name or alias, the rest of the quote its body", () => {
+    expect(parseBlocks("> [!WARNING] Data loss\n> The migration drops `users.legacy_id`.\n>\n> - back up first")).toMatchObject([
+      { t: "callout", kind: "warning", title: "Data loss", closed: false, blocks: [{ t: "p" }, { t: "list" }] },
+    ]);
+    expect(parseBlocks(">[!tip]\n> body")).toMatchObject([{ t: "callout", kind: "tip", title: "", blocks: [{ t: "p", text: "body" }] }]);
+    expect(parseBlocks("> [!danger] Stop")).toMatchObject([{ t: "callout", kind: "caution", title: "Stop", blocks: [] }]);
+    for (const kind of ["DETAILS", "TODO", "tabs"]) expect(parseBlocks(`> [!${kind}] x`).map((b) => b.t)).toEqual(["quote"]);
+    // An alert's quote ends at a blank line; an alert in a quote in a quote.
+    expect(outline(parseBlocks("> [!NOTE]\n> a\n\n> b"))).toBe("note(p),quote(p)");
+    expect(outline(parseBlocks("> > [!NOTE] nested\n> > x"))).toBe("quote(note(p))");
+    expect(outline(parseBlocks("> text\n> [!NOTE] not first"))).toBe("quote(p)");
+  });
+
+  test("`<details>`: its summary on the opener's line or the next, nested folds, fences inside, unclosed while streaming", () => {
+    expect(parseBlocks("<details><summary>Full <code>npm test</code> log</summary>\n\n```\n</details> in a fence\n```\n\n</details>\nafter")).toMatchObject([
+      { t: "fold", title: "Full `npm test` log", closed: true, expanded: false, blocks: [{ t: "code", code: "</details> in a fence" }] },
+      { t: "p", text: "after" },
+    ]);
+    expect(parseBlocks("<details>\n<summary>On the next line</summary>\nbody\n</details>")).toMatchObject([{ t: "fold", title: "On the next line", blocks: [{ t: "p", text: "body" }] }]);
+    expect(parseBlocks("<details>\n<details><summary>Inner</summary>\nx\n</details>\nouter text\n</details>")).toMatchObject([
+      { t: "fold", title: "", closed: true, blocks: [{ t: "fold", title: "Inner", blocks: [{ t: "p", text: "x" }] }, { t: "p", text: "outer text" }] },
+    ]);
+    expect(parseBlocks("<details open><summary>Shown</summary>\nx\n</details>")).toMatchObject([{ t: "fold", expanded: true }]);
+    expect(parseBlocks("<details><summary>One line</summary>body</details>")).toMatchObject([{ t: "fold", title: "One line", closed: true, blocks: [{ t: "p", text: "body" }] }]);
+    expect(parseBlocks("<details><summary>Log</summary>\nline 1\nline 2")).toMatchObject([{ t: "fold", closed: false, blocks: [{ t: "p", text: "line 1\nline 2" }] }]);
+    expect(outline(parseBlocks("Text\n<details>\nx\n</details>"))).toBe("p,fold(p)");
+    expect(outline(parseBlocks("<detailsx>\nx"))).toBe("p");
+  });
+
+  test("`<details>` pairs its own tags only: those in its summary don't count for it, those in a nested fold's summary do", () => {
+    expect(parseBlocks("<details>\n<details><summary>a <details> b</summary>\nx\n</details>\n</details>\nafter")).toMatchObject([
+      { t: "fold", closed: false, blocks: [{ t: "fold", closed: true, blocks: [{ t: "p", text: "x" }] }, { t: "p", text: "</details>\nafter" }] },
+    ]);
+    // A fence left open in a list item ends with the item: the `<details>` after it is a fold.
+    expect(parseBlocks("- item\n  ```\n<details>\nx\n</details>\nafter")).toMatchObject([{ t: "list" }, { t: "fold", closed: true, blocks: [{ t: "p", text: "x" }] }, { t: "p", text: "after" }]);
+  });
+});
+
+describe("`[INFERENCE]`, omp's inline tag", () => {
+  const tag = (raw: string): Inline => ({ t: "tag", name: "inference", raw });
+
+  test("is a tag in any case, but not as a link's text, escaped, in code or as another word", () => {
+    expect(parseInline("the cache is stale [INFERENCE] because")).toEqual([t("the cache is stale "), tag("[INFERENCE]"), t(" because")]);
+    expect(parseInline("[Inference]")).toEqual([tag("[Inference]")]);
+    expect(parseInline("[INFERENCE](https://x.dev) and [INFERENCE] [a](b)")).toEqual([link("https://x.dev", t("INFERENCE")), t(" and "), tag("[INFERENCE]"), t(" "), link("b", t("a"))]);
+    expect(parseInline("[INFERENCE][ref], \\[INFERENCE], `[INFERENCE]`, [INFERENCES], [NOTE]")).toEqual([t("[INFERENCE][ref], [INFERENCE], "), code("[INFERENCE]"), t(", [INFERENCES], [NOTE]")]);
+    expect(parseInline("**sure [INFERENCE]**")).toEqual([strong(t("sure "), tag("[INFERENCE]"))]);
+  });
+
+  test("a link reference definition of its name makes it a reference (`definedTags`)", () => {
+    expect(definedTags("It is [INFERENCE].\n\n[inference]: https://example.com/why")).toBe("inference");
+    expect(definedTags("> [INFERENCE]: quoted")).toBe("inference");
+    expect(definedTags("[INFERENCE] is not a definition, nor is x [inference]: y")).toBe("");
+  });
+});
+
+/** What `Markdown` reads from a text: its blocks, then the inline text of every paragraph, heading, table cell and rich block in them. */
 function parseAll(text: string): number {
   let nodes = 0;
+  const inline = (s: string) => {
+    nodes += parseInline(s).length;
+  };
+  const tree = (list: TreeNode[]) => {
+    for (const n of list) {
+      inline(n.label);
+      walk(n.blocks);
+      tree(n.children);
+    }
+  };
   const walk = (blocks: Block[]) => {
     for (const b of blocks) {
-      if (b.t === "p" || b.t === "h") nodes += parseInline(b.text).length;
-      else if (b.t === "table") for (const cell of [...b.head, ...b.rows.flat()]) nodes += parseInline(cell).length;
+      if (b.t === "p" || b.t === "h") inline(b.text);
+      else if (b.t === "table") for (const cell of [...b.head, ...b.rows.flat()]) inline(cell);
       else if (b.t === "quote") walk(b.blocks);
       else if (b.t === "list") for (const item of b.items) walk(item.blocks);
+      else if (b.t === "callout" || b.t === "fold" || b.t === "div") {
+        inline(b.title);
+        walk(b.blocks);
+      } else if (b.t === "group") {
+        inline(b.title);
+        for (const p of b.panels) {
+          inline(p.title);
+          walk(p.blocks);
+        }
+      } else if (b.t === "steps") for (const s of b.items) walk(s.blocks);
+      else if (b.t === "stats") for (const s of b.tiles) for (const part of [s.before ?? "", s.value, s.label]) inline(part);
+      else if (b.t === "tree") tree(b.nodes);
     }
   };
   walk(parseBlocks(text));
@@ -274,10 +580,41 @@ function parseAll(text: string): number {
 }
 
 describe("whatever an agent wrote, parsing takes linear time", () => {
-  // A linear scan reads 400 KB in about 10 ms; the quadratic ones took from seconds to minutes. The bound leaves room for a slow machine.
-  const LIMIT_MS = 500;
-  const SIZES = [50_000, 400_000];
+  /*
+   * Each case parses 400 KB of a shape once, and 50 KB of it eight times: the same work if parsing is linear
+   * (up to 1.4× for 400 KB, whose tree stays alive for the collector to trace), eight times as much for 400 KB
+   * if it is quadratic, as the scans this guards against were. 400 KB must take under GROWTH× the time of the
+   * eight, which counts as at least FLOOR_MS (the timer's and the collector's noise): what grows faster than
+   * that is caught, even where the quadratic part is a small share at 50 KB. Runs of the same length are slowed
+   * alike by load on the machine, where a short one often runs through a time slice that a long one does not
+   * (with more busy threads than cores, the linear shapes still stayed under 2.4×); and the fastest of three
+   * rounds counts, more while the times say otherwise (up to ROUNDS: a quadratic parse is slow in every one).
+   * CEILING_MS catches what is slow at any size: a linear parse reads 400 KB in 10 to 70 ms, the quadratic
+   * ones took seconds to minutes.
+   */
+  const GROWTH = 2.5;
+  const FLOOR_MS = 3;
+  const ROUNDS = 9;
+  const CEILING_MS = 1500;
   const rep = (unit: string) => (n: number) => unit.repeat(Math.ceil(n / unit.length));
+
+  function expectLinear(make: (n: number) => string, parse: (src: string) => unknown): void {
+    const small = make(50_000);
+    const large = make(400_000);
+    let eightSmall = Number.POSITIVE_INFINITY;
+    let once = Number.POSITIVE_INFINITY;
+    for (let round = 0; round < ROUNDS; round++) {
+      let start = performance.now();
+      for (let k = 0; k < 8; k++) parse(small);
+      eightSmall = Math.min(eightSmall, performance.now() - start);
+      start = performance.now();
+      parse(large);
+      once = Math.min(once, performance.now() - start);
+      if (round >= 2 && (once < GROWTH * Math.max(eightSmall, FLOOR_MS) || once >= CEILING_MS)) break;
+    }
+    expect(once).toBeLessThan(GROWTH * Math.max(eightSmall, FLOOR_MS));
+    expect(once).toBeLessThan(CEILING_MS);
+  }
 
   // `plain`: no markup is there to read, so the whole text comes out as it went in
   const inlineCases: Record<string, { make: (n: number) => string; plain?: boolean }> = {
@@ -307,23 +644,21 @@ describe("whatever an agent wrote, parsing takes linear time", () => {
     "[*`$_~<!\\ a": { make: rep("[*`$_~<!\\ a") },
     "![a]($\\(`*_<http://": { make: rep("![a]($\\(`*_<http://") },
     "unclosed emphasis chained to its closers": { make: (n) => `${"_a ".repeat(n / 6)}${"_".repeat(n / 2)}` },
+    "[INFERENCE": { make: rep("[INFERENCE"), plain: true },
+    "[INFERENCE] ": { make: rep("[INFERENCE] ") },
   };
   for (const [name, { make, plain }] of Object.entries(inlineCases)) {
     test(`inline: ${name}`, () => {
-      for (const n of SIZES) {
-        const src = make(n);
-        const start = performance.now();
-        const nodes = parseInline(src);
-        expect(performance.now() - start).toBeLessThan(LIMIT_MS);
-        if (plain) expect(nodes).toEqual([t(src)]);
+      expectLinear(make, parseInline);
+      if (plain) {
+        const src = make(400_000);
+        expect(parseInline(src)).toEqual([t(src)]);
       }
     });
   }
 
   test("inline: a long run of letters between dollars is one formula", () => {
-    const start = performance.now();
     expect(parseInline(`$${"a".repeat(400_000)}$`)).toEqual([{ t: "math", tex: "a".repeat(400_000), display: false }]);
-    expect(performance.now() - start).toBeLessThan(LIMIT_MS);
   });
 
   test("inline: blanks before a hard break and one line per word keep their text", () => {
@@ -349,15 +684,33 @@ describe("whatever an agent wrote, parsing takes linear time", () => {
     "many quote lines": rep("> quoted line\n"),
     "many short paragraphs": rep("para text\n\n"),
     "many headings": rep("# Head *x*\n"),
+    "directive openers never closed": rep(":::note\n"),
+    "directive openers with text never closed": rep(":::note Title\ntext\n"),
+    "closers only": rep(":::\n"),
+    "openers and closers of mixed colon counts": rep("::::note\n:::tip\n:::::\n::::::aside\n:::\n"),
+    "openers of ever more colons, then one closer": (n) => `${Array.from({ length: Math.ceil(Math.sqrt(n)) }, (_, i) => `${":".repeat(3 + i)}note`).join("\n")}\n:::`,
+    "tabs in a row": rep(":::tab A\nx\n:::\n"),
+    "unclosed tabs, one in the next": rep(":::tab A\n"),
+    "steps, stats and trees": rep(":::steps\n- ✓ a\n:::\n:::stats\n- 1 → 2 · a\n:::\n:::tree\n- a/\n  - b\n:::\n"),
+    "a stat of many arrows": (n) => `:::stats\n- ${"1 → ".repeat(n / 4)}\n:::`,
+    "a fence never closed inside a directive": (n) => `:::note\n\`\`\`\n${":::\n".repeat(n / 4)}`,
+    "details never closed": rep("<details>\n"),
+    "details tags on one line": (n) => "<details>".repeat(n / 9),
+    "details tags without their >": (n) => `<details>\n${"<details x ".repeat(n / 11)}`,
+    "a summary of unclosed tags": (n) => `<details><summary>${"<a".repeat(n / 2)}</summary>\nx`,
+    "alert lines": rep("> [!NOTE] x\n"),
+    "quote markers, then an alert's head being written": (n) => `${"> ".repeat(n / 2)}[!NO`,
+    "quote markers before a tag's link definition": (n) => `${"> ".repeat(n / 2)}[inference]: x`,
+    "a paragraph of colon lines": rep(":a\n"),
   };
   for (const [name, make] of Object.entries(blockCases)) {
-    test(`blocks: ${name}`, () => {
-      for (const n of SIZES) {
-        const src = make(n);
-        const start = performance.now();
-        parseAll(src);
-        expect(performance.now() - start).toBeLessThan(LIMIT_MS);
-      }
-    });
+    // What `Markdown` reads of a message while it streams and once it is whole.
+    test(`blocks: ${name}`, () =>
+      expectLinear(make, (src) => {
+        const shown = streamingShown(src);
+        parseAll(shown);
+        if (shown !== src) parseAll(src);
+        definedTags(src);
+      }));
   }
 });

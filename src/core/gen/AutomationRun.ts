@@ -15,6 +15,6 @@ worktreeMode?: AutomationWorktreeMode,
  */
 error?: string, 
 /**
- * The GitHub event or the text that started it (hosts ≥ 0.9.11).
+ * The GitHub event or the text that started it (hosts ≥ 0.10.0).
  */
 event?: AutomationEvent, };

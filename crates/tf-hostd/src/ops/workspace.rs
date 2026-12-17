@@ -1,13 +1,17 @@
-//! `workspace.*`, `tab.*` and `pane.close` methods (herdr layout) and the herdr → `ApiError`
-//! mapping shared with `worktree.*` and `term.*`.
+//! `workspace.*`, `tab.*` and `pane.*` methods (herdr layout) and the herdr → `ApiError` mapping
+//! shared with `worktree.*` and `term.*`.
 //!
-//! Closing the last pane of the last tab (or the last tab) closes the workspace: herdr does that
-//! itself and only refuses (`confirmation_required`) when it would close a worktree group.
+//! Closing goes through [`close`]: herdr closes a workspace with its last pane or tab, but a
+//! repository's main checkout workspace closes alone, never with the linked worktree workspaces
+//! herdr groups under it (`workspace.close` with `group` is the one explicit group close).
+
+pub mod close;
 
 use serde_json::Value;
 use tf_herdr::HerdrError;
 use tf_proto::{ApiError, Empty, HostMethod, WorkspaceCreateParams, WorkspaceRef};
 
+use self::close::Target;
 use crate::clients::ClientHandle;
 use crate::ops::fs::resolve_path;
 use crate::ops::{herdr_err, to_value, Ctx};
@@ -24,9 +28,14 @@ pub async fn handle(ctx: &Ctx, req: HostMethod, _client: &ClientHandle) -> Resul
             ctx.state.refresh();
             to_value(Empty {})
         }
-        HostMethod::WorkspaceClose(p) => {
-            ctx.herdr.workspace_close(&p.workspace_id, p.group).await.map_err(map_herdr)?;
+        HostMethod::WorkspaceClose(p) if p.group => {
+            ctx.herdr.workspace_close(&p.workspace_id, true).await.map_err(map_herdr)?;
             ctx.state.refresh();
+            to_value(Empty {})
+        }
+        // Apps before 0.10.0 asked first: these close what runs without asking.
+        HostMethod::WorkspaceClose(p) => {
+            close::close(ctx, Target::Workspace(&p.workspace_id), false).await?;
             to_value(Empty {})
         }
         HostMethod::TabRename(p) => {
@@ -39,29 +48,18 @@ pub async fn handle(ctx: &Ctx, req: HostMethod, _client: &ClientHandle) -> Resul
             to_value(Empty {})
         }
         HostMethod::TabClose(p) => {
-            ctx.herdr.tab_close(&p.tab_id).await.map_err(|e| map_close(e, "tab"))?;
-            ctx.state.refresh();
+            close::close(ctx, Target::Tab(&p.tab_id), false).await?;
             to_value(Empty {})
         }
         HostMethod::PaneClose(p) => {
-            ctx.herdr.pane_close(&p.pane_id).await.map_err(|e| map_close(e, "pane"))?;
-            ctx.state.refresh();
+            close::close(ctx, Target::Pane(&p.pane_id), false).await?;
             to_value(Empty {})
         }
+        HostMethod::PaneCloseOrAsk(p) => to_value(close::close(ctx, Target::Pane(&p.id), !p.stop).await?),
+        HostMethod::TabCloseOrAsk(p) => to_value(close::close(ctx, Target::Tab(&p.id), !p.stop).await?),
+        HostMethod::WorkspaceCloseOrAsk(p) => to_value(close::close(ctx, Target::Workspace(&p.id), !p.stop).await?),
         other => Err(ApiError::new("unknown_method", format!("{} is not a workspace/tab/pane method", other.name()))),
     }
-}
-
-/// `tab.close` / `pane.close` errors: herdr refuses with `confirmation_required` when the close
-/// would take down the workspace and with it a whole worktree group.
-fn map_close(e: HerdrError, what: &str) -> ApiError {
-    if e.code == "confirmation_required" {
-        return ApiError::new("confirmation_required", format!("closing this {what} would close its workspace and the whole worktree group"))
-            .with_hint(format!(
-                "It is the last {what} of a repository workspace that has linked worktree workspaces. Close the workspace group explicitly (Close workspace → whole group) if that is intended."
-            ));
-    }
-    map_herdr(e)
 }
 
 /// Validates `cwd` (herdr silently falls back to `$HOME` for missing paths) and creates an
@@ -97,7 +95,7 @@ pub(crate) fn existing_dir(input: &str) -> Result<String, ApiError> {
 
 /// herdr errors with workspace/worktree-specific codes and hints. Codes beyond the generic
 /// `herdr_error`: `untrusted_repo`, `branch_in_use`, `path_exists`, `dirty_worktree`,
-/// `not_git_repo`, `group_close_required`.
+/// `not_git_repo`.
 pub(crate) fn map_herdr(e: HerdrError) -> ApiError {
     use tf_herdr::code;
     let msg = e.message.clone();
@@ -121,10 +119,6 @@ pub(crate) fn map_herdr(e: HerdrError) -> ApiError {
         }
         code::NOT_GIT_WORKTREE => {
             return ApiError::new("not_git_repo", clean).with_hint("Pick a folder inside a git repository.");
-        }
-        code::WORKSPACE_GROUP_CLOSE_REQUIRED => {
-            return ApiError::new("group_close_required", clean)
-                .with_hint("This repository workspace has linked worktree workspaces. Close the whole group.");
         }
         code::WORKTREE_CREATE_FAILED if lower.contains("already exists") => {
             return ApiError::new("path_exists", clean).with_hint("The checkout folder already exists. Choose another path or branch name.");
@@ -168,20 +162,8 @@ mod tests {
         let e = map_herdr(he("dirty_worktree_requires_force", "fatal: '/root/.herdr/worktrees/tf-lab-repo/feat-y' contains modified or untracked files, use --force to delete it"));
         assert_eq!(e.code, "dirty_worktree");
         assert_eq!(map_herdr(he("not_git_worktree", "Herdr worktree actions require a path inside a Git work tree")).code, "not_git_repo");
-        assert_eq!(map_herdr(he("workspace_group_close_required", "workspace has linked worktree workspaces; use --group")).code, "group_close_required");
         assert_eq!(map_herdr(he("worktree_create_failed", "fatal: '/x/feat-x' already exists")).code, "path_exists");
         assert_eq!(map_herdr(he("workspace_not_found", "no workspace w9")).code, "not_found");
-    }
-
-    #[test]
-    fn maps_tab_and_pane_close_errors() {
-        // herdr src/app/api/tabs.rs / panes.rs messages
-        let e = map_close(he("confirmation_required", "closing this tab would close a worktree group"), "tab");
-        assert_eq!(e.code, "confirmation_required");
-        assert!(e.message.contains("worktree group") && e.hint.unwrap().contains("whole group"));
-        assert_eq!(map_close(he("confirmation_required", "closing this pane would close a worktree group"), "pane").code, "confirmation_required");
-        assert_eq!(map_close(he("tab_not_found", "tab w9:t9 not found"), "tab").code, "not_found");
-        assert_eq!(map_close(he("pane_not_found", "pane w9:p9 not found"), "pane").code, "not_found");
     }
 
     #[test]

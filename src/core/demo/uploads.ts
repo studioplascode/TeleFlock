@@ -80,6 +80,11 @@ export class DemoUploads {
     }
   }
 
+  /** A finished upload, for methods that take its id (`skills.inspectArchive`). */
+  finishedFile(id: string): UploadFinished | undefined {
+    return this.finished.get(id);
+  }
+
   private upload(id: string): Upload {
     const u = this.running.get(id);
     if (!u) throw apiError("not_found", `upload ${id} is gone`, { hint: "Start the upload again" });

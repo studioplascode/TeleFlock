@@ -40,7 +40,14 @@ export class DemoTools {
       // herdr 0.9.6 is installed; the running server (`herdrHealth`, ./herdrHealth) still is 0.9.5
       this.releases = { omp: { latest: "18.12.6" }, herdr: { latest: "0.9.6" } };
       const herdrNote = "The herdr server keeps running 0.9.5 until it restarts; agents keep running.";
-      this.s = { auto: true, omp: tool("omp", "18.12.3", { latest: "18.12.6" }), herdr: tool("herdr", "0.9.6", { updatedAt: now - 26 * 60 * MIN, note: herdrNote }), nextCheckAt: now + 2 * MIN };
+      // forge plays a current tf-hostd (≥ 0.10.0): idle agents restart onto a newer omp when messaged.
+      this.s = {
+        auto: true,
+        omp: tool("omp", "18.12.3", { latest: "18.12.6" }),
+        herdr: tool("herdr", "0.9.6", { updatedAt: now - 26 * 60 * MIN, note: herdrNote }),
+        nextCheckAt: now + 2 * MIN,
+        restartIdle: true,
+      };
     } else {
       const managed = "Installed with Homebrew: run `brew update && brew upgrade herdr`.";
       this.releases = { omp: { latest: "18.12.3" }, herdr: { latest: "0.9.5", managed } };
@@ -59,9 +66,14 @@ export class DemoTools {
 
   async call(method: string, p: Record<string, unknown>): Promise<ToolUpdates> {
     if (method === "host.toolsConfig") {
-      if (typeof p.auto !== "boolean") throw apiError("invalid_params", "missing auto");
-      this.s = { ...this.s, auto: p.auto, nextCheckAt: p.auto ? this.clock.now() + 2 * MIN : undefined };
-      this.schedule();
+      // studio-pc plays a host before 0.10.0, which knows `auto` alone.
+      const restartIdle = this.s.restartIdle !== undefined && typeof p.restartIdle === "boolean" ? p.restartIdle : undefined;
+      if (typeof p.auto !== "boolean" && restartIdle === undefined) throw apiError("invalid_params", this.s.restartIdle === undefined ? "missing auto" : "nothing to change: give auto or restartIdle");
+      if (restartIdle !== undefined) this.s = { ...this.s, restartIdle };
+      if (typeof p.auto === "boolean") {
+        this.s = { ...this.s, auto: p.auto, nextCheckAt: p.auto ? this.clock.now() + 2 * MIN : undefined };
+        this.schedule();
+      }
       this.onChange(this.s, null);
       return this.s;
     }

@@ -18,9 +18,20 @@ use super::cdp;
 
 /// A browser that has not opened its DevTools port by then is given up.
 const START_TIMEOUT: Duration = Duration::from_secs(30);
-/// After `Browser.close`, then after SIGTERM: how long it may take to exit.
-const CLOSE_GRACE: Duration = Duration::from_secs(5);
+/// After `Browser.close`: how long it may take to save its session and exit (a slow computer
+/// with many tabs takes seconds; a kill would lose what it had not saved yet).
+const CLOSE_GRACE: Duration = Duration::from_secs(12);
+/// After SIGTERM, then after a kill: how long it may take to exit.
 const TERM_GRACE: Duration = Duration::from_secs(3);
+const KILL_GRACE: Duration = Duration::from_secs(5);
+/// After it exited: how long its profile may stay held (its lock released, the files closed)
+/// before the next launch.
+const RELEASE_WAIT: Duration = Duration::from_secs(5);
+/// Chrome's exit codes when the profile belongs to another browser process: it handed its
+/// command line to that one (`CHROME_RESULT_CODE_NORMAL_EXIT_PROCESS_NOTIFIED`; Windows says
+/// nothing on stderr then) or found the profile in use (`CHROME_RESULT_CODE_PROFILE_IN_USE`).
+const EXIT_PROCESS_NOTIFIED: i32 = 24;
+const EXIT_PROFILE_IN_USE: i32 = 21;
 /// Lines of the browser's stderr kept for error messages.
 const TAIL_LINES: usize = 30;
 /// Chrome's exit code when the organization's policy disallows what it was started for
@@ -34,8 +45,20 @@ pub(super) enum SpawnError {
     /// The organization's policy refuses this browser remote control ([`policy_refusal`]): it was
     /// stopped at once instead of waited for until [`START_TIMEOUT`].
     Blocked,
+    /// Another browser process still had the profile: the launch handed itself over to it and
+    /// ended ([`handed_over`]). What it said, for the message.
+    ProfileBusy(String),
     /// Anything else: what happened, for the message.
     Failed(String),
+}
+
+/// An early exit (its code, what it said) means the profile belonged to another browser
+/// process: Chromium hands a launch over to the process that has the profile and ends (Linux and
+/// macOS say so on stderr; Windows only with the exit code), or ends when that one does not
+/// answer. A switch between headless and its own window must then wait for the old process,
+/// never run on a fresh session.
+pub(super) fn handed_over(code: Option<i32>, said: &str) -> bool {
+    matches!(code, Some(EXIT_PROCESS_NOTIFIED | EXIT_PROFILE_IN_USE)) || said.contains("Opening in existing browser session")
 }
 
 /// A line of the browser's stderr saying the organization's policy refuses it remote control.
@@ -180,6 +203,8 @@ pub(super) struct Proc {
     pub ws_url: String,
     pub headed: bool,
     pub started: Instant,
+    /// Its user data dir.
+    profile: std::path::PathBuf,
     tail: Arc<Mutex<VecDeque<String>>>,
 }
 
@@ -274,6 +299,7 @@ pub(super) async fn spawn(exe: &Path, args: &[String], profile: &Path, headed: b
         });
     }
     let deadline = Instant::now() + START_TIMEOUT;
+    let profile = profile.to_path_buf();
     loop {
         if let Ok(Some(st)) = child.try_wait() {
             // Give the stderr reader a moment to take the last lines.
@@ -283,24 +309,25 @@ pub(super) async fn spawn(exe: &Path, args: &[String], profile: &Path, headed: b
                 log::warn!("browser {pid}: the organization's policy refuses it ({}){}", describe_exit(&st), if said.is_empty() { String::new() } else { format!(": {said}") });
                 return Err(SpawnError::Blocked);
             }
-            if said.contains("Opening in existing browser session") {
-                return Err(failed("another browser process uses the TeleFlock profile".into()));
+            if handed_over(st.code(), &said) {
+                log::warn!("browser {pid}: another browser process still has the profile ({})", describe_exit(&st));
+                return Err(SpawnError::ProfileBusy(format!("another browser process uses the TeleFlock profile ({})", describe_exit(&st))));
             }
             return Err(failed(format!("it ended at once ({}){}", describe_exit(&st), if said.is_empty() { String::new() } else { format!(": {said}") })));
         }
         if refused.load(Ordering::Acquire) {
             // It runs on without a DevTools port: nothing to wait for.
             log::warn!("browser {pid}: the organization's policy disallows remote debugging; stopping it");
-            let mut p = Proc { child, pid, port: 0, ws_url: String::new(), headed, started: Instant::now(), tail };
+            let mut p = Proc { child, pid, port: 0, ws_url: String::new(), headed, started: Instant::now(), profile, tail };
             kill(&mut p).await;
             return Err(SpawnError::Blocked);
         }
         if let Some((port, path)) = std::fs::read_to_string(&port_file).ok().as_deref().and_then(parse_active_port) {
             log::info!("browser {pid}: DevTools on 127.0.0.1:{port} ({})", if headed { "own window" } else { "headless" });
-            return Ok(Proc { child, pid, port, ws_url: format!("ws://127.0.0.1:{port}{path}"), headed, started: Instant::now(), tail });
+            return Ok(Proc { child, pid, port, ws_url: format!("ws://127.0.0.1:{port}{path}"), headed, started: Instant::now(), profile, tail });
         }
         if Instant::now() >= deadline {
-            let mut p = Proc { child, pid, port: 0, ws_url: String::new(), headed, started: Instant::now(), tail };
+            let mut p = Proc { child, pid, port: 0, ws_url: String::new(), headed, started: Instant::now(), profile, tail };
             let said = p.tail();
             kill(&mut p).await;
             return Err(failed(format!("it did not open its DevTools port within {} s{}", START_TIMEOUT.as_secs(), if said.is_empty() { String::new() } else { format!(": {said}") })));
@@ -309,15 +336,33 @@ pub(super) async fn spawn(exe: &Path, args: &[String], profile: &Path, headed: b
     }
 }
 
-/// Stops the browser: `Browser.close` (a clean exit: no "restore pages?" next time; the next
-/// start restores its session), then SIGTERM, then a kill; then whatever is left of its process
-/// group.
+/// Stops the browser: `Browser.close` (a clean exit: it saves its session, no "restore pages?"
+/// next time; the next start restores it), then SIGTERM, then a kill; then whatever is left of its
+/// process group. Returns once its profile is free again (its lock released), so the next launch
+/// never meets it there: Chromium would hand that launch over to the old process and end.
 pub(super) async fn stop(mut p: Proc) {
+    let t = Instant::now();
     if cdp::close_browser(&p.ws_url).await.is_ok() && tokio::time::timeout(CLOSE_GRACE, p.child.wait()).await.is_ok() {
         reap_group(p.pid);
-        return;
+        log::info!("browser {}: closed in {} ms", p.pid, t.elapsed().as_millis());
+    } else {
+        log::warn!("browser {}: did not close within {} s; ending it", p.pid, CLOSE_GRACE.as_secs());
+        kill(&mut p).await;
     }
-    kill(&mut p).await;
+    wait_released(&p.profile, RELEASE_WAIT).await;
+}
+
+/// Waits (at most `limit`) until no browser process holds `profile` any more.
+pub(super) async fn wait_released(profile: &Path, limit: Duration) -> bool {
+    let deadline = Instant::now() + limit;
+    while profile_in_use(profile) {
+        if Instant::now() >= deadline {
+            log::warn!("browser: {} is still held by a browser process after {} s", profile.display(), limit.as_secs());
+            return false;
+        }
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    true
 }
 
 async fn kill(p: &mut Proc) {
@@ -333,7 +378,7 @@ async fn kill(p: &mut Proc) {
         }
     }
     let _ = p.child.start_kill();
-    let _ = tokio::time::timeout(CLOSE_GRACE, p.child.wait()).await;
+    let _ = tokio::time::timeout(KILL_GRACE, p.child.wait()).await;
     reap_group(p.pid);
 }
 

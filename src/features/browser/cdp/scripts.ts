@@ -24,6 +24,44 @@ export const SELECTION_SCRIPT = `/*tf:selection*/(() => {
   return s ? String(s) : "";
 })()`;
 
+/** The binding the Chrome Web Store hook calls (`Runtime.addBinding` on the store's tabs only). */
+export const STORE_BINDING = "__teleflockStoreInstall";
+
+/**
+ * The Chrome Web Store's own "Add to Chrome", routed to the panel. The store asks the browser to
+ * show its install prompt (`chrome.webstorePrivate.beginInstallWithManifest3`), which a headless
+ * browser never shows: its button would spin for good. This runs in the store page's main world
+ * (`Page.addScriptToEvaluateOnNewDocument` with `runImmediately`, on the store's tabs only, unlike
+ * the other scripts here): an install attempt names its extension to the panel through the binding
+ * and answers the store "cancelled" at once, and the panel offers its own Add dialog. The store's
+ * API object may come after the document starts: it is looked for again for a while.
+ */
+export const STORE_HOOK_SCRIPT = `/*tf:storehook*/(() => {
+  const hook = () => {
+    const wp = globalThis.chrome && globalThis.chrome.webstorePrivate;
+    const send = globalThis.${STORE_BINDING};
+    if (!wp || typeof send !== "function") return false;
+    if (wp.__teleflock) return true;
+    Object.defineProperty(wp, "__teleflock", { value: true });
+    wp.beginInstallWithManifest3 = function (details, callback) {
+      try {
+        send(JSON.stringify({ id: String((details && details.id) || "") }));
+      } catch {}
+      if (typeof callback === "function") {
+        setTimeout(() => callback("user_cancelled"), 0);
+        return undefined;
+      }
+      return Promise.resolve("user_cancelled");
+    };
+    return true;
+  };
+  if (hook()) return;
+  let tries = 0;
+  const again = setInterval(() => {
+    if (hook() || ++tries > 100) clearInterval(again);
+  }, 100);
+})()`;
+
 /** The CSS cursor at a viewport point (`auto` resolves to `text` over editable text, else `default`). */
 export function cursorScript(x: number, y: number): string {
   return `/*tf:cursor*/((x, y) => {

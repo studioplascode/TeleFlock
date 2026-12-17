@@ -3,7 +3,7 @@ use std::path::{Path, PathBuf};
 use serde_json::json;
 use tf_proto::{AutomationRun, AutomationRunStatus, AutomationTrigger, UsageKeyStat, UsageModelStat, UsageStat, WrappedPr};
 
-use super::code::{is_lock_file, merge_prs, parse_log, parse_prs, pr_failure, PrOutcome};
+use super::code::{is_lock_file, merge_prs, parse_log, parse_mrs, parse_prs, pr_failure, PrOutcome};
 use super::{count_runs, crew_from, models_from, window_end, work_dirs};
 
 const H: i64 = 3_600_000;
@@ -93,6 +93,33 @@ fn prs_merged_in_the_window_with_their_repository() {
 }
 
 #[test]
+fn gitlab_merge_requests_merged_in_the_window() {
+    // GitLab's `GET /projects/:id/merge_requests?state=merged&author_username=…` (sanitized).
+    let v = json!([
+        {"id": 901, "iid": 7, "project_id": 42, "title": "Rate limiter", "state": "merged", "merged_at": "2026-10-28T09:30:00.000Z", "web_url": "https://gitlab.com/acme/gateway/-/merge_requests/7"},
+        {"id": 900, "iid": 6, "project_id": 42, "title": "Too early", "state": "merged", "merged_at": "2026-10-25T10:00:00.000Z", "web_url": "https://gitlab.com/acme/gateway/-/merge_requests/6"},
+        {"id": 899, "iid": 5, "project_id": 42, "title": "No merge time", "state": "merged", "merged_at": null, "web_url": "https://gitlab.com/acme/gateway/-/merge_requests/5"}
+    ]);
+    let since = "2026-10-26T00:00:00Z".parse::<jiff::Timestamp>().unwrap().as_millisecond();
+    let mrs = parse_mrs(&v, "acme/gateway", since, since + 7 * 24 * H);
+    let got: Vec<(u64, &str, &str, Option<tf_proto::Forge>)> = mrs.iter().map(|p| (p.number, p.repo.as_str(), p.title.as_str(), p.forge)).collect();
+    assert_eq!(got, vec![(7, "acme/gateway", "Rate limiter", Some(tf_proto::Forge::Gitlab))]);
+}
+
+#[test]
+fn gitlab_and_github_say_what_is_missing_each() {
+    let (prs, note) = merge_prs(vec![("app".into(), PrOutcome::Merged(vec![pr("u/1", 10)])), ("gateway".into(), PrOutcome::NoGlab)]);
+    assert_eq!(prs.map(|p| p.len()), Some(1), "GitHub's answer still counts");
+    assert!(note.unwrap().contains("GitLab CLI (glab) is missing"));
+    let (prs, note) = merge_prs(vec![("app".into(), PrOutcome::SignedOut), ("gateway".into(), PrOutcome::GlabSignedOut)]);
+    assert_eq!(prs, None);
+    let note = note.unwrap();
+    assert!(note.contains("gh auth login") && note.contains("glab is not signed in"), "{note}");
+    let (_, note) = merge_prs(vec![("gateway".into(), PrOutcome::GitlabFailed("502".into())), ("svc".into(), PrOutcome::GitlabFailed("x".into()))]);
+    assert_eq!(note.as_deref(), Some("GitLab did not answer for gateway, svc."));
+}
+
+#[test]
 fn gh_failures_are_told_apart() {
     assert_eq!(pr_failure("none of the git remotes configured for this repository point to a known GitHub host"), PrOutcome::NotGitHub);
     assert_eq!(pr_failure("To get started with GitHub CLI, please run:  gh auth login"), PrOutcome::SignedOut);
@@ -100,7 +127,7 @@ fn gh_failures_are_told_apart() {
 }
 
 fn pr(url: &str, merged_at: i64) -> WrappedPr {
-    WrappedPr { url: url.into(), number: 1, title: String::new(), repo: String::new(), merged_at }
+    WrappedPr { url: url.into(), number: 1, title: String::new(), repo: String::new(), merged_at, forge: None }
 }
 
 #[test]

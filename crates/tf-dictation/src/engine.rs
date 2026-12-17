@@ -40,8 +40,22 @@ impl Strings {
     }
 }
 
+/// How a recognizer searches for the text of an utterance.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub enum Search {
+    /// The best token at each step: the fastest; no hotwords.
+    Greedy,
+    /// sherpa-onnx's modified beam search keeping `paths` hypotheses, for a NeMo transducer with
+    /// its BPE vocabulary (`Model::vocab`): a decode may carry hotwords, each token of a phrase
+    /// being matched boosted by `score` (log-probability).
+    Hotwords { paths: i32, score: f32 },
+}
+
 pub struct Recognizer {
     ptr: *const sys::OfflineRecognizer,
+    /// Created for hotwords ([`Search::Hotwords`]): only then may a stream carry them (any other
+    /// recognizer has no BPE encoder, and sherpa-onnx would dereference it).
+    hotwords: bool,
 }
 
 // SAFETY: sherpa-onnx's offline recognizer is immutable after creation; decoding works on a
@@ -51,8 +65,9 @@ unsafe impl Sync for Recognizer {}
 
 impl Recognizer {
     /// Loads `model` from `dir`. `language`: an ISO 639-1 code for models that take one (none
-    /// = let the model detect it, where it can).
-    pub fn load(model: &Model, dir: &Path, language: Option<&str>, threads: usize) -> Result<Self, VoiceError> {
+    /// = let the model detect it, where it can). [`Search::Hotwords`] needs a NeMo transducer
+    /// whose vocabulary is in `dir` (sherpa-onnx ends the process when that file is missing).
+    pub fn load(model: &Model, dir: &Path, language: Option<&str>, threads: usize, search: Search) -> Result<Self, VoiceError> {
         let mut s = Strings::default();
         // SAFETY: an all-zero config is the documented "unset" state of every field.
         let mut c: sys::OfflineRecognizerConfig = unsafe { std::mem::zeroed() };
@@ -60,7 +75,21 @@ impl Recognizer {
         c.feat_config.feature_dim = 80;
         c.model_config.num_threads = threads.clamp(1, 8) as i32;
         c.model_config.provider = s.add("cpu");
-        c.decoding_method = s.add("greedy_search");
+        match search {
+            Search::Greedy => c.decoding_method = s.add("greedy_search"),
+            Search::Hotwords { paths, score } => {
+                let vocab = model.vocab.as_ref().map(|v| dir.join(v.file.name)).filter(|p| model.kind == Kind::NemoTransducer && p.is_file());
+                let Some(vocab) = vocab else {
+                    return Err(VoiceError::Model(format!("{} can't take hotwords (no vocabulary in {})", model.name, dir.display())));
+                };
+                c.decoding_method = s.add("modified_beam_search");
+                c.max_active_paths = paths.max(1);
+                c.hotwords_score = score;
+                // Hotwords are plain words, encoded with the model's own SentencePiece vocabulary.
+                c.model_config.modeling_unit = s.add("bpe");
+                c.model_config.bpe_vocab = s.add(&vocab.to_string_lossy());
+            }
+        }
         let m = &mut c.model_config;
         match model.kind {
             Kind::NemoTransducer => {
@@ -99,18 +128,23 @@ impl Recognizer {
         if ptr.is_null() {
             return Err(VoiceError::Model(format!("the speech engine couldn't load {} (files in {})", model.name, dir.display())));
         }
-        Ok(Self { ptr })
+        Ok(Self { ptr, hotwords: matches!(search, Search::Hotwords { .. }) })
     }
 
-    /// Text of one utterance (16 kHz mono).
-    pub fn decode(&self, samples: &[f32]) -> String {
+    /// Text of one utterance (16 kHz mono). `hotwords`: sherpa-onnx's phrases for it
+    /// ([`crate::hotwords::encode`]), used by a recognizer loaded for them, ignored by others.
+    pub fn decode(&self, samples: &[f32], hotwords: Option<&CStr>) -> String {
         if samples.is_empty() {
             return String::new();
         }
-        // SAFETY: the stream is created, used and destroyed here; the samples outlive the calls;
-        // the JSON string is freed with its own destroy function after it was copied.
+        // SAFETY: the stream is created, used and destroyed here; the samples and the hotwords
+        // outlive the calls; the JSON string is freed with its own destroy function after it was
+        // copied. Hotwords go only to a recognizer created for them.
         unsafe {
-            let stream = sys::SherpaOnnxCreateOfflineStream(self.ptr);
+            let stream = match hotwords.filter(|_| self.hotwords) {
+                Some(h) => sys::SherpaOnnxCreateOfflineStreamWithHotwords(self.ptr, h.as_ptr()),
+                None => sys::SherpaOnnxCreateOfflineStream(self.ptr),
+            };
             if stream.is_null() {
                 return String::new();
             }
@@ -339,6 +373,169 @@ mod tests {
         assert!(late <= 0.1, "the utterance starts {late:.2} s after the speech: its first words are lost");
         assert!(samples.len() >= SAMPLE_RATE as usize, "{} samples", samples.len());
         assert!(vad.pop().is_none());
+    }
+
+    /// Lab measurement, not part of the suite: hotwords on a real model. `TF_HOTWORDS_BENCH=<dir>`
+    /// holds `model/` (Parakeet TDT 0.6B v3 with `bpe.vocab`), `samples/<name>.wav` with
+    /// `<name>.txt` (what was said, written as it should come out) and optionally `<name>.terms`
+    /// (vocabulary terms it holds, one per line), and `<list>.txt` term lists (best first). Each
+    /// configuration of `TF_HOTWORDS_CONFIGS` (`;`-separated: `greedy`, `beam:<paths>`,
+    /// `hw:<paths>:<score>:<list>`) decodes every sample: decode time, word error rate (lower
+    /// case, identifiers split into words), the terms that came out verbatim, and list phrases
+    /// that came out though not said. Writes `<dir>/results.json`.
+    ///
+    /// `cargo test -p tf-dictation --features engine --release --lib -- --ignored hotword_bench --nocapture`
+    #[test]
+    #[ignore = "needs a model and recordings (lab)"]
+    fn hotword_bench() {
+        let dir = std::path::PathBuf::from(std::env::var("TF_HOTWORDS_BENCH").expect("TF_HOTWORDS_BENCH=<dir>"));
+        let configs = std::env::var("TF_HOTWORDS_CONFIGS").unwrap_or_else(|_| "greedy;beam:4;hw:4:1.5:hotwords".into());
+        let model = crate::catalog::find("parakeet-tdt-0.6b-v3").unwrap();
+        let mut samples: Vec<(String, Vec<f32>, String, Vec<String>)> = std::fs::read_dir(dir.join("samples"))
+            .unwrap()
+            .flatten()
+            .map(|e| e.path())
+            .filter(|p| p.extension().is_some_and(|x| x == "wav"))
+            .map(|p| {
+                let read = |ext: &str| std::fs::read_to_string(p.with_extension(ext)).unwrap_or_default();
+                let terms = read("terms").lines().map(str::trim).filter(|l| !l.is_empty()).map(str::to_owned).collect();
+                (p.file_stem().unwrap().to_string_lossy().into_owned(), crate::audio::read_wav_16k(&p).unwrap(), read("txt").trim().to_owned(), terms)
+            })
+            .collect();
+        samples.sort_by(|a, b| a.0.cmp(&b.0));
+        let audio_secs: f64 = samples.iter().map(|s| s.1.len() as f64 / f64::from(SAMPLE_RATE)).sum();
+        let mut report = Vec::new();
+        for config in configs.split(';').map(str::trim).filter(|c| !c.is_empty()) {
+            let parts: Vec<&str> = config.split(':').collect();
+            let (search, list) = match parts[0] {
+                "greedy" => (Search::Greedy, None),
+                "beam" => (Search::Hotwords { paths: parts[1].parse().unwrap(), score: 1.5 }, None),
+                "hw" => (Search::Hotwords { paths: parts[1].parse().unwrap(), score: parts[2].parse().unwrap() }, Some(parts[3])),
+                other => panic!("unknown configuration {other}"),
+            };
+            let phrases = list.map(|l| {
+                let terms: Vec<String> = std::fs::read_to_string(dir.join(format!("{l}.txt"))).unwrap().lines().map(str::to_owned).collect();
+                crate::hotwords::phrases(&terms)
+            });
+            let encoded = phrases.as_ref().map(|p| CString::new(p.join("/")).unwrap());
+            let t0 = std::time::Instant::now();
+            let rec = Recognizer::load(model, &dir.join("model"), None, crate::threads(), search).unwrap();
+            let load_ms = t0.elapsed().as_millis();
+            // Warm-up (onnxruntime's first run allocates).
+            rec.decode(&samples[0].1, encoded.as_deref());
+            let (mut decode_secs, mut errors, mut words, mut hits, mut wanted, mut false_hits) = (0f64, 0usize, 0usize, 0usize, 0usize, 0usize);
+            let mut rows = Vec::new();
+            for (name, audio, said, terms) in &samples {
+                let t = std::time::Instant::now();
+                let heard = rec.decode(audio, encoded.as_deref());
+                let secs = t.elapsed().as_secs_f64();
+                decode_secs += secs;
+                let (e, n) = word_errors(said, &heard);
+                errors += e;
+                words += n;
+                let got: Vec<&String> = terms.iter().filter(|t| heard.contains(t.as_str())).collect();
+                hits += got.len();
+                wanted += terms.len();
+                let inserted: Vec<&String> = phrases.iter().flatten().filter(|p| heard.contains(p.as_str()) && !said.contains(p.as_str())).collect();
+                false_hits += inserted.len();
+                println!("{config:>18} {name:<14} {:>5} ms  {e}/{n}  terms {}/{}  {heard}", (secs * 1000.0) as u64, got.len(), terms.len());
+                if !inserted.is_empty() {
+                    println!("{:>18} {:<14} inserted {inserted:?}", "", "");
+                }
+                rows.push(serde_json::json!({"sample": name, "ms": (secs * 1000.0).round(), "heard": heard, "said": said, "errors": e, "words": n, "terms": got, "inserted": inserted}));
+            }
+            let summary = serde_json::json!({
+                "config": config, "loadMs": load_ms, "rtf": decode_secs / audio_secs, "decodeMs": (decode_secs * 1000.0).round(),
+                "wer": errors as f64 / words.max(1) as f64, "termRecall": hits as f64 / wanted.max(1) as f64, "termsWanted": wanted,
+                "falseInsertions": false_hits, "phrases": phrases.as_ref().map_or(0, Vec::len), "samples": rows,
+            });
+            println!(
+                "== {config}: load {load_ms} ms, decode {:.0} ms for {audio_secs:.1} s (RTF {:.3}), WER {:.1} %, terms {hits}/{wanted}, inserted {false_hits}",
+                decode_secs * 1000.0,
+                decode_secs / audio_secs,
+                100.0 * errors as f64 / words.max(1) as f64
+            );
+            report.push(summary);
+        }
+        std::fs::write(dir.join("results.json"), serde_json::to_vec_pretty(&report).unwrap()).unwrap();
+    }
+
+    /// Lab measurement: the decode time of two configurations (`TF_HOTWORDS_PAIR=<a>;<b>`, as for
+    /// [`hotword_bench`]) loaded side by side, each sample decoded by both in turn, three rounds:
+    /// a busy machine slows both alike. Prints each sample's fastest time per configuration.
+    #[test]
+    #[ignore = "needs a model and recordings (lab)"]
+    fn hotword_timing() {
+        let dir = std::path::PathBuf::from(std::env::var("TF_HOTWORDS_BENCH").expect("TF_HOTWORDS_BENCH=<dir>"));
+        let pair = std::env::var("TF_HOTWORDS_PAIR").unwrap_or_else(|_| "greedy;hw:4:1.5:hotwords".into());
+        let model = crate::catalog::find("parakeet-tdt-0.6b-v3").unwrap();
+        let load = |config: &str| {
+            let parts: Vec<&str> = config.split(':').collect();
+            let (search, list) = match parts[0] {
+                "greedy" => (Search::Greedy, None),
+                "beam" => (Search::Hotwords { paths: parts[1].parse().unwrap(), score: 1.5 }, None),
+                _ => (Search::Hotwords { paths: parts[1].parse().unwrap(), score: parts[2].parse().unwrap() }, Some(parts[3])),
+            };
+            let hotwords = list.map(|l| {
+                let terms: Vec<String> = std::fs::read_to_string(dir.join(format!("{l}.txt"))).unwrap().lines().map(str::to_owned).collect();
+                CString::new(crate::hotwords::encode(&terms).unwrap()).unwrap()
+            });
+            (Recognizer::load(model, &dir.join("model"), None, crate::threads(), search).unwrap(), hotwords)
+        };
+        let configs: Vec<&str> = pair.split(';').collect();
+        let recs: Vec<_> = configs.iter().map(|c| load(c)).collect();
+        let mut wavs: Vec<_> = std::fs::read_dir(dir.join("samples")).unwrap().flatten().map(|e| e.path()).filter(|p| p.extension().is_some_and(|x| x == "wav")).collect();
+        wavs.sort();
+        let mut totals = vec![0f64; recs.len()];
+        let mut audio = 0f64;
+        for p in &wavs {
+            let samples = crate::audio::read_wav_16k(p).unwrap();
+            audio += samples.len() as f64 / f64::from(SAMPLE_RATE);
+            let mut best = vec![f64::MAX; recs.len()];
+            for _ in 0..3 {
+                for (i, (rec, hw)) in recs.iter().enumerate() {
+                    let t = std::time::Instant::now();
+                    rec.decode(&samples, hw.as_deref());
+                    best[i] = best[i].min(t.elapsed().as_secs_f64());
+                }
+            }
+            for (t, b) in totals.iter_mut().zip(&best) {
+                *t += b;
+            }
+            println!("{:<28} {}", p.file_stem().unwrap().to_string_lossy(), best.iter().map(|b| format!("{:>6.0} ms", b * 1000.0)).collect::<Vec<_>>().join(" "));
+        }
+        for (c, t) in configs.iter().zip(&totals) {
+            println!("== {c}: {:.0} ms for {audio:.1} s of speech (RTF {:.3}, {:.0} ms a sample)", t * 1000.0, t / audio, t * 1000.0 / wavs.len() as f64);
+        }
+    }
+
+    /// Word errors of `heard` against `said` and the words said: lower case, identifiers split into
+    /// their words (`fetchUserById` = "fetch user by id"), punctuation dropped.
+    fn word_errors(said: &str, heard: &str) -> (usize, usize) {
+        let words = |s: &str| -> Vec<String> {
+            let mut out = String::new();
+            let mut prev_lower = false;
+            for c in s.chars() {
+                if c.is_uppercase() && prev_lower {
+                    out.push(' ');
+                }
+                prev_lower = c.is_lowercase() || c.is_ascii_digit();
+                out.extend(if c.is_alphanumeric() { c.to_lowercase().collect::<Vec<_>>() } else { vec![' '] });
+            }
+            out.split_whitespace().map(str::to_owned).collect()
+        };
+        let (a, b) = (words(said), words(heard));
+        let mut row: Vec<usize> = (0..=b.len()).collect();
+        for (i, wa) in a.iter().enumerate() {
+            let mut prev = row[0];
+            row[0] = i + 1;
+            for (j, wb) in b.iter().enumerate() {
+                let cur = row[j + 1];
+                row[j + 1] = (prev + usize::from(wa != wb)).min(row[j] + 1).min(cur + 1);
+                prev = cur;
+            }
+        }
+        (row[b.len()], a.len())
     }
 
     /// Silero hears this "Öffne" only 0.2 s in; the utterance still starts before it.

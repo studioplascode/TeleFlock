@@ -114,12 +114,15 @@ pub fn parked_agent(r: &ParkedRecord) -> Agent {
         subagents: None,
         jobs: None,
         retry: None,
+        retryable: None,
+        request_restart: None,
         queue: QueueInfo { steering: vec![], follow_up: vec![] },
         turn_started_at: None,
         last_turn_ended_at: r.last_turn_ended_at,
         // Filled by the state store from omp's recap journal (`crate::recaps`).
         recap: None,
         progress: None,
+        fresh: None,
     };
     Agent {
         id: r.agent_id.clone(),
@@ -156,6 +159,9 @@ pub fn parked_agent(r: &ParkedRecord) -> Agent {
         chat: false,
         // A parked agent runs no omp: no browser request or attachment.
         browser: None,
+        // Marked done: no replies; the state store's rebuild adds its follow-ups (`crate::replies`).
+        replies: None,
+        follow_ups: None,
     }
 }
 
@@ -237,9 +243,10 @@ pub enum CloseScope {
     Workspace(String),
     /// Close just the pane.
     Pane(String),
-    /// The pane is the only one of a primary workspace that groups linked worktrees: closing it
-    /// would take the group down, so a shell tab keeps the workspace open first.
-    PaneKeepWorkspace { pane_id: String, workspace_id: String },
+    /// The pane is the only one of a repository's main checkout workspace that linked worktree
+    /// workspaces are grouped under: herdr would close them all with it, so the workspace closes
+    /// alone (its pane moves into a workspace of its own first, `ops::workspace::close::alone`).
+    WorkspaceAlone { pane_id: String, workspace_id: String },
 }
 
 pub fn close_scope(a: &Agent, workspaces: &[Workspace]) -> CloseScope {
@@ -251,7 +258,7 @@ pub fn close_scope(a: &Agent, workspaces: &[Workspace]) -> CloseScope {
         return pane();
     }
     if leads_worktree_group(ws, workspaces) {
-        CloseScope::PaneKeepWorkspace { pane_id: a.pane_id.clone(), workspace_id: ws.id.clone() }
+        CloseScope::WorkspaceAlone { pane_id: a.pane_id.clone(), workspace_id: ws.id.clone() }
     } else {
         CloseScope::Workspace(ws.id.clone())
     }
@@ -644,10 +651,10 @@ pub fn verify_close(
     let alone_in = |id: &str| ws.is_some_and(|w| w.workspace_id == id && pane.workspace_id == id && w.pane_count == 1 && w.tab_count == 1);
     Some(match scope {
         CloseScope::Workspace(id) if alone_in(&id) => CloseScope::Workspace(id),
-        CloseScope::PaneKeepWorkspace { workspace_id, .. } if ws.is_some_and(|w| w.workspace_id == workspace_id && w.pane_count > 1) => {
+        CloseScope::WorkspaceAlone { workspace_id, .. } if ws.is_some_and(|w| w.workspace_id == workspace_id && w.pane_count > 1) => {
             CloseScope::Pane(pane.pane_id.clone())
         }
-        keep @ CloseScope::PaneKeepWorkspace { .. } => keep,
+        alone @ CloseScope::WorkspaceAlone { .. } => alone,
         CloseScope::Workspace(_) | CloseScope::Pane(_) => CloseScope::Pane(pane.pane_id.clone()),
     })
 }
@@ -676,7 +683,7 @@ pub async fn close_agent(ctx: &Ctx, a: &Agent, undo: Option<&CancellationToken>)
 pub async fn close_pane(ctx: &Ctx, a: &Agent, pane: Option<tf_herdr::PaneInfo>, keep: impl FnOnce() -> bool) -> Result<bool, tf_herdr::HerdrError> {
     let board = close_scope(a, &ctx.state.snapshot().workspaces);
     let ws = match &board {
-        CloseScope::Workspace(w) | CloseScope::PaneKeepWorkspace { workspace_id: w, .. } => ctx.herdr.workspace_get(w).await.ok(),
+        CloseScope::Workspace(w) | CloseScope::WorkspaceAlone { workspace_id: w, .. } => ctx.herdr.workspace_get(w).await.ok(),
         CloseScope::Pane(_) => None,
     };
     let Some(scope) = verify_close(board.clone(), &a.id, pane.as_ref(), ws.as_ref()) else {
@@ -689,11 +696,10 @@ pub async fn close_pane(ctx: &Ctx, a: &Agent, pane: Option<tf_herdr::PaneInfo>, 
     info!(agent = %a.id, ?board, ?scope, "closing agent's pane");
     match scope {
         CloseScope::Workspace(ws) => ctx.herdr.workspace_close(&ws, false).await?,
-        CloseScope::Pane(p) => ctx.herdr.pane_close(&p).await?,
-        CloseScope::PaneKeepWorkspace { pane_id, workspace_id } => {
-            ctx.herdr.tab_create(&tf_herdr::TabCreate { workspace_id: Some(workspace_id), focus: false, ..Default::default() }).await?;
-            ctx.herdr.pane_close(&pane_id).await?;
+        CloseScope::Pane(p) => {
+            crate::ops::workspace::close::close_pane(ctx, &p).await?;
         }
+        CloseScope::WorkspaceAlone { pane_id, workspace_id } => crate::ops::workspace::close::alone(ctx, &workspace_id, &[], &pane_id).await?,
     }
     ctx.state.refresh();
     Ok(true)
@@ -1058,9 +1064,9 @@ mod tests {
         assert_eq!(close_scope(&a, &[ws("w2", &["w2:p1"], linked(Some("w1")))]), CloseScope::Workspace("w2".into()));
         // A shell next to it: close just the pane.
         assert_eq!(close_scope(&a, &[ws("w2", &["w2:p1", "w2:p2"], None)]), CloseScope::Pane("w2:p1".into()));
-        // Primary workspace of a worktree group: never close the group.
+        // A main checkout that a worktree is grouped under: its workspace closes alone, never the group.
         let group = [ws("w2", &["w2:p1"], None), ws("w3", &["w3:p1"], linked(Some("w2")))];
-        assert_eq!(close_scope(&a, &group), CloseScope::PaneKeepWorkspace { pane_id: "w2:p1".into(), workspace_id: "w2".into() });
+        assert_eq!(close_scope(&a, &group), CloseScope::WorkspaceAlone { pane_id: "w2:p1".into(), workspace_id: "w2".into() });
         // Workspace unknown (snapshot lag): just the pane.
         assert_eq!(close_scope(&a, &[]), CloseScope::Pane("w2:p1".into()));
     }
@@ -1217,11 +1223,12 @@ mod tests {
         assert_eq!(verify_close(ws_scope(), "term_7", None, Some(&herdr_ws("w2", 1, 1))), None);
         // Agents without a terminal id go by pane id.
         assert_eq!(verify_close(CloseScope::Pane("w2:p1".into()), "w2:p1", Some(&herdr_pane("w2:p1", "", "w2")), None), Some(CloseScope::Pane("w2:p1".into())));
-        // Group primary: the keep-open tab only when ours is still the only pane.
-        let keep = || CloseScope::PaneKeepWorkspace { pane_id: "w2:p1".into(), workspace_id: "w2".into() };
-        assert_eq!(verify_close(keep(), "term_7", Some(&mine), Some(&herdr_ws("w2", 1, 1))), Some(keep()));
-        assert_eq!(verify_close(keep(), "term_7", Some(&mine), None), Some(keep()));
-        assert_eq!(verify_close(keep(), "term_7", Some(&mine), Some(&herdr_ws("w2", 3, 2))), Some(CloseScope::Pane("w2:p1".into())));
+        // A main checkout of a worktree group closes alone while ours is its only pane (or herdr
+        // can't say: moving the pane out never closes anything else), else just the pane.
+        let alone = || CloseScope::WorkspaceAlone { pane_id: "w2:p1".into(), workspace_id: "w2".into() };
+        assert_eq!(verify_close(alone(), "term_7", Some(&mine), Some(&herdr_ws("w2", 1, 1))), Some(alone()));
+        assert_eq!(verify_close(alone(), "term_7", Some(&mine), None), Some(alone()));
+        assert_eq!(verify_close(alone(), "term_7", Some(&mine), Some(&herdr_ws("w2", 3, 2))), Some(CloseScope::Pane("w2:p1".into())));
     }
 
     #[cfg(unix)]

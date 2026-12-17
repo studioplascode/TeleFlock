@@ -14,6 +14,7 @@ export { isTauri, isAndroid, isWindows, hasCustomWindowChrome } from "./lib/plat
 export { saveBlob, savesThroughDialog } from "./lib/download";
 export { isWindowActive, isWindowVisible, onWindowActive, onWindowVisible, useWindowActive, useWindowVisible } from "./lib/windowActive";
 export { formatElapsed, formatAge, formatCompact, formatUsd, formatInt } from "./lib/format";
+export { CONTEXT_HOT_PCT, contextHint, contextLabel, contextPct, formatContextPct, readContext, type ContextLike, type ContextReading } from "./lib/context";
 export { hashString, seededRandom } from "./lib/hash";
 export { DesignProvider } from "./DesignProvider";
 
@@ -34,8 +35,8 @@ export type { ThemeVar, ThemeVarGroup } from "./theme/vars";
 // motion & liveness
 export { spring, tween, pressMotion, fadeRise, popIn } from "./motion/springs";
 export { MotionProvider, useCalmMotion, useLivelyMotion, useMotionLevel } from "./motion/MotionProvider";
-export { useMotionPreference, applyInitialMotionAttribute } from "./motion/preference";
-export type { MotionPreference, MotionLevel } from "./motion/preference";
+export { useMotionPreference, applyInitialMotionAttribute, effectivePreference, countsAsBattery } from "./motion/preference";
+export type { MotionPreference, MotionLevel, MotionSetting, PowerSnapshot } from "./motion/preference";
 export { useActivity, tierForRate, BREATH_SECONDS } from "./motion/activity";
 export type { ActivityTier } from "./motion/activity";
 export { StatusOrb } from "./motion/StatusOrb";

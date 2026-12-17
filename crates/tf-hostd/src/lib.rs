@@ -16,6 +16,7 @@ pub mod clients;
 pub mod daemon;
 pub mod feed;
 pub mod find;
+pub mod forge;
 pub mod forward;
 pub mod herdr_health;
 pub mod limit_resume;
@@ -35,9 +36,12 @@ pub mod omp;
 pub mod ops;
 pub mod originals;
 pub mod paths;
+pub mod prfeedback;
 pub mod priority;
+pub mod radar;
 pub mod recovery;
 pub mod refusal;
+pub mod replies;
 pub mod restart;
 pub mod secrets;
 pub mod secure;
@@ -45,6 +49,7 @@ pub mod settle;
 pub mod shellviz;
 pub mod state;
 pub mod sync;
+pub mod tree_labels;
 /// Scripts written for tests that run them right away (`ETXTBSY`-proof); not part of the daemon.
 #[cfg(unix)]
 #[doc(hidden)]

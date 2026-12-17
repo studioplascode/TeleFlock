@@ -2,7 +2,7 @@ import { ChevronDown, ChevronRight, ImageOff, Layers, RefreshCw, ScanSearch, Squ
 import { useEffect, useRef, useState } from "react";
 import { core, getTranscript, parseAgentKey, toApiError, useAgent, useSession } from "@/core";
 import type { ContextXray as Xray, XrayCategory } from "@/core/gen";
-import { BottomSheet, Button, cn, Dialog, DialogContent, EmptyState, formatAge, IconButton, Input, Skeleton, toast, useIsMobile, useNow } from "@/design";
+import { BottomSheet, Button, cn, contextHint, contextPct, Dialog, DialogContent, EmptyState, formatAge, IconButton, Input, Skeleton, toast, useIsMobile, useNow } from "@/design";
 import { openTerminal } from "@/features/board/agentActions";
 import { confirmAction } from "@/features/workspace/shared/overlays";
 import { hostCall, usePending } from "../api";
@@ -139,17 +139,25 @@ function XrayView({ agentKey }: { agentKey: string }) {
 
 /** No breakdown (an older bridge, no bridge, a parked agent): omp's status-line totals and the terminal way. */
 function Fallback({ agentKey, error, onTerminal }: { agentKey: string; error: NonNullable<Load["error"]>; onTerminal: () => void }) {
-  const ctx = useAgent(agentKey)?.omp?.context;
+  const omp = useAgent(agentKey)?.omp;
+  const ctx = omp?.context;
+  const model = omp?.model?.id;
+  const pct = ctx && contextPct(ctx);
   return (
     <div className="flex flex-col gap-3">
       {ctx && (
         <div className="rounded-lg bg-ink/[0.04] px-3 py-2.5 shadow-hairline">
           <div className="font-display text-xl font-bold tabular">
-            {int.format(ctx.tokens)} <span className="text-sm font-semibold text-mute">of {int.format(ctx.window)} tokens · {Math.round(ctx.pct)}%</span>
+            {int.format(ctx.tokens)}{" "}
+            <span className="text-sm font-semibold text-mute">{pct != null ? `of ${int.format(ctx.window)} tokens · ${Math.round(pct)}%` : "tokens"}</span>
           </div>
-          <div className="mt-2 h-2 overflow-hidden rounded-full bg-ink/8">
-            <span className="block h-full rounded-full bg-accent" style={{ width: `${Math.min(100, ctx.pct)}%` }} />
-          </div>
+          {pct != null ? (
+            <div className="mt-2 h-2 overflow-hidden rounded-full bg-ink/8">
+              <span className="block h-full rounded-full bg-accent" style={{ width: `${Math.min(100, pct)}%` }} />
+            </div>
+          ) : (
+            <div className="mt-1 text-[12px] font-semibold text-mute">{contextHint(ctx, { model })}</div>
+          )}
         </div>
       )}
       <EmptyState
@@ -171,6 +179,7 @@ function XrayBody({ x, loading, onRefresh, onJump }: { x: Xray; loading: boolean
   const [open, setOpen] = useState<string | null>(null);
   const segments = xraySegments(x);
   const outputs = biggestOutputs(x);
+  const used = contextPct({ tokens: x.used, window: x.window, pct: x.window > 0 ? (x.used / x.window) * 100 : 0 });
   return (
     <div className="flex flex-col gap-4">
       <div className="flex flex-wrap items-baseline justify-between gap-x-4 gap-y-1">
@@ -178,7 +187,7 @@ function XrayBody({ x, loading, onRefresh, onJump }: { x: Xray; loading: boolean
           {int.format(x.used)}
           <span className="text-sm font-semibold text-mute">
             {" "}
-            of {int.format(x.window)} tokens · {x.window > 0 ? Math.round((x.used / x.window) * 100) : 0}%
+            {used != null ? `of ${int.format(x.window)} tokens · ${Math.round(used)}%` : x.window > 0 ? `tokens, more than the ${int.format(x.window)} omp lists for ${x.model ?? "this model"}` : "tokens"}
           </span>
         </div>
         <div className="flex items-center gap-1 text-[12px] font-semibold text-mute">

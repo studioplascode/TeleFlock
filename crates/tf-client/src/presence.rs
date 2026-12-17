@@ -161,7 +161,6 @@ mod tests {
         fn open_external(&self, _: &str) -> Result<(), tf_proto::ApiError> {
             Ok(())
         }
-        fn set_keep_alive(&self, _: bool) {}
         fn set_badge(&self, _: crate::platform::BadgeState) {}
         fn device_name(&self) -> String {
             "t".into()

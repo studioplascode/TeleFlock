@@ -11,6 +11,9 @@ export const SUB_LABEL: Record<SubagentStatus, string> = { running: "Running", d
 /**
  * One subagent: orb, name, live line, completion estimate + context, timer. Click opens its transcript + controls.
  * `label`: the name shown in its parent's branch (the full name stays its tooltip); `note`: a hint after the name.
+ * Its height holds while it runs: whole-pixel lines, the live line and the meters keeping their room
+ * while omp sends none (between the subagent's calls, before its first estimate), the meters on one
+ * line. A card that grew and shrank with them moved the transcript under the reader.
  */
 export function SubagentCard({ sub, onOpen, dense = false, label, note }: { sub: Subagent; onOpen?: () => void; dense?: boolean; label?: string; note?: ReactNode }) {
   const running = sub.status === "running";
@@ -28,19 +31,23 @@ export function SubagentCard({ sub, onOpen, dense = false, label, note }: { sub:
       {running && <span className="tf-loop live-gradient absolute inset-x-0 top-0 h-[1.5px] opacity-80" aria-hidden />}
       <StatusOrb status={SUB_STATUS[sub.status]} activity={running ? "busy" : "silent"} size={8} className="mt-[5px]" label={SUB_LABEL[sub.status]} />
       <span className="min-w-0 flex-1">
-        <span className="flex min-w-0 items-baseline gap-2">
+        <span className="flex h-[18px] min-w-0 items-baseline gap-2 leading-[18px]">
           <b className="max-w-full shrink-0 truncate text-[12.5px] font-extrabold text-ink" title={label !== undefined && label !== sub.name ? sub.name : undefined}>
             {label ?? sub.name}
           </b>
           {note && <span className="min-w-0 truncate text-2xs font-semibold text-mute">{note}</span>}
           {!dense && sub.description && <span className="min-w-0 truncate text-xs text-mute">{sub.description}</span>}
         </span>
-        {sub.line && (
-          <span className="mt-0.5 block truncate font-mono text-[11px] text-mute">{running ? <Shimmer>{sub.line}</Shimmer> : sub.line}</span>
+        {(running || sub.line) && (
+          <span className="mt-0.5 block h-[18px] truncate font-mono text-[11px] leading-[18px] text-mute">{sub.line && (running ? <Shimmer>{sub.line}</Shimmer> : sub.line)}</span>
         )}
-        <SubagentMeters sub={sub} className="mt-1" />
+        {running && sub.completionPct == null && !sub.context ? (
+          <span className="mt-1 block h-[18px]" aria-hidden />
+        ) : (
+          <SubagentMeters sub={sub} className="mt-1 flex h-[18px] flex-nowrap overflow-hidden leading-[18px]" />
+        )}
       </span>
-      <span className="flex shrink-0 flex-col items-end gap-0.5 text-2xs font-bold tabular">
+      <span className="flex shrink-0 flex-col items-end gap-0.5 text-2xs leading-4 font-bold tabular">
         <span className={cn(outcome === "done" ? "text-done" : outcome === "failed" ? "text-error" : "text-mute")}>
           {outcome === "done" && "✓ "}
           {outcome === "failed" && "✗ "}

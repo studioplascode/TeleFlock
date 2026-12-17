@@ -3,4 +3,4 @@
 /**
  * A host's page a notification opens instead of an agent (`AppEvent::OpenPage`).
  */
-export type HostPage = "idleShells" | "decisions";
+export type HostPage = "idleShells" | "decisions" | "pulls";

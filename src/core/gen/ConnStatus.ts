@@ -15,4 +15,14 @@ message?: string, error?: ApiError, attempt: number, nextRetryAt?: number, lastO
 /**
  * Unconfirmed host key (phase `hostKey`).
  */
-hostKey?: HostKeyInfo, };
+hostKey?: HostKeyInfo, 
+/**
+ * The connection goes through Tailscale in TeleFlock (the Android app's own Tailscale
+ * node, `tailnet.*`), not the device's network. Absent: the device's network.
+ */
+appTailnet?: boolean, 
+/**
+ * Android: parked while TeleFlock is in the background (phase `offline`); it connects
+ * again by itself when the app is back. Absent otherwise.
+ */
+paused?: boolean, };

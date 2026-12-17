@@ -132,6 +132,8 @@ export interface CdpCommands {
     result: { result: RemoteObject; exceptionDetails?: ExceptionDetails };
   };
   "Page.createIsolatedWorld": { params: { frameId: string; worldName: string }; result: { executionContextId: number } };
+  "Page.addScriptToEvaluateOnNewDocument": { params: { source: string; runImmediately?: boolean }; result: { identifier: string } };
+  "Runtime.addBinding": { params: { name: string }; result: Empty };
   "Runtime.enable": { params: Empty; result: Empty };
   "Runtime.disable": { params: Empty; result: Empty };
   "Log.enable": { params: Empty; result: Empty };
@@ -172,6 +174,7 @@ export interface CdpEvents {
   "Browser.downloadProgress": { guid: string; totalBytes: number; receivedBytes: number; state: DownloadState; filePath?: string };
   "Runtime.consoleAPICalled": { type: string; args: RemoteObject[]; timestamp: number; stackTrace?: StackTrace };
   "Runtime.exceptionThrown": { timestamp: number; exceptionDetails: ExceptionDetails & { stackTrace?: StackTrace } };
+  "Runtime.bindingCalled": { name: string; payload: string; executionContextId: number };
   "Log.entryAdded": { entry: { source: string; level: string; text: string; url?: string; lineNumber?: number; stackTrace?: StackTrace } };
   "Network.requestWillBeSent": { requestId: string; request: { url: string; method: string }; type?: string };
   "Network.responseReceived": { requestId: string; type?: string; response: { url: string; status: number; statusText?: string } };

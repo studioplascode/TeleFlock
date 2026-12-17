@@ -169,6 +169,10 @@ wire_struct! {
         /// `agent.secrets`, send one with `agent.secretSend`. Absent from older hosts, which have
         /// neither.
         pub secrets: Option<u32>,
+        /// omp's precise mode is on (`/precise`, omp ≥ 19.6; hosts ≥ 0.10.0): a turn goes on while
+        /// omp finds cut corners. It excludes plan, vibe and goal modes (`mode` is `normal`
+        /// meanwhile). Absent while off, and from older hosts.
+        pub precise: Option<bool>,
     }
 }
 
@@ -1038,5 +1042,29 @@ wire_struct! {
         pub subagents: Vec<DigestSubagent>,
         /// How many subagents it started.
         pub subagent_count: u32,
+    }
+}
+
+wire_struct! {
+    /// `session.subagentDigest` (hosts ≥ 0.10.0): where one subagent of an omp session stands,
+    /// bounded for a small model; the app's hover card summarises it. Read from the subagent's
+    /// transcript as `session.subagentTranscript` reads it; nothing is written.
+    pub struct SubagentDigest {
+        /// Its assignment: the first prompt of its transcript, up to 1,500 chars (a longer one keeps
+        /// its start and its end around ` … `).
+        pub assignment: Option<String>,
+        /// The prompts it got since (steers from its parent or the user), oldest first: the newest 3,
+        /// on one line, up to 300 chars each.
+        pub steers: Vec<String>,
+        /// What it wrote (its replies; thinking left out), oldest first: the newest 3, up to 600
+        /// chars each.
+        pub notes: Vec<String>,
+        /// Its tool calls, oldest first, one line each (`tool: what it does`, ` (failed)` after one
+        /// that failed): the newest 8, up to 160 chars each.
+        pub tools: Vec<String>,
+        /// How many tool calls its transcript holds.
+        pub tool_count: u32,
+        /// When its newest row was written (host time).
+        pub last_at: Option<Millis>,
     }
 }

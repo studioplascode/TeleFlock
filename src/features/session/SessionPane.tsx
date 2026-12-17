@@ -17,7 +17,6 @@ import { FocusHeader } from "./header/FocusHeader";
 import { SessionHeader } from "./header/SessionHeader";
 import { LinkGate } from "./LinkGate";
 import { NonOmpView } from "./NonOmpView";
-import { useResumeKeys } from "./resume/useResumeKeys";
 import { SubagentViewer } from "./subagents/SubagentViewer";
 import { Transcript, TRANSCRIPT_MAX_WIDTH, TranscriptSkeleton } from "./transcript/Transcript";
 import { SessionBrowserAsk } from "@/features/browser/RequestCard";
@@ -124,8 +123,7 @@ export function SessionPane({ agentKey, compact = false, header = true, mobile =
     window.addEventListener("keydown", onKey);
     return () => window.removeEventListener("keydown", onKey);
   }, [hotkeys, stoppable, hostId, agentId]);
-  // F5 / Alt+R (omp's retry) while focus is in this session; the route's session also takes them from the page itself.
-  useResumeKeys(agentKey, !compact);
+  // F5 / Alt+R (omp's retry) are the app's (`resume/useResumeKeys`): this pane's `data-session-root` points them here.
   // Ctrl+F / Cmd+F: Find in this transcript.
   useFindHotkey(agentKey, hotkeys);
 

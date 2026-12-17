@@ -516,6 +516,22 @@ async fn the_checklist_does_not_wait_for_a_slow_gh() {
 }
 
 #[tokio::test]
+async fn only_ghs_own_credential_helper_counts() {
+    if resolve_bin("git").is_none() {
+        eprintln!("git is not installed; skipped");
+        return;
+    }
+    let td = tempfile::tempdir().unwrap();
+    let cfg = td.path().join("gitconfig");
+    let cfg_s = cfg.to_string_lossy().into_owned();
+    let env = [("GIT_CONFIG_GLOBAL", cfg_s.as_str())];
+    std::fs::write(&cfg, "[credential \"https://gitlab.com\"]\n\thelper =\n\thelper = !/home/u/.local/bin/glab auth git-credential\n").unwrap();
+    assert!(!credential_helper(&env).await, "glab's helper is not gh's");
+    std::fs::write(&cfg, "[credential \"https://github.com\"]\n\thelper =\n\thelper = !/usr/bin/gh auth git-credential\n").unwrap();
+    assert!(credential_helper(&env).await);
+}
+
+#[tokio::test]
 async fn git_identity_in_a_temp_global_config() {
     let Some(git) = resolve_bin("git") else {
         eprintln!("git is not installed; skipped");

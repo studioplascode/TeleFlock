@@ -5,7 +5,23 @@ import type { ModelPreset } from "./ModelPreset";
 import type { MotionPref } from "./MotionPref";
 import type { ThinkingLevel } from "./ThinkingLevel";
 
-export type Settings = { motion: MotionPref, notifyNeeds: boolean, notifyFinished: boolean, notifyErrors: boolean, 
+export type Settings = { 
+/**
+ * The animation level; with [`Settings::motion_on_battery`], the level while the device
+ * is plugged in.
+ */
+motion: MotionPref, 
+/**
+ * The animation level while the device runs on battery (Settings → Appearance →
+ * Animation, "Depends on power", offered where a battery is reported; apps ≥ 0.10.0).
+ * Absent: `motion` whatever powers the device.
+ */
+motionOnBattery?: MotionPref, 
+/**
+ * With `motion_on_battery`: the system's battery saver ([`PowerState::saver`]) counts as
+ * running on battery, plugged in or not. Absent: on.
+ */
+motionSaver?: boolean, notifyNeeds: boolean, notifyFinished: boolean, notifyErrors: boolean, 
 /**
  * OS notifications when an agent presents a document (`presented`, hosts ≥ 0.9.1).
  * Absent: on.
@@ -16,9 +32,12 @@ notifyPresented?: boolean, notifySound: boolean,
  */
 quietStart?: string, quietEnd?: string, 
 /**
- * Android: keep host connections alive in a foreground service while backgrounded.
+ * Android: Keep me posted. On: TeleFlock stays connected in the background (a foreground
+ * service with a silent, minimized notification), so agents' notifications arrive while
+ * the app is closed. Off: connections end 30 s after the app leaves the screen. Absent:
+ * off (the app core loads a saved `keepAlive` of apps before 0.10.0 into it).
  */
-keepAlive: boolean, terminalFontSize: number, defaultModel?: string, defaultThinking?: ThinkingLevel, defaultPlan: boolean, 
+keepPosted: boolean, terminalFontSize: number, defaultModel?: string, defaultThinking?: ThinkingLevel, defaultPlan: boolean, 
 /**
  * Device name shown as prompt author to other clients.
  */

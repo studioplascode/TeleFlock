@@ -2,6 +2,7 @@
 
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
+use std::sync::{Arc, LazyLock, Mutex, PoisonError};
 use std::time::Duration;
 
 use serde_json::Value;
@@ -28,6 +29,87 @@ const REMOVE_CHECKOUT: Duration = Duration::from_secs(25);
 const FETCH_BASE: Duration = Duration::from_secs(8);
 /// Attempts at dropping the base upstream (parallel creations contend for `.git/config.lock`).
 const UPSTREAM_ATTEMPTS: u32 = 4;
+
+/// One worktree creation per repository at a time ([`RepoGate`]), by canonical git common dir.
+static CREATE_GATES: LazyLock<Mutex<HashMap<PathBuf, Arc<tokio::sync::Mutex<()>>>>> = LazyLock::new(Default::default);
+
+/// Held around herdr's `worktree.create` (`git worktree add -b`) until the new branch's upstream is
+/// dropped: parallel creations in one repository race on `.git/config.lock` (a branch forked from
+/// `origin/main` gets its upstream written there) and the loser fails after making its branch. One
+/// gate per repository, keyed by its canonical git common dir (its main checkout and linked worktrees
+/// share it); other repositories never wait, and neither the base's fetch before it nor the agent's
+/// start after it is held. It notes whether the branch existed, so a failed creation takes back the
+/// branch it made ([`RepoGate::failed`]).
+pub(crate) struct RepoGate {
+    _held: tokio::sync::OwnedMutexGuard<()>,
+    root: PathBuf,
+    branch: String,
+    /// The branch did not exist when the creation began: it may make it.
+    new_branch: bool,
+    /// The commit a new branch starts at (its base, resolved before the creation).
+    base_tip: Option<String>,
+}
+
+impl RepoGate {
+    pub(crate) async fn enter(root: &Path, branch: &str, base: Option<&str>) -> Self {
+        let key = common_dir(root).await;
+        let gate = {
+            let mut gates = CREATE_GATES.lock().unwrap_or_else(PoisonError::into_inner);
+            // Gates nobody holds or waits for (only the map has them) go.
+            gates.retain(|_, g| Arc::strong_count(g) > 1);
+            gates.entry(key).or_default().clone()
+        };
+        let held = gate.lock_owned().await;
+        let new_branch = !ref_exists(root, &format!("refs/heads/{branch}")).await;
+        let base_tip = match base {
+            Some(b) if new_branch => commit_of(root, b).await,
+            _ => None,
+        };
+        Self { _held: held, root: root.to_path_buf(), branch: branch.to_string(), new_branch, base_tip }
+    }
+
+    /// The creation failed: a branch it made (git makes the branch before it adds the worktree)
+    /// goes again, so a retry doesn't meet `branch_exists`: only one that did not exist before, that
+    /// no worktree has checked out and that still points where it was made from.
+    pub(crate) async fn failed(&self) {
+        if !self.new_branch {
+            return;
+        }
+        let full = format!("refs/heads/{}", self.branch);
+        let Some(tip) = commit_of(&self.root, &full).await else { return };
+        if self.base_tip.as_ref().is_some_and(|b| *b != tip) {
+            return;
+        }
+        let listed = git::git(&self.root, &["worktree", "list", "--porcelain"], QUICK).await;
+        let used = listed.map_or(true, |o| !o.ok() || o.stdout_str().lines().any(|l| l == format!("branch {full}")));
+        if used {
+            return;
+        }
+        match git::git(&self.root, &["branch", "-D", &self.branch], QUICK).await {
+            Ok(o) if o.ok() => tracing::info!(branch = %self.branch, "removed the branch a failed worktree creation made"),
+            Ok(o) => tracing::warn!(branch = %self.branch, "could not remove the branch a failed worktree creation made: {}", o.message()),
+            Err(e) => tracing::warn!(branch = %self.branch, "could not remove the branch a failed worktree creation made: {}", e.message),
+        }
+    }
+}
+
+/// The commit `r` names, if any.
+async fn commit_of(root: &Path, r: &str) -> Option<String> {
+    let o = git::git(root, &["rev-parse", "-q", "--verify", &format!("{r}^{{commit}}")], QUICK).await.ok()?;
+    o.ok().then(|| o.line())
+}
+
+/// The repository's git common dir, canonical: the same for its main checkout and every linked
+/// worktree (the checkout itself when git can't tell, e.g. an untrusted repository).
+async fn common_dir(root: &Path) -> PathBuf {
+    let dir = git::git(root, &["rev-parse", "--path-format=absolute", "--git-common-dir"], QUICK)
+        .await
+        .ok()
+        .filter(|o| o.ok())
+        .map(|o| PathBuf::from(o.line()))
+        .unwrap_or_else(|| root.to_path_buf());
+    tokio::fs::canonicalize(&dir).await.unwrap_or(dir)
+}
 
 pub async fn handle(ctx: &Ctx, req: HostMethod, _client: &ClientHandle) -> Result<Value, ApiError> {
     match req {
@@ -246,7 +328,20 @@ pub(crate) async fn checkout(ctx: &Ctx, p: &WorktreeCreateParams) -> Result<(Wor
     req.label = p.label.as_ref().map(|l| l.trim().to_string()).filter(|l| !l.is_empty());
     req.focus = false;
     req.trust_repository = p.trust;
-    let created = ctx.herdr.worktree_create(&req).await.map_err(map_herdr)?;
+    // This repository's creations one at a time, from here until the upstream is dropped below.
+    let gate = RepoGate::enter(&root, &plan.branch, plan.base.as_deref()).await;
+    let before = crate::ops::workspace::close::workspace_ids(ctx).await;
+    let created = match ctx.herdr.worktree_create(&req).await {
+        Ok(created) => created,
+        Err(e) => {
+            gate.failed().await;
+            return Err(map_herdr(e));
+        }
+    };
+    // herdr opens the repository's main checkout with it when none is open: nobody asked for that.
+    if let (Some(before), Some(wt)) = (before, &created.workspace.worktree) {
+        crate::ops::workspace::close::drop_opened_main_checkout(ctx, before, wt.repo_key.clone());
+    }
     ctx.state.refresh();
 
     let workspace_id = created.workspace.workspace_id.clone();
@@ -555,6 +650,92 @@ mod tests {
         assert_eq!(upstream(&clone, "feat/offline"), None);
         // a remote branch that was never fetched cannot be a base offline
         assert_eq!(plan_branch(&clone, &params("feat/y", false, Some("origin/unfetched"))).await.unwrap_err().code, "invalid_params");
+    }
+
+    /// Dispatch's "Start one per issue" and Fan out create several worktrees of one repository at
+    /// once, and herdr's `worktree.create` run in parallel in one repository fails one of them after
+    /// it made its branch. Through the gate they run one at a time (entered from the main checkout or
+    /// a linked worktree alike: one key, the common dir) and every one lands; another repository's
+    /// creation meanwhile doesn't wait.
+    #[tokio::test]
+    async fn parallel_creations_in_one_repository_run_one_at_a_time() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        let (_td, clone, old, _new) = stale_clone();
+        let linked = clone.parent().unwrap().join("linked");
+        sh(&clone, &["worktree", "add", "-q", "-b", "linked", linked.to_str().unwrap(), "main"]);
+        assert_eq!(common_dir(&clone).await, common_dir(&linked).await);
+        let inside = Arc::new(AtomicUsize::new(0));
+        let most = Arc::new(AtomicUsize::new(0));
+        let runs = (0..8).map(|i| {
+            let from = if i % 2 == 0 { clone.clone() } else { linked.clone() };
+            let path = clone.parent().unwrap().join(format!("par-{i}"));
+            let (inside, most) = (inside.clone(), most.clone());
+            tokio::spawn(async move {
+                let branch = format!("feat/par-{i}");
+                let gate = RepoGate::enter(&from, &branch, Some("origin/main")).await;
+                most.fetch_max(inside.fetch_add(1, Ordering::SeqCst) + 1, Ordering::SeqCst);
+                let args = ["worktree", "add", "-q", "--track", "-b", &branch, path.to_str().unwrap(), "origin/main"];
+                let out = git::git(&from, &args, QUICK).await.unwrap();
+                if !out.ok() {
+                    gate.failed().await;
+                }
+                inside.fetch_sub(1, Ordering::SeqCst);
+                (branch, out.ok(), out.message())
+            })
+        });
+        for run in futures::future::join_all(runs).await {
+            let (branch, ok, message) = run.unwrap();
+            assert!(ok, "{branch}: {message}");
+            assert_eq!(rev(&clone, &branch), old, "{branch} starts at origin/main");
+        }
+        assert_eq!(most.load(Ordering::SeqCst), 1, "one creation at a time in a repository");
+
+        // Another repository's creation goes ahead while this one's gate is held.
+        let held = RepoGate::enter(&clone, "feat/held", Some("main")).await;
+        let other = fixture();
+        let entered = tokio::time::timeout(Duration::from_secs(5), RepoGate::enter(other.path(), "feat/x", Some("main"))).await;
+        assert!(entered.is_ok(), "another repository never waits");
+        drop(held);
+    }
+
+    /// git makes the branch, then fails to add the worktree: the failed creation takes back that
+    /// branch (a retry would meet `branch_exists`), never one that existed before or that a worktree
+    /// has checked out.
+    #[tokio::test]
+    async fn a_failed_creation_takes_back_only_the_branch_it_made() {
+        let (_td, clone, old, _new) = stale_clone();
+        let exists = |b: &str| git_out(&clone, &["rev-parse", "-q", "--verify", &format!("refs/heads/{b}")]).is_some();
+
+        let gate = RepoGate::enter(&clone, "feat/left", Some("main")).await;
+        sh(&clone, &["branch", "feat/left", "main"]);
+        gate.failed().await;
+        drop(gate);
+        assert!(!exists("feat/left"), "the branch the failed creation made is gone");
+
+        sh(&clone, &["branch", "feat/kept", "main"]);
+        let gate = RepoGate::enter(&clone, "feat/kept", Some("main")).await;
+        gate.failed().await;
+        drop(gate);
+        assert!(exists("feat/kept"), "a branch that existed before stays");
+
+        // made meanwhile by someone else and checked out: stays
+        let gate = RepoGate::enter(&clone, "feat/used", Some("main")).await;
+        let wt = clone.parent().unwrap().join("used");
+        sh(&clone, &["worktree", "add", "-q", "-b", "feat/used", wt.to_str().unwrap(), "main"]);
+        gate.failed().await;
+        drop(gate);
+        assert!(exists("feat/used"), "a branch a worktree has checked out stays");
+
+        // moved since it was made (a commit on it): stays
+        let gate = RepoGate::enter(&clone, "feat/moved", Some("main")).await;
+        sh(&clone, &["branch", "feat/moved", "main"]);
+        let id = ["-c", "user.name=lab", "-c", "user.email=lab@example.invalid"];
+        let commit = git_out(&clone, &[&id[..], &["commit-tree", "HEAD^{tree}", "-p", "HEAD", "-m", "moved"]].concat()).unwrap();
+        sh(&clone, &["update-ref", "refs/heads/feat/moved", &commit]);
+        assert_ne!(rev(&clone, "feat/moved"), old);
+        gate.failed().await;
+        drop(gate);
+        assert!(exists("feat/moved"), "a branch that no longer points where it was made stays");
     }
 
     /// A parked agent's worktree (no herdr workspace holds it): removed by path with git.

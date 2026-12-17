@@ -5,7 +5,9 @@ export type SetupIssue = {
 /**
  * Stable id, also the fix id accepted by `host.setupApply`
  * (e.g. `install-herdr-integration`, `enable-global-sharing`, `install-global-bridge`,
- * `install-omp`, `install-bun`, `install-herdr`, `install-gh`, `install-git`, `install-ffmpeg`).
+ * `install-omp`, `install-bun`, `install-herdr`, `install-gh`, `install-glab` (hosts ≥
+ * 0.10.0), `install-git`, `install-ffmpeg`). Items no fix completes: `sign-in-gh`,
+ * `set-git-identity`, `sign-in-glab` (hosts ≥ 0.10.0).
  */
 id: string, severity: Severity, title: string, detail: string, 
 /**

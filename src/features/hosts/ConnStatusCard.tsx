@@ -1,13 +1,15 @@
-import { Copy, ExternalLink, Fingerprint, KeyRound, Plug, RefreshCw, ServerCrash, ShieldCheck, WifiOff, X } from "lucide-react";
+import { Copy, ExternalLink, Fingerprint, KeyRound, Moon, Network, Pencil, Plug, RefreshCw, ServerCrash, ShieldCheck, WifiOff, X } from "lucide-react";
 import { AnimatePresence, motion } from "motion/react";
 import { useState } from "react";
 import { Button, cn, dismissToast, formatAge, Shimmer, Spinner, spring, toast, useNow } from "@/design";
-import { core, navigate, onAppEvent, useHosts } from "@/core";
-import type { ConnPhase, ConnStatus, HostKeyInfo, SetupIssue } from "@/core/gen";
+import { core, navigate, onAppEvent, useHosts, useUi } from "@/core";
+import type { ApiError, ConnPhase, ConnStatus, HostKeyInfo, SetupIssue } from "@/core/gen";
+import { openTailnetSettings } from "@/features/settings/tailnet";
 import { errorHint, errorMessage } from "@/features/shell/errors";
 import { haptic } from "@/features/shell/haptics";
-import { PHASE_LABEL } from "@/features/shell/status";
+import { isPaused, PHASE_LABEL, phaseLabel } from "@/features/shell/status";
 import { useAppInfo } from "./appInfo";
+import { tailnetFix } from "./appTailnet";
 import { connDiagnostics } from "./connDiagnostics";
 import { setupHash } from "./setupFocus";
 
@@ -25,6 +27,11 @@ const CODE_HINTS: Record<string, string> = {
   io_error: "A local I/O error interrupted the connection. Retrying usually helps.",
   deploy_failed: "Setting up TeleFlock on the host failed in a way retrying won't fix. Copy the diagnostics and report them.",
 };
+
+/** How to fix a connection error: the core's hint, else ours for its code. */
+function fixHint(err: ApiError | undefined): string | undefined {
+  return err?.hint ?? (err ? (CODE_HINTS[err.code] ?? tailnetFix(err)?.hint) : undefined);
+}
 
 export function connect(hostId: string): Promise<void> {
   haptic("select");
@@ -68,7 +75,7 @@ export function connAction(status: ConnStatus | undefined, hostId: string): Conn
   switch (phase) {
     case "authRequired": {
       const url = status?.authUrl;
-      return { label: "Sign in", run: () => (url ? openExternal(url) : navigate({ name: "hosts" })) };
+      return { label: "Sign in", run: () => (url ? openExternal(url) : status?.appTailnet ? openTailnetSettings() : navigate({ name: "hosts" })) };
     }
     case "hostKey":
       return { label: "Verify", run: () => navigate({ name: "hosts" }) };
@@ -123,7 +130,8 @@ export function connectAndFollow(hostId: string, name: string): void {
       id = toast({ title: `${name}: ${PHASE_LABEL[phase]}`, description: "Finish it on the host card.", status: "needs-you", action: open, duration: 12_000 });
     } else if (phase === "error") {
       const err = status?.error;
-      id = toast({ title: `Couldn't connect ${name}: ${err?.message ?? "connection failed"}`, description: err?.hint ?? (err ? CODE_HINTS[err.code] : undefined), status: "error", action: open });
+      const settings = tailnetFix(err)?.action === "tailscale" ? { label: "Tailscale settings", onClick: openTailnetSettings } : open;
+      id = toast({ title: `Couldn't connect ${name}: ${err?.message ?? "connection failed"}`, description: fixHint(err), status: "error", action: settings });
     }
   };
   const settle = (status: ConnStatus | undefined) => {
@@ -164,7 +172,11 @@ function Stepper({ phase, message }: { phase: ConnPhase; message?: string }) {
   );
 }
 
-function AuthRequired({ hostId, url }: { hostId: string; url?: string }) {
+/**
+ * A sign-in in the browser holds the connection: Tailscale SSH's check mode, or (`appTailnet`) Tailscale in
+ * TeleFlock's own sign-in, which finishes on its own once the user is back.
+ */
+function AuthRequired({ hostId, url, appTailnet }: { hostId: string; url?: string; appTailnet?: boolean }) {
   return (
     <motion.div
       layout
@@ -179,8 +191,12 @@ function AuthRequired({ hostId, url }: { hostId: string; url?: string }) {
           <KeyRound />
         </span>
         <div className="min-w-0 flex-1">
-          <h4 className="font-display text-lg font-bold">Sign in to continue</h4>
-          <p className="mt-0.5 text-sm text-on-sun/85">Your tailnet asks you to confirm SSH logins for this host (Tailscale check mode). Open the browser, approve, and TeleFlock continues.</p>
+          <h4 className="font-display text-lg font-bold">{appTailnet ? "Sign in to Tailscale in TeleFlock" : "Sign in to continue"}</h4>
+          <p className="mt-0.5 text-sm text-on-sun/85">
+            {appTailnet
+              ? "TeleFlock reaches this host through its own Tailscale connection, which needs you to sign in. Open the sign-in page, sign in, and come back: TeleFlock connects on its own."
+              : "Your tailnet asks you to confirm SSH logins for this host (Tailscale check mode). Open the browser, approve, and TeleFlock continues."}
+          </p>
         </div>
       </div>
       {url && (
@@ -212,14 +228,20 @@ function AuthRequired({ hostId, url }: { hostId: string; url?: string }) {
           disabled={!url}
           onClick={() => url && openExternal(url)}
         >
-          Open browser
+          {appTailnet ? "Open sign-in page" : "Open browser"}
         </Button>
-        <Button size="sm" variant="ghost" className="text-on-sun/90 hover:bg-white/15 hover:text-on-sun" icon={<RefreshCw />} onClick={() => connect(hostId)}>
-          I've approved it
-        </Button>
+        {appTailnet ? (
+          <Button size="sm" variant="ghost" className="text-on-sun/90 hover:bg-white/15 hover:text-on-sun" icon={<Network />} onClick={openTailnetSettings}>
+            Tailscale settings
+          </Button>
+        ) : (
+          <Button size="sm" variant="ghost" className="text-on-sun/90 hover:bg-white/15 hover:text-on-sun" icon={<RefreshCw />} onClick={() => connect(hostId)}>
+            I've approved it
+          </Button>
+        )}
         <span className="ml-auto flex items-center gap-1.5 text-xs text-on-sun/80">
           <span className="size-1.5 animate-pulse rounded-full bg-white tf-loop" />
-          Waiting for approval
+          {appTailnet ? "Waiting for your sign-in" : "Waiting for approval"}
         </span>
       </div>
     </motion.div>
@@ -361,10 +383,14 @@ function Reconnecting({ hostId, status }: { hostId: string; status: ConnStatus }
   );
 }
 
-/** A connection that stopped for good: the error, its hint, and what to do (copy a report, try again). */
+/**
+ * A connection that stopped for good: the error, its hint, and what to do (copy a report, try again, and for
+ * Tailscale in TeleFlock open where it is fixed).
+ */
 function Failed({ hostId, status }: { hostId: string; status: ConnStatus }) {
   const err = status.error;
-  const hint = err?.hint ?? (err ? CODE_HINTS[err.code] : undefined);
+  const hint = fixHint(err);
+  const fix = tailnetFix(err)?.action;
   const profile = useHosts((h) => h.profiles.find((p) => p.id === hostId));
   const app = useAppInfo();
   const copyDiagnostics = () => {
@@ -383,32 +409,48 @@ function Failed({ hostId, status }: { hostId: string; status: ConnStatus }) {
           {err?.code && <code className="mt-1.5 inline-block rounded-xs bg-bg-deep/30 px-1.5 py-0.5 font-mono text-2xs text-mute-2">{err.code}</code>}
         </div>
       </div>
-      <div className="mt-2.5 flex justify-end gap-2">
+      <div className="mt-2.5 flex flex-wrap justify-end gap-2">
         <Button size="sm" variant="ghost" icon={<Copy />} onClick={copyDiagnostics}>
           Copy diagnostics
         </Button>
         <Button size="sm" variant="secondary" icon={<RefreshCw />} onClick={() => connect(hostId)}>
           Try again
         </Button>
+        {fix === "tailscale" && (
+          <Button size="sm" variant="primary" icon={<Network />} onClick={openTailnetSettings}>
+            Tailscale settings
+          </Button>
+        )}
+        {fix === "editHost" && (
+          <Button size="sm" variant="primary" icon={<Pencil />} onClick={() => useUi.getState().openDialog({ kind: "hostEditor", hostId })}>
+            Edit host
+          </Button>
+        )}
       </div>
     </div>
   );
 }
 
+/** Not connected; calm for a host parked while TeleFlock is in the background (it connects again once TeleFlock is back). */
 function Offline({ hostId, status }: { hostId: string; status: ConnStatus }) {
   const now = useNow(30_000);
+  const paused = isPaused(status);
   return (
     <div className="flex items-center gap-2.5">
       <span className="grid size-8 place-items-center rounded-md bg-ink/6 text-mute">
-        {status.phase === "offline" ? <WifiOff className="size-4" /> : <Plug className="size-4" />}
+        {paused ? <Moon className="size-4" /> : status.phase === "offline" ? <WifiOff className="size-4" /> : <Plug className="size-4" />}
       </span>
       <div className="min-w-0 flex-1 text-sm">
-        <div className="font-bold text-ink-2">{PHASE_LABEL[status.phase]}</div>
+        <div className="font-bold text-ink-2">{phaseLabel(status)}</div>
         <div className="text-xs text-mute">
-          {status.lastOnlineAt ? `Last online ${formatAge(now - status.lastOnlineAt)}` : (status.message ?? "Connect to see this host's agents.")}
+          {paused
+            ? "While TeleFlock is in the background. Keep me posted keeps it connected."
+            : status.lastOnlineAt
+              ? `Last online ${formatAge(now - status.lastOnlineAt)}`
+              : (status.message ?? "Connect to see this host's agents.")}
         </div>
       </div>
-      <Button size="sm" variant="primary" icon={<Plug />} onClick={() => connect(hostId)}>
+      <Button size="sm" variant={paused ? "secondary" : "primary"} icon={<Plug />} onClick={() => connect(hostId)}>
         Connect
       </Button>
     </div>
@@ -424,7 +466,7 @@ export function ConnStatusCard({ hostId, status, className }: { hostId: string; 
   const phase = status?.phase ?? "idle";
   let body: React.ReactNode = null;
   if (!status || phase === "idle" || phase === "offline") body = <Offline hostId={hostId} status={status ?? { phase: "idle", since: 0, attempt: 0 }} />;
-  else if (phase === "authRequired") body = <AuthRequired hostId={hostId} url={status.authUrl} />;
+  else if (phase === "authRequired") body = <AuthRequired hostId={hostId} url={status.authUrl} appTailnet={status.appTailnet} />;
   else if (phase === "hostKey") body = <HostKey hostId={hostId} info={status.hostKey} />;
   else if (phase === "reconnecting") body = <Reconnecting hostId={hostId} status={status} />;
   else if (phase === "error") body = <Failed hostId={hostId} status={status} />;

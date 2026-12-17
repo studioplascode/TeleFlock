@@ -72,5 +72,6 @@ fn wire(st: RoleModelsState) -> SessionRoleModels {
         host_chains: st.host_chains,
         active: st.active,
         warning: st.warning,
+        preset: st.preset,
     }
 }

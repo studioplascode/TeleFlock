@@ -37,6 +37,18 @@ text?: string,
  */
 earlier: boolean, 
 /**
+ * Not answered but declined: nothing could be picked (an approval, a confirmation, a
+ * browser or secret request, a free-text input, an ask without ★) and no app was connected
+ * for the whole wait. No option is `picked`; the agent was told the user could not be
+ * reached, and is told again when an app connects (hosts ≥ 0.10.0).
+ */
+declined?: boolean, 
+/**
+ * Answered or declined while the user was away (`HostInfo.away`), maybe with an app
+ * connected (hosts ≥ 0.10.0).
+ */
+away?: boolean, 
+/**
  * When it was answered (host clock).
  */
 at: number, 

@@ -11,4 +11,11 @@ export type AgentAutoAnswer = {
 /**
  * The policy in force: the agent's own, else the host default.
  */
-policy: AutoAnswer, source: AutoAnswerSource, countdown?: AutoAnswerCountdown, };
+policy: AutoAnswer, source: AutoAnswerSource, countdown?: AutoAnswerCountdown, 
+/**
+ * The countdown on a pending request decide for me declines once nobody could be reached
+ * (`decline` set; hosts ≥ 0.10.0). Kept apart from `countdown` so apps before 0.10.0 never
+ * show it as a pick. `agent.autoAnswerCancel` / `agent.autoAnswerPostpone` take it as they
+ * take a countdown.
+ */
+decline?: AutoAnswerCountdown, };

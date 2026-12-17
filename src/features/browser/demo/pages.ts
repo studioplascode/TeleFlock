@@ -1,8 +1,10 @@
 /**
  * The demo browser's canned web pages (`?demo`): one block model per page, one layout for a
  * viewport, one Canvas 2D painter and hit testing. Pure apart from the painter; `fakeBrowser.ts`
- * keeps each tab's state and speaks CDP.
+ * keeps each tab's state and speaks CDP. The Chrome Web Store's pages and the extensions' popups
+ * show the demo's extensions (`DEMO_EXTENSIONS`).
  */
+import { DEMO_EXTENSIONS, DEMO_PASS, type DemoExtension, demoExtension } from "@/core/demo/browserTabs";
 
 export interface Rect {
   x: number;
@@ -28,6 +30,7 @@ export const SITES: readonly Site[] = [
   { host: "ci.example.com", name: "Example CI", color: "#16a34a", letter: "CI" },
   { host: "docs.example.com", name: "Example Docs", color: "#7c3aed", letter: "D" },
   { host: "shop.example.com", name: "Example Shop", color: "#ea580c", letter: "S" },
+  { host: "chromewebstore.google.com", name: "Chrome Web Store", color: "#1a73e8", letter: "W" },
 ];
 
 function parseUrl(url: string): URL | undefined {
@@ -73,7 +76,11 @@ export type Action =
   | { kind: "reload" }
   | { kind: "upload"; field: string }
   /** A JS dialog; the banner the page shows afterwards (`{input}`: the prompt's answer). */
-  | { kind: "dialog"; type: "alert" | "confirm" | "prompt"; message: string; defaultPrompt?: string; accepted: Banner; dismissed?: Banner };
+  | { kind: "dialog"; type: "alert" | "confirm" | "prompt"; message: string; defaultPrompt?: string; accepted: Banner; dismissed?: Banner }
+  /** An extension popup's Fill: its login goes into the sign-in form of the tab the popup acts on. */
+  | { kind: "fill" }
+  /** The Chrome Web Store's Add to Chrome: the store asks the browser to install the extension. */
+  | { kind: "install"; id: string };
 
 export type FieldType = "text" | "email" | "password" | "search";
 
@@ -93,7 +100,8 @@ interface Control {
 
 interface Row {
   id: string;
-  href: string;
+  /** Absent: the row is no link. */
+  href?: string;
   title: string;
   /** Second line: a lead in dark text, then the snippet muted. */
   lead?: string;
@@ -146,7 +154,8 @@ export type Block =
   /** Where the page's banner (a dialog's outcome, an upload) shows; else at the top of the column. */
   | { t: "slot" };
 
-export type Frame = "start" | "auth" | "app" | "doc" | "error" | "blank";
+/** `popup`: an extension's popup, without a top bar. */
+export type Frame = "start" | "auth" | "app" | "doc" | "error" | "blank" | "popup";
 
 /** What submitting the page's form does: the next address, and what the site remembers (a sign-in). */
 export interface Submit {
@@ -224,6 +233,7 @@ const CLOUD = SITES[3] as Site;
 const CI = SITES[4] as Site;
 const DOCS = SITES[5] as Site;
 const SHOP = SITES[6] as Site;
+const STORE = SITES[7] as Site;
 
 interface Message {
   from: string;
@@ -822,6 +832,86 @@ function uploadPage(url: string): Page {
   });
 }
 
+const STORE_NAV = (active?: string): Page["nav"] => ({
+  links: [
+    { label: "Discover", href: "https://chromewebstore.google.com/" },
+    { label: "Extensions", href: "https://chromewebstore.google.com/category/extensions" },
+    { label: "Themes", href: "https://chromewebstore.google.com/category/themes" },
+  ].map((x) => ({ ...x, active: x.label === active })),
+  account: "ada@example.com",
+});
+
+/** An extension's page in the Chrome Web Store. */
+export function storeUrl(e: DemoExtension): string {
+  return `https://chromewebstore.google.com/detail/${e.slug}/${e.id}`;
+}
+
+/** The store's front page and its Extensions category: the demo's extensions, each a link to its page. */
+function storeHome(url: string, category: boolean): Page {
+  const rows: Row[] = DEMO_EXTENSIONS.map((e) => ({
+    id: `extension-${e.slug}`,
+    href: storeUrl(e),
+    title: e.name,
+    lead: e.summary,
+    snippet: ` · ${e.rating} ★ · ${e.users.toLocaleString("en-US")} users`,
+    meta: e.publisher,
+    avatar: { letter: e.letter, color: e.color },
+  }));
+  return app(STORE, url, category ? "Extensions - Chrome Web Store" : "Chrome Web Store", [
+    { t: "h", text: "Extensions", level: 1, sub: "Tools for the sites you use every day" },
+    { t: "rows", rows },
+    { t: "p", text: "An extension asks for what it may do when you add it: read what it shows before you agree.", tone: "small" },
+  ], { nav: STORE_NAV(category ? "Extensions" : "Discover"), maxWidth: 880 });
+}
+
+/** An extension's store page: Add to Chrome asks the browser to install it (a headless one never answers: the banner says the store waits). */
+function storeDetail(url: string, e: DemoExtension): Page {
+  return app(STORE, url, `${e.name} - Chrome Web Store`, [
+    { t: "link", id: "back-store", label: "← Chrome Web Store", href: "https://chromewebstore.google.com/" },
+    { t: "h", text: e.name, level: 1, sub: `Offered by ${e.publisher} · ${e.rating} ★ · ${e.users.toLocaleString("en-US")} users` },
+    { t: "actions", items: [{ id: "add-to-chrome", label: "Add to Chrome", variant: "primary", action: { kind: "install", id: e.id } }] },
+    { t: "space", h: 12 },
+    { t: "slot" },
+    { t: "h", text: "Overview", level: 2 },
+    { t: "p", text: e.description },
+    { t: "h", text: "Details", level: 2 },
+    { t: "list", items: [`Version ${e.version}`, `It can: ${e.permissions.join("; ")}`, `Offered by ${e.publisher}`] },
+  ], { nav: STORE_NAV(), maxWidth: 880 });
+}
+
+/** The password Example Pass fills. */
+export const DEMO_PASS_PASSWORD = "lovelace-1815";
+
+/** An extension's popup (`url`: `chrome-extension://<id>/<popup>`): what it shows depends on the tab it acts on (`tabUrl`). */
+export function popupPage(e: DemoExtension, url: string, tabUrl: string, memory: Memory): Page {
+  const tab = parseUrl(tabUrl);
+  const host = tab?.hostname || tabUrl;
+  let blocks: Block[];
+  if (e.id === DEMO_PASS.id) {
+    blocks =
+      tab?.protocol === "https:" && host === MAIL.host && tab.pathname === "/"
+        ? [
+            { t: "h", text: e.name, level: 1, sub: `1 login for ${MAIL.host}` },
+            { t: "rows", rows: [{ id: "login", title: memory.email, lead: MAIL.host, avatar: { letter: MAIL.letter, color: MAIL.color } }] },
+            { t: "actions", items: [{ id: "fill", label: "Fill", variant: "primary", action: { kind: "fill" }, full: true }] },
+            { t: "p", text: "Fills this login's email and password into the page.", tone: "small" },
+          ]
+        : [
+            { t: "h", text: e.name, level: 1, sub: `No logins for ${host}` },
+            { t: "p", text: `${e.name} fills the sign-in forms of the sites you saved a login for.`, tone: "muted" },
+          ];
+  } else {
+    blocks =
+      host === DOCS.host || host === MAIL.host
+        ? [{ t: "h", text: e.name, level: 1, sub: `Select text on ${host} to translate it.` }]
+        : [
+            { t: "h", text: e.name, level: 1, sub: `${e.name} can't read ${host}` },
+            { t: "p", text: `It works on ${DOCS.host} and ${MAIL.host}.`, tone: "muted" },
+          ];
+  }
+  return { url, title: e.name, site: { host: e.id, name: e.name, color: e.color, letter: e.letter }, frame: "popup", maxWidth: 400, background: "#ffffff", blocks: [{ t: "brand", text: e.name }, ...blocks] };
+}
+
 function notFound(url: string, site: Site): Page {
   return app(site, url, `Page not found · ${site.name}`, [
     { t: "space", h: 40 },
@@ -907,6 +997,12 @@ export function pageFor(url: string, memory: Memory): Page {
       return notFound(url, site);
     case "shop.example.com":
       return path === "/upload" ? uploadPage(url) : notFound(url, site);
+    case "chromewebstore.google.com": {
+      if (path === "/" || path === "/category/extensions") return storeHome(url, path !== "/");
+      const id = /^\/detail\/(?:[^/]+\/)?([a-p]{32})$/.exec(path)?.[1];
+      const e = id ? demoExtension(id) : undefined;
+      return e ? storeDetail(url, e) : notFound(url, site);
+    }
   }
   return notFound(url, site);
 }
@@ -1105,7 +1201,7 @@ class Layout {
     let left = 0;
     const pad = this.narrow ? 16 : 32;
     if (page.frame === "start") top = this.startBar();
-    else if (page.frame !== "auth" && page.frame !== "error" && (page.nav || page.site)) top = this.topBar();
+    else if (page.frame !== "auth" && page.frame !== "error" && page.frame !== "popup" && (page.nav || page.site)) top = this.topBar();
     const sidebar = page.sidebar && vw >= 960 ? page.sidebar : undefined;
     const sideAt = this.items.length;
     if (sidebar) left = 248;
@@ -1237,7 +1333,7 @@ class Layout {
       }
       case "p": {
         const f: Font = b.tone === "small" ? { size: 13 } : b.tone === "lead" ? { size: 18 } : { size: 15.5 };
-        const color = b.tone === "small" ? MUTED : b.tone === "lead" ? "#475569" : this.page.frame === "error" ? "#5f6368" : BODY;
+        const color = b.tone === "small" || b.tone === "muted" ? MUTED : b.tone === "lead" ? "#475569" : this.page.frame === "error" ? "#5f6368" : BODY;
         return this.para(x, y, w, b.text, f, color);
       }
       case "brand":
@@ -1542,7 +1638,7 @@ class Layout {
         const snip = fit(sep + r.snippet, { size: 14 }, line2W - leadW, this.m);
         this.text(tx + leadW, top + 36, 20, snip, { size: 14 }, MUTED);
       }
-      this.hit({ id: r.id, role: "link", rect: { x, y: top, width: w, height: h }, label: r.lead ? `${r.title} ${r.lead}` : r.title, href: r.href });
+      if (r.href) this.hit({ id: r.id, role: "link", rect: { x, y: top, width: w, height: h }, label: r.lead ? `${r.title} ${r.lead}` : r.title, href: r.href });
     });
     return y + total;
   }

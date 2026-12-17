@@ -1,20 +1,9 @@
-import { PanelTopClose, Pencil, SquareX, X } from "lucide-react";
+import { PanelTopClose, Pencil, SquareX } from "lucide-react";
 import { type FormEvent, type ReactNode, useState } from "react";
 import { core, draftKey, toApiError, useDraft } from "@/core";
-import {
-  Button,
-  ContextMenu,
-  ContextMenuContent,
-  ContextMenuItem,
-  ContextMenuLabel,
-  ContextMenuSeparator,
-  ContextMenuTrigger,
-  Dialog,
-  DialogContent,
-  Input,
-  toast,
-} from "@/design";
+import { Button, ContextMenu, ContextMenuContent, ContextMenuItem, ContextMenuLabel, ContextMenuSeparator, ContextMenuTrigger, Dialog, DialogContent, Input, toast } from "@/design";
 import { haptic } from "@/features/shell/haptics";
+import { closeShell, closeTab } from "@/features/workspace/workspaceActions";
 
 /** One herdr pane as listed in the terminal tab strip. */
 export interface TabTarget {
@@ -25,11 +14,10 @@ export interface TabTarget {
   label: string;
   /** Pane hosts an agent: closing it is offered from the agent's own controls, not here. */
   hasAgent: boolean;
-  /** Panes in the same herdr tab (Close tab closes them all). */
+  /** Panes in the same herdr tab (Close tab closes them all), and how many of them agents work in. */
   tabPaneCount: number;
+  tabAgentCount: number;
 }
-
-type Pending = { kind: "rename"; t: TabTarget } | { kind: "closeTab"; t: TabTarget } | { kind: "closePane"; t: TabTarget } | null;
 
 export interface TabActionsProps {
   hostId: string;
@@ -41,56 +29,48 @@ export interface TabActionsProps {
   children: ReactNode;
 }
 
-async function run(what: string, call: () => Promise<unknown>): Promise<boolean> {
-  try {
-    await call();
-    haptic("success");
-    return true;
-  } catch (e) {
-    const err = toApiError(e);
-    toast({ title: `${what} failed`, description: err.hint ?? err.message, status: "error" });
-    return false;
-  }
-}
-
-/** Right-click (long-press on touch) menu for a terminal tab: rename / close tab / close pane. */
+/**
+ * Right-click (long-press on touch) menu for a terminal tab: rename / close tab / close pane. Closing is the one Close
+ * of `workspaceActions` (§3.5 "Closing"): it asks only when something runs there.
+ */
 export function TabActions({ hostId, target, onClosed, tabPaneIds, children }: TabActionsProps) {
-  const [pending, setPending] = useState<Pending>(null);
+  const [renaming, setRenaming] = useState<TabTarget | null>(null);
   // the typed name persists per tab (same key as the workspace menu's Rename tab) until a rename succeeds
-  const renameT = pending?.kind === "rename" ? pending.t : target;
+  const renameT = renaming ?? target;
   const [label, setLabel, clearLabel] = useDraft(draftKey("tab.rename", hostId, renameT.tabId), renameT.tabLabel);
   const [busy, setBusy] = useState(false);
-  const host = core.host(hostId);
 
   const close = () => {
-    if (!busy) setPending(null);
+    if (!busy) setRenaming(null);
   };
 
   const submitRename = async (e: FormEvent) => {
     e.preventDefault();
-    if (pending?.kind !== "rename") return;
+    if (!renaming) return;
     const next = label.trim();
-    if (!next || next === pending.t.tabLabel) return setPending(null);
+    if (!next || next === renaming.tabLabel) return setRenaming(null);
     setBusy(true);
-    const ok = await run("Rename tab", () => host.call("tab.rename", { tabId: pending.t.tabId, label: next }));
-    setBusy(false);
-    if (ok) {
+    try {
+      await core.host(hostId).call("tab.rename", { tabId: renaming.tabId, label: next });
+      haptic("success");
       clearLabel();
-      setPending(null);
+      setRenaming(null);
+    } catch (err) {
+      const e2 = toApiError(err);
+      toast({ title: "Rename tab failed", description: e2.hint ?? e2.message, status: "error" });
+    } finally {
+      setBusy(false);
     }
   };
 
-  const confirmClose = async () => {
-    if (pending?.kind !== "closeTab" && pending?.kind !== "closePane") return;
-    setBusy(true);
+  const closeIt = async (kind: "tab" | "pane") => {
     const ok =
-      pending.kind === "closeTab"
-        ? await run("Close tab", () => host.call("tab.close", { tabId: pending.t.tabId }))
-        : await run("Close pane", () => host.call("pane.close", { paneId: pending.t.paneId }));
-    setBusy(false);
+      kind === "tab"
+        ? await closeTab(hostId, { id: target.tabId, label: target.tabLabel, panes: target.tabPaneCount, agents: target.tabAgentCount })
+        : await closeShell(hostId, target.paneId, target.label);
     if (!ok) return;
-    onClosed(pending.kind === "closeTab" ? tabPaneIds : [pending.t.paneId]);
-    setPending(null);
+    haptic("success");
+    onClosed(kind === "tab" ? tabPaneIds : [target.paneId]);
   };
 
   return (
@@ -101,26 +81,26 @@ export function TabActions({ hostId, target, onClosed, tabPaneIds, children }: T
           <ContextMenuLabel>
             Tab <span className="normal-case">{target.tabLabel}</span> · <span className="font-mono normal-case">{target.paneId}</span>
           </ContextMenuLabel>
-          <ContextMenuItem icon={<Pencil />} onSelect={() => setPending({ kind: "rename", t: target })}>
+          <ContextMenuItem icon={<Pencil />} onSelect={() => setRenaming(target)}>
             Rename tab…
           </ContextMenuItem>
           <ContextMenuSeparator />
-          <ContextMenuItem icon={<PanelTopClose />} danger onSelect={() => setPending({ kind: "closeTab", t: target })}>
-            Close tab{target.tabPaneCount > 1 ? ` (${target.tabPaneCount} panes)` : ""}…
+          <ContextMenuItem icon={<PanelTopClose />} danger onSelect={() => void closeIt("tab")}>
+            Close tab{target.tabPaneCount > 1 ? ` (${target.tabPaneCount} panes)` : ""}
           </ContextMenuItem>
           {!target.hasAgent && (
-            <ContextMenuItem icon={<SquareX />} danger onSelect={() => setPending({ kind: "closePane", t: target })}>
-              Close pane…
+            <ContextMenuItem icon={<SquareX />} danger onSelect={() => void closeIt("pane")}>
+              Close
             </ContextMenuItem>
           )}
         </ContextMenuContent>
       </ContextMenu>
 
-      <Dialog open={pending?.kind === "rename"} onOpenChange={(o) => !o && close()}>
-        {pending?.kind === "rename" && (
+      <Dialog open={renaming !== null} onOpenChange={(o) => !o && close()}>
+        {renaming && (
           <DialogContent
             title="Rename tab"
-            description={`herdr tab ${pending.t.tabId}`}
+            description={`herdr tab ${renaming.tabId}`}
             icon={<Pencil />}
             width={420}
             footer={
@@ -138,31 +118,6 @@ export function TabActions({ hostId, target, onClosed, tabPaneIds, children }: T
               <Input autoFocus value={label} maxLength={64} onChange={(e) => setLabel(e.target.value)} aria-label="Tab name" placeholder="Tab name" />
             </form>
           </DialogContent>
-        )}
-      </Dialog>
-
-      <Dialog open={pending?.kind === "closeTab" || pending?.kind === "closePane"} onOpenChange={(o) => !o && close()}>
-        {(pending?.kind === "closeTab" || pending?.kind === "closePane") && (
-          <DialogContent
-            title={pending.kind === "closeTab" ? `Close tab “${pending.t.tabLabel}”?` : `Close pane ${pending.t.paneId}?`}
-            description={
-              pending.kind === "closeTab"
-                ? `Ends every process in its ${pending.t.tabPaneCount === 1 ? "pane" : `${pending.t.tabPaneCount} panes`}${pending.t.hasAgent || pending.t.tabPaneCount > 1 ? ", including any agents running there" : ""}. This can't be undone.`
-                : `Ends the shell running in “${pending.t.label}”. This can't be undone.`
-            }
-            icon={<X />}
-            width={440}
-            footer={
-              <>
-                <Button variant="ghost" onClick={close} disabled={busy}>
-                  Cancel
-                </Button>
-                <Button variant="danger" loading={busy} onClick={() => void confirmClose()} data-autofocus>
-                  {pending.kind === "closeTab" ? "Close tab" : "Close pane"}
-                </Button>
-              </>
-            }
-          />
         )}
       </Dialog>
     </>

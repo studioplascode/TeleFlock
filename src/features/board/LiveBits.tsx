@@ -1,7 +1,8 @@
 import { useEffect, useState } from "react";
 import { core, useAgent } from "@/core";
-import type { ActiveTool, Liveness } from "@/core/gen";
+import type { ActiveTool, ContextUsage, Liveness } from "@/core/gen";
 import {
+  CONTEXT_HOT_PCT,
   Elapsed,
   Heartbeat,
   ProgressRing,
@@ -12,6 +13,9 @@ import {
   type Status,
   Tooltip,
   cn,
+  contextHint,
+  contextLabel,
+  contextPct,
   formatAge,
   useActivity,
   useLivelyMotion,
@@ -21,18 +25,24 @@ import { reportError } from "./agentActions";
 import { QUIET_AFTER_MS } from "./lanes";
 import { useBeat } from "./useBeat";
 
-/** Context meter `ctx 61%`: neutral fill, warn from 80 %. `barClassName` lets a tight line drop the bar (the % stays). */
-export function ContextMeter({ pct, barClassName }: { pct: number; barClassName?: string }) {
-  const hot = pct >= 80;
+/**
+ * Context meter `ctx 61%`: neutral fill, warn from 80 %. `barClassName` lets a tight line drop the bar (the % stays).
+ * Past omp's window for the model (or without one) there is no share: `ctx 376K` and no bar, never above 100 %.
+ */
+export function ContextMeter({ ctx, model, barClassName }: { ctx: ContextUsage; model?: string; barClassName?: string }) {
+  const pct = contextPct(ctx);
+  const hot = pct != null && pct >= CONTEXT_HOT_PCT;
   return (
-    <Tooltip content={`Context window ${Math.round(pct)}% used`}>
+    <Tooltip content={<span className="block max-w-64">{contextHint(ctx, { model })}</span>}>
       <span className="inline-flex shrink-0 items-center gap-1.5">
         <span className={cn("font-mono text-2xs tabular", hot ? "text-warn" : "text-mute")}>
-          ctx <b className={cn("font-bold", hot ? "text-warn" : "text-ink-2")}>{Math.round(pct)}%</b>
+          ctx <b className={cn("font-bold", hot ? "text-warn" : "text-ink-2")}>{contextLabel(ctx)}</b>
         </span>
-        <span className={cn("h-1 w-8 overflow-hidden rounded-full bg-ink/8", barClassName)} aria-hidden>
-          <span className={cn("block h-full rounded-full transition-[width] duration-700", hot ? "bg-warn" : "bg-ink/37")} style={{ width: `${Math.min(100, pct)}%` }} />
-        </span>
+        {pct != null && (
+          <span className={cn("h-1 w-8 overflow-hidden rounded-full bg-ink/8", barClassName)} aria-hidden>
+            <span className={cn("block h-full rounded-full transition-[width] duration-700", hot ? "bg-warn" : "bg-ink/37")} style={{ width: `${Math.min(100, pct)}%` }} />
+          </span>
+        )}
       </span>
     </Tooltip>
   );

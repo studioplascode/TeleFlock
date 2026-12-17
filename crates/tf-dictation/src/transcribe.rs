@@ -36,7 +36,7 @@ pub fn transcribe(path: &Path, opts: &TranscribeOpts, progress: &dyn Fn(f32), ca
 
         let (store, model, language) = crate::chosen(&opts.data_dir, opts.language.as_deref(), None)?;
         let mut wav = Wav16k::open(path)?;
-        let recognizer = crate::recognizer(&store, model, language)?;
+        let recognizer = crate::recognizer(&store, model, language, false)?;
         let mut vad = engine::Vad::new(&crate::vad_model(&store)?, engine::TRANSCRIBE_VAD)?;
         let ms = |samples: u64| samples * 1000 / u64::from(SAMPLE_RATE);
         let mut out = Vec::new();
@@ -45,7 +45,7 @@ pub fn transcribe(path: &Path, opts: &TranscribeOpts, progress: &dyn Fn(f32), ca
                 if cancel.load(Ordering::Acquire) {
                     return Err(VoiceError::Cancelled);
                 }
-                let text = recognizer.decode(&samples);
+                let text = recognizer.decode(&samples, None);
                 if !text.is_empty() {
                     out.push(Segment { start_ms: ms(start), end_ms: ms(start + samples.len() as u64), text });
                 }

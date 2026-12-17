@@ -292,6 +292,8 @@ struct Journal {
     offset: u64,
     goal: Option<GoalInfo>,
     mode: OmpMode,
+    /// omp's precise mode (omp ≥ 19.6): the latest `mode_change` entered it.
+    precise: bool,
     /// Latest `/todo` edit by the user (`custom user_todo_edit`), until a newer todo tool result.
     todo_edit: Option<Vec<TodoPhase>>,
     /// The main agent's side calls (`model_usage`: judges, title, compaction helpers…).
@@ -306,7 +308,16 @@ struct Journal {
 
 impl Default for Journal {
     fn default() -> Self {
-        Journal { offset: 0, goal: None, mode: OmpMode::Normal, todo_edit: None, side: Spend::default(), side_models: ByModel::default(), images: HashMap::new() }
+        Journal {
+            offset: 0,
+            goal: None,
+            mode: OmpMode::Normal,
+            precise: false,
+            todo_edit: None,
+            side: Spend::default(),
+            side_models: ByModel::default(),
+            images: HashMap::new(),
+        }
     }
 }
 
@@ -403,10 +414,16 @@ pub struct Replica {
     retry_wait: Option<tf_proto::RetryWait>,
     /// How the last run ended when it failed (omp's error text), until the next run starts.
     tail_error: Option<String>,
+    /// The newest assistant message (its timestamp) and whether omp's retry would run its turn
+    /// again ([`Ending::retryable`]), until a prompt follows it ([`Replica::tail_retryable`]).
+    tail_stop: Option<(Millis, bool)>,
     counted: HashSet<String>,
     /// Ids of the newest session entries applied ([`ENTRY_MEMORY`] of them, oldest first): tf-hostd
     /// compares them with omp's session file ([`Replica::knows_entry`]).
     recent_entries: VecDeque<String>,
+    /// The tool calls of each assistant entry that made any (entry id → call ids, in order):
+    /// tf-hostd labels session-tree nodes with them ([`Replica::entry_tools`]).
+    entry_calls: HashMap<String, Vec<String>>,
     /// The main agent's assistant turns (`None` until the first usage record).
     main_spend: Option<Spend>,
     /// The same by model.
@@ -513,8 +530,10 @@ impl Replica {
             retry: None,
             retry_wait: None,
             tail_error: None,
+            tail_stop: None,
             counted: HashSet::new(),
             recent_entries: VecDeque::new(),
+            entry_calls: HashMap::new(),
             main_spend: None,
             main_models: ByModel::default(),
             main_model: None,
@@ -789,6 +808,19 @@ impl Replica {
         self.recent_entries.iter().rev().any(|e| e == id)
     }
 
+    /// The tool rows of the assistant entry `id` (omp's entry id, as the session tree names it) in
+    /// call order; empty for an entry that made no calls or that this replica did not apply.
+    pub fn entry_tools(&self, id: &str) -> Vec<&ToolItem> {
+        let Some(calls) = self.entry_calls.get(id) else { return Vec::new() };
+        calls
+            .iter()
+            .filter_map(|c| match self.items.get(&tool_id(c)) {
+                Some(TranscriptItem::Tool(t)) => Some(t),
+                _ => None,
+            })
+            .collect()
+    }
+
     /// The agent roster as omp last sent it (its main agent and subagents), for a snapshot rebuilt
     /// without omp's own `agents` frame.
     pub fn agents(&self) -> Vec<AgentSnapshot> {
@@ -819,6 +851,14 @@ impl Replica {
     /// over.
     pub fn tail_error(&self) -> Option<&str> {
         self.tail_error.as_deref().filter(|_| !self.running)
+    }
+
+    /// omp's retry (F5) has a turn to run again: the newest assistant message failed or was
+    /// stopped (Esc and Stop included, whose aborted turn shows no error row when it wrote no
+    /// text; a provider refusal excluded), no prompt followed it, nothing runs and omp does not
+    /// wait to retry it itself. A rebuild from the session file knows it too.
+    pub fn tail_retryable(&self) -> bool {
+        !self.running && self.retry_wait.is_none() && self.tail_stop.is_some_and(|(_, retryable)| retryable)
     }
 
     /// When the newest conversation row (user, assistant, thinking or tool; not notices,
@@ -1119,6 +1159,7 @@ impl Replica {
         self.script_order = script_order;
         self.meta.goal = self.journal.goal.clone();
         self.meta.mode = self.journal.mode;
+        self.meta.precise = self.journal.precise.then_some(true);
         self.now = out_now(self.now, snap);
         self.emit = false;
         self.header = Some(snap.welcome.header.clone());
@@ -1609,6 +1650,9 @@ impl Replica {
     /// supersedes it and for the end of the run.
     fn message_ended(&mut self, t: Millis, ending: Ending, last_text: Option<usize>, model: Option<String>, usage: Option<TokenUsage>, out: &mut Update) {
         let failed = ending.failed();
+        if self.tail_stop.is_none_or(|(f, _)| t >= f) {
+            self.tail_stop = Some((t, ending.retryable()));
+        }
         let errored_row = match last_text {
             Some(i) => failed.then(|| format!("a{t}.{i}")),
             None if failed && !self.retried.contains(&t) => {
@@ -1695,6 +1739,10 @@ impl Replica {
             self.learn_outcomes(msg.get("details"), "");
         }
         let t = entry_ts.or_else(|| ts(msg)).unwrap_or(self.now);
+        // A prompt after the turn: omp runs that next, not the turn again.
+        if role == "user" && self.tail_stop.is_some_and(|(f, _)| t >= f) {
+            self.tail_stop = None;
+        }
         let id = format!("u{t}");
         if custom_type == Some(IMAGE_ATTACHMENT) {
             self.attachment_source(id, msg, out);
@@ -2433,6 +2481,11 @@ impl Replica {
                             self.assistant(msg, true, out);
                         }
                         self.count_cost(&entry_id, msg);
+                        let calls: Vec<String> =
+                            arr(msg, "content").iter().filter(|b| s(b, "type") == Some("toolCall")).filter_map(|b| s(b, "id")).filter(|c| !c.is_empty()).map(str::to_owned).collect();
+                        if !entry_id.is_empty() && !calls.is_empty() {
+                            self.entry_calls.insert(entry_id.clone(), calls);
+                        }
                     }
                     Some("toolResult") => {
                         // Live, the call's events already finished it: the entry only settles the
@@ -2578,6 +2631,8 @@ impl Replica {
                     "plan_paused" => OmpMode::PlanPaused,
                     _ => OmpMode::Normal,
                 };
+                // omp's session is in the mode of the latest change; precise mode excludes the others.
+                self.journal.precise = mode == "precise";
                 self.journal.goal = match mode {
                     "goal" | "goal_paused" => data.and_then(|d| d.get("goal")).and_then(|g| goal_info(g, mode == "goal_paused")),
                     _ => None,
@@ -2596,6 +2651,7 @@ impl Replica {
         }
         self.meta.goal = self.journal.goal.clone();
         self.meta.mode = self.journal.mode;
+        self.meta.precise = self.journal.precise.then_some(true);
         if let Some(t) = &self.journal.todo_edit {
             self.meta.todos = t.clone();
         }
@@ -3090,6 +3146,7 @@ fn empty_meta() -> SessionMeta {
         started_at: None,
         agent_chat: None,
         secrets: None,
+        precise: None,
     }
 }
 

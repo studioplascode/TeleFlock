@@ -42,6 +42,7 @@ function tabFor(r: Route): Tab {
     case "omp":
     case "mcp":
     case "plugins":
+    case "rules":
     case "accounts":
     case "cleanup":
     case "wall":

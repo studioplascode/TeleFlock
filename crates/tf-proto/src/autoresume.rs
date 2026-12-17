@@ -26,14 +26,18 @@ wire_enum! {
     ///   does not say whether there was a turn to retry.
     /// * `restore`: a `restart` ticket brought the agent back (relaunched with `--resume` and its
     ///   TeleFlock launch) and it went on by omp's restore, its retry, or a note (`crate::restart`).
-    pub enum RetryVia { Retry, Command, Restore }
+    /// * `request`: omp's F5 mid-request (`agent.retry` while a provider request is in flight;
+    ///   TeleFlock's bridge ≥ 2.10.0 in omp ≥ 19.5): omp fails the request as a stalled stream and
+    ///   its automatic retry sends it again; `started` false: it is already being aborted.
+    pub enum RetryVia { Retry, Command, Restore, Request }
 }
 
 wire_struct! {
     /// `agent.retry` / `agent.autoResumeNow`.
     pub struct RetryResult {
-        /// A retry started (`via: command`: `/retry` was submitted). False: the agent is busy, or
-        /// its last turn neither failed nor was stopped.
+        /// A retry started (`via: command`: `/retry` was submitted; `via: request`: the request in
+        /// flight is sent again). False: the agent is busy, or its last turn neither failed nor
+        /// was stopped.
         pub started: bool,
         pub via: RetryVia,
     }

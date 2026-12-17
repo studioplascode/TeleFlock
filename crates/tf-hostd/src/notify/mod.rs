@@ -162,6 +162,10 @@ pub fn still_relevant(agent: Option<&Agent>, n: &Notification) -> bool {
     if n.agent_id.is_empty() {
         return true;
     }
+    // PR feedback's notifications hold while what they announced waits, a parked agent's too.
+    if let Some(r) = n.request_id.as_deref().filter(|r| crate::prfeedback::owns(r)) {
+        return agent.is_some() && crate::prfeedback::still_waits(r);
+    }
     let Some(a) = agent else { return false };
     if a.archived || a.parked.is_some() {
         return false;

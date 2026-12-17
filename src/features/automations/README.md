@@ -2,7 +2,7 @@
 
 omp agents per host that start by themselves: tf-hostd starts an omp agent with the automation's
 prompt whenever one of its triggers fires (a schedule, a one-time run, a GitHub event, `tf-hostd fire`;
-hosts before 0.9.11: a schedule alone) or on Run now, in a fresh worktree of a repository each run, in
+hosts before 0.10.0: a schedule alone) or on Run now, in a fresh worktree of a repository each run, in
 the automation's own worktree (made when it is saved, reused by every run), or in a folder as is,
 whether or not an app is connected. Route `#/automations[/:hostId]` (`{ name: "automations", hostId? }`);
 sidebar item, phone More, palette view "Automations", `Ctrl 7`.
@@ -54,11 +54,12 @@ export function describeCron(expr: string): string | null;
   without persistence (its `note`, with a copyable `loginctl enable-linger <user>` when the note
   names it), a launchd or Task Scheduler failure (its `note`), or daemon-only (its `note`). Shows
   the host's time zone.
-- Card: name, worktree / in-place chip, its triggers (hosts ≥ 0.9.11, `triggerLine`: a schedule's description and raw
+- Card: name, worktree / in-place chip, its triggers (hosts ≥ 0.10.0, `triggerLine`: a schedule's description and raw
   cron, "Once · <time>", "GitHub · PR ready for review · owner/name" with the trigger in one sentence and the host's
   last check of its repository on hover, "API"; none: "Run now only"; older hosts: the schedule's description,
   `describeCron` as `Automation` has none, and the raw cron), a GitHub watch's error (`Automation.watches`, its last
-  successful check on hover), folder, model; next run (relative, absolute on hover; "On events" when only GitHub or API
+  successful check on hover), a warning per public repository where a GitHub trigger takes anyone's pull requests or
+  issues (`openPublicRepos`: no `authors`, `GithubWatch.public`), folder, model; next run (relative, absolute on hover; "On events" when only GitHub or API
   triggers start it; "Paused" while disabled; "Done", with a Done badge in place of Paused, for a one-time automation
   whose run started and that turned itself off: `oneTimeDone`); last run chip (started / failed / skipped, error on hover) that opens
   the agent while it is still on the host. The switch saves the draft with `enabled` flipped (`toDraft`: everything it
@@ -69,7 +70,7 @@ export function describeCron(expr: string): string | null;
 - Editor: name; worktree vs in place (worktree = a fresh `automation/<slug>-<date>` branch forked
   from the remote's default branch per run); repository / folder (typed, or the FolderBrowser in
   repo mode for worktrees, folder mode otherwise, shown in place of the form; Esc goes back); prompt (required unless plan mode, as in hostd);
-  schedule (hosts before 0.9.11) or triggers (below); model / thinking (host catalog) / plan; Agent options (model presets, `features/agentRoles`
+  schedule (hosts before 0.10.0) or triggers (below); model / thinking (host catalog) / plan; Agent options (model presets, `features/agentRoles`
   `ModelPresetsSection`, which set model, thinking, roles and chains in one pick; each run's agent's own model roles and fallback
   chains, `features/agentRoles`; hostd's role/chain errors show under them; its decide for me, `features/autoAnswer`,
   loaded from `Automation.autoAnswer` and saved as `AutomationDraft.autoAnswer` only when set and the host has
@@ -81,13 +82,18 @@ export function describeCron(expr: string): string | null;
   next 5 runs in this device's time (plus host time when the zones differ), or the error.
   Save → `automation.save`; `invalid_params` messages (hostd's `store::validate`) show inline, under the field they are
   about (`errorField`), and a save that didn't go through scrolls its first message into view.
-- Triggers (hosts listing `AutomationList.triggerKinds`, tf-hostd ≥ 0.9.11; `TriggersField.tsx`, `triggers.ts`): a
+- Triggers (hosts listing `AutomationList.triggerKinds`, tf-hostd ≥ 0.10.0; `TriggersField.tsx`, `triggers.ts`): a
   "Triggers" section in place of "Schedule", one card per trigger with a trash button and "+ Add trigger" offering the
   kinds the host lists (one API trigger at most); none: only Run now starts it. Schedule: the preset picker with its own
   host preview. One time: date and time in this device's zone (`onceAt`), the host's clock beside it when the zones
   differ, flagged once past; it runs once, then the automation turns itself off unless another trigger can still start
   it. GitHub event: repository (empty: the folder's GitHub repository, which hostd resolves at save; saved as
-  `owner/name`), event (Pull request / Issue / Release), actions as toggle chips (none: any action), filters as rows of
+  `owner/name`), event (Pull request / Issue / Release), who can start it for pull requests and issues (`authors`:
+  write access, which the host asks GitHub about per author, new triggers' default; write access, or contributor by
+  association; anyone, strangers included; or picked as chips: write access and GitHub's associations, labelled as
+  such: "Org member, any access", "Collaborator, any role"), the note under it saying what decides (`authorsBy`), with a warning while it takes
+  anyone's (plainly once the host read the repository as public, as a condition before; releases take no filter),
+  actions as toggle chips (none: any action), filters as rows of
   field, operator and value limited to what the event takes (`GITHUB_EVENTS`, `opsFor`: list fields read "include …",
   Yes / No fields "is"; "is one of" / "is not one of" take values as chips; "matches regex" says it matches the whole
   value), `@me` for author, reviewers and assignees (the account gh is signed in with on the host: its login from

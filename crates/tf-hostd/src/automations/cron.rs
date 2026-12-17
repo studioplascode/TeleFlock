@@ -436,7 +436,7 @@ impl Timing {
             match trigger {
                 AutomationTriggerSpec::Schedule { cron } => t.crons.extend(Cron::parse(cron).ok()),
                 AutomationTriggerSpec::Once { at } => t.onces.push(*at),
-                AutomationTriggerSpec::Github { .. } | AutomationTriggerSpec::Api {} => {}
+                AutomationTriggerSpec::Github { .. } | AutomationTriggerSpec::Gitlab { .. } | AutomationTriggerSpec::Api {} => {}
             }
         }
         t

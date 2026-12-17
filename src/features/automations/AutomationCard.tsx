@@ -9,7 +9,7 @@ import { ResponsiveDialog } from "@/features/workspace/shared/ResponsiveDialog";
 import { describeCron } from "@/core/cron";
 import { MODES, formatIn, formatWhen, modeOf } from "./format";
 import { EVENT_ICON, MODE_ICON, RunChip, TRIGGER_ICON } from "./parts";
-import { githubSummary, oneTimeDone, triggerLine, triggerSpecs } from "./triggers";
+import { authorsWords, githubSummary, oneTimeDone, openPublicRepos, triggerLine, triggerSpecs, watchOf } from "./triggers";
 import { toDraft } from "./useAutomations";
 
 export interface AutomationCardProps {
@@ -17,7 +17,7 @@ export interface AutomationCardProps {
   automation: Automation;
   home?: string;
   now: number;
-  /** The host has triggers (tf-hostd ≥ 0.9.11): the card lists them, and Run now can send a text. */
+  /** The host has triggers (tf-hostd ≥ 0.10.0): the card lists them, and Run now can send a text. */
   withTriggers?: boolean;
   onEdit(): void;
   /** Show this automation's runs. */
@@ -26,7 +26,7 @@ export interface AutomationCardProps {
   onChanged(): void;
 }
 
-/** Run now on the host, with a text for this run (hosts ≥ 0.9.11); the toast links to the started agent. */
+/** Run now on the host, with a text for this run (hosts ≥ 0.10.0); the toast links to the started agent. */
 async function runNow(hostId: string, a: Automation, text?: string): Promise<void> {
   try {
     const run = await core.host(hostId).call("automation.run", text ? { id: a.id, text } : { id: a.id });
@@ -97,16 +97,22 @@ function RunTextDialog({ name, onClose, onRun }: { name: string; onClose(): void
   );
 }
 
-/** One trigger on the card; a GitHub one says on hover what it takes and when the host last checked its repository. */
+/** One trigger on the card; a GitHub (GitLab) one says on hover what it takes and when the host last checked its repository. */
 function TriggerItem({ trigger: t, a, now }: { trigger: AutomationTriggerSpec; a: Automation; now: number }) {
   let title: string | undefined;
-  if (t.kind === "github") {
-    const watch = a.watches?.find((w) => w.repo === t.repo);
-    title = [githubSummary(t), watch?.checkedAt !== undefined ? `Last checked ${formatAge(now - watch.checkedAt)} (${formatWhen(watch.checkedAt)})` : a.enabled ? "Not checked yet" : null].filter(Boolean).join("\n");
+  if (t.kind === "github" || t.kind === "gitlab") {
+    const watch = watchOf(a, t.kind, t.repo);
+    title = [
+      githubSummary(t),
+      `From ${authorsWords(t)}`,
+      watch?.checkedAt !== undefined ? `Last checked ${formatAge(now - watch.checkedAt)} (${formatWhen(watch.checkedAt)})` : a.enabled ? "Not checked yet" : null,
+    ]
+      .filter(Boolean)
+      .join("\n");
   } else if (t.kind === "api") title = "Fired through tf-hostd fire on the host";
   return (
     <li className="flex max-w-full min-w-0 items-center gap-1.5" title={title}>
-      <span className="shrink-0 text-mute [&_svg]:size-3.5">{t.kind === "github" ? EVENT_ICON[t.event] : TRIGGER_ICON[t.kind]}</span>
+      <span className="shrink-0 text-mute [&_svg]:size-3.5">{t.kind === "github" || t.kind === "gitlab" ? EVENT_ICON[t.event] : TRIGGER_ICON[t.kind]}</span>
       <span className="min-w-0 truncate">{triggerLine(t)}</span>
       {t.kind === "schedule" && <code className="shrink-0 font-mono text-2xs text-mute-2">{t.cron}</code>}
     </li>
@@ -176,8 +182,8 @@ export function AutomationCard({ hostId, automation: a, home, now, withTriggers,
     </span>
   ) : specs?.length === 0 ? (
     <span className="text-mute-2">Run now only</span>
-  ) : specs?.some((t) => t.kind === "github" || t.kind === "api") ? (
-    <span className="text-ink-2" title="Its GitHub events or the API start it">
+  ) : specs?.some((t) => t.kind === "github" || t.kind === "gitlab" || t.kind === "api") ? (
+    <span className="text-ink-2" title="Its GitHub or GitLab events or the API start it">
       On events
     </span>
   ) : (
@@ -195,6 +201,7 @@ export function AutomationCard({ hostId, automation: a, home, now, withTriggers,
   );
   const sw = <Switch checked={enabled} onCheckedChange={(v) => void toggle(v)} label={enabled ? `Pause ${a.name}` : `Enable ${a.name}`} />;
   const failing = a.watches?.filter((w) => w.error) ?? [];
+  const open = withTriggers ? [...openPublicRepos(a).map((repo) => ({ repo, kind: "github" as const })), ...openPublicRepos(a, "gitlab").map((repo) => ({ repo, kind: "gitlab" as const }))] : [];
 
   const info = (
     <div className="flex min-w-0 flex-col gap-1">
@@ -223,7 +230,7 @@ export function AutomationCard({ hostId, automation: a, home, now, withTriggers,
       )}
       {failing.map((w) => (
         <p
-          key={w.repo}
+          key={`${w.forge ?? "github"}-${w.repo}`}
           className="flex min-w-0 items-start gap-1.5 text-2xs font-semibold text-warn"
           title={w.checkedAt !== undefined ? `Last successful check ${formatAge(now - w.checkedAt)} (${formatWhen(w.checkedAt)})` : "No successful check yet"}
         >
@@ -233,6 +240,24 @@ export function AutomationCard({ hostId, automation: a, home, now, withTriggers,
           </span>
         </p>
       ))}
+      {open.map(({ repo, kind }) =>
+        kind === "github" ? (
+          <p key={`open-github-${repo}`} className="flex min-w-0 items-start gap-1.5 text-2xs font-semibold text-warn" title="Edit the GitHub trigger and pick who can start it">
+            <TriangleAlert className="mt-px size-3 shrink-0" />
+            <span className="min-w-0 break-words">
+              Anyone on GitHub can start it: <span className="font-mono">{repo}</span> is public and its trigger takes anyone's pull requests or issues.
+            </span>
+          </p>
+        ) : (
+          <p key={`open-gitlab-${repo}`} className="flex min-w-0 items-start gap-1.5 text-2xs font-semibold text-warn" title="Edit the GitLab trigger and pick who can start it">
+            <TriangleAlert className="mt-px size-3 shrink-0" />
+            <span className="min-w-0 break-words">
+              Anyone with an account on its GitLab can start it: <span className="font-mono">{repo}</span> is public or internal and its trigger takes anyone's merge
+              requests or issues.
+            </span>
+          </p>
+        ),
+      )}
       <p className="flex min-w-0 items-center gap-2 text-2xs text-mute-2">
         <span className="min-w-0 truncate font-mono" title={a.cwd}>
           {tildify(a.cwd, home)}

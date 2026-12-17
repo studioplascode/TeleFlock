@@ -19,6 +19,7 @@ import { ProgressLine } from "../header/ProgressLine";
 import { InspectorTabs } from "../inspector/Inspector";
 import { AutoResumeStrip } from "../resume/AutoResumeStrip";
 import { RetryStrip } from "../resume/RetryStrip";
+import { RadarChip } from "@/features/radar/RadarChip";
 import { ResumeButton } from "../resume/ResumeButton";
 import { SessionPane } from "../SessionPane";
 import { useSessionUi } from "../state";
@@ -353,6 +354,7 @@ export function MobileSession({ hostId, agentId }: { hostId: string; agentId: st
           <GoalChip agentKey={key} />
         </div>
       )}
+      <RadarChip agentKey={key} className="mx-3 mb-1.5 self-start" />
       {agent && <RecapLine agent={agent} lines={2} className="mx-3 mb-1.5 shrink-0" />}
       <ProgressLine agentKey={key} className="mx-3 mb-1.5 shrink-0" />
       {terminal && <PagerDots keys={keys} current={key} inline onList={() => setList(true)} hintDone={hintDone} />}

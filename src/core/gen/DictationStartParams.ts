@@ -10,4 +10,9 @@ session: string,
  * The device locale (`de-DE`): the language for a model that needs one while the choice
  * is `auto`.
  */
-locale?: string, };
+locale?: string, 
+/**
+ * Words the person is likely to say (the flock vocabulary of the box's target, best
+ * first): a speech model that can be biased takes them as hotwords, others ignore them.
+ */
+hotwords?: Array<string>, };

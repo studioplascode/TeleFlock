@@ -126,7 +126,7 @@ shown in Settings, never toasted). `supported` is false in debug builds, for the
 install; `unsupportedReason` says why and Settings shows it.
 
 - Automatic checks (`schedule.rs`, unit-tested) run in the shell, so they also work on Android
-  while the keep-alive service keeps the process up without an activity (and its webview): 8 s
+  while Keep me posted keeps the process up without an activity (and its webview): 8 s
   after setup, then whenever the last completed check (manual ones included) is older than 1 h
   plus 0–10 min of random jitter (compared on the wall clock every 5 min, so a laptop that slept
   catches up), and when the app comes back to the front (desktop window focus,
@@ -209,7 +209,7 @@ Android only (Kotlin plugin `src-tauri/plugins/teleflock-android`, capability `t
 | `invoke("plugin:teleflock-android\|haptic", { kind })` | `kind`: `tick` `select` `light` `medium` `heavy` `success` `warning` `error` | `void` |
 | `invoke("plugin:teleflock-android\|notification_permission")` | – | `{ postNotification: "granted" \| "denied" \| "prompt" \| "prompt-with-rationale" }` |
 | `invoke("plugin:teleflock-android\|request_notification_permission")` | – | same; opens system settings if permanently denied |
-| `invoke("plugin:teleflock-android\|battery_status")` | – | `{ ignoringOptimizations: boolean }` |
+| `invoke("plugin:teleflock-android\|battery_status")` | – | `{ ignoringOptimizations: boolean, powerSave: boolean }`; `powerSave`: Battery Saver is on |
 | `invoke("plugin:teleflock-android\|request_ignore_battery_optimizations")` | – | `void` |
 | `invoke("plugin:teleflock-android\|microphone_permission")` | – | `{ recordAudio }` as below, without asking: the page checks again whenever it comes back to the front, so a grant in Android's settings counts at once |
 | `invoke("plugin:teleflock-android\|request_microphone_permission")` | – | `{ recordAudio: "granted" \| "denied" \| "prompt-with-rationale" }` once the user answered the system prompt (none when granted); `denied` = only the app's settings can grant it |
@@ -301,12 +301,12 @@ notification taps use it too.
 
 | | Windows | Android |
 |---|---|---|
-| Notifications | WinRT toasts (tag = host/agent, group `agents`): buttons + inline reply (in-process activation), body = protocol deep link, cleared on quit | Kotlin notifications (tag = host/agent, id 1, grouped): ≤ 3 actions incl. RemoteInput reply → JNI → engine, even with the Activity gone |
-| Handled elsewhere | `Platform::retract` → removed from Action Center by tag + group (`History.RemoveGroupedTagWithId`) if that tag still shows the notification; user close (`Dismissed`/`UserCanceled`) → `Engine::notification_dismissed` | `retract` command → cancelled by tag + id if the shown notification still carries that `notificationId` extra; group summary count updated, removed with the last child; swipe-away (delete intent) → JNI `onNotificationDismissed` → `Engine::notification_dismissed` |
-| Badge | tray icon (comet while running: orbiting in Lively motion, still in Calm and Reduced; pink count when needs-you) + taskbar overlay + progress bar (running: marquee in Lively, a still full bar otherwise; needs-you: paused yellow) + flash | keep-alive notice text "3 running · 2 need you" |
-| Keep-alive | window close hides to tray | `remoteMessaging` foreground service while `settings.keepAlive` and a host is connected |
-| App closed from recents | — | the keep-alive service keeps the process and the core running without an activity. `MainActivity` reports its lifecycle over JNI (`RustBridge`): Kotlin commands are skipped meanwhile (Tauri can't reach plugins without an activity), so agent notifications are not posted until the app is opened again, and the next activity gets the main window rebuilt (`restore_main_window`; Tauri creates windows once per process, tauri-apps/tauri#15671), Wry's back handler (Tauri's is bound to the first activity) and its launch intent forwarded to the plugins (deep links) |
-| Reconnect hints | window focus → `engine.resume(Resume::Focus)` (only links quiet for 20 s are checked, with 15 s to answer), update check if due | `MainActivity.onResume` (Tauri's `RunEvent::Resumed` never fires on Android) → `engine.resume(Resume::Foreground)` (every live link answers within 5 s), keep-alive start/stop retry, pending update install or an update check if due (`onPause` marks the app as not in front); default-network change → `engine.resume(Resume::Network)` |
+| Notifications | WinRT toasts (tag = host/agent, group `agents`): buttons + inline reply (in-process activation), body = protocol deep link, cleared on quit | Kotlin notifications (tag = host/agent, id 1, grouped), posted straight over JNI with the application context (`post_notification`: no activity or page needed): ≤ 3 actions incl. RemoteInput reply → JNI → engine, even with the Activity gone. A tap keeps its broadcast open (`goAsync`) and waits ≤ 9 s for the engine's `ActionReply`: delivered → a button's notification goes, a reply shows "Sent"; failed → "Not sent: open TeleFlock"; no answer yet → "Still sending: open TeleFlock to check"; no core in the process (cold start by the tap) → "TeleFlock is not connected" |
+| Handled elsewhere | `Platform::retract` → removed from Action Center by tag + group (`History.RemoveGroupedTagWithId`) if that tag still shows the notification; user close (`Dismissed`/`UserCanceled`) → `Engine::notification_dismissed` | `retract_notification` (JNI) → cancelled by tag + id if the shown notification still carries that `notificationId` extra; group summary count updated, removed with the last child; swipe-away (delete intent) → JNI `onNotificationDismissed` → `Engine::notification_dismissed` |
+| Badge | tray icon (comet while running: orbiting in Lively motion, the level in force when it depends on power, still in Calm and Reduced; pink count when needs-you) + taskbar overlay + progress bar (running: marquee in Lively, a still full bar otherwise; needs-you: paused yellow) + flash | — (Keep me posted's notice is one fixed line, never counts) |
+| Background | window close hides to tray | Keep me posted (`settings.keepPosted`): `KeepPostedService`, a `remoteMessaging` foreground service (`start_keep_posted` / `stop_keep_posted`), keeps the process, the links and the embedded Tailscale node running, also after the app is closed from recents. Its notification never changes: channel `posted` (minimum importance, secret on the lock screen), "Keeping you posted · tap to open", and Stop → `NativeEvent::KeepPosted(false)`. The Quick Settings tile "Keep me posted" (`KeepPostedTile`, on while the service runs in the process) toggles it through the engine, starting the service right away when Android allows that; when it refuses (TeleFlock in the background) or no core runs, the tile opens the app, which turns it on. That launch carries a one-time random token that only the tile's process holds (`LaunchToken`): `MainActivity` is exported for `teleflock://` links, so a launch from any other app or page (`intent://…`) with the extra is ignored, as is one repeated from recents or by a later process. The app as a whole entering / leaving the front: `ProcessLifecycleOwner` ON_START / ON_STOP → `NativeEvent::AppForeground` → `Engine::app_foreground` (and the service started again if Android refused it earlier); `MainActivity` finishing → `NativeEvent::AppClosed` → `Engine::app_closed`. With Keep me posted off the engine parks every link and the Tailscale node 30 s after the app left the front and at once when it is closed, and the process ends with its last activity (`ExitRequested` is only prevented for Keep me posted); turning it off from the notification or the tile after the app was closed ends the process. A tile launch that turns it on before the core runs is kept and applied once it does (`apply_early_keep_posted`) |
+| App closed from recents | — | with Keep me posted on, its service keeps the process and the core running without an activity; notifications still post (JNI with the application context). `MainActivity` reports its lifecycle over JNI (`RustBridge`): other Kotlin commands are skipped meanwhile (Tauri can't reach plugins without an activity), and the next activity gets the main window rebuilt (`restore_main_window`; Tauri creates windows once per process, tauri-apps/tauri#15671), Wry's back handler (Tauri's is bound to the first activity) and its launch intent forwarded to the plugins (deep links) |
+| Reconnect hints | window focus → `engine.resume(Resume::Focus)` (only links quiet for 20 s are checked, with 15 s to answer), update check if due | `MainActivity.onResume` (Tauri's `RunEvent::Resumed` never fires on Android) → `engine.resume(Resume::Foreground)` (every live link answers within 5 s), pending update install or an update check if due (`onPause` marks the app as not in front); the app back in front (`NativeEvent::AppForeground(true)`) → parked links reconnect at once, the Tailscale node starts; default-network change → `engine.resume(Resume::Network)` (also tells a running Tailscale node; nothing while parked) |
 
 ### Linux and macOS notifications
 
@@ -369,6 +369,39 @@ comet stays still there), window close hides to the tray, focus → `engine.resu
 and an update check if due; macOS also reopens the hidden window from the Dock
 (`RunEvent::Reopen`). `open_external` uses `xdg-open` / `open`.
 
+### Power source (`power.rs`)
+
+`Platform::power()` and `Platform::watch_power()` give the engine this device's power source for
+Settings → Appearance → Animation → "Depends on power" (docs/architecture.md §5.2, §6.3): a battery
+that powers the device, running on it now, the battery saver. The engine reads again after each
+change reported, when the window comes into view, and every 30 s while it is in view where no
+change events come; what the answers mean is tf-client's (`tf_client::power::{windows, macos,
+linux}`, unit-tested there).
+- Windows: `GetSystemPowerStatus` (`BatteryFlag` 128 = no system battery, `ACLineStatus` 0 =
+  on battery, `SystemStatusFlag` 1 = battery saver) and Windows 11 24H2's energy saver (the value
+  its last `GUID_ENERGY_SAVER_STATUS` notification carried). `PowerSettingRegisterNotification`
+  with `DEVICE_NOTIFY_CALLBACK` (no window) for `GUID_ACDC_POWER_SOURCE`,
+  `GUID_POWER_SAVING_STATUS` and `GUID_ENERGY_SAVER_STATUS` (refused before 24H2) wakes the reader.
+- macOS: IOKit `IOPSCopyPowerSourcesInfo` → `IOPSCopyPowerSourcesList` (empty on a Mac without
+  battery; a UPS counts) and `IOPSGetProvidingPowerSourceType` ("AC Power" or not); Low Power Mode
+  from `NSProcessInfo.isLowPowerModeEnabled` (macOS 12 and later; asked with
+  `respondsToSelector:`). A thread of its own runs a run loop with
+  `IOPSNotificationCreateRunLoopSource` and observes `NSProcessInfoPowerStateDidChangeNotification`
+  (by its name, since the symbol is missing on macOS 11).
+- Linux: UPower on the system bus (`OnBattery`; `IsPresent` and `Type` of
+  `/org/freedesktop/UPower/devices/DisplayDevice`), the battery saver from power-profiles-daemon
+  (`ActiveProfile` = `power-saver`; `org.freedesktop.UPower.PowerProfiles`, else the older
+  `net.hadess.PowerProfiles`). A thread of its own listens to their `PropertiesChanged`
+  (`arg0namespace='org.freedesktop.UPower'`, `arg0='net.hadess.PowerProfiles'`; percentages and
+  time estimates ignored) and reconnects after 30 s if the bus goes. Without UPower:
+  `/sys/class/power_supply` (batteries with `scope` Device, a mouse's, don't count), read every
+  30 s while the window is in view. One D-Bus call waits at most 1 s.
+- Android: nothing here; the page reads the webview's battery and the plugin's Battery Saver.
+
+The tray's comet and the taskbar's marquee follow the level in force (`watch_motion`: the
+`Settings` and `Power` events through `tf_client::power::motion`), so Calm on battery stops them
+when the charger comes out.
+
 ## Dictation on desktops
 
 The shell builds tf-client with `voice` on Windows, macOS and Linux (`Cargo.toml`), so `dictation.*` and its
@@ -393,7 +426,8 @@ The Android app keeps `Dictation.kt` (above): tf-dictation is not built for it.
   `ToastEvent` · `docs.rs` presented documents (`tfdoc:` protocol, `doc_*` commands) ·
   `deeplink.rs` · `tray.rs` + `badge.rs` (desktop) · `toast.rs` + `toastxml.rs` (Windows) ·
   `xdg_notify.rs` (Linux) · `mac_notify.rs` + `mac_model.rs` (macOS) · `idle.rs` (system
-  presence) · `update/` self-update · `csp.rs` (test only: the page's CSP per platform).
+  presence) · `power.rs` (power source) · `update/` self-update · `csp.rs` (test only: the
+  page's CSP per platform).
 - `plugins/teleflock-android/` Kotlin plugin crate (`dev.teleflock.android`).
 - `gen/android/` generated by `tauri android init`, plus the release signing block, the theme and
   `MainActivity` (lifecycle reports to Rust, see "App closed from recents").

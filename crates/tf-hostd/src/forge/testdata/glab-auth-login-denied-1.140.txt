@@ -1,0 +1,11 @@
+- Signing into localhost:8443
+Failed opening a browser at https://localhost:8443/oauth/authorize?client_id=41d48f9422ebd655dd9cf2947d6979681dfaddc6d0c56f7628f6ada59559af1e&code_challenge=oWCgD7PbGAuvK2ypszNNnXQCWgZcWSje9JcrRQyjtVU&code_challenge_method=S256&redirect_uri=http%3A%2F%2Flocalhost%3A7171%2Fauth%2Fredirect&response_type=code&scope=openid+profile+read_user+write_repository+api&state=yzoIw9deZO1GVWLKUVcHHPJoAC3AdThHxqD8WbyHsNU
+Encountered error: exit status 1
+Try entering the URL in your browser manually.
+If the browser shows an error instead of returning here, press Ctrl+C and check that the OAuth application on localhost:8443 has redirect URI http://localhost:7171/auth/redirect and the scopes openid profile read_user write_repository api.
+          
+   ERROR  
+          
+  Could not sign in!                                                                                                  
+  authorization error: access_denied.                                                                                 
+

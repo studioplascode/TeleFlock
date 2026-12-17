@@ -21,6 +21,12 @@
 //! A worker that cannot be used (exit, protocol error, rejected prompt) is [`Failure::Broken`]: the
 //! caller runs a fresh `--mode json` omp instead, which also produces the authoritative error text.
 //! Prompt and system text go only to omp, never to logs.
+//!
+//! How long a call may take is its [`Budget`]: a fixed deadline, or (calls with a `callId`) at most
+//! `silence` between two lines from omp and `cap` in all, so a model that keeps working (reasoning
+//! at a high thinking level streams for minutes) is given the time. A worker asks omp for delta
+//! `message_update`s (`set_event_filter`), so a long stream costs its increments only, and reports
+//! what omp is doing to the call's [`Activity`].
 
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
@@ -29,16 +35,19 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use serde_json::{json, Value};
+use tf_proto::{AiPhase, AiProgress};
 use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader, Lines};
 use tokio::process::{Child, ChildStdin, ChildStdout};
-use tokio::sync::watch;
+use tokio::sync::{watch, Semaphore, SemaphorePermit};
 use tokio::task::JoinHandle;
 use tokio::time::Instant;
 
-use super::ai::{unresolved_role, Answer, Stream};
+use super::ai::{line_type, model_of, started_model, unresolved_role, update_phase, Answer, Stream};
 
 /// Idle plus starting workers per daemon (an idle omp holds ≈ 200 MB).
 const WARM_MAX: usize = 2;
+/// Calls that run at once per daemon (each may have its own omp).
+const CALLS_AT_ONCE: usize = 3;
 /// An idle worker is killed after this long without a call or prewarm.
 const IDLE_TTL: Duration = Duration::from_secs(120);
 /// A worker is replaced after this many calls.
@@ -56,11 +65,13 @@ pub(crate) struct Limits {
     pub warm: usize,
     pub idle_ttl: Duration,
     pub max_uses: u32,
+    /// Calls that run at once ([`Pool::slot`]); the others queue.
+    pub calls: usize,
 }
 
 impl Default for Limits {
     fn default() -> Self {
-        Limits { warm: WARM_MAX, idle_ttl: IDLE_TTL, max_uses: MAX_USES }
+        Limits { warm: WARM_MAX, idle_ttl: IDLE_TTL, max_uses: MAX_USES, calls: CALLS_AT_ONCE }
     }
 }
 
@@ -71,6 +82,144 @@ pub(crate) struct Key {
     /// The one-line system prompt (as given to `--system-prompt`).
     pub system: String,
     pub cwd: PathBuf,
+}
+
+/// How long a call may take, and where it reports what omp does.
+#[derive(Clone)]
+pub(crate) struct Budget {
+    /// The call ends here whatever omp does.
+    pub cap: Instant,
+    /// Calls with a `callId`: also when omp says nothing for this long.
+    pub silence: Option<Duration>,
+    /// The call's whole allowance (`cap` − its start), for its timeout message.
+    pub limit: Duration,
+    pub activity: Option<Arc<Activity>>,
+}
+
+impl Budget {
+    /// A fixed deadline: calls without a `callId`, background starts and resets.
+    pub(crate) fn until(deadline: Instant) -> Budget {
+        Budget { cap: deadline, silence: None, limit: deadline.saturating_duration_since(Instant::now()), activity: None }
+    }
+
+    /// When waiting for omp's next line gives up.
+    pub(crate) fn next_line_by(&self) -> Instant {
+        match self.silence {
+            Some(s) => (Instant::now() + s).min(self.cap),
+            None => self.cap,
+        }
+    }
+
+    /// Time left before `cap`.
+    pub(crate) fn left(&self) -> Duration {
+        self.cap.saturating_duration_since(Instant::now())
+    }
+
+    pub(crate) fn phase(&self, phase: AiPhase) {
+        if let Some(a) = &self.activity {
+            a.phase(phase);
+        }
+    }
+
+    pub(crate) fn saw_line(&self) {
+        if let Some(a) = &self.activity {
+            *a.last.lock().unwrap_or_else(|e| e.into_inner()) = Instant::now();
+        }
+    }
+
+    pub(crate) fn model(&self, model: Option<&str>, thinking: Option<&str>) {
+        if let Some(a) = &self.activity {
+            a.model(model, thinking);
+        }
+    }
+}
+
+/// What a call with a `callId` is doing: a change of its [`Stage`] wakes `ai.wait`; `last` is when omp last
+/// said anything for it.
+pub(crate) struct Activity {
+    started: Instant,
+    stage: watch::Sender<Stage>,
+    last: Mutex<Instant>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct Stage {
+    pub phase: AiPhase,
+    pub role: String,
+    /// `provider/model`, once omp said.
+    pub model: Option<String>,
+    pub thinking: Option<String>,
+}
+
+impl Activity {
+    pub(crate) fn new(role: &str) -> Arc<Activity> {
+        let now = Instant::now();
+        let (stage, _) = watch::channel(Stage { phase: AiPhase::Queued, role: role.to_string(), model: None, thinking: None });
+        Arc::new(Activity { started: now, stage, last: Mutex::new(now) })
+    }
+
+    pub(crate) fn phase(&self, phase: AiPhase) {
+        self.stage.send_if_modified(|s| std::mem::replace(&mut s.phase, phase) != phase);
+    }
+
+    /// The call goes on with `role` (a fallback): what omp said about the former role no longer holds.
+    pub(crate) fn role(&self, role: &str) {
+        self.stage.send_if_modified(|s| {
+            if s.role == role {
+                return false;
+            }
+            *s = Stage { phase: AiPhase::Starting, role: role.to_string(), model: None, thinking: None };
+            true
+        });
+    }
+
+    fn model(&self, model: Option<&str>, thinking: Option<&str>) {
+        self.stage.send_if_modified(|s| {
+            let mut changed = false;
+            if let Some(m) = model.filter(|m| s.model.as_deref() != Some(*m)) {
+                s.model = Some(m.to_string());
+                changed = true;
+            }
+            if let Some(t) = thinking.filter(|t| s.thinking.as_deref() != Some(*t)) {
+                s.thinking = Some(t.to_string());
+                changed = true;
+            }
+            changed
+        });
+    }
+
+    pub(crate) fn stage(&self) -> Stage {
+        self.stage.borrow().clone()
+    }
+
+    pub(crate) fn subscribe(&self) -> watch::Receiver<Stage> {
+        self.stage.subscribe()
+    }
+
+    /// `role (provider/model:thinking)` as far as omp told, for messages.
+    pub(crate) fn who(&self) -> String {
+        let s = self.stage.borrow();
+        match (&s.model, &s.thinking) {
+            (Some(m), Some(t)) => format!("{} ({m}:{t})", s.role),
+            (Some(m), None) => format!("{} ({m})", s.role),
+            _ => s.role.clone(),
+        }
+    }
+
+    pub(crate) fn progress(&self) -> AiProgress {
+        let s = self.stage();
+        let now = Instant::now();
+        let ms = |d: Duration| d.as_millis().min(u32::MAX as u128) as u32;
+        let last = *self.last.lock().unwrap_or_else(|e| e.into_inner());
+        AiProgress {
+            phase: s.phase,
+            role: s.role,
+            model: s.model,
+            thinking: s.thinking,
+            elapsed_ms: ms(now.duration_since(self.started)),
+            idle_ms: ms(now.duration_since(last)),
+        }
+    }
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -98,10 +247,16 @@ struct Worker {
     uses: u32,
     /// A prompt ran since the last `new_session`: its messages are still in the context.
     dirty: bool,
+    /// The `get_state` sent at the start: its answer means omp is initialized.
+    state_id: String,
+    /// `provider/model` and thinking level omp runs the role with (its `get_state`).
+    model: Option<String>,
+    thinking: Option<String>,
 }
 
 impl Worker {
-    /// Starts omp and asks for its state: the answer arrives once omp is initialized.
+    /// Starts omp, asks for delta `message_update`s (omp ≥ 19.3; older ones refuse the command, which changes
+    /// nothing) and for its state: that answer arrives once omp is initialized.
     async fn spawn(bin: &Path, key: &Key) -> Result<Worker, Failure> {
         let model = format!("@{}", key.role);
         let mut cmd = tokio::process::Command::new(bin);
@@ -142,10 +297,25 @@ impl Worker {
                 String::from_utf8_lossy(&kept).into_owned()
             })
         });
-        let mut w = Worker { role: key.role.clone(), child, stdin, lines: BufReader::new(stdout).lines(), stderr, next_id: 0, uses: 0, dirty: false };
-        let id = w.id();
+        let mut w = Worker {
+            role: key.role.clone(),
+            child,
+            stdin,
+            lines: BufReader::new(stdout).lines(),
+            stderr,
+            next_id: 0,
+            uses: 0,
+            dirty: false,
+            state_id: String::new(),
+            model: None,
+            thinking: None,
+        };
         // An omp that already exited (unknown role) breaks the pipe: `ready` reads why from its stderr.
-        let _ = w.send(json!({ "id": id, "type": "get_state" })).await;
+        let filter = w.id();
+        let _ = w.send(json!({ "id": filter, "type": "set_event_filter", "events": null, "messageUpdates": "delta" })).await;
+        w.state_id = w.id();
+        let state = w.state_id.clone();
+        let _ = w.send(json!({ "id": state, "type": "get_state" })).await;
         Ok(w)
     }
 
@@ -163,23 +333,47 @@ impl Worker {
         }
     }
 
-    /// The next stdout line (parsed when it is JSON); `None` at the end of the stream.
-    async fn line(&mut self, deadline: Instant) -> Result<Option<(String, Option<Value>)>, Failure> {
-        match tokio::time::timeout_at(deadline, self.lines.next_line()).await {
+    /// The next stdout line; `None` at the end of the stream. Any line is omp working for the call.
+    async fn line(&mut self, budget: &Budget) -> Result<Option<String>, Failure> {
+        match tokio::time::timeout_at(budget.next_line_by(), self.lines.next_line()).await {
             Err(_) => Err(Failure::TimedOut),
             Ok(Ok(Some(l))) => {
-                let v = l.trim_start().starts_with('{').then(|| serde_json::from_str::<Value>(&l).ok()).flatten();
-                Ok(Some((l, v)))
+                budget.saw_line();
+                Ok(Some(l))
             }
             Ok(Ok(None)) | Ok(Err(_)) => Ok(None),
         }
     }
 
-    /// Waits for the state answer sent by [`Worker::spawn`]. omp that exits first is judged by its stderr.
-    async fn ready(&mut self, deadline: Instant) -> Result<(), Failure> {
+    /// The next line that is an RPC response, parsed (lines laid out otherwise are parsed to find out).
+    async fn response(&mut self, budget: &Budget) -> Result<Option<Value>, Failure> {
         loop {
-            match self.line(deadline).await? {
-                Some((_, Some(v))) if is_response(&v, "tf-1") => return if success(&v) { Ok(()) } else { Err(Failure::Broken) },
+            let Some(l) = self.line(budget).await? else { return Ok(None) };
+            if line_type(&l).is_some_and(|t| t != "response") {
+                continue;
+            }
+            if let Ok(v) = serde_json::from_str::<Value>(&l) {
+                if v.get("type").and_then(Value::as_str) == Some("response") {
+                    return Ok(Some(v));
+                }
+            }
+        }
+    }
+
+    /// Waits for the state answer asked for by [`Worker::spawn`] and keeps the model omp resolved the role to.
+    /// omp that exits first is judged by its stderr.
+    async fn ready(&mut self, budget: &Budget) -> Result<(), Failure> {
+        loop {
+            match self.response(budget).await? {
+                Some(v) if is_response(&v, &self.state_id) => {
+                    if !success(&v) {
+                        return Err(Failure::Broken);
+                    }
+                    self.model = v.pointer("/data/model").and_then(model_of);
+                    self.thinking = v.pointer("/data/thinkingLevel").and_then(Value::as_str).map(str::to_string);
+                    budget.model(self.model.as_deref(), self.thinking.as_deref());
+                    return Ok(());
+                }
                 Some(_) => {}
                 None => return Err(self.exited().await),
             }
@@ -205,12 +399,12 @@ impl Worker {
     }
 
     /// A fresh context: omp forgets the messages of the former call.
-    async fn reset(&mut self, deadline: Instant) -> Result<(), Failure> {
+    async fn reset(&mut self, budget: &Budget) -> Result<(), Failure> {
         let id = self.id();
         self.send(json!({ "id": id, "type": "new_session" })).await?;
         loop {
-            match self.line(deadline).await? {
-                Some((_, Some(v))) if is_response(&v, &id) => {
+            match self.response(budget).await? {
+                Some(v) if is_response(&v, &id) => {
                     let cancelled = v.pointer("/data/cancelled").and_then(Value::as_bool).unwrap_or(false);
                     return if success(&v) && !cancelled {
                         self.dirty = false;
@@ -226,27 +420,39 @@ impl Worker {
     }
 
     /// One prompt in a fresh context; the answer is the final assistant text (`agent_end`).
-    async fn ask(&mut self, prompt: &str, deadline: Instant) -> Result<Answer, Failure> {
+    async fn ask(&mut self, prompt: &str, budget: &Budget) -> Result<Answer, Failure> {
+        budget.model(self.model.as_deref(), self.thinking.as_deref());
         if self.dirty {
-            self.reset(deadline).await?;
+            budget.phase(AiPhase::Starting);
+            self.reset(budget).await?;
         }
         self.uses += 1;
         self.dirty = true;
         let id = self.id();
         self.send(json!({ "id": id, "type": "prompt", "message": prompt })).await?;
+        budget.phase(AiPhase::Waiting);
         let mut stream = Stream::default();
         loop {
-            let Some((line, parsed)) = self.line(deadline).await? else { return Err(Failure::Broken) };
-            if let Some(v) = &parsed {
-                // omp refused the prompt itself (no credential, busy, oversized): a fresh run tells why.
-                if is_response(v, &id) && !success(v) {
-                    return Err(Failure::Broken);
+            let Some(line) = self.line(budget).await? else { return Err(Failure::Broken) };
+            // The stream itself: only what it streams matters, the line is not parsed.
+            if line_type(&line) == Some("message_update") {
+                if let Some(phase) = update_phase(&line) {
+                    budget.phase(phase);
                 }
-                if v.get("type").and_then(Value::as_str) == Some("prompt_result") && v.get("id").and_then(Value::as_str) == Some(&id) && v.get("status").and_then(Value::as_str) != Some("completed") {
-                    return Err(Failure::Broken);
-                }
+                continue;
             }
-            if let Some(done) = stream.feed(&line) {
+            let Ok(v) = serde_json::from_str::<Value>(line.trim()) else { continue };
+            // omp refused the prompt itself (no credential, busy, oversized): a fresh run tells why.
+            if is_response(&v, &id) && !success(&v) {
+                return Err(Failure::Broken);
+            }
+            if v.get("type").and_then(Value::as_str) == Some("prompt_result") && v.get("id").and_then(Value::as_str) == Some(&id) && v.get("status").and_then(Value::as_str) != Some("completed") {
+                return Err(Failure::Broken);
+            }
+            if let Some(model) = started_model(&v) {
+                budget.model(Some(&model), None);
+            }
+            if let Some(done) = stream.event(&v) {
                 return done.map_err(Failure::Model);
             }
         }
@@ -311,6 +517,7 @@ pub(crate) enum Warmth {
 struct Shared {
     limits: Limits,
     state: Mutex<State>,
+    calls: Semaphore,
 }
 
 #[derive(Clone)]
@@ -318,7 +525,12 @@ pub(crate) struct Pool(Arc<Shared>);
 
 impl Pool {
     pub(crate) fn new(limits: Limits) -> Pool {
-        Pool(Arc::new(Shared { limits, state: Mutex::new(State::default()) }))
+        Pool(Arc::new(Shared { limits, state: Mutex::new(State::default()), calls: Semaphore::new(limits.calls) }))
+    }
+
+    /// A slot for one call, waited for until `until` (queue time counts against the call's budget).
+    pub(crate) async fn slot(&self, until: Instant) -> Option<SemaphorePermit<'_>> {
+        tokio::time::timeout_at(until, self.0.calls.acquire()).await.ok()?.ok()
     }
 
     fn lock(&self) -> std::sync::MutexGuard<'_, State> {
@@ -335,7 +547,9 @@ impl Pool {
 
     /// A worker for `key`: idle, else the one starting, else one started here. A worker started here
     /// stays afterwards only if the key was wanted before (prewarmed or called) within the idle window.
-    pub(crate) async fn acquire(&self, bin: &Path, key: &Key, deadline: Instant) -> Result<Lease, Failure> {
+    /// Waiting for a worker another start brings up counts against `cap` only (that start has its own
+    /// limit); a worker started here is ready within the call's budget.
+    pub(crate) async fn acquire(&self, bin: &Path, key: &Key, budget: &Budget) -> Result<Lease, Failure> {
         let mut repeat = false;
         loop {
             let waiting = {
@@ -361,7 +575,7 @@ impl Pool {
                 starting
             };
             let Some(mut rx) = waiting else { break };
-            match tokio::time::timeout_at(deadline, rx.wait_for(Option::is_some)).await {
+            match tokio::time::timeout_at(budget.cap, rx.wait_for(Option::is_some)).await {
                 Err(_) => return Err(Failure::TimedOut),
                 Ok(Err(_)) => return Err(Failure::Broken),
                 Ok(Ok(done)) => {
@@ -375,7 +589,7 @@ impl Pool {
         }
         tracing::debug!(role = %key.role, repeat, "ai worker started for a call");
         let mut worker = Worker::spawn(bin, key).await?;
-        worker.ready(deadline).await?;
+        worker.ready(budget).await?;
         Ok(self.lease(worker, bin, key, false, repeat))
     }
 
@@ -403,7 +617,7 @@ impl Pool {
         let (bin, key2) = (bin.to_path_buf(), key.clone());
         self.run_start(id, tx, key.clone(), async move {
             let mut w = Worker::spawn(&bin, &key2).await?;
-            w.ready(Instant::now() + STARTUP_LIMIT).await?;
+            w.ready(&Budget::until(Instant::now() + STARTUP_LIMIT)).await?;
             Ok(w)
         });
         Warmth::Starting
@@ -464,7 +678,7 @@ impl Pool {
         };
         let Some((id, tx)) = slot else { return };
         self.run_start(id, tx, key.clone(), async move {
-            worker.reset(Instant::now() + RESET_LIMIT).await?;
+            worker.reset(&Budget::until(Instant::now() + RESET_LIMIT)).await?;
             Ok(worker)
         });
     }
@@ -523,9 +737,9 @@ pub(crate) struct Lease {
 
 impl Lease {
     /// One prompt in a fresh context. A worker that failed is not given back.
-    pub(crate) async fn ask(&mut self, prompt: &str, deadline: Instant) -> Result<Answer, Failure> {
+    pub(crate) async fn ask(&mut self, prompt: &str, budget: &Budget) -> Result<Answer, Failure> {
         let worker = self.worker.as_mut().ok_or(Failure::Broken)?;
-        let res = worker.ask(prompt, deadline).await;
+        let res = worker.ask(prompt, budget).await;
         // Only an unfinished call keeps its key in demand; a broken or refusing worker must not respawn in a loop.
         self.refill = self.keep && matches!(res, Err(Failure::TimedOut));
         res
@@ -558,7 +772,8 @@ pub(crate) mod fake {
 
     /// `startup` runs before the script reads its first command (argument `$2` is the mode); `on_prompt`
     /// runs after a prompt was logged and before it is answered (`$msg` is the prompt text). The
-    /// script logs one line per spawn (its pid) to `spawns` and every prompt / reset to `events`.
+    /// script logs one line per spawn (its pid) to `spawns`, every prompt / reset to `events` and the
+    /// type of every command to `commands`. Its state names model `mock/m` at thinking level `max`.
     /// `delay` (a file holding seconds) makes it answer later.
     pub(crate) fn omp(dir: &Path, startup: &str, on_prompt: &str) -> PathBuf {
         let bin = dir.join("omp");
@@ -569,8 +784,9 @@ echo "$$" >> "$D/spawns"
 {startup}
 while IFS= read -r line; do
   id=$(printf '%s' "$line" | sed -n 's/.*"id":"\([^"]*\)".*/\1/p')
+  printf '%s\n' "$line" | sed -n 's/.*"type":"\([^"]*\)".*/\1/p' >> "$D/commands"
   case "$line" in
-    *'"get_state"'*) printf '{{"type":"response","id":"%s","command":"get_state","success":true}}\n' "$id" ;;
+    *'"get_state"'*) printf '{{"type":"response","id":"%s","command":"get_state","success":true,"data":{{"model":{{"provider":"mock","id":"m"}},"thinkingLevel":"max"}}}}\n' "$id" ;;
     *'"new_session"'*) echo reset >> "$D/events"; printf '{{"type":"response","id":"%s","command":"new_session","success":true,"data":{{"cancelled":false}}}}\n' "$id" ;;
     *'"prompt"'*)
       msg=$(printf '%s' "$line" | sed -n 's/.*"message":"\([^"]*\)".*/\1/p')
@@ -599,6 +815,11 @@ done
         std::fs::read_to_string(dir.join("events")).unwrap_or_default().lines().map(str::to_string).collect()
     }
 
+    /// The type of every command omp got, in order.
+    pub(crate) fn commands(dir: &Path) -> Vec<String> {
+        std::fs::read_to_string(dir.join("commands")).unwrap_or_default().lines().map(str::to_string).collect()
+    }
+
     pub(crate) fn alive(pid: u32) -> bool {
         // SAFETY: signal 0 only checks that the process exists.
         unsafe { libc::kill(pid as i32, 0) == 0 && !std::fs::read_to_string(format!("/proc/{pid}/stat")).is_ok_and(|s| s.contains(") Z")) }
@@ -615,12 +836,24 @@ mod tests {
     }
 
     fn limits(warm: usize, idle_ttl_ms: u64, max_uses: u32) -> Limits {
-        Limits { warm, idle_ttl: Duration::from_millis(idle_ttl_ms), max_uses }
+        Limits { warm, idle_ttl: Duration::from_millis(idle_ttl_ms), max_uses, calls: 3 }
     }
 
-    fn soon() -> Instant {
-        Instant::now() + Duration::from_secs(10)
+    fn soon() -> Budget {
+        Budget::until(Instant::now() + Duration::from_secs(10))
     }
+
+    /// A call's progress-based budget: at most `silence_ms` between lines from omp, `cap_ms` in all.
+    fn budget(silence_ms: u64, cap_ms: u64) -> (Budget, Arc<Activity>) {
+        let activity = Activity::new("tiny");
+        let cap = Duration::from_millis(cap_ms);
+        let b = Budget { cap: Instant::now() + cap, silence: Some(Duration::from_millis(silence_ms)), limit: cap, activity: Some(activity.clone()) };
+        (b, activity)
+    }
+
+    /// A delta `message_update` of omp's reasoning, and of its answer (shell lines for the fake omp).
+    const THINK: &str = r#"printf '{"type":"message_update","message":{"role":"assistant"},"assistantMessageEvent":{"type":"thinking_delta","contentIndex":0,"delta":"hm"}}\n'"#;
+    const WRITE: &str = r#"printf '{"type":"message_update","message":{"role":"assistant"},"assistantMessageEvent":{"type":"text_delta","contentIndex":1,"delta":"ok"}}\n'"#;
 
     async fn until(what: &str, mut cond: impl FnMut() -> bool) {
         for _ in 0..400 {
@@ -633,11 +866,71 @@ mod tests {
     }
 
     async fn call(pool: &Pool, bin: &Path, key: &Key, prompt: &str) -> (Answer, bool) {
-        let mut lease = pool.acquire(bin, key, soon()).await.expect("worker");
+        let mut lease = pool.acquire(bin, key, &soon()).await.expect("worker");
         let warm = lease.warm;
-        let answer = lease.ask(prompt, soon()).await.expect("answer");
+        let answer = lease.ask(prompt, &soon()).await.expect("answer");
         lease.release();
         (answer, warm)
+    }
+
+    /// A model that keeps streaming its reasoning is given the time, however long that is against the silence
+    /// allowed between lines; one that says nothing is given up on after that silence, not at the cap.
+    #[tokio::test]
+    async fn a_call_waits_while_omp_streams_and_gives_up_when_it_falls_silent() {
+        let td = tempfile::tempdir().unwrap();
+        let bin = fake::omp(td.path(), "", &format!("for i in 1 2 3 4 5 6; do {THINK}; sleep 0.2; done; {WRITE}"));
+        let pool = Pool::new(limits(3, 60_000, 40));
+        let (b, activity) = budget(500, 10_000);
+        let t = std::time::Instant::now();
+        let mut lease = pool.acquire(&bin, &key("tiny"), &b).await.unwrap();
+        assert_eq!(lease.ask("long", &b).await.unwrap().text, "echo: long");
+        assert!(t.elapsed() >= Duration::from_millis(1_200));
+        let s = activity.stage();
+        assert_eq!((s.phase, s.model.as_deref(), s.thinking.as_deref()), (AiPhase::Writing, Some("mock/m"), Some("max")));
+        assert!(activity.progress().idle_ms < 500);
+
+        let td = tempfile::tempdir().unwrap();
+        std::fs::write(td.path().join("delay"), "3").unwrap();
+        let bin = fake::omp(td.path(), "", "");
+        let pool = Pool::new(limits(3, 60_000, 40));
+        let (b, activity) = budget(500, 10_000);
+        let mut lease = pool.acquire(&bin, &key("tiny"), &b).await.unwrap();
+        let t = std::time::Instant::now();
+        assert_eq!(lease.ask("quiet", &b).await.unwrap_err(), Failure::TimedOut);
+        assert!(t.elapsed() < Duration::from_millis(1_500), "{:?}", t.elapsed());
+        assert_eq!(activity.stage().phase, AiPhase::Waiting);
+    }
+
+    #[tokio::test]
+    async fn the_cap_ends_a_call_that_never_stops_streaming() {
+        let td = tempfile::tempdir().unwrap();
+        let bin = fake::omp(td.path(), "", &format!("for i in $(seq 1 60); do {THINK}; sleep 0.1; done"));
+        let pool = Pool::new(limits(3, 60_000, 40));
+        let (b, activity) = budget(500, 1_000);
+        let t = std::time::Instant::now();
+        let mut lease = pool.acquire(&bin, &key("tiny"), &b).await.unwrap();
+        assert_eq!(lease.ask("forever", &b).await.unwrap_err(), Failure::TimedOut);
+        assert!(t.elapsed() >= Duration::from_millis(900) && t.elapsed() < Duration::from_secs(2), "{:?}", t.elapsed());
+        assert_eq!(activity.stage().phase, AiPhase::Thinking);
+    }
+
+    /// Delta updates are asked for before the state, whose answer (omp started) names the model of the role.
+    #[tokio::test]
+    async fn a_worker_asks_for_delta_updates_and_learns_its_model() {
+        let td = tempfile::tempdir().unwrap();
+        let bin = fake::omp(td.path(), "", "");
+        let pool = Pool::new(limits(3, 60_000, 40));
+        call(&pool, &bin, &key("tiny"), "x").await;
+        assert_eq!(fake::commands(td.path())[..3], ["set_event_filter", "get_state", "prompt"]);
+        // A kept worker tells a later call what it runs.
+        call(&pool, &bin, &key("tiny"), "y").await;
+        until("the worker to be ready again", || pool.counts() == (1, 0)).await;
+        let (b, activity) = budget(5_000, 10_000);
+        let mut lease = pool.acquire(&bin, &key("tiny"), &b).await.unwrap();
+        assert!(lease.warm);
+        lease.ask("z", &b).await.unwrap();
+        lease.release();
+        assert_eq!((activity.stage().model.as_deref(), activity.stage().thinking.as_deref()), (Some("mock/m"), Some("max")));
     }
 
     #[tokio::test]
@@ -724,19 +1017,19 @@ mod tests {
         let pool = Pool::new(limits(3, 60_000, 40));
         pool.ensure_warm(&bin, &key("tiny"));
         until("the worker to be ready", || pool.counts() == (1, 0)).await;
-        let mut lease = pool.acquire(&bin, &key("tiny"), soon()).await.unwrap();
+        let mut lease = pool.acquire(&bin, &key("tiny"), &soon()).await.unwrap();
         let first = fake::spawns(td.path())[0];
         // The caller gives up (its future is dropped) while omp is still thinking.
-        assert!(tokio::time::timeout(Duration::from_millis(150), lease.ask("slow", soon())).await.is_err());
+        assert!(tokio::time::timeout(Duration::from_millis(150), lease.ask("slow", &soon())).await.is_err());
         drop(lease);
         until("the cancelled worker to end", || !fake::alive(first)).await;
         until("a replacement to be ready", || pool.counts() == (1, 0)).await;
         assert_eq!(fake::spawns(td.path()).len(), 2);
         // A call that times out on its own deadline is the same.
-        let mut lease = pool.acquire(&bin, &key("tiny"), soon()).await.unwrap();
+        let mut lease = pool.acquire(&bin, &key("tiny"), &soon()).await.unwrap();
         assert!(lease.warm);
         let second = fake::spawns(td.path())[1];
-        assert_eq!(lease.ask("slow", Instant::now() + Duration::from_millis(150)).await.unwrap_err(), Failure::TimedOut);
+        assert_eq!(lease.ask("slow", &Budget::until(Instant::now() + Duration::from_millis(150))).await.unwrap_err(), Failure::TimedOut);
         drop(lease);
         until("the timed-out worker to end", || !fake::alive(second)).await;
         until("a replacement to be ready", || pool.counts() == (1, 0) && fake::spawns(td.path()).len() == 3).await;
@@ -748,23 +1041,23 @@ mod tests {
         let td = tempfile::tempdir().unwrap();
         let bin = fake::omp(td.path(), "echo 'boom' >&2; exit 1", "");
         let pool = Pool::new(limits(3, 60_000, 40));
-        assert_eq!(pool.acquire(&bin, &key("tiny"), soon()).await.err(), Some(Failure::Broken));
+        assert_eq!(pool.acquire(&bin, &key("tiny"), &soon()).await.err(), Some(Failure::Broken));
         // omp's message for a role it does not have.
         let td2 = tempfile::tempdir().unwrap();
         let bin = fake::omp(td2.path(), r#"echo 'Model "@tiny" not found' >&2; exit 1"#, "");
-        assert_eq!(pool.acquire(&bin, &key("tiny"), soon()).await.err(), Some(Failure::Unresolved));
-        assert_eq!(pool.acquire(&bin, &key("smol"), soon()).await.err(), Some(Failure::Broken), "another role's message is not this role's");
+        assert_eq!(pool.acquire(&bin, &key("tiny"), &soon()).await.err(), Some(Failure::Unresolved));
+        assert_eq!(pool.acquire(&bin, &key("smol"), &soon()).await.err(), Some(Failure::Broken), "another role's message is not this role's");
         // Dies while thinking.
         let td3 = tempfile::tempdir().unwrap();
         let bin = fake::omp(td3.path(), "", "exit 3");
-        let mut lease = pool.acquire(&bin, &key("tiny"), soon()).await.unwrap();
-        assert_eq!(lease.ask("x", soon()).await.unwrap_err(), Failure::Broken);
+        let mut lease = pool.acquire(&bin, &key("tiny"), &soon()).await.unwrap();
+        assert_eq!(lease.ask("x", &soon()).await.unwrap_err(), Failure::Broken);
         drop(lease);
         // Refuses the prompt.
         let td4 = tempfile::tempdir().unwrap();
         let bin = fake::omp(td4.path(), "", r#"printf '{"type":"response","id":"%s","command":"prompt","success":false,"error":"No API key"}\n' "$id"; continue"#);
-        let mut lease = pool.acquire(&bin, &key("tiny"), soon()).await.unwrap();
-        assert_eq!(lease.ask("x", soon()).await.unwrap_err(), Failure::Broken);
+        let mut lease = pool.acquire(&bin, &key("tiny"), &soon()).await.unwrap();
+        assert_eq!(lease.ask("x", &soon()).await.unwrap_err(), Failure::Broken);
         drop(lease);
         tokio::time::sleep(Duration::from_millis(300)).await;
         assert_eq!(pool.counts(), (0, 0));
@@ -780,8 +1073,8 @@ mod tests {
             r#"printf '{"type":"response","id":"%s","command":"prompt","success":true}\n{"type":"agent_end","messages":[{"role":"assistant","content":[],"stopReason":"error","errorMessage":"429 rate limited"}]}\n' "$id"; continue"#,
         );
         let pool = Pool::new(limits(3, 60_000, 40));
-        let mut lease = pool.acquire(&bin, &key("tiny"), soon()).await.unwrap();
-        assert_eq!(lease.ask("x", soon()).await.unwrap_err(), Failure::Model("429 rate limited".into()));
+        let mut lease = pool.acquire(&bin, &key("tiny"), &soon()).await.unwrap();
+        assert_eq!(lease.ask("x", &soon()).await.unwrap_err(), Failure::Model("429 rate limited".into()));
     }
 
     #[tokio::test]

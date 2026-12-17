@@ -2,6 +2,8 @@
 
 export type WorkspaceCloseParams = { workspaceId: string, 
 /**
- * Also close linked-worktree workspaces of a primary workspace.
+ * Also close the linked worktree workspaces herdr groups under a repository's main
+ * checkout. Without it a main checkout's workspace closes alone and they stay open (hosts
+ * ≥ 0.10.0; older ones refuse with `group_close_required`).
  */
 group: boolean, };

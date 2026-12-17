@@ -7,6 +7,7 @@ import { Button, Spinner, StatusPill, Tile, Tooltip, cn, formatAge } from "@/des
 import { openPastSessions } from "@/features/history/PastSessionsDialog";
 import { agentStatus } from "@/features/session/api";
 import { classify, type WorktreeKind } from "./classify";
+import { DeleteAllButton } from "./DeleteAllDialogs";
 import { type AgentGroup, ownerLabel } from "./groups";
 import { WorktreeRow } from "./WorktreeRow";
 
@@ -26,8 +27,9 @@ export const KIND_WORDS: [WorktreeKind, string][] = [
 
 /**
  * One main agent's worktrees (or "No agent"): a header with the agent as the board shows it, how many
- * worktrees, their size and last use, opening the agent, and "Delete" for the merged, closed and stale
- * ones (the existing bulk safety: anything held is left for its own Delete); collapsible, its rows paged.
+ * worktrees, their size and last use, opening the agent, "Delete" for the merged, closed and stale
+ * ones (the existing bulk safety: anything held is left for its own Delete) and "Delete all" for every
+ * one whatever its state (hosts ≥ 0.10.0); collapsible, its rows paged.
  */
 export function AgentSection({
   hostId,
@@ -42,6 +44,9 @@ export function AgentSection({
   onDelete,
   onClean,
   progress,
+  onDeleteAll,
+  allProgress,
+  allOff,
   disabled,
   wait,
   forgetOff,
@@ -60,6 +65,12 @@ export function AgentSection({
   onClean(): void;
   /** Its bulk removal's progress ("Removing 2/5…"). */
   progress: string | null;
+  /** "Delete all": every worktree of the group, whatever its state. */
+  onDeleteAll(): void;
+  /** Its progress ("Checking…", "Removing 2/5…"). */
+  allProgress: string | null;
+  /** Why "Delete all" is off: the host's tf-hostd predates it. */
+  allOff?: string;
   /**
    * Another bulk removal runs, the report is not the host's current one yet, or a scan runs on a host that
    * doesn't check each worktree again right before removing it (tf-hostd before 0.9.6).
@@ -150,8 +161,8 @@ export function AgentSection({
               </span>
             </span>
           </button>
-          {(openButton || clean.items.length > 0) && (
-            <div className="flex shrink-0 items-center gap-2 max-md:w-full max-md:justify-end max-md:px-3.5 max-md:pb-3">
+          {(openButton || n > 0) && (
+            <div className="flex shrink-0 flex-wrap items-center justify-end gap-2 max-md:w-full max-md:px-3.5 max-md:pb-3">
               {openButton}
               {clean.items.length > 0 && (
                 <Tooltip
@@ -164,6 +175,7 @@ export function AgentSection({
                   </span>
                 </Tooltip>
               )}
+              {n > 0 && <DeleteAllButton count={n} progress={allProgress} disabled={disabled} off={allOff} onRun={onDeleteAll} />}
             </div>
           )}
         </div>

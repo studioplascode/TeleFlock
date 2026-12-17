@@ -181,6 +181,19 @@ pub(crate) fn title(name: &str, args: &Value) -> String {
             .map(|q| clip(q, 120))
             .or_else(|| non_empty(args, "html").and_then(form_title)),
         "present" => non_empty(args, "title").map(|t| clip(first_line(t), 120)),
+        // omp ≥ 19.4.10: `video_read {action: metadata|read, video_id, start_seconds?, end_seconds?}`.
+        "video_read" => {
+            // Without `video_id` omp reads the video attached to the conversation.
+            let id = non_empty(args, "video_id").unwrap_or("the attached video");
+            let span = match (args.get("start_seconds").and_then(Value::as_f64), args.get("end_seconds").and_then(Value::as_f64)) {
+                (Some(a), Some(b)) => format!(" {a}–{b} s"),
+                (Some(a), None) => format!(" from {a} s"),
+                (None, Some(b)) => format!(" to {b} s"),
+                (None, None) => String::new(),
+            };
+            let what = if non_empty(args, "action") == Some("metadata") { "metadata of " } else { "" };
+            Some(clip(&format!("{what}{id}{span}"), 120))
+        }
         "eval" => non_empty(args, "title").map(str::to_owned).or_else(|| non_empty(args, "code").map(|c| clip(first_line(c), 120))),
         _ => None,
     };
@@ -234,6 +247,7 @@ fn plain_text(html: &str) -> String {
 pub(crate) fn label(name: &str, _args: &Value, title: &str) -> String {
     match name {
         "bash" => clip(title, 80),
+        "video_read" => clip(&format!("Video read {title}"), 80),
         _ if title == name => name.to_owned(),
         _ => clip(&format!("{name} {title}"), 80),
     }
@@ -814,5 +828,10 @@ mod tests {
             assert_eq!(with("name", json!(name)), None, "{name}");
         }
         assert_eq!(title("present", &json!({ "title": "Q3 report", "path": "r.html" })), "Q3 report");
+        // omp ≥ 19.4.10's video_read: the video and the span read, never the bare action.
+        let video = title("video_read", &json!({ "action": "read", "video_id": "vid_1", "start_seconds": 12, "end_seconds": 20.5 }));
+        assert_eq!(video, "vid_1 12–20.5 s");
+        assert_eq!(label("video_read", &json!({}), &video), "Video read vid_1 12–20.5 s");
+        assert_eq!(title("video_read", &json!({ "action": "metadata" })), "metadata of the attached video");
     }
 }

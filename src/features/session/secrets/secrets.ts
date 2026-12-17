@@ -1,4 +1,5 @@
 import type { SecretMasking, SessionMeta } from "@/core/gen";
+import { versionBelow } from "@/features/hosts/kinds";
 
 /**
  * Secrets for agents (architecture §6.27, host side §3.38): the rules the app checks before it
@@ -49,4 +50,13 @@ export const MASKING_TEXT: Record<SecretMasking, string> = {
 /** `12 B`, `1.4 KB`. */
 export function formatBytes(n: number): string {
   return n < 1024 ? `${n} B` : `${(n / 1024).toFixed(n < 10 * 1024 ? 1 : 0)} KB`;
+}
+
+/** The first tf-hostd that deletes an agent's secrets when Mark done takes it off the board for good. */
+export const DONE_DELETES_MIN_HOSTD = "0.10.0";
+
+/** How long the host keeps an agent's secrets (a host that does not say is taken for an older one). */
+export function secretsKeptText(hostdVersion: string | null | undefined): string {
+  const markDone = !!hostdVersion && !versionBelow(hostdVersion, DONE_DELETES_MIN_HOSTD);
+  return markDone ? "Kept until you delete them or the chat; Mark done deletes them too." : "Kept until you delete them or the chat.";
 }

@@ -1,13 +1,13 @@
 import { Copy, KeyRound, Lock, Trash2 } from "lucide-react";
 import { useEffect, useState } from "react";
-import { core, parseAgentKey, useSession } from "@/core";
+import { core, parseAgentKey, useCore, useSession } from "@/core";
 import type { SecretList } from "@/core/gen";
 import { Button, Elapsed, IconButton } from "@/design";
 import { copyText } from "@/features/hosts/CopyCommand";
 import { hostCall, usePending } from "../api";
 import { InspectorCard } from "../inspector/InspectorCard";
 import { useSessionUi } from "../state";
-import { formatBytes, MASKING_TEXT } from "./secrets";
+import { formatBytes, MASKING_TEXT, secretsKeptText } from "./secrets";
 
 /**
  * The agent's secrets (inspector card): each one's name, where it came from and when, its size and
@@ -17,6 +17,7 @@ import { formatBytes, MASKING_TEXT } from "./secrets";
 export function SecretsPanel({ agentKey, always = false }: { agentKey: string; always?: boolean }) {
   const { hostId, agentId } = parseAgentKey(agentKey);
   const count = useSession(agentKey).meta?.secrets;
+  const hostdVersion = useCore((s) => s.hosts[hostId]?.state.info.hostdVersion);
   const [list, setList] = useState<SecretList>();
   const [confirm, setConfirm] = useState<string | null>(null);
   const [busy, run] = usePending();
@@ -69,7 +70,7 @@ export function SecretsPanel({ agentKey, always = false }: { agentKey: string; a
           ))}
         </ul>
       )}
-      {list && <p className="mt-2 text-2xs font-semibold text-mute">{MASKING_TEXT[list.masking]} Kept until you delete them or the chat.</p>}
+      {list && <p className="mt-2 text-2xs font-semibold text-mute">{MASKING_TEXT[list.masking]} {secretsKeptText(hostdVersion)}</p>}
       <Button size="sm" variant="ghost" icon={<Lock />} className="mt-1.5" onClick={() => useSessionUi.getState().openDialog(agentKey, "secret")}>
         Send a secret…
       </Button>

@@ -1,7 +1,7 @@
 import { Layers, Pause, Pencil, Play, Send, SquarePlus, Target, Trash2 } from "lucide-react";
 import { type KeyboardEvent, useState } from "react";
 import { draftKey, drafts, getTranscript, parseAgentKey, suggestTitle, useAgent, useAiNaming, useDraft, useSession } from "@/core";
-import { Button, Dialog, DialogContent, Field, formatCompact, Input, ProgressRing, Textarea } from "@/design";
+import { Button, contextLabel, contextPct, Dialog, DialogContent, Field, formatCompact, Input, ProgressRing, Textarea } from "@/design";
 import { SessionRolesDialog } from "@/features/agentRoles/SessionRolesDialog";
 import { AiMark, SuggestButton } from "@/features/workspace/shared/ai";
 import { hostCall, usePending } from "../api";
@@ -260,7 +260,7 @@ function CompactContent({ agentKey, handoff, close }: { agentKey: string; handof
       description={
         handoff
           ? "Summarise the session and continue in a fresh context. omp refuses while a turn is streaming."
-          : `Summarise older turns to free context${meta?.context ? ` (now ${meta.context.pct}% of ${formatCompact(meta.context.window)})` : ""}.`
+          : `Summarise older turns to free context${meta?.context ? ` (now ${contextPct(meta.context) != null ? `${Math.round(meta.context.pct)}% of ${formatCompact(meta.context.window)}` : `${contextLabel(meta.context)} tokens`})` : ""}.`
       }
       width={520}
       footer={

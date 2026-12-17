@@ -8,11 +8,13 @@ import type { HostPage } from "./HostPage";
 import type { HostProfile } from "./HostProfile";
 import type { HostState } from "./HostState";
 import type { Notification } from "./Notification";
+import type { PowerState } from "./PowerState";
 import type { Pulse } from "./Pulse";
 import type { RecordingList } from "./RecordingList";
 import type { SessionEvent } from "./SessionEvent";
 import type { Settings } from "./Settings";
 import type { StatePatch } from "./StatePatch";
+import type { TailnetStatus } from "./TailnetStatus";
 import type { TermEvent } from "./TermEvent";
 import type { TunnelInfo } from "./TunnelInfo";
 import type { UpdateStatus } from "./UpdateStatus";
@@ -25,4 +27,4 @@ export type AppEvent = { "type": "profiles", profiles: Array<HostProfile>, } | {
  * `false`: the host routed it to another device in use; list it without a toast, sound
  * or haptic. `true` again (same id) when it escalates to this device. Absent: alert.
  */
-alert?: boolean, } | { "type": "notifyDone", hostId: string, ids: Array<string>, resolved: boolean, } | { "type": "tunnels", tunnels: Array<TunnelInfo>, } | { "type": "forwards", forwards: ForwardList, } | { "type": "browser", status: BrowserStatus, } | { "type": "recordings", recordings: RecordingList, } | { "type": "settings", settings: Settings, } | { "type": "openAgent", hostId: string, agentId: string, } | { "type": "openPage", hostId: string, page: HostPage, notificationId?: string, } | { "type": "openPresented", hostId: string, agentId: string, name: string, } | { "type": "answerNext" } | { "type": "update", status: UpdateStatus, } | { "type": "dictation", state: DictationState, } | { "type": "dictationSession", session: string, event: DictationEvent, };
+alert?: boolean, } | { "type": "notifyDone", hostId: string, ids: Array<string>, resolved: boolean, } | { "type": "tunnels", tunnels: Array<TunnelInfo>, } | { "type": "forwards", forwards: ForwardList, } | { "type": "browser", status: BrowserStatus, } | { "type": "recordings", recordings: RecordingList, } | { "type": "settings", settings: Settings, } | { "type": "openAgent", hostId: string, agentId: string, } | { "type": "openPage", hostId: string, page: HostPage, notificationId?: string, } | { "type": "openPresented", hostId: string, agentId: string, name: string, } | { "type": "answerNext" } | { "type": "beforeYouGo" } | { "type": "update", status: UpdateStatus, } | { "type": "dictation", state: DictationState, } | { "type": "dictationSession", session: string, event: DictationEvent, } | { "type": "power", power: PowerState, } | { "type": "tailnet", status: TailnetStatus, };

@@ -42,6 +42,7 @@ import { useOpenOnFind } from "../find/reveal";
 import { DiffStatText, FileDiffView } from "./DiffBody";
 import { TodoPhases, todoCounts } from "./TodoList";
 import { PresentedCard } from "../artifacts/PresentedCard";
+import { PullsCard } from "@/features/pulls/PullsCard";
 import { ShellScriptBody } from "./ShellScriptView";
 import { TELEFLOCK_TOOL_LABELS } from "./teleflockTools";
 import { diffOpensAtFirst } from "./diffCard";
@@ -283,9 +284,11 @@ function useClipped(ref: RefObject<HTMLElement | null>, on: boolean, text: strin
   return on && clipped;
 }
 
-/** One tool call: the document a `present` call showed as its card, else the call's own card. */
+/** One tool call: the document a `present` call showed as its card, the set a `present_pull_requests` call presented, else the call's own card. */
 export function ToolCard({ item }: { item: ToolItem }) {
-  return item.artifact ? <PresentedCard item={item} artifact={item.artifact} /> : <ToolCallCard item={item} />;
+  if (item.artifact) return <PresentedCard item={item} artifact={item.artifact} />;
+  if (item.tool === "present_pull_requests" && item.status === "ok") return <PullsCard item={item} fallback={<ToolCallCard item={item} />} />;
+  return <ToolCallCard item={item} />;
 }
 
 /**

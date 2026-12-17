@@ -176,13 +176,13 @@ describe("canDecideFor", () => {
   const info = { autoAnswer: { enabled: false, afterSecs: 600, onlyWhenNoApp: false } };
   const agent = (kind: "omp" | "shell", needs?: NeedsKind) => ({ kind, ...(needs ? { needs: { kind: needs } as never } : {}) });
 
-  test("offered to an omp agent on a capable host, with no request or an ask", () => {
+  test("offered to an omp agent on a capable host, with no request, an ask, or a request it declines once nobody could be reached", () => {
     expect(canDecideFor(agent("omp"), info)).toBe(true);
-    expect(canDecideFor(agent("omp", "ask"), info)).toBe(true);
+    for (const kind of ["ask", "approval", "confirm", "input"] as const) expect(canDecideFor(agent("omp", kind), info)).toBe(true);
   });
 
-  test("not while an approval, confirm, blocked wait or any other request is pending", () => {
-    for (const kind of ["approval", "confirm", "blocked", "planReview", "input", "error"] as const) expect(canDecideFor(agent("omp", kind), info)).toBe(false);
+  test("not while a plan review, a terminal-only wait or an error is pending", () => {
+    for (const kind of ["blocked", "planReview", "error"] as const) expect(canDecideFor(agent("omp", kind), info)).toBe(false);
   });
 
   test("not for other agents or hosts without decide for me", () => {

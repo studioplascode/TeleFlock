@@ -21,13 +21,15 @@ runs: Array<AutomationRun>, scheduler: AutomationScheduler,
  */
 worktreeModes?: Array<AutomationWorktreeMode>, 
 /**
- * The trigger kinds this host offers (hosts ≥ 0.9.11: all four). Older hosts run
- * automations on `schedule` alone: apps edit `triggers` only where this is listed.
+ * The trigger kinds this host offers (hosts ≥ 0.10.0: schedule, once, github and api;
+ * hosts ≥ 0.10.0 add gitlab while glab is installed on them). Older hosts run automations
+ * on `schedule` alone: apps edit `triggers` only where this is listed.
  */
 triggerKinds?: Array<AutomationTriggerKind>, 
 /**
  * How to fire an automation with an API trigger on this host, ready to append
  * `<automation id> [--text …]` (`/home/u/.teleflock/bin/tf-hostd fire`, with
- * `TF_HOSTD_HOME=…` in front for another home).
+ * `TF_HOSTD_HOME=…` in front for another home and `--relay-port <port>` after it for a
+ * daemon on another relay port).
  */
 fireCommand?: string, };

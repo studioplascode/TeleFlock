@@ -16,8 +16,11 @@
 //! - **Running sessions** get every change through omp's `/mcp reload` (`reload.rs`).
 //! - **Sign-in** (`auth.rs`), sign-out and test run omp's own code through the helper too, on the
 //!   row's own definition.
+//! - **Catalog** (`catalog/`): the MCP Registry's servers from the host's own copy of it, for the
+//!   page's Browse section; adding one is an ordinary `mcp.save` of the draft the app built.
 
 mod auth;
+mod catalog;
 pub mod files;
 pub(crate) mod helper;
 pub mod json;
@@ -83,6 +86,7 @@ pub async fn handle(ctx: &Ctx, req: HostMethod, _client: &ClientHandle) -> Resul
             to_value(auth::start(ctx, &mcp.helper, target).await?)
         }
         HostMethod::McpSignOut(p) => to_value(sign_out(ctx, &mcp, p).await?),
+        HostMethod::McpCatalogReq(p) => to_value(catalog::catalog(&ctx.paths.home, p).await?),
         other => Err(ApiError::new("unknown_method", format!("{} is not an mcp method", other.name()))),
     }
 }
@@ -875,17 +879,24 @@ async fn test(mcp: &Mcp, p: McpTestParams) -> Result<McpTestResult, ApiError> {
     let folder = folder(p.cwd.as_deref())?;
     let cwd = mcp.cwd_for(folder.as_deref())?;
     let mut req = json!({ "op": "test", "name": p.name, "timeoutMs": TEST_WINDOW_MS, "scope": p.scope });
-    // The row's own definition (`scope`): a hidden one is never mistaken for the one hiding it.
-    let stored = match p.scope {
-        Some(s) => {
-            let (file, found) = file_defining(&scope_dir(mcp, s, folder.as_deref())?, &p.name);
-            let entry = found.then(|| servers_of(&files::read(&file)).and_then(|sv| sv.obj(&p.name)).cloned()).flatten();
+    // The row's own definition (`scope`): a hidden one is never mistaken for the one hiding it. A
+    // draft's masked values come only from the server being edited (`previousName`): a new one
+    // (from the registry, say) never gets another server's secrets by taking its name.
+    let saved = match &p.server {
+        Some(_) => p.previous_name.as_deref().map(str::trim).filter(|s| !s.is_empty()),
+        None => Some(p.name.as_str()),
+    };
+    let stored = match (saved, p.scope) {
+        (None, _) => None,
+        (Some(name), Some(s)) => {
+            let (file, found) = file_defining(&scope_dir(mcp, s, folder.as_deref())?, name);
+            let entry = found.then(|| servers_of(&files::read(&file)).and_then(|sv| sv.obj(name)).cloned()).flatten();
             if entry.is_none() && p.server.is_none() {
-                return Err(ApiError::new("not_found", format!("no server named “{}” in {}", p.name, file.display())));
+                return Err(ApiError::new("not_found", format!("no server named “{name}” in {}", file.display())));
             }
             entry
         }
-        None => locate(mcp, folder.as_deref(), &p.name, None).and_then(|(f, _)| servers_of(&files::read(&f)).and_then(|sv| sv.obj(&p.name)).cloned()),
+        (Some(name), None) => locate(mcp, folder.as_deref(), name, None).and_then(|(f, _)| servers_of(&files::read(&f)).and_then(|sv| sv.obj(name)).cloned()),
     };
     if let Some(draft) = &p.server {
         // Fill the draft's hidden values from the saved definition, if there is one.

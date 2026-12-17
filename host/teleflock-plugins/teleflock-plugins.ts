@@ -5,17 +5,18 @@
  * skills and plugins with omp's own code: skill discovery exactly as a session does it (every
  * provider, switched-off skills included), the Skillshare registry installs (`skills.json` /
  * `skills.lock.json`) and their updates, package plugins (`PluginManager`), marketplace plugins,
- * marketplaces and their catalogs (`MarketplaceManager`).
+ * marketplaces and their catalogs (`MarketplaceManager`); and omp's rules (`rules`: the rules
+ * capability as a session loads it, `check`: a rule file before tf-hostd writes it; §3.43).
  *
- * Embedded in tf-hostd (`crates/tf-hostd/src/ops/plugins`) and written next to the companion
- * extension; architecture §3.26 has the protocol (the MCP helper's, §3.15):
+ * Embedded in tf-hostd (`crates/tf-hostd/src/ops/plugins`, used by `ops/rules` too) and written next
+ * to the companion extension; architecture §3.26 has the protocol (the MCP helper's, §3.15):
  *
  *   TF_PLUGINS_IN   request JSON `{v: 1, op, deadlineAt, …}` (owner-only; deleted as soon as it is read)
  *   TF_PLUGINS_OUT  JSON lines appended by this helper: `hello`, then exactly one `result` or
  *                   `error` line, after which the process exits
  *
  * Changes (installs, removals, switches) don't run here: tf-hostd runs omp's own CLI for them
- * (`omp skill …`, `omp plugin …`). Everything here only reads, except that the registry is asked
+ * (`omp skill …`, `omp plugin …`) and writes rule files itself. Everything here only reads, except that the registry is asked
  * about versions and searches over HTTP (`skills.registryUrl`, the routes omp's `SkillshareClient`
  * uses; omp's skillshare modules can't be imported by extensions).
  *
@@ -767,6 +768,411 @@ async function catalog(pi: Json, version: string, cwd: string, req: Json): Promi
 	return { plugins: pluginsOut, marketplaces: rows };
 }
 
+// ───────────────────────────── rules ─────────────────────────────
+//
+// omp's rules capability exactly as a session loads it (every provider: omp's folders and sticky
+// RULES.md, `.agent(s)/rules`, plugins, the rules built into omp), switched-off rules and rules a
+// same-named one hides included, as omp's `/extensions` dashboard lists them; each sorted into the
+// bucket `bucketRules` would put it in. Files in the rules folders tf-hostd manages that omp skips
+// (`enabled: false`, no text, ignored) are read with omp's own Markdown rule builder. `check`
+// validates a rule file before tf-hostd writes it: omp's frontmatter parser without its line
+// fallback, the field types omp reads, a body, conditions that compile.
+
+/** omp's `Rule` (capability/rule.ts) as far as the rows use it. */
+export interface RuleLike {
+	name: string;
+	path: string;
+	content: string;
+	globs?: string[];
+	alwaysApply?: boolean;
+	description?: string;
+	condition?: string[];
+	astCondition?: string[];
+	question?: string;
+	scope?: string[];
+	agents?: string[];
+	interruptMode?: string;
+	repeatMode?: string;
+	_source?: SourceMeta;
+	_shadowed?: boolean;
+}
+interface DiscoveryModule {
+	loadCapability<T>(id: string, o: Json): Promise<{ items: T[]; all?: T[]; warnings?: string[] }>;
+}
+interface RuleModule {
+	ruleCapability: { validate?(rule: RuleLike): string | undefined };
+	compileRuleCondition(pattern: string): unknown;
+	BUILTIN_DEFAULTS_PROVIDER_ID?: string;
+}
+interface RuleHelpersModule {
+	buildRuleFromMarkdown(name: string, content: string, filePath: string, source: SourceMeta, options?: Json): RuleLike;
+	createSourceMeta(provider: string, filePath: string, level: "user" | "project"): SourceMeta;
+}
+interface TtsrSettingsLike {
+	enabled?: boolean;
+	builtinRules?: boolean;
+	disabledRules?: string[];
+}
+interface TtsrModule {
+	TtsrManager: new (settings?: TtsrSettingsLike) => { addRule(rule: RuleLike): boolean };
+}
+interface TtsrSettingsModule {
+	cfgTtsr: Setting<TtsrSettingsLike>;
+}
+interface UtilsModule {
+	parseFrontmatter(content: string, o: Json): { frontmatter: Json; body: string };
+}
+interface ContextFileLike {
+	path: string;
+	content?: string;
+	level?: string;
+	_source?: SourceMeta;
+}
+
+const discoveryModule = (v: string) => need<DiscoveryModule>(() => import("@oh-my-pi/pi-coding-agent/discovery"), "discovery", v, ["loadCapability"]);
+const ruleModule = (v: string) =>
+	need<RuleModule>(() => import("@oh-my-pi/pi-coding-agent/capability/rule"), "capability/rule", v, ["ruleCapability", "compileRuleCondition"]);
+const ruleHelpersModule = (v: string) =>
+	need<RuleHelpersModule>(() => import("@oh-my-pi/pi-coding-agent/discovery/helpers"), "discovery/helpers", v, ["buildRuleFromMarkdown", "createSourceMeta"]);
+const ttsrModule = (v: string) => need<TtsrModule>(() => import("@oh-my-pi/pi-coding-agent/export/ttsr"), "export/ttsr", v, ["TtsrManager"]);
+const ttsrSettingsModule = (v: string) =>
+	need<TtsrSettingsModule>(() => import("@oh-my-pi/pi-coding-agent/export/ttsr-settings"), "export/ttsr-settings", v, ["cfgTtsr"]);
+const utilsModule = (v: string) => need<UtilsModule>(() => import("@oh-my-pi/pi-utils"), "pi-utils", v, ["parseFrontmatter"]);
+
+/** omp's provider of the rules built into it (`BUILTIN_DEFAULTS_PROVIDER_ID`). */
+const BUILTIN_PROVIDER = "builtin-defaults";
+/** A rule's text in a row. */
+const MAX_RULE_BODY = 64 * 1024;
+const INTERRUPT_MODES = ["never", "prose-only", "tool-only", "always"];
+const REPEAT_MODES = ["once", "after-gap", "always"];
+
+/** How a session uses a rule: omp's `bucketRules` for one rule. */
+export type RuleApplies = "trigger" | "always" | "onRequest" | "never";
+
+const hasTrigger = (r: RuleLike): boolean => (r.condition?.length ?? 0) > 0 || (r.astCondition?.length ?? 0) > 0 || r.question !== undefined;
+
+/** `bucketRules`: an accepted trigger wins, then `alwaysApply`, then a description. */
+export function bucketOf(rule: RuleLike, triggerAccepted: boolean): RuleApplies {
+	if (hasTrigger(rule) && triggerAccepted) return "trigger";
+	if (rule.alwaysApply === true) return "always";
+	if (rule.description) return "onRequest";
+	return "never";
+}
+
+/** The switches that keep a rule out of sessions (in `bucketRules`' order). */
+export interface RuleSwitches {
+	/** `rule:<name>` entries of omp's effective `disabledExtensions`. */
+	disabledIds: ReadonlySet<string>;
+	/** omp's `ttsr.disabledRules`. */
+	disabledRules: ReadonlySet<string>;
+	builtinRules: boolean;
+}
+
+export function offReason(rule: RuleLike, s: RuleSwitches): "switch" | "disabledRules" | "builtin" | undefined {
+	if (s.disabledIds.has(`rule:${rule.name}`)) return "switch";
+	if (s.disabledRules.has(rule.name)) return "disabledRules";
+	if (!s.builtinRules && rule._source?.provider === BUILTIN_PROVIDER) return "builtin";
+	return undefined;
+}
+
+/**
+ * The rule each shadowed one loses to: the first row of its name that isn't shadowed itself (omp
+ * keeps the first of a name, highest priority first).
+ */
+export function shadowWinners(all: readonly RuleLike[]): Map<string, string> {
+	const winners = new Map<string, string>();
+	for (const r of all) if (!r._shadowed && !winners.has(r.name)) winners.set(r.name, r.path);
+	return winners;
+}
+
+/** What keeps omp from using a rule as written; `compile` throws omp's error for a bad regex. */
+export function ruleProblem(rule: RuleLike, triggerAccepted: boolean, invalid: string | undefined, compile: (p: string) => unknown): string | undefined {
+	if (invalid) return invalid === "Rule must have content" ? "It has no text: omp drops it." : invalid;
+	if (!hasTrigger(rule) || triggerAccepted) return undefined;
+	for (const pattern of rule.condition ?? []) {
+		try {
+			compile(pattern);
+		} catch (e) {
+			return `omp can't use its condition “${clip(pattern, 120)}”: ${clip(message(e), 200)}`;
+		}
+	}
+	return "omp's TTSR can't use its trigger: its scope reaches no stream.";
+}
+
+const list = (v: string[] | undefined): string[] => (Array.isArray(v) ? v.filter(s => typeof s === "string") : []);
+
+export function ruleRow(
+	rule: RuleLike,
+	o: { off?: string; fileOff?: boolean; shadowedBy?: string; applies: RuleApplies; problem?: string },
+): Json {
+	const src = rule._source ?? {};
+	const body = typeof rule.content === "string" ? rule.content : "";
+	return {
+		name: rule.name,
+		description: str(rule.description),
+		applies: o.applies,
+		alwaysApply: rule.alwaysApply === true,
+		globs: list(rule.globs),
+		condition: list(rule.condition),
+		astCondition: list(rule.astCondition),
+		question: str(rule.question),
+		scope: list(rule.scope),
+		agents: list(rule.agents),
+		interruptMode: INTERRUPT_MODES.includes(rule.interruptMode ?? "") ? rule.interruptMode : undefined,
+		repeatMode: REPEAT_MODES.includes(rule.repeatMode ?? "") ? rule.repeatMode : undefined,
+		provider: src.provider ?? "unknown",
+		providerName: src.providerName || src.provider || "Unknown",
+		level: src.level === "project" ? "project" : "user",
+		path: rule.path,
+		plugin: str(src.pluginName),
+		enabled: !o.off && !o.fileOff,
+		off: o.fileOff ? "file" : o.off,
+		shadowedBy: o.shadowedBy,
+		problem: o.problem,
+		body: body.length > MAX_RULE_BODY ? `${body.slice(0, MAX_RULE_BODY)}…` : body,
+	};
+}
+
+/**
+ * The first frontmatter value omp would read differently from what it says (omp drops a value of
+ * the wrong type without a word): text where omp reads text, a list of texts where it reads one,
+ * `true` / `false` where it reads a switch.
+ */
+export function frontmatterTypeError(fm: Json): string | undefined {
+	const text = (key: string) => (fm[key] === undefined || typeof fm[key] === "string" ? undefined : `${key}: text expected`);
+	const texts = (key: string) => {
+		const v = fm[key];
+		if (v === undefined || typeof v === "string") return undefined;
+		if (Array.isArray(v) && v.every(x => typeof x === "string")) return undefined;
+		return `${key}: text or a list of texts expected`;
+	};
+	const flag = (key: string) => (fm[key] === undefined || typeof fm[key] === "boolean" ? undefined : `${key}: true or false expected`);
+	const oneOf = (key: string, values: readonly string[]) =>
+		fm[key] === undefined || (typeof fm[key] === "string" && values.includes(fm[key] as string)) ? undefined : `${key}: one of ${values.join(", ")}`;
+	return (
+		text("description") ??
+		flag("alwaysApply") ??
+		flag("enabled") ??
+		texts("globs") ??
+		texts("condition") ??
+		texts("ttsr_trigger") ??
+		texts("ttsrTrigger") ??
+		texts("astCondition") ??
+		text("question") ??
+		texts("scope") ??
+		texts("agents") ??
+		oneOf("interruptMode", INTERRUPT_MODES) ??
+		oneOf("repeatMode", REPEAT_MODES)
+	);
+}
+
+/** omp's YAML error without its stack and source dump: the first line after omp's prefix. */
+export function yamlMessage(e: unknown): string {
+	const first = message(e).split("\n")[0] ?? "";
+	return clip(first.replace(/^Failed to parse YAML frontmatter \([^)]*\):\s*/, ""), 300) ?? "invalid YAML";
+}
+
+/** The same file however its path is spelled (a symlinked folder, `..`). */
+function realPath(p: string): string {
+	try {
+		return fs.realpathSync(p);
+	} catch {
+		return path.resolve(p);
+	}
+}
+
+/** `*.md` / `*.mdc` files in `dir` as omp's rule folders list them (no dotfiles, no folders). */
+function ruleFiles(dir: string): string[] {
+	let names: string[];
+	try {
+		names = fs.readdirSync(dir);
+	} catch {
+		return [];
+	}
+	return names
+		.filter(n => !n.startsWith(".") && /\.(md|mdc)$/.test(n))
+		.map(n => path.join(dir, n))
+		.filter(p => {
+			try {
+				return fs.statSync(p).isFile();
+			} catch {
+				return false;
+			}
+		})
+		.sort();
+}
+
+interface RuleTools {
+	rm: RuleModule;
+	helpers: RuleHelpersModule;
+	ttsr: TtsrModule;
+	ttsrSettings: TtsrSettingsLike;
+}
+
+async function ruleTools(pi: Json, version: string): Promise<RuleTools & { settings: SettingsLike }> {
+	const [rm, helpers, ttsr, ts] = await Promise.all([ruleModule(version), ruleHelpersModule(version), ttsrModule(version), ttsrSettingsModule(version)]);
+	const settings = await settingsOf(pi, version);
+	return { rm, helpers, ttsr, ttsrSettings: ts.cfgTtsr.get(settings) ?? {}, settings };
+}
+
+/** Whether omp's TTSR would take the rule's trigger with TTSR on (this host's other `ttsr.*` settings). */
+function triggerAccepted(t: RuleTools, rule: RuleLike): boolean {
+	if (!hasTrigger(rule)) return false;
+	try {
+		return new t.ttsr.TtsrManager({ ...t.ttsrSettings, enabled: true }).addRule(rule);
+	} catch {
+		return false;
+	}
+}
+
+function validated(t: RuleTools, rule: RuleLike): string | undefined {
+	try {
+		return t.rm.ruleCapability.validate?.(rule);
+	} catch (e) {
+		return message(e);
+	}
+}
+
+async function optionalSetting<T>(load: () => Promise<unknown>, key: string, settings: SettingsLike): Promise<T | undefined> {
+	try {
+		const mod = await load();
+		const setting = isObj(mod) ? (mod[key] as Setting<T> | undefined) : undefined;
+		return setting ? setting.get(settings) : undefined;
+	} catch {
+		return undefined;
+	}
+}
+
+async function rules(pi: Json, version: string, cwd: string, req: Json): Promise<Json> {
+	const [disc, es, t] = await Promise.all([discoveryModule(version), extSettingsModule(version), ruleTools(pi, version)]);
+	const agentDir = str(req.agentDir);
+	if (!agentDir) throw new HelperError("invalid_params", "agentDir missing");
+	const disabledIds = es.cfgDisabledExtensions.get(t.settings).filter(id => typeof id === "string");
+	const switches: RuleSwitches = {
+		disabledIds: new Set(disabledIds.filter(id => id.startsWith("rule:"))),
+		disabledRules: new Set(list(t.ttsrSettings.disabledRules).map(n => n.trim()).filter(Boolean)),
+		builtinRules: t.ttsrSettings.builtinRules !== false,
+	};
+	const ttsrOn = t.ttsrSettings.enabled !== false;
+	// A session's extension roots (this helper runs with `--no-extensions`): plugins' rule folders count.
+	const extensionRoots = { explicit: [], mode: "merge", configured: es.cfgExtensions.get(t.settings), configuredLevel: t.settings.extensionsSourceLevel?.() ?? "user" };
+	// As omp's `/extensions` dashboard loads them: switched-off rules stay listed (`all` also keeps
+	// the rules a same-named one hides).
+	const loaded = await disc.loadCapability<RuleLike>("rules", { cwd, agentDir, extensionRoots, includeDisabled: true, disabledExtensions: disabledIds });
+	const all = loaded.all ?? loaded.items;
+	const winners = shadowWinners(all);
+	const rows: Json[] = [];
+	const listed = new Set<string>();
+	const row = (rule: RuleLike, fileOff: boolean) => {
+		const accepted = triggerAccepted(t, rule);
+		const shadowedBy = rule._shadowed ? winners.get(rule.name) : undefined;
+		return ruleRow(rule, {
+			off: offReason(rule, switches),
+			fileOff,
+			shadowedBy: shadowedBy && shadowedBy !== rule.path ? shadowedBy : undefined,
+			applies: bucketOf(rule, accepted && ttsrOn),
+			problem: ruleProblem(rule, accepted, validated(t, rule), p => t.rm.compileRuleCondition(p)),
+		});
+	};
+	for (const rule of all) {
+		listed.add(realPath(rule.path));
+		rows.push(row(rule, false));
+	}
+	// Files of the managed folders omp skipped: read as omp reads a rule file, minus its skip.
+	const dirs = Array.isArray(req.dirs) ? req.dirs.filter(isObj) : [];
+	const utils = dirs.length > 0 ? await utilsModule(version).catch(() => undefined) : undefined;
+	for (const d of dirs) {
+		const dir = str(d.dir);
+		if (!dir) continue;
+		const level = d.level === "project" ? "project" : "user";
+		for (const file of ruleFiles(dir)) {
+			if (listed.has(realPath(file))) continue;
+			let text: string;
+			try {
+				text = fs.readFileSync(file, "utf8");
+			} catch {
+				continue;
+			}
+			const rule = t.helpers.buildRuleFromMarkdown(path.basename(file), text, file, t.helpers.createSourceMeta("native", file, level));
+			rule._source = { ...rule._source, providerName: "OMP" };
+			let fileOff = false;
+			try {
+				fileOff = utils?.parseFrontmatter(text, { source: file, level: "off" }).frontmatter.enabled === false;
+			} catch {
+				/* the row says what omp makes of it */
+			}
+			const r = row(rule, fileOff);
+			if (!fileOff && !r.problem) r.problem = "omp skips this file (a .gitignore may exclude it).";
+			rows.push(r);
+		}
+	}
+	const contextFiles: Json[] = [];
+	try {
+		const ctx = await disc.loadCapability<ContextFileLike>("context-files", { cwd, agentDir, extensionRoots, disabledExtensions: disabledIds });
+		for (const f of ctx.items) {
+			contextFiles.push({
+				path: f.path,
+				level: f.level === "project" ? "project" : "user",
+				providerName: f._source?.providerName || f._source?.provider || "Unknown",
+				size: typeof f.content === "string" ? Buffer.byteLength(f.content) : 0,
+			});
+		}
+	} catch {
+		/* an omp without context files lists none */
+	}
+	const [memoryBackend, autolearn] = await Promise.all([
+		optionalSetting<string>(() => import("@oh-my-pi/pi-coding-agent/memory-backend/settings"), "cfgMemoryBackend", t.settings),
+		optionalSetting<boolean>(() => import("@oh-my-pi/pi-coding-agent/autolearn/settings"), "cfgAutolearnEnabled", t.settings),
+	]);
+	return {
+		rules: rows,
+		ttsrEnabled: ttsrOn,
+		builtinRules: switches.builtinRules,
+		memoryBackend: typeof memoryBackend === "string" ? memoryBackend : undefined,
+		autolearn: typeof autolearn === "boolean" ? autolearn : undefined,
+		contextFiles,
+		warnings: (loaded.warnings ?? []).map(w => clip(w, 400) ?? "").filter(Boolean).slice(0, MAX_WARNINGS),
+	};
+}
+
+/** A rule file as tf-hostd is about to write it: refused (`invalid_params`) when omp would misread it. */
+async function checkRule(pi: Json, version: string, req: Json): Promise<Json> {
+	const file = str(req.path);
+	const text = typeof req.text === "string" ? req.text : undefined;
+	if (!file || text === undefined) throw new HelperError("invalid_params", "path and text missing");
+	const level = req.level === "project" ? "project" : "user";
+	const [utils, t] = await Promise.all([utilsModule(version), ruleTools(pi, version)]);
+	let fm: Json;
+	try {
+		// omp's parser with its repairs, without the line-by-line fallback that drops what it can't read.
+		fm = utils.parseFrontmatter(text, { source: file, level: "fatal" }).frontmatter;
+	} catch (e) {
+		throw new HelperError("invalid_params", `The frontmatter isn't valid YAML: ${yamlMessage(e)}`);
+	}
+	const typeError = frontmatterTypeError(fm);
+	if (typeError) throw new HelperError("invalid_params", typeError);
+	const rule = t.helpers.buildRuleFromMarkdown(path.basename(file), text, file, t.helpers.createSourceMeta("native", file, level));
+	const invalid = validated(t, rule);
+	if (invalid) throw new HelperError("invalid_params", invalid === "Rule must have content" ? "The rule has no text: write what the agent should do under the frontmatter." : invalid);
+	for (const pattern of rule.condition ?? []) {
+		try {
+			t.rm.compileRuleCondition(pattern);
+		} catch (e) {
+			throw new HelperError("invalid_params", `condition “${clip(pattern, 120)}”: ${clip(message(e), 200)}`);
+		}
+	}
+	const accepted = triggerAccepted(t, rule);
+	const ttsrOn = t.ttsrSettings.enabled !== false;
+	const applies = bucketOf(rule, accepted && ttsrOn);
+	const warnings: string[] = [];
+	if (hasTrigger(rule) && !accepted) warnings.push("omp's TTSR can't use its trigger: its scope reaches no stream.");
+	else if (hasTrigger(rule) && !ttsrOn) warnings.push("Trigger rules are off on this host (omp's ttsr.enabled).");
+	if (applies === "never") warnings.push("No session will see it: give it a description, make it always apply, or add a trigger.");
+	const named = str(fm.name);
+	if (named && named !== rule.name) warnings.push(`omp names a rule after its file: it is “${rule.name}”, not “${named}”.`);
+	return { applies, warnings };
+}
+
 export default async function teleflockPlugins(api: Json) {
 	const inPath = process.env.TF_PLUGINS_IN;
 	const out = process.env.TF_PLUGINS_OUT;
@@ -800,6 +1206,12 @@ export default async function teleflockPlugins(api: Json) {
 				break;
 			case "catalog":
 				result = await catalog(pi, version, cwd, req);
+				break;
+			case "rules":
+				result = await rules(pi, version, cwd, req);
+				break;
+			case "check":
+				result = await checkRule(pi, version, req);
 				break;
 			default:
 				throw new HelperError("invalid_params", `unknown op ${String(req.op)}`);

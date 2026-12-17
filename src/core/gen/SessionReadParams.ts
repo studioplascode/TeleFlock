@@ -6,7 +6,8 @@
  */
 export type SessionReadParams = { 
 /**
- * The session's `.jsonl` (`PastSession.file`).
+ * The session's `.jsonl` (`PastSession.file`), or a transcript file `search.query` named
+ * (`SearchSnippet.file`, an archived `.jsonl.gz`).
  */
 file: string, 
 /**

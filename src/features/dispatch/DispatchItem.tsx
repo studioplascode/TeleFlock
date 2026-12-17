@@ -12,6 +12,9 @@ import { RetryLine } from "@/features/board/RetryLine";
 import { retryOf } from "@/features/board/retry";
 import { QuickAnswer } from "@/features/board/QuickAnswer";
 import { ChatTag } from "@/features/chats/ChatTag";
+import { RefsText } from "@/features/refs/ForgeChip";
+import { OriginChip } from "@/features/refs/OriginChip";
+import { RefScopeCtx } from "@/features/refs/scope";
 import { ACTIONS, agentStateWord, isFresh } from "@/features/shell/vocab";
 import { Ticks } from "@/features/shell/Ticks";
 import { AiMark } from "@/features/workspace/shared/ai";
@@ -132,7 +135,15 @@ export const DispatchItem = memo(function DispatchItem({ entry, agentId, index }
               ctx.mobile ? "px-3.5 py-2 text-[14px] leading-[1.5]" : "px-4 py-2.5 text-[13.5px] leading-[1.55]",
             )}
           >
-            {entry.command ? <CommandText text={entry.prompt.trim()} /> : entry.prompt}
+            {entry.command ? (
+              <CommandText text={entry.prompt.trim()} />
+            ) : entry.repo ? (
+              <RefScopeCtx.Provider value={{ hostId: entryHost(ctx.threadKey, entry), cwd: entry.repo }}>
+                <RefsText text={entry.prompt} />
+              </RefScopeCtx.Provider>
+            ) : (
+              entry.prompt
+            )}
           </div>
         )}
       </div>
@@ -326,6 +337,13 @@ function Reply({ entry, agentId, ctx }: { entry: DispatchEntry; agentId?: string
           )}
           {summary && <span className="shrink-0 font-sans font-semibold max-sm:hidden">· sent with: {summary}</span>}
         </div>
+        {!!entry.issues?.length && (
+          <div className="mt-1 flex min-w-0 flex-wrap gap-1" aria-label="Works on">
+            {entry.issues.map((i) => (
+              <OriginChip key={i.id} id={i.id} title={i.title} url={i.url} scope={i.via ?? (entry.repo ? { hostId, cwd: entry.repo } : null)} />
+            ))}
+          </div>
+        )}
         {ctx.auto && (
           <div className="mt-0.5 flex min-w-0 items-center gap-1.5 text-2xs font-semibold text-mute-2" title={entry.placed}>
             <Server className="size-3 shrink-0" />

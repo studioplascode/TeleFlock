@@ -4,16 +4,23 @@
  * windows, flat sessions per client, history, screencast frames with acks, input that drives the
  * canned pages of `./pages.ts`, JS dialogs, the file chooser, downloads and the panel's scripts.
  * `demoAgentStep` moves an agent's tab one scripted step through the same input paths.
+ *
+ * Extensions as Chrome 159 shows them: a button clicked for a tab (the demo backend's
+ * `triggerDemoExtensionAction`, or `Extensions.triggerAction`) opens the extension's popup as a page
+ * of its own in a window of its own, at the extension's size; Example Pass's Fill fills the mail
+ * sign-in form of that tab. The Chrome Web Store's Add to Chrome reaches the panel through its
+ * binding when the store hook runs in the page, and else waits for a prompt headless Chrome never shows.
  */
-import { DEMO_BROWSER_TABS, type DemoBrowserTab, demoAgentTabs } from "@/core/demo/browserTabs";
+import { DEMO_BROWSER_TABS, type DemoBrowserTab, type DemoExtension, demoAgentTabs, demoExtension, onDemoExtensionAction } from "@/core/demo/browserTabs";
 import { type DemoClock, realClock } from "@/core/demo/clock";
 import { Rng, hash } from "@/core/demo/rng";
 import type { SocketLike } from "../cdp/connection";
 import type { CdpEvents, DialogType, KeyEventParams, MouseButtonName, MouseEventParams, MouseType, TargetInfo } from "../cdp/protocol";
-import { scriptName } from "../cdp/scripts";
+import { STORE_BINDING, scriptName } from "../cdp/scripts";
 import {
   type Action,
   CI_RUN_IDS,
+  DEMO_PASS_PASSWORD,
   type FrameRequest,
   type Hit,
   type Measure,
@@ -33,6 +40,7 @@ import {
   pageFor,
   paintFrame,
   paintIcon,
+  popupPage,
 } from "./pages";
 
 // ---------------------------------------------------------------- configuration
@@ -186,13 +194,31 @@ interface Session {
   runtime: boolean;
   network: boolean;
   log: boolean;
+  /** `Runtime.addBinding` names: the page can call them in every document while the session lasts. */
+  bindings: Set<string>;
+  /** `Page.addScriptToEvaluateOnNewDocument` sources by identifier: every new document of the tab runs them while the session lasts. */
+  scripts: Map<string, string>;
 }
 
 type DialogAction = Extract<Action, { kind: "dialog" }>;
 
+/** An extension's popup: its page (`chrome-extension://<id>/<popup>`), its size (CSS px) and the tab it acts on. */
+interface Popup {
+  ext: DemoExtension;
+  url: string;
+  width: number;
+  height: number;
+  tabId: string;
+}
+
 interface Target {
   id: string;
   window: number;
+  /** `other` while an extension's popup has no page yet (Chrome announces it so). */
+  type: "page" | "other";
+  popup?: Popup;
+  /** The store hook (`STORE_HOOK_SCRIPT`) runs in the current document. */
+  hooked: boolean;
   openerId?: string;
   /** The document's address, fragment included. */
   url: string;
@@ -324,6 +350,9 @@ class FakeBrowser {
   private readonly documents = new WeakMap<PageState, number>();
   private documentSeq = 0;
   private defaultMeasure: Measure | undefined;
+  /** Popups' windows count down from -1: no tab's window is one. */
+  private popupWindow = 0;
+  private scriptSeq = 0;
 
   constructor() {
     for (const tab of DEMO_BROWSER_TABS) {
@@ -331,6 +360,14 @@ class FakeBrowser {
       if (!this.windows.has(tab.window)) this.windows.set(tab.window, t.id);
     }
     for (const tab of demoAgentTabs((t) => this.agentOpened(t))) this.agentOpened(tab);
+    onDemoExtensionAction(({ extensionId, targetId }) => {
+      const tab = this.targets.get(targetId);
+      if (this.disposed || !tab || tab.popup) return false;
+      const ext = demoExtension(extensionId);
+      // The popup comes after the call that clicked the button returned, as CDP events do.
+      if (ext) queueMicrotask(() => this.triggerAction(ext, tab));
+      return true;
+    });
   }
 
   /** An agent opened a tab (the demo backend's `openDemoAgentTab`): shown in its own window. */
@@ -413,7 +450,8 @@ class FakeBrowser {
   }
 
   private info(t: Target): TargetInfo {
-    const info: TargetInfo = { targetId: t.id, type: "page", title: t.page.title, url: t.url, attached: t.sessions.size > 0, browserContextId: CONTEXT_ID };
+    const page = t.type === "page";
+    const info: TargetInfo = { targetId: t.id, type: t.type, title: page ? t.page.title : "", url: page ? t.url : "", attached: t.sessions.size > 0, browserContextId: CONTEXT_ID };
     if (t.openerId) info.openerId = t.openerId;
     return info;
   }
@@ -472,7 +510,7 @@ class FakeBrowser {
         return { targetInfos: [...this.targets.values()].map((t) => this.info(t)) };
       case "Target.attachToTarget": {
         const t = this.target(q);
-        const s: Session = { id: this.id32(), target: t, client, cast: null, frames: 0, intercept: false, runtime: false, network: false, log: false };
+        const s: Session = { id: this.id32(), target: t, client, cast: null, frames: 0, intercept: false, runtime: false, network: false, log: false, bindings: new Set(), scripts: new Map() };
         client.sessions.set(s.id, s);
         t.sessions.add(s);
         return { sessionId: s.id };
@@ -499,6 +537,14 @@ class FakeBrowser {
       case "Target.activateTarget":
         this.show(this.target(q));
         return {};
+      case "Extensions.triggerAction": {
+        const tab = this.target(q);
+        const ext = demoExtension(str(q, "id") ?? "");
+        if (tab.popup) throw new Fail(-32000, "No target with given id found");
+        if (!ext) throw new Fail(-32000, "Extension not found");
+        post.push(() => this.triggerAction(ext, tab));
+        return {};
+      }
     }
     throw new Fail(-32601, `'${method}' wasn't found`);
   }
@@ -519,6 +565,20 @@ class FakeBrowser {
       case "Runtime.disable":
         s.runtime = method === "Runtime.enable";
         return {};
+      case "Runtime.addBinding": {
+        const name = str(q, "name");
+        if (!name) throw invalid("name");
+        s.bindings.add(name);
+        return {};
+      }
+      case "Page.addScriptToEvaluateOnNewDocument": {
+        const source = str(q, "source");
+        if (source === undefined) throw invalid("source");
+        const identifier = String(++this.scriptSeq);
+        s.scripts.set(identifier, source);
+        if (q.runImmediately === true && scriptName(source) === "storehook") t.hooked = true;
+        return { identifier };
+      }
       case "Network.enable":
       case "Network.disable":
         s.network = method === "Network.enable";
@@ -586,10 +646,13 @@ class FakeBrowser {
         return {};
       }
       case "Emulation.setDeviceMetricsOverride":
+        // An extension's popup keeps the size its page asks for.
+        if (t.popup) throw new Fail(-32000, "Target does not support metrics override");
         t.viewport = { width: num(q, "width") || DEFAULT_VIEWPORT.width, height: num(q, "height") || DEFAULT_VIEWPORT.height, scale: num(q, "deviceScaleFactor") || 1, mobile: q.mobile === true };
         this.relayout(t);
         return {};
       case "Emulation.clearDeviceMetricsOverride":
+        if (t.popup) return {};
         t.viewport = { ...DEFAULT_VIEWPORT };
         this.relayout(t);
         return {};
@@ -652,11 +715,14 @@ class FakeBrowser {
 
   // ------------------------------------------------ targets and windows
 
-  private makeTarget(id: string, url: string, window: number, openerId: string | undefined, transition: string): Target {
-    const page = pageFor(url, this.memory);
+  private makeTarget(id: string, url: string, window: number, openerId: string | undefined, transition: string, popup?: Popup): Target {
+    const page = this.pageOf(url, popup);
     const t: Target = {
       id,
       window,
+      type: popup ? "other" : "page",
+      popup,
+      hooked: false,
       openerId,
       url: page.frame === "blank" ? "about:blank" : url,
       page,
@@ -664,7 +730,7 @@ class FakeBrowser {
       scene: null,
       entries: [],
       index: 0,
-      viewport: { ...DEFAULT_VIEWPORT },
+      viewport: popup ? { width: popup.width, height: popup.height, scale: 1, mobile: false } : { ...DEFAULT_VIEWPORT },
       sessions: new Set(),
       loading: null,
       dialog: null,
@@ -672,9 +738,35 @@ class FakeBrowser {
       agent: { cycle: 0, step: 0 },
     };
     t.entries.push({ id: ++this.entrySeq, url: t.url, title: page.title, transitionType: transition });
-    t.announced = { url: t.url, title: page.title };
+    t.announced = popup ? { url: "", title: "" } : { url: t.url, title: page.title };
     this.targets.set(id, t);
     return t;
+  }
+
+  /** The page an address shows; an extension's popup page shows what the extension makes of the tab it acts on. */
+  private pageOf(url: string, popup: Popup | undefined): Page {
+    return popup && url === popup.url ? popupPage(popup.ext, url, this.targets.get(popup.tabId)?.url ?? "about:blank", this.memory) : pageFor(url, this.memory);
+  }
+
+  /**
+   * An extension's toolbar button for a tab: its popup opens over the tab as a page of its own, in a
+   * window of its own (no window shows another tab for it), announced as Chrome does: an `other`
+   * target without an address, then right after its page. One without a popup only clicks.
+   */
+  private triggerAction(ext: DemoExtension, tab: Target): void {
+    const size = ext.popup;
+    if (!size || this.disposed || !this.targets.has(tab.id)) return;
+    // One popup per browser window: the one open there closes.
+    for (const p of [...this.targets.values()]) if (p.popup && this.targets.get(p.popup.tabId)?.window === tab.window) this.close(p);
+    const popup: Popup = { ext, url: `chrome-extension://${ext.id}/${size.page}`, width: size.width, height: size.height, tabId: tab.id };
+    const t = this.makeTarget(this.id32(), popup.url, --this.popupWindow, undefined, "typed", popup);
+    this.broadcast("Target.targetCreated", { targetInfo: this.info(t) });
+    this.show(t);
+    queueMicrotask(() => {
+      if (this.disposed || !this.targets.has(t.id)) return;
+      t.type = "page";
+      this.announce(t);
+    });
   }
 
   private open(url: string, o: { window: number; background: boolean; openerId?: string; transition: string }): Target {
@@ -684,10 +776,11 @@ class FakeBrowser {
     return t;
   }
 
-  /** Makes a tab its window's shown one: its screencasts get a fresh frame, the old one's pause. */
+  /** Makes a tab its window's shown one: its screencasts get a fresh frame, the old one's pause; an extension's popup over the old one closes. */
   private show(t: Target): void {
     if (this.windows.get(t.window) === t.id) return;
     this.windows.set(t.window, t.id);
+    for (const p of [...this.targets.values()]) if (p.popup && p.popup.tabId !== t.id && this.targets.get(p.popup.tabId)?.window === t.window) this.close(p);
     for (const s of t.sessions) {
       if (!s.cast) continue;
       s.cast.dirty = true;
@@ -717,6 +810,7 @@ class FakeBrowser {
       this.dropSession(s);
       this.emit(s.client, "Target.detachedFromTarget", { sessionId: s.id, targetId: t.id });
     }
+    for (const p of [...this.targets.values()]) if (p.popup?.tabId === t.id) this.close(p);
     if (this.windows.get(t.window) !== t.id) return;
     this.windows.delete(t.window);
     const opener = t.openerId ? this.targets.get(t.openerId) : undefined;
@@ -765,7 +859,7 @@ class FakeBrowser {
   private commit(t: Target, load: Load): void {
     t.loading = null;
     if (!this.targets.has(t.id)) return;
-    const page = pageFor(load.url, this.memory);
+    const page = this.pageOf(load.url, t.popup);
     const url = page.frame === "blank" ? "about:blank" : load.url;
     // A navigation dismisses the dialog its page had open.
     if (t.dialog) this.toSessions(t, "Page.javascriptDialogClosed", { result: false, userInput: "" });
@@ -774,6 +868,8 @@ class FakeBrowser {
     t.scene = null;
     t.dialog = null;
     t.url = url;
+    // A new document runs the scripts its sessions add to every new document, the store hook among them.
+    t.hooked = [...t.sessions].some((s) => [...s.scripts.values()].some((source) => scriptName(source) === "storehook"));
     if (load.entryIndex !== undefined) t.index = load.entryIndex;
     else if (!load.reload) {
       t.entries = t.entries.slice(0, t.index + 1);
@@ -1020,7 +1116,42 @@ class FakeBrowser {
         this.toSessions(t, "Page.javascriptDialogOpening", params);
         return;
       }
+      case "fill":
+        this.fill(t);
+        return;
+      case "install":
+        this.storeInstall(t, action.id);
+        return;
     }
+  }
+
+  /** Example Pass's Fill: its login goes into the sign-in form of the tab the popup acts on, then the popup closes itself (`window.close()`). */
+  private fill(t: Target): void {
+    const tab = t.popup && this.targets.get(t.popup.tabId);
+    if (tab && findHit(this.scene(tab), "email")?.role === "field" && findHit(this.scene(tab), "password")?.role === "field") {
+      const s = tab.state;
+      s.values.email = this.memory.email;
+      s.values.password = DEMO_PASS_PASSWORD;
+      if (s.focus === "email" || s.focus === "password") s.caret = s.anchor = (s.values[s.focus] ?? "").length;
+      s.composition = "";
+      this.repaint(tab);
+    }
+    this.after(0, () => this.close(t));
+  }
+
+  /**
+   * The store's Add to Chrome asks the browser for its install prompt. With the store hook in the
+   * document and the panel's binding, the hook names the extension to the sessions that bound it
+   * (with Runtime enabled) and answers the store "cancelled": the page stays as it was. Without
+   * them headless Chrome never shows its prompt: the store waits.
+   */
+  private storeInstall(t: Target, id: string): void {
+    const bound = (s: Session) => s.bindings.has(STORE_BINDING);
+    if (t.hooked && [...t.sessions].some(bound)) {
+      this.toSessions(t, "Runtime.bindingCalled", { name: STORE_BINDING, payload: JSON.stringify({ id }), executionContextId: 1 }, (s) => bound(s) && s.runtime);
+      return;
+    }
+    t.state.banner = { text: "Waiting for Chrome…", tone: "info" };
   }
 
   private closeDialog(t: Target, accept: boolean, promptText: string | undefined): void {
@@ -1234,6 +1365,9 @@ class FakeBrowser {
     switch (scriptName(expression)) {
       case "favicon":
         return { type: "string", value: iconUrlOf(t.url) ?? "" };
+      case "storehook":
+        t.hooked = true;
+        return { type: "undefined" };
       case "selection": {
         const f = this.focused(t);
         if (f?.role !== "field" || f.input?.type === "password") return { type: "string", value: "" };

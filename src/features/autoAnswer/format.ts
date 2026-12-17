@@ -78,12 +78,13 @@ export function hostDecides(info: Pick<HostInfo, "autoAnswer"> | undefined): boo
 }
 
 /**
- * "Decide for me…" is offered for an omp agent on a host with decide for me, unless its current
- * request is anything but an ask: an approval, confirm, blocked wait, plan review or input has no
- * ★ option to pick on its own (no needs at all: still offered).
+ * "Decide for me…" is offered for an omp agent on a host with decide for me, unless it waits on
+ * something decide for me never takes: a plan review, a wait only its terminal shows or an error (an
+ * ask is answered, every other request declined once nobody could be reached; no needs: offered).
  */
 export function canDecideFor(agent: Pick<Agent, "kind" | "needs"> | undefined, info: Pick<HostInfo, "autoAnswer"> | undefined): boolean {
-  return agent?.kind === "omp" && hostDecides(info) && (agent.needs === undefined || agent.needs.kind === "ask");
+  const kind = agent?.needs?.kind;
+  return agent?.kind === "omp" && hostDecides(info) && kind !== "planReview" && kind !== "blocked" && kind !== "error";
 }
 
 /**
@@ -94,9 +95,12 @@ export function specAutoAnswer(p: AutoAnswer | undefined, capable: boolean): { a
   return p && capable ? { autoAnswer: clampPolicy(p) } : {};
 }
 
-/** The countdown on the question the agent shows now (`countdown.requestId === needs.requestId`). */
+/**
+ * The countdown on the request the agent shows now (`requestId === needs.requestId`): an ask's
+ * (`countdown`), or one decide for me declines once nobody could be reached (`decline`, hosts ≥ 0.10.0).
+ */
 export function currentCountdown(a: Pick<Agent, "autoAnswer" | "needs"> | undefined): AutoAnswerCountdown | undefined {
-  const cd = a?.autoAnswer?.countdown;
+  const cd = a?.autoAnswer?.countdown ?? a?.autoAnswer?.decline;
   const req = a?.needs?.requestId;
   return cd && req !== undefined && cd.requestId === req ? cd : undefined;
 }
@@ -132,6 +136,7 @@ export interface CountdownView {
 
 /** What a countdown shows at `now` (host epoch ms, the app's clock). */
 export function countdownState(cd: AutoAnswerCountdown, now: number): CountdownView {
+  if (cd.decline) return declineState(cd, now);
   const picks = answerText(cd);
   // ★ is picked; an earlier answer is sent again.
   const [verb, doing, chip] = cd.earlier ? ["sends", "sending", "sends your answer"] : ["picks", "picking", "auto-picks"];
@@ -164,6 +169,47 @@ export function countdownState(cd: AutoAnswerCountdown, now: number): CountdownV
     text: `auto-${verb} ${picks} in ${t}`,
     compact: `${chip} in ${t}`,
     detail: `Decide for me ${verb} ${picks} in ${formatWait(left / 1000)} unless you answer.`,
+    ticking: cd.deadline !== undefined,
+  };
+}
+
+/** What the agent hears once it is declined. */
+const DECLINE_TELLS = "and tells the agent the user could not be reached";
+
+/**
+ * A request decide for me declines once nobody could be reached (`cd.decline`): its clock runs only
+ * while no app is connected, so an app mostly sees it standing ("declines it when no app is
+ * connected · 20:00 left"); counting shows only until the host hears an app connected.
+ */
+function declineState(cd: AutoAnswerCountdown, now: number): CountdownView {
+  const standing = Math.max(0, cd.remainingMs ?? 0);
+  if (cd.status === "cancelled") {
+    return { phase: "cancelled", remainingMs: standing, picks: "", text: "Won't decline this request", compact: "", detail: "Decide for me won't decline this: it waits for you.", ticking: false };
+  }
+  if (cd.status === "waitingForNoApp") {
+    const t = formatCountdown(standing);
+    return {
+      phase: "waiting",
+      remainingMs: standing,
+      picks: "",
+      text: `declines it when no app is connected · ${t} left`,
+      compact: `declines with no app · ${t}`,
+      detail: `If no TeleFlock app is connected for ${formatWait(standing / 1000)}, decide for me declines this ${DECLINE_TELLS}. Its clock stands while an app is connected.`,
+      ticking: false,
+    };
+  }
+  const left = cd.status === "counting" ? (cd.deadline !== undefined ? cd.deadline - now : standing) : 0;
+  if (left <= 0) {
+    return { phase: "due", remainingMs: 0, picks: "", text: "declining…", compact: "declining…", detail: `Nobody could be reached in time: decide for me declines this ${DECLINE_TELLS}.`, ticking: false };
+  }
+  const t = formatCountdown(left);
+  return {
+    phase: "counting",
+    remainingMs: left,
+    picks: "",
+    text: `declines it in ${t} unless someone answers`,
+    compact: `declines in ${t}`,
+    detail: `${cd.away ? "You are away" : "Nobody is connected"}: decide for me declines this in ${formatWait(left / 1000)} ${DECLINE_TELLS}.`,
     ticking: cd.deadline !== undefined,
   };
 }

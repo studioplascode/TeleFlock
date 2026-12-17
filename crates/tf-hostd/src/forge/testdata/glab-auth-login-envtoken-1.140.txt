@@ -1,0 +1,15 @@
+- Signing into localhost:8443
+
+! The environment variable GITLAB_TOKEN is set and takes precedence over credentials stored in the keyring or configuration file.
+  Run type glab to find the source: an alias such as 'op plugin run -- glab' means a wrapper (for example, a 1Password shell plugin) is injecting it, which is expected and needs no action.
+  A plain path means it is set in your environment (for example, a shell profile such as ~/.bashrc or ~/.zshrc, or a CI/CD variable); remove it there so glab uses your stored credentials.
+Failed opening a browser at https://localhost:8443/oauth/authorize?client_id=41d48f9422ebd655dd9cf2947d6979681dfaddc6d0c56f7628f6ada59559af1e&code_challenge=2gHDoVVgLpOUwIZuAq_0shHBXEayEhpfPi8aVq5Lkak&code_challenge_method=S256&redirect_uri=http%3A%2F%2Flocalhost%3A7171%2Fauth%2Fredirect&response_type=code&scope=openid+profile+read_user+write_repository+api&state=0IYpTVb3VNkdZWiF46gwq5jMF9qLfJ1LjlEzsd5iXck
+Encountered error: exit status 1
+Try entering the URL in your browser manually.
+If the browser shows an error instead of returning here, press Ctrl+C and check that the OAuth application on localhost:8443 has redirect URI http://localhost:7171/auth/redirect and the scopes openid profile read_user write_repository api.
+          
+   ERROR  
+          
+  Could not sign in!                                                                                                  
+  error using API: GET https://localhost:8443/api/v4/user: 401 {message: 401 Unauthorized}.                           
+

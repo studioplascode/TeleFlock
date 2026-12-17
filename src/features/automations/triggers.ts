@@ -1,10 +1,23 @@
 /**
- * Automation triggers (hosts ≥ 0.9.11, `AutomationList.triggerKinds`): the editor's drafts of them, what each GitHub event
- * takes (tf-hostd's `github::validate`), the checks the editor makes before saving and the plain-English readings the
- * editor, the card and the runs list show.
+ * Automation triggers (hosts ≥ 0.10.0, `AutomationList.triggerKinds`): the editor's drafts of them, what each GitHub event
+ * takes (tf-hostd's `github::validate`) and each GitLab event (hosts ≥ 0.10.0, `gitlab::validate`: GitHub's but what
+ * GitLab lacks), the checks the editor makes before saving and the plain-English readings the editor, the card and the
+ * runs list show.
  */
 import { cronError, describeCron, nextRuns } from "@/core/cron";
-import type { Automation, AutomationTriggerKind, AutomationTriggerSpec, GithubAction, GithubEvent, GithubField, GithubFilter, GithubOp } from "@/core/gen";
+import { forgeWords } from "@/core/forge";
+import type {
+  Automation,
+  AutomationTriggerKind,
+  AutomationTriggerSpec,
+  GithubAction,
+  GithubAuthor,
+  GithubEvent,
+  GithubField,
+  GithubFilter,
+  GithubOp,
+  GitlabAccess,
+} from "@/core/gen";
 import { formatWhen } from "./format";
 import { DEFAULT_SCHEDULE, type ScheduleDraft, cronToSchedule, scheduleToCron } from "./schedule";
 
@@ -13,9 +26,21 @@ export type TriggerDraft =
   | { key: number; kind: "schedule"; schedule: ScheduleDraft }
   /** `date` / `time` in this device's zone; `at`: the saved time, kept until either is edited. */
   | { key: number; kind: "once"; date: string; time: string; at?: number }
-  /** `repo` "": the GitHub repository of the automation's folder. */
-  | { key: number; kind: "github"; repo: string; event: GithubEvent; actions: GithubAction[]; filters: FilterDraft[] }
+  /**
+   * `repo` "": the GitHub repository of the automation's folder. `authors` []: anyone's (a release sends none, whoever
+   * the draft names, so the event can switch back without losing them).
+   */
+  | { key: number; kind: "github"; repo: string; event: GithubEvent; actions: GithubAction[]; filters: FilterDraft[]; authors: GithubAuthor[] }
+  /** As a GitHub trigger's, on a GitLab project (`repo` "": the folder's), `authors` by their role in it. */
+  | { key: number; kind: "gitlab"; repo: string; event: GithubEvent; actions: GithubAction[]; filters: FilterDraft[]; authors: GitlabAccess[] }
   | { key: number; kind: "api" };
+
+/** The kinds of an event on a forge: a GitHub trigger, a GitLab one. */
+export type ForgeKind = "github" | "gitlab";
+/** A trigger on a forge, as the editor has it. */
+export type ForgeTriggerDraft = Extract<TriggerDraft, { kind: ForgeKind }>;
+/** A trigger on a forge, as saved. */
+export type ForgeTriggerSpec = Extract<AutomationTriggerSpec, { kind: ForgeKind }>;
 
 export interface FilterDraft extends GithubFilter {
   key: number;
@@ -25,16 +50,16 @@ let keys = 0;
 const nextKey = () => ++keys;
 
 /** The kinds in the order the editor offers them. */
-export const TRIGGER_KINDS: readonly AutomationTriggerKind[] = ["schedule", "once", "github", "api"];
+export const TRIGGER_KINDS: readonly AutomationTriggerKind[] = ["schedule", "once", "github", "gitlab", "api"];
 
-export const KIND_LABEL: Record<AutomationTriggerKind, string> = { schedule: "Schedule", once: "One time", github: "GitHub event", api: "API" };
+export const KIND_LABEL: Record<AutomationTriggerKind, string> = { schedule: "Schedule", once: "One time", github: "GitHub event", gitlab: "GitLab event", api: "API" };
 
-/** What an automation's triggers are: `triggers` (hosts ≥ 0.9.11, absent when it has none), else its schedule alone. */
+/** What an automation's triggers are: `triggers` (hosts ≥ 0.10.0, absent when it has none), else its schedule alone. */
 export function triggerSpecs(a: Pick<Automation, "triggers" | "schedule">): AutomationTriggerSpec[] {
   return a.triggers ?? (a.schedule ? [{ kind: "schedule", cron: a.schedule }] : []);
 }
 
-/** The cron of the first schedule trigger, "" without one: `AutomationDraft.schedule` beside `triggers` (what apps before 0.9.11 read). */
+/** The cron of the first schedule trigger, "" without one: `AutomationDraft.schedule` beside `triggers` (what apps before 0.10.0 read). */
 export function firstCron(specs: readonly AutomationTriggerSpec[]): string {
   for (const t of specs) if (t.kind === "schedule") return t.cron;
   return "";
@@ -59,7 +84,10 @@ export function onceAt(d: { date: string; time: string; at?: number }): number |
   return Number.isFinite(t) ? t : null;
 }
 
-/** A new trigger of `kind`: weekdays at 09:00, tomorrow at 09:00, pull requests of the folder's repository, or the API. */
+/**
+ * A new trigger of `kind`: weekdays at 09:00, tomorrow at 09:00, pull requests of the folder's repository by people with
+ * write access to it (merge requests of its GitLab project by developers and up), or the API.
+ */
 export function newTrigger(kind: AutomationTriggerKind, now = Date.now()): TriggerDraft {
   const key = nextKey();
   switch (kind) {
@@ -72,7 +100,9 @@ export function newTrigger(kind: AutomationTriggerKind, now = Date.now()): Trigg
       return { key, kind, date: localDate(t.getTime()), time: "09:00" };
     }
     case "github":
-      return { key, kind, repo: "", event: "pullRequest", actions: [], filters: [] };
+      return { key, kind, repo: "", event: "pullRequest", actions: [], filters: [], authors: [...WRITE_ACCESS] };
+    case "gitlab":
+      return { key, kind, repo: "", event: "pullRequest", actions: [], filters: [], authors: [...DEVELOPERS] };
     case "api":
       return { key, kind };
   }
@@ -87,15 +117,42 @@ export function triggerDraft(t: AutomationTriggerSpec): TriggerDraft {
     case "once":
       return { key, kind: "once", date: localDate(t.at), time: localTime(t.at), at: t.at };
     case "github":
-      return { key, kind: "github", repo: t.repo ?? "", event: t.event, actions: [...t.actions], filters: t.filters.map((f) => ({ ...f, values: [...f.values], key: nextKey() })) };
+      return {
+        key,
+        kind: "github",
+        repo: t.repo ?? "",
+        event: t.event,
+        actions: [...t.actions],
+        filters: t.filters.map((f) => ({ ...f, values: [...f.values], key: nextKey() })),
+        authors: [...(t.authors ?? [])],
+      };
+    case "gitlab":
+      return {
+        key,
+        kind: "gitlab",
+        repo: t.repo ?? "",
+        event: t.event,
+        actions: [...t.actions],
+        filters: t.filters.map((f) => ({ ...f, values: [...f.values], key: nextKey() })),
+        authors: [...(t.authors ?? [])],
+      };
     case "api":
       return { key, kind: "api" };
   }
 }
 
+/** Save's filters of a forge trigger: blank values dropped, the others trimmed but a title's or body's. */
+function filtersToSave(filters: readonly FilterDraft[]): GithubFilter[] {
+  return filters.map(({ field, op, values }) => {
+    const asWritten = field === "title" || field === "body";
+    return { field, op, values: values.filter((v) => v.trim()).map((v) => (asWritten ? v : v.trim())) };
+  });
+}
+
 /**
  * What Save sends for one trigger: blank values dropped, the others trimmed except a title's or body's (tf-hostd compares
- * those as written). A one-time trigger without a time sends NaN, refused by the checks first.
+ * those as written); `authors` only where it limits who starts it (not on releases, which take none). A one-time trigger
+ * without a time sends NaN, refused by the checks first.
  */
 export function triggerSpec(d: TriggerDraft): AutomationTriggerSpec {
   switch (d.kind) {
@@ -104,12 +161,12 @@ export function triggerSpec(d: TriggerDraft): AutomationTriggerSpec {
     case "once":
       return { kind: "once", at: onceAt(d) ?? Number.NaN };
     case "github": {
-      const repo = d.repo.trim();
-      const filters = d.filters.map(({ field, op, values }) => {
-        const asWritten = field === "title" || field === "body";
-        return { field, op, values: values.filter((v) => v.trim()).map((v) => (asWritten ? v : v.trim())) };
-      });
-      return { kind: "github", repo: repo || null, event: d.event, actions: d.actions, filters };
+      const authors = d.event === "release" ? [] : AUTHOR_ORDER.concat("mannequin").filter((a) => d.authors.includes(a));
+      return { kind: "github", repo: d.repo.trim() || null, event: d.event, actions: d.actions, filters: filtersToSave(d.filters), ...(authors.length > 0 ? { authors } : {}) };
+    }
+    case "gitlab": {
+      const authors = d.event === "release" ? [] : ACCESS_ORDER.filter((a) => d.authors.includes(a));
+      return { kind: "gitlab", repo: d.repo.trim() || null, event: d.event, actions: d.actions, filters: filtersToSave(d.filters), ...(authors.length > 0 ? { authors } : {}) };
     }
     case "api":
       return { kind: "api" };
@@ -154,6 +211,21 @@ export const GITHUB_EVENTS: Record<GithubEvent, EventInfo> = {
   },
 };
 
+/**
+ * What each event of a GitLab trigger takes (tf-hostd's `gitlab::actions_of` / `fields_of`): GitHub's, but a release's
+ * `prereleased`, `draft` and `prerelease` (GitLab has no draft or pre-releases).
+ */
+export const GITLAB_EVENTS: Record<GithubEvent, EventInfo> = {
+  pullRequest: { ...GITHUB_EVENTS.pullRequest, label: "Merge request", plural: "Merge requests", short: "MR" },
+  issue: GITHUB_EVENTS.issue,
+  release: { ...GITHUB_EVENTS.release, actions: ["published", "created", "released", "edited"], fields: ["author", "tag", "title", "body"] },
+};
+
+/** The events of a forge's triggers. */
+export function eventsOf(kind: ForgeKind): Record<GithubEvent, EventInfo> {
+  return kind === "gitlab" ? GITLAB_EVENTS : GITHUB_EVENTS;
+}
+
 export const EVENT_ORDER: readonly GithubEvent[] = ["pullRequest", "issue", "release"];
 
 /** The action chips' labels. */
@@ -196,6 +268,23 @@ export const ACTION_ABOUT: Record<GithubAction, string> = {
   prereleased: "A pre-release was published",
 };
 
+/** What an action means on GitLab, where it differs from GitHub (no drafts or pre-releases of releases, no teams). */
+const GITLAB_ACTION_ABOUT: Partial<Record<GithubAction, string>> = {
+  edited: "Its title, description or target branch changed (a release: its name or notes)",
+  closed: "It was closed (a merge request: merged or not; filter on Merged to tell them apart)",
+  synchronize: "New commits arrived on the merge request's branch",
+  readyForReview: "A draft was marked ready (for merge requests opened ready, pick Opened with Draft: No)",
+  reviewRequested: "Someone was asked to review it",
+  created: "A release appeared",
+  published: "A release appeared: GitLab's releases are public at once",
+  released: "A release whose release date has come (at once, unless it was made an upcoming release)",
+};
+
+/** What an action of a GitHub (GitLab) trigger means: its chip's tooltip. */
+export function actionAbout(kind: ForgeKind, a: GithubAction): string {
+  return (kind === "gitlab" ? GITLAB_ACTION_ABOUT[a] : undefined) ?? ACTION_ABOUT[a];
+}
+
 /** How the summary says an action happened ("…, when marked ready for review"). */
 const ACTION_PHRASE: Record<GithubAction, string> = {
   opened: "opened",
@@ -215,6 +304,238 @@ const ACTION_PHRASE: Record<GithubAction, string> = {
   released: "released",
   prereleased: "pre-released",
 };
+
+/* ---------- Who starts a GitHub trigger ---------- */
+
+/**
+ * People GitHub says may push to the repository (admin, maintain or write; the host asks per author): whose pull requests
+ * and issues a new GitHub trigger takes.
+ */
+export const WRITE_ACCESS: readonly GithubAuthor[] = ["writeAccess"];
+/** …and people whose changes the repository merged before (GitHub's association `contributor`). */
+export const WITH_CONTRIBUTORS: readonly GithubAuthor[] = [...WRITE_ACCESS, "contributor"];
+
+/** The editor's choices of `authors`: the two above, anyone's (none), or write access and associations picked one by one. */
+export type AuthorsChoice = "writeAccess" | "contributors" | "anyone" | "custom";
+
+export const AUTHORS_CHOICES: readonly { value: AuthorsChoice; label: string }[] = [
+  { value: "writeAccess", label: "Write access (GitHub checks each author)" },
+  { value: "contributors", label: "Write access, or contributor by association" },
+  { value: "anyone", label: "Anyone, strangers included" },
+  { value: "custom", label: "Pick: write access, GitHub associations" },
+];
+
+/**
+ * What the editor offers one by one, in its order: write access, then GitHub's `author_association`s (a mannequin, an
+ * imported account's stand-in, opens nothing).
+ */
+export const AUTHOR_ORDER: readonly GithubAuthor[] = ["writeAccess", "owner", "member", "collaborator", "contributor", "firstTimeContributor", "firstTimer", "none"];
+
+/** The chips: write access, and associations named as such (a member's or collaborator's says nothing of access). */
+export const AUTHOR_LABEL: Record<GithubAuthor, string> = {
+  writeAccess: "Write access (checked)",
+  owner: "Owner",
+  member: "Org member, any access",
+  collaborator: "Collaborator, any role",
+  contributor: "Contributor",
+  firstTimeContributor: "First-time contributor",
+  firstTimer: "New to GitHub",
+  mannequin: "Imported user",
+  none: "No association",
+};
+
+/** What each one means (the chip's tooltip), as GitHub tells it. */
+export const AUTHOR_ABOUT: Record<GithubAuthor, string> = {
+  writeAccess: "GitHub says they may push to the repository: admin, maintain or write, through a team or the organization too",
+  owner: "Association: the repository's owner",
+  member: "Association: a member of the organization that owns the repository, whatever their access to it, read only too",
+  collaborator: "Association: invited to the repository with any role, read and triage too",
+  contributor: "Association: someone whose changes the repository merged before",
+  firstTimeContributor: "Association: someone whose first change to the repository this is",
+  firstTimer: "Association: someone whose first change on GitHub this is",
+  mannequin: "Association: a stand-in for a user of an imported repository",
+  none: "Association: none with the repository; on a public one, anyone on GitHub",
+};
+
+const AUTHOR_PLURAL: Record<GithubAuthor, string> = {
+  writeAccess: "people with write access",
+  owner: "owners",
+  member: "organization members",
+  collaborator: "collaborators",
+  contributor: "contributors",
+  firstTimeContributor: "first-time contributors",
+  firstTimer: "people new to GitHub",
+  mannequin: "imported users",
+  none: "people without an association",
+};
+
+/** What decides who starts a GitHub trigger, as a note under its choice: GitHub's permission check, associations, or both. */
+export function authorsBy(authors: readonly GithubAuthor[]): string {
+  const checked = authors.includes("writeAccess");
+  const associations = authors.some((a) => a !== "writeAccess");
+  if (checked && associations)
+    return "GitHub is asked whether each author may push to the repository (admin, maintain or write; when it can't say, no); the associations are GitHub's, which say nothing of access";
+  if (checked) return "GitHub is asked whether each author may push to the repository (admin, maintain or write); when it can't say, the change starts nothing";
+  return "By the author's association with the repository, as GitHub tells it: an organization member or a collaborator may only read it";
+}
+
+/* ---------- Who starts a GitLab trigger: roles in the project ---------- */
+
+/** Developers, maintainers and owners (they push to the project): whose merge requests and issues a new GitLab trigger takes. */
+export const DEVELOPERS: readonly GitlabAccess[] = ["owner", "maintainer", "developer"];
+/** Every member of the project, guests too. */
+export const MEMBERS: readonly GitlabAccess[] = [...DEVELOPERS, "reporter", "guest"];
+
+/** The editor's choices of a GitLab trigger's `authors`: the two above, anyone's (none), or roles picked one by one. */
+export type RolesChoice = "developers" | "members" | "anyone" | "custom";
+
+export const ROLES_CHOICES: readonly { value: RolesChoice; label: string }[] = [
+  { value: "developers", label: "Developers, maintainers and owners" },
+  { value: "members", label: "Any member of the project" },
+  { value: "anyone", label: "Anyone, strangers included" },
+  { value: "custom", label: "Pick by role" },
+];
+
+/** GitLab's roles the editor offers one by one, in its order (`none`: not a member of the project). */
+export const ACCESS_ORDER: readonly GitlabAccess[] = ["owner", "maintainer", "developer", "reporter", "guest", "none"];
+
+export const ACCESS_LABEL: Record<GitlabAccess, string> = { owner: "Owner", maintainer: "Maintainer", developer: "Developer", reporter: "Reporter", guest: "Guest", none: "Not a member" };
+
+/** What each role means (the chip's tooltip), as GitLab tells it; a role inherited from a group counts. */
+export const ACCESS_ABOUT: Record<GitlabAccess, string> = {
+  owner: "Owns the project or its group",
+  maintainer: "Maintains the project: merges, protects branches, manages members",
+  developer: "Pushes to the project's branches",
+  reporter: "Reads the project and manages its issues",
+  guest: "A guest (or planner) of the project",
+  none: "Not a member of the project: on a public or internal one, anyone with an account on its GitLab",
+};
+
+const ACCESS_PLURAL: Record<GitlabAccess, string> = {
+  owner: "owners",
+  maintainer: "maintainers",
+  developer: "developers",
+  reporter: "reporters",
+  guest: "guests",
+  none: "people who are not members",
+};
+
+/** Which choice a GitLab trigger's roles are. */
+export function rolesChoice(authors: readonly GitlabAccess[]): RolesChoice {
+  const is = (xs: readonly GitlabAccess[]) => authors.length === xs.length && xs.every((x) => authors.includes(x));
+  if (authors.length === 0) return "anyone";
+  if (is(DEVELOPERS)) return "developers";
+  if (is(MEMBERS)) return "members";
+  return "custom";
+}
+
+/** The roles a choice sets; picking roles starts from the current ones (developers and up instead of anyone). */
+export function rolesFor(choice: RolesChoice, current: readonly GitlabAccess[]): GitlabAccess[] {
+  switch (choice) {
+    case "developers":
+      return [...DEVELOPERS];
+    case "members":
+      return [...MEMBERS];
+    case "anyone":
+      return [];
+    case "custom":
+      return current.length > 0 ? [...current] : [...DEVELOPERS];
+  }
+}
+
+/** Which choice an author filter is. */
+export function authorsChoice(authors: readonly GithubAuthor[]): AuthorsChoice {
+  const is = (xs: readonly GithubAuthor[]) => authors.length === xs.length && xs.every((x) => authors.includes(x));
+  if (authors.length === 0) return "anyone";
+  if (is(WRITE_ACCESS)) return "writeAccess";
+  if (is(WITH_CONTRIBUTORS)) return "contributors";
+  return "custom";
+}
+
+/** The author filter a choice sets; picking one by one starts from the current ones (write access instead of anyone). */
+export function authorsFor(choice: AuthorsChoice, current: readonly GithubAuthor[]): GithubAuthor[] {
+  switch (choice) {
+    case "writeAccess":
+      return [...WRITE_ACCESS];
+    case "contributors":
+      return [...WITH_CONTRIBUTORS];
+    case "anyone":
+      return [];
+    case "custom":
+      return current.length > 0 ? [...current] : [...WRITE_ACCESS];
+  }
+}
+
+/**
+ * Whose changes start a GitHub trigger, in words ("people with write access", "anyone"); releases only they publish. A
+ * GitLab trigger's by their roles ("developers, maintainers and owners"); its releases only developers and up create.
+ */
+export function authorsWords(t: Pick<ForgeTriggerSpec, "event" | "authors"> & { kind?: ForgeKind }): string {
+  if (t.kind === "gitlab") return rolesWords(t.event, (t.authors ?? []) as readonly GitlabAccess[]);
+  const authors = (t.authors ?? []) as readonly GithubAuthor[];
+  if (t.event === "release") return "people with write access";
+  switch (authorsChoice(authors)) {
+    case "anyone":
+      return "anyone";
+    case "writeAccess":
+      return "people with write access";
+    case "contributors":
+      return "people with write access, or contributors by association";
+    case "custom": {
+      const listed = orList(AUTHOR_ORDER.concat("mannequin").filter((a) => authors.includes(a)).map((a) => AUTHOR_PLURAL[a]));
+      if (authors.every((a) => a === "writeAccess")) return listed;
+      return `${listed} (by GitHub association${authors.some((a) => a === "member" || a === "collaborator") ? ", any access" : ""})`;
+    }
+  }
+}
+
+/** A GitLab trigger's roles in words; its releases only developers and up create. */
+function rolesWords(event: GithubEvent, authors: readonly GitlabAccess[]): string {
+  if (event === "release") return "developers and up";
+  switch (rolesChoice(authors)) {
+    case "anyone":
+      return "anyone";
+    case "developers":
+      return "developers, maintainers and owners";
+    case "members":
+      return "any member of the project";
+    case "custom":
+      return orList(ACCESS_ORDER.filter((a) => authors.includes(a)).map((a) => ACCESS_PLURAL[a]));
+  }
+}
+
+/**
+ * Whether a GitHub (GitLab) trigger lets anyone start a run: pull (merge) requests or issues without an author filter,
+ * which anyone on GitHub (with an account on its GitLab) opens on a public repository. Releases come from people with
+ * write access alone.
+ */
+export function openToAnyone(t: { event: GithubEvent; authors?: readonly string[] }): boolean {
+  return t.event !== "release" && (t.authors?.length ?? 0) === 0;
+}
+
+/** The GitLab host a trigger's project is on (tf-hostd's `gitlab::split`): `<host>/group/name`'s, else gitlab.com. */
+export function gitlabHost(repo: string): string {
+  const [first = "", ...rest] = repo.trim().split("/");
+  return /[.:]/.test(first) && rest.length >= 2 ? first.toLowerCase() : "gitlab.com";
+}
+
+/** The watch of a forge trigger's repository (`Automation.watches`: a GitLab one says its forge). */
+export function watchOf(a: Pick<Automation, "watches">, kind: ForgeKind, repo: string | null | undefined): NonNullable<Automation["watches"]>[number] | undefined {
+  return a.watches?.find((w) => w.repo === repo && (w.forge ?? "github") === kind);
+}
+
+/**
+ * The public repositories (GitLab: public or internal projects) where a trigger of `a` on `forge` lets anyone start a run
+ * (`openToAnyone`; `Automation.watches` tells which are public).
+ */
+export function openPublicRepos(a: Pick<Automation, "triggers" | "watches">, forge: ForgeKind = "github"): string[] {
+  const out: string[] = [];
+  for (const t of a.triggers ?? []) {
+    if (t.kind !== forge || !t.repo || !openToAnyone(t) || out.includes(t.repo)) continue;
+    if (watchOf(a, forge, t.repo)?.public === true) out.push(t.repo);
+  }
+  return out;
+}
 
 /** Yes / No fields: `equals` "true" or "false" only. */
 export const BOOLEAN_FIELDS: Partial<Record<GithubField, true>> = { draft: true, merged: true, prerelease: true };
@@ -290,9 +611,9 @@ export function withOp(f: FilterDraft, op: GithubOp): FilterDraft {
   return { ...f, op, values: multiValued(op) ? f.values.filter((v) => v.trim()) : [f.values.find((v) => v.trim()) ?? ""] };
 }
 
-/** A GitHub trigger on another event: the actions and filters that event takes stay. */
-export function withEvent<T extends { event: GithubEvent; actions: GithubAction[]; filters: FilterDraft[] }>(t: T, event: GithubEvent): T {
-  const info = GITHUB_EVENTS[event];
+/** A GitHub (GitLab) trigger on another event: the actions and filters that event takes there stay. */
+export function withEvent<T extends { kind?: ForgeKind; event: GithubEvent; actions: GithubAction[]; filters: FilterDraft[] }>(t: T, event: GithubEvent): T {
+  const info = eventsOf(t.kind ?? "github")[event];
   return { ...t, event, actions: t.actions.filter((a) => info.actions.includes(a)), filters: t.filters.filter((f) => info.fields.includes(f.field)) };
 }
 
@@ -315,9 +636,10 @@ export function regexProblem(pattern: string): string | null {
   }
 }
 
-/** What is wrong with one filter row (tf-hostd's checks); `touched` adds the missing values. */
-export function filterProblem(event: GithubEvent, f: GithubFilter, touched = true): string | null {
-  if (!GITHUB_EVENTS[event].fields.includes(f.field)) return `${GITHUB_EVENTS[event].plural} have no ${fieldLabel(event, f.field).toLowerCase()}`;
+/** What is wrong with one filter row of a GitHub (GitLab) trigger (tf-hostd's checks); `touched` adds the missing values. */
+export function filterProblem(event: GithubEvent, f: GithubFilter, touched = true, kind: ForgeKind = "github"): string | null {
+  const info = eventsOf(kind)[event];
+  if (!info.fields.includes(f.field)) return `${info.plural} ${kind === "gitlab" && GITHUB_EVENTS[event].fields.includes(f.field) ? "on GitLab " : ""}have no ${fieldLabel(event, f.field).toLowerCase()}`;
   if (!opsFor(f.field).includes(f.op)) return `${fieldLabel(event, f.field)} takes Yes or No`;
   const values = f.values.map((v) => v.trim()).filter(Boolean);
   if (BOOLEAN_FIELDS[f.field]) return values.length === 1 && (values[0] === "true" || values[0] === "false") ? null : `${fieldLabel(event, f.field)} takes Yes or No`;
@@ -353,8 +675,9 @@ export function triggerProblem(d: TriggerDraft, now: number): string | null {
     case "once":
       return onceAt(d) === null ? "Pick a date and a time" : null;
     case "github":
+    case "gitlab":
       for (const f of d.filters) {
-        const problem = filterProblem(d.event, f);
+        const problem = filterProblem(d.event, f, true, d.kind);
         if (problem) return `${fieldLabel(d.event, f.field)}: ${problem.charAt(0).toLowerCase()}${problem.slice(1)}`;
       }
       return null;
@@ -474,9 +797,12 @@ function filterPhrase(event: GithubEvent, f: GithubFilter): { that: boolean; tex
   }
 }
 
-/** A GitHub trigger in one line: "Pull requests by alice that ask you for review, when marked ready for review". */
-export function githubSummary(t: { event: GithubEvent; actions: readonly GithubAction[]; filters: readonly GithubFilter[] }): string {
-  const info = GITHUB_EVENTS[t.event];
+/**
+ * A GitHub (GitLab) trigger in one line: "Pull requests by alice that ask you for review, when marked ready for review"
+ * ("Merge requests …").
+ */
+export function githubSummary(t: { kind?: ForgeKind; event: GithubEvent; actions: readonly GithubAction[]; filters: readonly GithubFilter[] }): string {
+  const info = eventsOf(t.kind ?? "github")[t.event];
   const phrases = t.filters.map((f) => filterPhrase(t.event, f)).filter((p) => p !== null);
   const mods = phrases.filter((p) => !p.that).map((p) => p.text);
   const thats = phrases.filter((p) => p.that).map((p) => p.text);
@@ -490,23 +816,28 @@ export function startsOn(kinds: readonly AutomationTriggerKind[]): string | null
   const parts: string[] = [];
   if (kinds.includes("schedule")) parts.push("on schedule");
   if (kinds.includes("once")) parts.push("at the time you set");
-  if (kinds.includes("github")) parts.push("on GitHub events");
+  const forges = [kinds.includes("github") && "GitHub", kinds.includes("gitlab") && "GitLab"].filter((x) => x !== false);
+  if (forges.length > 0) parts.push(`on ${forges.join(" and ")} events`);
   if (kinds.includes("api")) parts.push("when fired through the API");
   return parts.length > 0 ? `Runs ${andList(parts)}` : null;
 }
 
-/** One trigger on the card: "At 09:00, Monday through Friday", "Once · Fri, Dec 5, 18:00", "GitHub · PR ready for review · o/r", "API". */
+/**
+ * One trigger on the card: "At 09:00, Monday through Friday", "Once · Fri, Dec 5, 18:00", "GitHub · PR ready for review ·
+ * o/r", "GitLab · MR opened · group/app", "API".
+ */
 export function triggerLine(t: AutomationTriggerSpec): string {
   switch (t.kind) {
     case "schedule":
       return describeCron(t.cron) ?? t.cron;
     case "once":
       return `Once · ${formatWhen(t.at)}`;
-    case "github": {
-      const info = GITHUB_EVENTS[t.event];
+    case "github":
+    case "gitlab": {
+      const info = eventsOf(t.kind)[t.event];
       const actions = info.actions.filter((a) => t.actions.includes(a)).map((a) => ACTION_LABEL[a].toLowerCase());
       const what = actions.length === 0 ? `${info.short} activity` : actions.length <= 2 ? `${info.short} ${actions.join(" or ")}` : `${info.short} ${actions.slice(0, 2).join(", ")} +${actions.length - 2}`;
-      return ["GitHub", what, t.repo].filter(Boolean).join(" · ");
+      return [forgeWords(t.kind).name, what, t.repo].filter(Boolean).join(" · ");
     }
     case "api":
       return "API";

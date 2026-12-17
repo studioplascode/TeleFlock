@@ -49,6 +49,14 @@ describe("slash catalog", () => {
     expect(findCommand("cd")?.modeFor("/srv/app")).toBe("direct");
     expect(mode("goal", "show")).toBe("report");
     expect(mode("compact", "remote focus")).toBe("direct");
+    // omp ≥ 19.4.10's compaction methods go to omp; other text is focus for TeleFlock's compact.
+    expect(mode("compact", "spotlight the auth bug")).toBe("direct");
+    expect(mode("compact", "shake")).toBe("direct");
+    expect(mode("compact", "keep the auth bug")).toBe("native");
+    // omp 19.4.10 – 19.7.0's builtins.
+    expect(mode("precise", "fix the flaky test")).toBe("direct");
+    expect(mode("refresh")).toBe("direct");
+    expect(mode("perf", "7")).toBe("report");
     expect(mode("resume")).toBe("terminal");
     expect(mode("resume", "0199")).toBe("direct");
     expect(mode("jobs")).toBe("report");

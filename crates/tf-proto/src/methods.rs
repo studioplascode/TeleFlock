@@ -13,38 +13,43 @@ use crate::accounts::{
     AccountLinkParams, AccountPreferParams, AccountUnlinkParams, AccountsListParams, AccountsSnapshot, AuthFlow, AuthFlowList, AuthFlowRef,
     AuthSubmitParams, AuthWaitParams,
 };
-use crate::app::{DiagReport, HostProfile, HostSecrets, HostStatusEntry, Settings, TunnelInfo, UpdateCheckParams, UpdateStatus, WslDistro, AppCapabilities};
-use crate::autoanswer::{AutoAnswer, AutoAnswerPostponeParams, AutoAnswerRef, AutoAnswerReviewParams, AutoAnswerReviewed, SetAutoAnswerParams};
+use crate::app::{DiagReport, HostProfile, HostSecrets, HostStatusEntry, PowerState, Settings, TunnelInfo, UpdateCheckParams, UpdateStatus, WslDistro, AppCapabilities};
+use crate::tailnet::{TailnetDeviceNameParams, TailnetSignInParams, TailnetStatus};
+use crate::autoanswer::{AutoAnswer, AutoAnswerPostponeParams, AutoAnswerRef, AutoAnswerReviewParams, AutoAnswerReviewed, AwayInfo, AwaySetParams, SetAutoAnswerParams};
 use crate::artifacts::{ArtifactContent, ArtifactParams, LocalWriteParams, LocalWritten, SessionArtifacts};
 use crate::agenttools::{AgentToolsPolicy, AgentToolsSetParams};
+use crate::replies::{FollowUpsDoneParams, RepliesInfo, RepliesSetParams};
 use crate::autoresume::{AutoResumeConfig, AutoResumeSetParams, RefusalFallback, RefusalFallbackSetParams, RefusalRetryParams, RetryParams, RetryResult, UseAccountParams};
 use crate::chats::{ChatDeleteParams, ChatDeletion, ChatFolders};
 use crate::cleanup::{
-    CleanupRemoveParams, CleanupReport, CleanupScanParams, CleanupStorage, CleanupStorageParams, CleanupStorageRunParams, IdleShells,
-    IdleShellsCloseParams, IdleShellsCloseResult, IdleShellsSetParams,
+    CleanupPlan, CleanupPlanParams, CleanupRemoveParams, CleanupReport, CleanupScanParams, CleanupStorage, CleanupStorageParams, CleanupStorageRunParams,
+    IdleShells, IdleShellsCloseParams, IdleShellsCloseResult, IdleShellsSetParams,
 };
+use crate::close::{CloseParams, CloseResult};
 use crate::dictation::{
     DictationLanguageParams, DictationMicrophoneAccess, DictationMicrophoneParams, DictationMicrophones, DictationModelRef, DictationSelectParams,
-    DictationSessionRef, DictationStartParams, DictationState,
+    DictationSessionRef, DictationStartParams, DictationState, Vocabulary, VocabularyParams,
 };
-use crate::find::{SearchPage, SearchPollParams, SearchRef, SearchStartParams, SessionFindParams, SessionFindResult, SessionReadParams, SessionRows};
+use crate::find::{SearchPage, SearchPollParams, SearchQueryParams, SearchRef, SearchResults, SearchStartParams, SessionFindParams, SessionFindResult, SessionReadParams, SessionRows};
+use crate::forge::{Forge, GlabAuthStartParams, GlabAuthStatus};
 use crate::github::{GhAuthStartParams, GhAuthStatus, GitIdentity, GitIdentityParams};
 use crate::jobs::{JobCancelParams, JobsListParams, JobsView, Service, ServiceList, ServiceLogs, ServiceLogsParams, ServiceRef, ServicesListParams};
 use crate::hostsync::{SyncApplied, SyncApplyParams, SyncKey, SyncPlan, SyncPlanParams, SyncProfile, SyncSealParams, SyncSealed};
 use crate::mcp::{
-    McpChanged, McpEnableParams, McpList, McpListParams, McpReload, McpReloadParams, McpSaveParams, McpServerRef, McpTestParams,
-    McpTestResult,
+    McpCatalog, McpCatalogParams, McpChanged, McpEnableParams, McpList, McpListParams, McpReload, McpReloadParams, McpSaveParams, McpServerRef,
+    McpTestParams, McpTestResult,
 };
 use crate::plugins::{
     MarketplaceAddParams, MarketplaceRefParams, PluginCatalog, PluginDiscoverParams, PluginEnableParams, PluginInstallParams, PluginList,
-    PluginRef, PluginUpgradeParams, PluginsChanged, PluginsListParams, SkillEnableParams, SkillInstallParams, SkillList, SkillRemoveParams,
-    SkillSearchParams, SkillSearchResult, SkillUpdateParams, SkillsChanged, SkillsListParams,
+    PluginRef, PluginUpgradeParams, PluginsChanged, PluginsListParams, SkillArchive, SkillArchiveInstallParams, SkillArchiveParams,
+    SkillEnableParams, SkillInstallParams, SkillList, SkillRemoveParams, SkillRemoveUploadedParams, SkillSearchParams, SkillSearchResult,
+    SkillUpdateParams, SkillsChanged, SkillsListParams,
 };
 use crate::model::{ActivityEvent, Answer, HostHealth, HostState, SetupStatus, ThinkingLevel, ToolUpdates};
 use crate::moves::{MoveCheck, MoveCheckParams, MoveChunk, MoveFinishParams, MoveProbe, MoveProbeParams, MoveReadParams, MoveReceiveParams, MoveRef, MoveStartParams, MoveStatus};
 use crate::notify::{NotifyConfig, NotifyPolicy, NotifyTestParams, NotifyTestResult, PushChannelRef, PushChannelSave, UiPresence};
 use crate::mesh::AgentMeshView;
-use crate::session::{AgentChatLog, ChangedFile, HistoryPage, SessionDigest, SessionSnapshot};
+use crate::session::{AgentChatLog, ChangedFile, HistoryPage, SessionDigest, SessionSnapshot, SubagentDigest};
 use crate::term::{ScrollDirection, Split, TermMode};
 use crate::upload::{UploadBeginParams, UploadBegun, UploadChunkParams, UploadFinishParams, UploadFinished, UploadProgress, UploadRef};
 use crate::usage::{UsageParams, UsageReport};
@@ -54,13 +59,26 @@ use crate::herdr::{HerdrConfigParams, HerdrHealth, HerdrRestartParams};
 use crate::forward::{ForwardList, ForwardRemoveParams, ForwardSaveParams, ForwardStopParams};
 use crate::browser::{
     BrowserAgentParams, BrowserAnswerHostParams, BrowserAnswerParams, BrowserAttachParams, BrowserAttached, BrowserClearParams, BrowserConfig,
-    BrowserConfigSetParams, BrowserInstallParams, BrowserLendParams, BrowserLockParams, BrowserRevealParams, BrowserStageParams, BrowserStaged,
-    BrowserStartParams, BrowserStatus, BrowserTabParams,
+    BrowserConfigSetParams, BrowserExtensionActionParams, BrowserExtensionAddParams, BrowserExtensionOffer, BrowserExtensionRef,
+    BrowserExtensionSourceParams, BrowserExtensions, BrowserInstallParams, BrowserLendParams, BrowserLockParams, BrowserRevealParams,
+    BrowserStageParams, BrowserStaged, BrowserStartParams, BrowserStatus, BrowserTabParams,
 };
 use crate::recording::{
     RecordingAppendParams, RecordingAppended, RecordingBundle, RecordingBytes, RecordingDetail, RecordingFrameParams, RecordingInfo, RecordingList,
     RecordingReadParams, RecordingRef, RecordingReleaseParams, RecordingRenderParams, RecordingStartParams, RecordingUpdateParams,
 };
+use crate::recommend::{OmpRecommendRef, OmpRecommendations};
+use crate::refs::{ForgeIssue, ForgeIssueParams, ForgeItemsParams, ForgeItemsResult, ForgeRefsParams, ForgeRefsResult};
+use crate::prfeedback::{
+    PrFeedbackConfig, PrFeedbackConfigSetParams, PrFeedbackEdited, PrFeedbackItemsParams, PrFeedbackPauseParams, PrFeedbackSendParams,
+    PrFeedbackSendResult,
+};
+use crate::pulls::{
+    PullDiff, PullDiffParams, PullMergeParams, PullMergeResult, PullSendParams, PullSendResult, PullSet, PullSetGetParams, PullSetList,
+    PullSetUpdateParams, PullSetView,
+};
+use crate::radar::{RadarIgnoreParams, RadarIndex, RadarSettingsParams};
+use crate::rules::{RuleBuiltinParams, RuleEnableParams, RuleList, RuleRemoveParams, RuleSaveParams, RulesChanged, RulesListParams};
 use crate::secrets::{SecretList, SecretRef, SecretSendParams, SecretSent};
 use crate::{Empty, Millis};
 
@@ -193,7 +211,9 @@ wire_struct! {
         /// The agent's own role assignments: set for it through TeleFlock (at launch or later),
         /// plus omp's own per-process overrides (`--model`, `PI_SMOL_MODEL`, …).
         pub session: BTreeMap<String, String>,
-        /// What the host's omp config (global, then project) assigns.
+        /// What the host's omp config (global, then project) assigns; on a session on an omp model
+        /// preset (`preset`), the preset's roles in place of the config's for the roles it sets (a
+        /// role it unsets is left out).
         pub host: BTreeMap<String, String>,
         /// The agent's own `retry.fallbackChains` entries.
         pub session_chains: BTreeMap<String, Vec<String>>,
@@ -203,6 +223,9 @@ wire_struct! {
         pub active: Option<String>,
         /// `agent.setRoleModels`: why the active model did not follow a changed `default` role.
         pub warning: Option<String>,
+        /// The omp model preset the session is on (omp ≥ 19.6.1, `/modelpreset switch`; bridge ≥
+        /// 2.10.0): the roles it sets are in `host`, and the agent's own roles go over them.
+        pub preset: Option<String>,
     }
 }
 
@@ -574,7 +597,9 @@ wire_struct! {
 wire_struct! {
     pub struct WorkspaceCloseParams {
         pub workspace_id: String,
-        /// Also close linked-worktree workspaces of a primary workspace.
+        /// Also close the linked worktree workspaces herdr groups under a repository's main
+        /// checkout. Without it a main checkout's workspace closes alone and they stay open (hosts
+        /// ≥ 0.10.0; older ones refuse with `group_close_required`).
         pub group: bool,
     }
 }
@@ -845,6 +870,8 @@ wire_struct! {
 }
 
 wire_struct! {
+    /// A pull request, or a GitLab merge request (`forge: gitlab`: `number` is its `!iid`, the
+    /// checks are its head pipeline's jobs, the states and merge state in GitHub's words).
     pub struct PrInfo {
         pub number: u32,
         pub url: String,
@@ -856,14 +883,25 @@ wire_struct! {
         pub checks: Option<ChecksSummary>,
         /// GitHub's `mergeStateStatus`: `BEHIND` (the base moved on and the repo requires an
         /// up-to-date branch), `DIRTY` (conflicts), `BLOCKED`, `UNSTABLE`, `CLEAN`, `HAS_HOOKS`,
-        /// `DRAFT`, `UNKNOWN` (hosts ≥ 0.7.0).
+        /// `DRAFT`, `UNKNOWN` (hosts ≥ 0.7.0). GitLab's `detailed_merge_status` in these words.
         pub merge_state: Option<String>,
         /// Branch the pull request merges into (`main`; hosts ≥ 0.7.0).
         pub base_ref: Option<String>,
+        /// Absent: GitHub (and hosts before 0.10.0).
+        pub forge: Option<Forge>,
+        /// The head commit (full sha): what `gh.prMerge {head}` pins a merge to (hosts ≥ 0.10.0).
+        pub head_sha: Option<String>,
     }
 }
 
-wire_struct! { pub struct PrStatusResult { pub pr: Option<PrInfo> } }
+wire_struct! {
+    pub struct PrStatusResult {
+        pub pr: Option<PrInfo>,
+        /// The repository's forge, also when it has no pull request yet (Ship's "Create merge
+        /// request"). Absent: GitHub, a repository on no known forge, or a host before 0.10.0.
+        pub forge: Option<Forge>,
+    }
+}
 
 wire_struct! {
     pub struct PrCreateParams {
@@ -880,8 +918,13 @@ wire_enum! { pub enum MergeMethod { Merge, Squash, Rebase } }
 wire_struct! {
     pub struct PrMergeParams {
         pub cwd: String,
+        /// GitLab merges `merge` or `squash` (its project's merge method decides the rest);
+        /// `rebase` is refused there.
         pub method: MergeMethod,
         pub delete_branch: bool,
+        /// Merge only while the head is still this commit (`PrInfo.headSha`): gh's
+        /// `--match-head-commit`, glab's `--sha`. Older hosts ignore it.
+        pub head: Option<String>,
     }
 }
 
@@ -1082,7 +1125,12 @@ wire_struct! {
 wire_struct! {
     pub struct ModelCatalog {
         pub models: Vec<ModelInfo>,
+        /// The roles a new agent runs: omp's `modelRoles`, and on omp ≥ 19.6.1 under a default model
+        /// preset (`preset`) the preset's roles in their place (a role it unsets is left out).
         pub roles: Vec<RoleBinding>,
+        /// The omp model preset new sessions start on (omp ≥ 19.6.1 `modelPreset`, set by
+        /// `/modelpreset switch`), when it exists (hosts ≥ 0.10.0).
+        pub preset: Option<String>,
     }
 }
 
@@ -1135,28 +1183,114 @@ wire_struct! {
 
 // ───────────────────────────── ai ─────────────────────────────
 
+/// `timeoutMs` of `ai.complete` / `ai.wait` when absent, and its bounds: how long the host holds one request.
+pub const AI_TIMEOUT_DEFAULT_MS: u32 = 20_000;
+pub const AI_TIMEOUT_MIN_MS: u32 = 2_000;
+pub const AI_TIMEOUT_MAX_MS: u32 = 60_000;
+
+/// How long the host holds one `ai.complete` / `ai.wait` request with this `timeoutMs` (default and clamp
+/// applied): clients time the request by it.
+pub fn ai_request_ms(timeout_ms: Option<u32>) -> u32 {
+    timeout_ms.unwrap_or(AI_TIMEOUT_DEFAULT_MS).clamp(AI_TIMEOUT_MIN_MS, AI_TIMEOUT_MAX_MS)
+}
+
 wire_struct! {
-    /// One completion from omp's model role on the host (`omp --mode json`, no tools).
+    /// One completion from omp's model role on the host (an `omp --mode rpc` worker or `omp --mode json`, no tools).
     pub struct AiCompleteParams {
-        /// `branch` | `agentName` | `agentRename` | `title` | `commit` | `pr` | `templateName` | `ramble`: logs and the demo only.
+        /// `branch` | `agentName` | `agentRename` | `agentSummary` | `title` | `commit` | `pr` | `templateName` | `ramble`: logs and the demo only.
         pub task: String,
         pub system: String,
-        /// Sent on omp's stdin.
+        /// The user message.
         pub prompt: String,
-        /// omp model role (default `tiny`).
+        /// omp model role (default `tiny`), run with the model and thinking level omp has for it.
         pub role: Option<String>,
-        /// Default 20 000, clamped to 2 000..=60 000; queue time counts.
+        /// How long this request may take ([`ai_request_ms`]: default 20 000, clamped to 2 000..=60 000; queue time
+        /// counts). Without `callId` the call then ends with `timeout`; with it the request answers `pending`.
         pub timeout_ms: Option<u32>,
         pub cwd: Option<String>,
+        /// Lets the call outlive the request (hosts ≥ 0.10.0; older ones ignore it and end the call at `timeoutMs`):
+        /// while omp still works on it, the answer is `pending` with its progress, and `ai.wait` waits for more. Its
+        /// budget follows omp's activity: it ends after `silenceMs` without any event from omp, or after `capMs` in
+        /// all. Chosen by the client, unique per call: 1–64 of `[A-Za-z0-9_-]`. An `ai.complete` repeating the
+        /// `callId` of a call the host still has waits for that call.
+        pub call_id: Option<String>,
+        /// With `callId`: give up after this long without any event from omp. Default 90 000, clamped 10 000..=600 000.
+        pub silence_ms: Option<u32>,
+        /// With `callId`: give up after this long in all. Default 600 000, clamped 10 000..=1 800 000.
+        pub cap_ms: Option<u32>,
+    }
+}
+
+wire_enum! {
+    /// Where a call with a `callId` is.
+    pub enum AiPhase {
+        /// Waiting for a free slot (3 calls run at once per host).
+        Queued,
+        /// omp is starting, or clearing a worker's former context.
+        Starting,
+        /// The prompt is with the model; nothing came back yet.
+        Waiting,
+        /// The model streams its reasoning.
+        Thinking,
+        /// The model streams its answer.
+        Writing,
+    }
+}
+
+wire_struct! {
+    /// Progress of a call with a `callId` (`pending` answers).
+    pub struct AiProgress {
+        pub phase: AiPhase,
+        /// The role it runs with now (`smol` after a failed attempt with another role).
+        pub role: String,
+        /// `provider/model` omp runs the role with, once its omp said.
+        pub model: Option<String>,
+        /// The thinking level omp runs it with (`low`, `max`, …), once its omp said.
+        pub thinking: Option<String>,
+        /// Since the call started.
+        pub elapsed_ms: u32,
+        /// Since the last event from omp for the call (or since it started, before omp's first).
+        pub idle_ms: u32,
     }
 }
 
 wire_struct! {
     pub struct AiCompleteResult {
-        /// Final assistant text, thinking stripped, trimmed.
+        /// Final assistant text, thinking stripped, trimmed; empty while `pending`.
         pub text: String,
         pub model: Option<String>,
         pub ms: u32,
+        /// The role that answered (`smol` after a fallback). Hosts ≥ 0.10.0.
+        pub role: Option<String>,
+        /// The call (`callId`) is still running: wait for it with `ai.wait`.
+        pub pending: Option<bool>,
+        /// With `pending`: where the call is.
+        pub progress: Option<AiProgress>,
+    }
+}
+
+wire_struct! {
+    /// Waits for a call started with a `callId`: its answer, its error, or `pending` with its progress after
+    /// `timeoutMs` (sooner once its phase, role or model changed and the request has waited 2 s). `not_found` for
+    /// a call the host no longer has (ended over a minute ago, the host restarted).
+    pub struct AiWaitParams {
+        pub call_id: String,
+        /// As in `ai.complete`.
+        pub timeout_ms: Option<u32>,
+    }
+}
+
+wire_struct! {
+    /// Stops a call started with a `callId`: omp's work on it is cut short and its answer dropped.
+    pub struct AiCancelParams {
+        pub call_id: String,
+    }
+}
+
+wire_struct! {
+    pub struct AiCancelResult {
+        /// A running call was stopped (`false`: none runs under that id).
+        pub cancelled: bool,
     }
 }
 
@@ -1299,7 +1433,16 @@ wire_struct! {
     }
 }
 
-wire_struct! { pub struct ToolsConfigParams { pub auto: bool } }
+wire_struct! {
+    /// `host.toolsConfig`: the settings to change (at least one).
+    pub struct ToolsConfigParams {
+        /// Update omp and herdr automatically.
+        pub auto: Option<bool>,
+        /// Restart idle agents onto a newer omp when they are messaged (`ToolUpdates.restartIdle`,
+        /// hosts ≥ 0.10.0; older hosts refuse a call without `auto`).
+        pub restart_idle: Option<bool>,
+    }
+}
 
 // ───────────────────────────── automations ─────────────────────────────
 
@@ -1316,15 +1459,16 @@ wire_struct! {
         pub enabled: bool,
         /// 5-field cron expression (minute hour day-of-month month day-of-week) in the host's
         /// local time, e.g. `0 9 * * 1-5`: the cron of its first `schedule` trigger, `""` when it
-        /// has none (hosts ≥ 0.9.11; apps before them know only this).
+        /// has none (hosts ≥ 0.10.0; apps before them know only this).
         pub schedule: String,
-        /// What starts it by itself (hosts ≥ 0.9.11, which list `AutomationList.triggerKinds`;
+        /// What starts it by itself (hosts ≥ 0.10.0, which list `AutomationList.triggerKinds`;
         /// older hosts: `schedule` alone). Empty: only Run now.
         #[serde(default, skip_serializing_if = "Vec::is_empty")]
         #[ts(as = "Option<Vec<AutomationTriggerSpec>>", optional)]
         pub triggers: Vec<AutomationTriggerSpec>,
-        /// The GitHub repositories its GitHub triggers watch and how the host's last check of each
-        /// went (hosts ≥ 0.9.11; computed by `automation.list`, never stored).
+        /// The repositories its GitHub triggers watch and how the host's last check of each went
+        /// (hosts ≥ 0.10.0; computed by `automation.list`, never stored), then the GitLab projects
+        /// its GitLab triggers watch (hosts ≥ 0.10.0; `forge: gitlab`).
         #[serde(default, skip_serializing_if = "Vec::is_empty")]
         #[ts(as = "Option<Vec<GithubWatch>>", optional)]
         pub watches: Vec<GithubWatch>,
@@ -1366,7 +1510,7 @@ wire_struct! {
     }
 }
 
-/// One way an automation starts by itself (`Automation.triggers`, hosts ≥ 0.9.11). An automation
+/// One way an automation starts by itself (`Automation.triggers`, hosts ≥ 0.10.0). An automation
 /// combines any number of them; while it is off none of them starts it.
 #[derive(Debug, Clone, PartialEq, serde::Serialize, serde::Deserialize, ts_rs::TS)]
 #[serde(tag = "kind", rename_all = "camelCase", rename_all_fields = "camelCase")]
@@ -1390,6 +1534,43 @@ pub enum AutomationTriggerSpec {
         /// Every filter must match.
         #[serde(default)]
         filters: Vec<GithubFilter>,
+        /// Whose pull requests and issues start it (hosts ≥ 0.10.0): any of these. `writeAccess`:
+        /// people GitHub says may push to the repository (its permission check, per author);
+        /// the others: authors by their association with it (GitHub's `author_association`, which
+        /// says nothing of access: an organization's member may only read the repository, a
+        /// collaborator only triage it). The app's new triggers take people with write access.
+        /// Empty: anyone's, which on a public repository is anyone on GitHub (triggers saved
+        /// without it, or the editor's explicit “Anyone”). Releases take none: only people with
+        /// write access publish them.
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        #[ts(as = "Option<Vec<GithubAuthor>>", optional)]
+        authors: Vec<GithubAuthor>,
+    },
+    /// An event of a GitLab project (hosts ≥ 0.10.0, which list `gitlab` in
+    /// `AutomationList.triggerKinds` while glab is installed on them). tf-hostd notices it by
+    /// asking GitLab through `glab` on the host about once a minute; each matching event starts its
+    /// own run. A kind of its own: apps before 0.10.0 can't save it as a GitHub trigger.
+    Gitlab {
+        /// `group/sub/name` on gitlab.com, `<host>/group/sub/name` on a self-managed GitLab (and on
+        /// gitlab.com when the top group's name has a dot). A draft may leave it out: saving fills
+        /// in the GitLab project of the automation's folder.
+        repo: Option<String>,
+        /// `pullRequest`: the project's merge requests.
+        event: GithubEvent,
+        /// As a GitHub trigger's, but for `prereleased` (GitLab has no pre-releases).
+        #[serde(default)]
+        actions: Vec<GithubAction>,
+        /// As a GitHub trigger's, but for a release's `draft` and `prerelease` (GitLab has neither).
+        /// `@me` stands for the account glab is signed in with on the host.
+        #[serde(default)]
+        filters: Vec<GithubFilter>,
+        /// Whose merge requests and issues start it: their author's role in the project. The app's
+        /// new triggers take developers, maintainers and owners. Empty: anyone's, which on a public
+        /// project is anyone with an account on its GitLab. Releases take none: only developers and
+        /// up create them.
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        #[ts(as = "Option<Vec<GitlabAccess>>", optional)]
+        authors: Vec<GitlabAccess>,
     },
     /// `tf-hostd fire <automation> [--text …]` on the host (`AutomationList.fireCommand`):
     /// scripts, CI or alerting, locally or over ssh. The text reaches the agent as data.
@@ -1398,7 +1579,26 @@ pub enum AutomationTriggerSpec {
 
 wire_enum! {
     /// The trigger kinds a host offers (`AutomationList.triggerKinds`).
-    pub enum AutomationTriggerKind { Schedule, Once, Github, Api }
+    pub enum AutomationTriggerKind { Schedule, Once, Github, Gitlab, Api }
+}
+
+wire_enum! {
+    /// A merge request's or issue's author's role in its GitLab project (`members/all`, so a role
+    /// inherited from a group counts): who may start a GitLab trigger's runs (`authors`).
+    pub enum GitlabAccess {
+        /// Owner (access level 50).
+        Owner,
+        /// Maintainer (40).
+        Maintainer,
+        /// Developer (30): pushes to the project.
+        Developer,
+        /// Reporter (20).
+        Reporter,
+        /// Guest or Planner (10, 15).
+        Guest,
+        /// Not a member of the project (or one with minimal access only).
+        None,
+    }
 }
 
 wire_enum! {
@@ -1469,6 +1669,59 @@ wire_enum! {
 }
 
 wire_enum! {
+    /// Who may start a GitHub trigger's runs (`authors`): people with write access to the
+    /// repository, or authors by their association with it ([`GithubAssociation`]).
+    pub enum GithubAuthor {
+        /// GitHub says they may push to the repository: its permission `admin`, `maintain` or
+        /// `write` (`collaborators/<login>/permission`, grants through teams and the organization
+        /// included).
+        WriteAccess,
+        /// Association: owns the repository.
+        Owner,
+        /// Association: a member of the organization that owns the repository, whatever their
+        /// access to it.
+        Member,
+        /// Association: invited to collaborate on the repository, with any role (read and triage
+        /// too).
+        Collaborator,
+        /// Association: has committed to the repository before.
+        Contributor,
+        /// Association: has never committed to the repository before.
+        FirstTimeContributor,
+        /// Association: has never committed on GitHub before.
+        FirstTimer,
+        /// Association: a placeholder for an imported user not claimed by an account.
+        Mannequin,
+        /// Association: none with the repository.
+        None,
+    }
+}
+
+wire_enum! {
+    /// A pull request's or issue's author's association with its repository (GitHub's
+    /// `author_association`), which a GitHub trigger's association `authors` compare with. It says
+    /// nothing of access: write access is GitHub's permission check ([`GithubAuthor::WriteAccess`]).
+    pub enum GithubAssociation {
+        /// Owns the repository.
+        Owner,
+        /// A member of the organization that owns the repository.
+        Member,
+        /// Invited to collaborate on the repository.
+        Collaborator,
+        /// Has committed to the repository before.
+        Contributor,
+        /// Has never committed to the repository before.
+        FirstTimeContributor,
+        /// Has never committed on GitHub before.
+        FirstTimer,
+        /// A placeholder for an imported user not claimed by an account.
+        Mannequin,
+        /// No association with the repository.
+        None,
+    }
+}
+
+wire_enum! {
     /// How a filter compares. On a list field (labels, reviewers, assignees) it holds when an
     /// item of the list matches (`notOneOf`: when none is one of the values). `matches` is a
     /// regular expression over the whole value; booleans take `equals` only.
@@ -1486,26 +1739,38 @@ wire_struct! {
 }
 
 wire_struct! {
-    /// One repository an automation's GitHub triggers watch (`Automation.watches`).
+    /// One repository an automation's GitHub triggers watch, or one project its GitLab triggers
+    /// watch (`Automation.watches`).
     pub struct GithubWatch {
         pub repo: String,
-        /// The host's last successful check.
+        /// `gitlab` for a GitLab project (hosts ≥ 0.10.0); absent: a GitHub repository.
+        pub forge: Option<Forge>,
+        /// The host's last successful check of what the automation's triggers there listen to (the
+        /// oldest of them).
         pub checked_at: Option<Millis>,
-        /// Why the last check failed (gh not signed in, no access to the repository, …).
+        /// Why the last check of what they listen to failed (gh not signed in, no access to the
+        /// repository, issues turned off, …).
         pub error: Option<String>,
+        /// Whether the repository is public, as the host last read it (absent: not known yet).
+        /// There, a pull request or issue trigger that takes anyone's (`authors` empty) lets anyone
+        /// on GitHub start a run. A GitLab project counts as public when it is public or internal
+        /// (any account on its GitLab sees it).
+        pub public: Option<bool>,
     }
 }
 
 wire_struct! {
-    /// What started an event run (`AutomationRun.event`): a GitHub event, or the text sent with
-    /// `tf-hostd fire` or Run now.
+    /// What started an event run (`AutomationRun.event`): a GitHub or GitLab event, or the text
+    /// sent with `tf-hostd fire` or Run now.
     pub struct AutomationEvent {
-        /// One line: `#123 Fix the login · ready for review`, `v1.2.0 · published`, or the
-        /// text's first line.
+        /// One line: `#123 Fix the login · ready for review`, `!12 Fix the login · opened` (a
+        /// GitLab merge request), `v1.2.0 · published`, or the text's first line.
         pub summary: String,
         pub url: Option<String>,
         pub repo: Option<String>,
-        /// The pull request's or issue's number.
+        /// `gitlab` for a GitLab event (hosts ≥ 0.10.0); absent: a GitHub one, or a text.
+        pub forge: Option<Forge>,
+        /// The pull request's, merge request's or issue's number.
         pub number: Option<u32>,
         #[serde(default, skip_serializing_if = "Vec::is_empty")]
         #[ts(as = "Option<Vec<GithubAction>>", optional)]
@@ -1515,9 +1780,9 @@ wire_struct! {
 
 wire_enum! {
     /// Why a run started: a schedule tick, Run now, a missed tick or event run when the host came
-    /// back (`catchUp`), a one-time trigger, a GitHub event, `tf-hostd fire` (hosts ≥ 0.9.11 for
-    /// the last three).
-    pub enum AutomationTrigger { Schedule, Manual, CatchUp, Once, Github, Api }
+    /// back (`catchUp`), a one-time trigger, a GitHub event, `tf-hostd fire` (hosts ≥ 0.10.0 for
+    /// those three), a GitLab event (hosts ≥ 0.10.0).
+    pub enum AutomationTrigger { Schedule, Manual, CatchUp, Once, Github, Api, Gitlab }
 }
 
 wire_enum! { pub enum AutomationRunStatus { Started, Failed, Skipped } }
@@ -1574,7 +1839,7 @@ wire_struct! {
         pub worktree_mode: Option<AutomationWorktreeMode>,
         /// Why it failed or was skipped.
         pub error: Option<String>,
-        /// The GitHub event or the text that started it (hosts ≥ 0.9.11).
+        /// The GitHub event or the text that started it (hosts ≥ 0.10.0).
         pub event: Option<AutomationEvent>,
     }
 }
@@ -1607,12 +1872,14 @@ wire_struct! {
         /// hosts know only `worktree` (a fresh worktree per run, or in place): apps offer
         /// `dedicated` only where it is listed.
         pub worktree_modes: Option<Vec<AutomationWorktreeMode>>,
-        /// The trigger kinds this host offers (hosts ≥ 0.9.11: all four). Older hosts run
-        /// automations on `schedule` alone: apps edit `triggers` only where this is listed.
+        /// The trigger kinds this host offers (hosts ≥ 0.10.0: schedule, once, github and api;
+        /// hosts ≥ 0.10.0 add gitlab while glab is installed on them). Older hosts run automations
+        /// on `schedule` alone: apps edit `triggers` only where this is listed.
         pub trigger_kinds: Option<Vec<AutomationTriggerKind>>,
         /// How to fire an automation with an API trigger on this host, ready to append
         /// `<automation id> [--text …]` (`/home/u/.teleflock/bin/tf-hostd fire`, with
-        /// `TF_HOSTD_HOME=…` in front for another home).
+        /// `TF_HOSTD_HOME=…` in front for another home and `--relay-port <port>` after it for a
+        /// daemon on another relay port).
         pub fire_command: Option<String>,
     }
 }
@@ -1623,10 +1890,11 @@ wire_struct! {
         pub id: Option<String>,
         pub name: String,
         pub enabled: bool,
-        /// Without `triggers` (apps before 0.9.11): its schedule trigger (`""`: none); its other
-        /// triggers stay as saved.
+        /// Without `triggers` (apps before 0.10.0): its first schedule trigger (`""`: none), the one
+        /// `Automation.schedule` showed them; its other triggers, other schedules included, stay as
+        /// saved.
         pub schedule: String,
-        /// Its triggers (apps ≥ 0.9.11, to hosts whose `AutomationList.triggerKinds` lists them);
+        /// Its triggers (apps ≥ 0.10.0, to hosts whose `AutomationList.triggerKinds` lists them);
         /// they decide over `schedule`.
         pub triggers: Option<Vec<AutomationTriggerSpec>>,
         pub cwd: String,
@@ -1657,7 +1925,7 @@ wire_struct! {
     /// `automation.run`: run it now.
     pub struct AutomationRunParams {
         pub id: String,
-        /// Context for this run, which reaches the agent as data after the prompt (hosts ≥ 0.9.11;
+        /// Context for this run, which reaches the agent as data after the prompt (hosts ≥ 0.10.0;
         /// older ones ignore it).
         pub text: Option<String>,
     }
@@ -1773,6 +2041,10 @@ methods!(HostMethod, "HostMethods", {
     "session.context" => SessionContextXray(AgentRef) -> ContextXray;
     "session.agentChat" => SessionAgentChat(AgentChatParams) -> AgentChatLog;
     "session.digest" => SessionDigestGet(AgentRef) -> SessionDigest;
+    "session.subagentDigest" => SubagentDigestGet(SubagentRef) -> SubagentDigest;
+    // The words a dictation to an agent (or into a folder) is likely to hold (ops/vocabulary.rs,
+    // §3.47): hosts before 0.10.0 answer `unknown_method`.
+    "session.vocabulary" => SessionVocabulary(VocabularyParams) -> Vocabulary;
 
     "agent.prompt" => AgentPrompt(PromptParams) -> Empty;
     "agent.abort" => AgentAbort(AgentRef) -> Empty;
@@ -1827,6 +2099,9 @@ methods!(HostMethod, "HostMethods", {
     "agent.secretSend" => AgentSecretSend(SecretSendParams) -> SecretSent;
     "agent.secrets" => AgentSecrets(AgentRef) -> SecretList;
     "agent.secretDelete" => AgentSecretDelete(SecretRef) -> SecretList;
+    // Follow-ups (replies/, §3.42): sent, drafted or dismissed, gone from the agent on every
+    // device; hosts before 0.10.0 answer `unknown_method`.
+    "agent.followUpsDone" => AgentFollowUpsDone(FollowUpsDoneParams) -> Empty;
 
     // Chat tasks (chats.rs, §3.31): the folders TeleFlock made for agents started without one.
     "chat.list" => ChatListReq(Empty) -> ChatFolders;
@@ -1838,6 +2113,11 @@ methods!(HostMethod, "HostMethods", {
     "tab.rename" => TabRename(TabRenameParams) -> Empty;
     "tab.close" => TabClose(TabRef) -> Empty;
     "pane.close" => PaneClose(PaneRef) -> Empty;
+    // Closing the way the user means it (close.rs, §3.5 "Closing"): asks before stopping what runs,
+    // never closes a worktree group; hosts before 0.10.0 answer `unknown_method`.
+    "pane.closeOrAsk" => PaneCloseOrAsk(CloseParams) -> CloseResult;
+    "tab.closeOrAsk" => TabCloseOrAsk(CloseParams) -> CloseResult;
+    "workspace.closeOrAsk" => WorkspaceCloseOrAsk(CloseParams) -> CloseResult;
     "worktree.list" => WorktreeListReq(CwdParams) -> WorktreeList;
     "worktree.create" => WorktreeCreate(WorktreeCreateParams) -> WorktreeCreated;
     "worktree.remove" => WorktreeRemove(WorktreeRemoveParams) -> Empty;
@@ -1860,6 +2140,9 @@ methods!(HostMethod, "HostMethods", {
     // The GitHub CLI's sign-in and git's commit identity (github.rs): Host setup, from any device.
     "gh.authStatus" => GhAuthStatusReq(Empty) -> GhAuthStatus;
     "gh.authStart" => GhAuthStart(GhAuthStartParams) -> AuthFlow;
+    // The GitLab CLI's sign-in (forge.rs, §3.41): hosts before 0.10.0 answer `unknown_method`.
+    "glab.authStatus" => GlabAuthStatusReq(Empty) -> GlabAuthStatus;
+    "glab.authStart" => GlabAuthStart(GlabAuthStartParams) -> AuthFlow;
     "git.identity" => GitIdentityReq(Empty) -> GitIdentity;
     "git.setIdentity" => GitSetIdentity(GitIdentityParams) -> GitIdentity;
 
@@ -1879,6 +2162,8 @@ methods!(HostMethod, "HostMethods", {
     "search.poll" => SearchPoll(SearchPollParams) -> SearchPage;
     "search.cancel" => SearchCancel(SearchRef) -> Empty;
     "search.read" => SearchRead(SessionReadParams) -> SessionRows;
+    // Ranked search over the host's session index (find/index): hosts ≥ 0.10.0.
+    "search.query" => SearchQuery(SearchQueryParams) -> SearchResults;
     "host.setup" => HostSetup(Empty) -> SetupStatus;
     "host.setupApply" => HostSetupApply(SetupApplyParams) -> SetupStatus;
     "host.activity" => HostActivity(ActivityParams) -> ActivityPage;
@@ -1893,6 +2178,9 @@ methods!(HostMethod, "HostMethods", {
     // Decide for me's review items (`HostInfo.decisions`, §3.23 "Review"): reviewed for every
     // device of the session; hosts before 0.9.0 answer `unknown_method`.
     "host.autoAnswerReview" => HostAutoAnswerReview(AutoAnswerReviewParams) -> AutoAnswerReviewed;
+    // "Away until <time>" (`HostInfo.away`, §3.23 "Away"): decide for me counts as if no app were
+    // connected until then; hosts before 0.10.0 answer `unknown_method`.
+    "host.awaySet" => HostAwaySet(AwaySetParams) -> AwayInfo;
     // The herdr server's lifecycle (§3.29, tf-hostd `herdr_health`): start it now, load the
     // installed herdr now (live handoff, else stop + start), per-host settings.
     "host.herdrRestart" => HostHerdrRestart(HerdrRestartParams) -> HerdrHealth;
@@ -1906,10 +2194,17 @@ methods!(HostMethod, "HostMethods", {
     // omp's agent mesh on this host (`mesh.rs`, §3.34): every top-level omp instance and every
     // message between them, once; hosts before 0.9.8 answer `unknown_method`.
     "host.agentMesh" => HostAgentMesh(Empty) -> AgentMeshView;
+    // Suggested replies and follow-ups on this host (replies/, §3.42, `HostInfo.replies`): on or
+    // off; hosts before 0.10.0 answer `unknown_method`.
+    "host.repliesSet" => HostRepliesSet(RepliesSetParams) -> RepliesInfo;
 
     "omp.settings" => OmpSettingsGet(OmpSettingsParams) -> OmpSettings;
     "omp.settingsSet" => OmpSettingsSet(OmpSettingsSetParams) -> OmpSettings;
     "omp.settingValues" => OmpSettingValuesGet(OmpSettingValuesParams) -> OmpSettingValues;
+    // TeleFlock's recommended omp settings (`HostInfo.ompRecommendations`, §3.10, hosts ≥ 0.10.0):
+    // set one to TeleFlock's value (written like `omp.settingsSet`), or keep the host's value.
+    "omp.recommendApply" => OmpRecommendApply(OmpRecommendRef) -> OmpSettings;
+    "omp.recommendDecline" => OmpRecommendDecline(OmpRecommendRef) -> OmpRecommendations;
 
     "automation.list" => AutomationListReq(Empty) -> AutomationList;
     "automation.save" => AutomationSave(AutomationDraft) -> Automation;
@@ -1917,14 +2212,49 @@ methods!(HostMethod, "HostMethods", {
     "automation.run" => AutomationRunNow(AutomationRunParams) -> AutomationRun;
     "automation.preview" => AutomationPreview(SchedulePreviewParams) -> SchedulePreview;
 
-    // Best of a fan-out (bestof.rs, hosts ≥ 0.9.11): a judge agent once every variant is done.
+    // Best of a fan-out (bestof.rs, hosts ≥ 0.10.0): a judge agent once every variant is done.
     "fanout.bestOf" => FanoutBestOf(BestOfParams) -> BestOf;
     "fanout.bestOfList" => FanoutBestOfList(Empty) -> BestOfList;
     "fanout.bestOfCancel" => FanoutBestOfCancel(BestOfRef) -> BestOf;
 
+    // Pull request review (ops/pulls, §3.40, hosts ≥ 0.10.0): the sets of pull requests agents
+    // presented, read through gh on the host; the user's review, the message to the agent, merges.
+    "pulls.list" => PullsList(Empty) -> PullSetList;
+    "pulls.get" => PullsGet(PullSetGetParams) -> PullSetView;
+    "pulls.diff" => PullsDiff(PullDiffParams) -> PullDiff;
+    "pulls.update" => PullsUpdate(PullSetUpdateParams) -> PullSet;
+    "pulls.send" => PullsSend(PullSendParams) -> PullSendResult;
+    "pulls.merge" => PullsMerge(PullMergeParams) -> PullMergeResult;
+
+    // Collision radar (radar/, §3.44, hosts ≥ 0.10.0): the worktrees of this session's running,
+    // waiting and Review agents with their changed files and lines (`HostInfo.radar.rev` says when
+    // it moved), a pair ignored for every device, the host's ignore list.
+    "radar.get" => RadarGet(Empty) -> RadarIndex;
+    "radar.ignore" => RadarIgnore(RadarIgnoreParams) -> Empty;
+    "radar.settings" => RadarSettings(RadarSettingsParams) -> Empty;
+
+    // PR feedback finds its agent (prfeedback/, §3.46, hosts ≥ 0.10.0): the host's switch and each
+    // repository's settings; outside feedback on agents' pull requests sent to the agent (a parked
+    // one resumes with it), taken into the composer, dismissed; auto-send paused per pull request.
+    "prFeedback.config" => PrFeedbackConfigReq(Empty) -> PrFeedbackConfig;
+    "prFeedback.configSet" => PrFeedbackConfigSet(PrFeedbackConfigSetParams) -> PrFeedbackConfig;
+    "prFeedback.send" => PrFeedbackSend(PrFeedbackSendParams) -> PrFeedbackSendResult;
+    "prFeedback.edit" => PrFeedbackEdit(PrFeedbackItemsParams) -> PrFeedbackEdited;
+    "prFeedback.dismiss" => PrFeedbackDismiss(PrFeedbackItemsParams) -> Empty;
+    "prFeedback.pause" => PrFeedbackPause(PrFeedbackPauseParams) -> Empty;
+
+    // Issue and pull request references (ops/refs, §3.45, hosts ≥ 0.10.0): `#12` / `!7` resolved
+    // against the forge of a checkout's remote, its open issues and pull or merge requests for the
+    // `#` picker, an issue's text and comments for a task; through gh or glab on the host.
+    "forge.refs" => ForgeRefs(ForgeRefsParams) -> ForgeRefsResult;
+    "forge.items" => ForgeItems(ForgeItemsParams) -> ForgeItemsResult;
+    "forge.issue" => ForgeIssueGet(ForgeIssueParams) -> ForgeIssue;
+
     // Cleanup page (cleanup.rs): linked worktrees with their pull requests, sizes and agents; omp's storage gc.
     "cleanup.worktrees" => CleanupWorktrees(CleanupScanParams) -> CleanupReport;
     "cleanup.remove" => CleanupRemove(CleanupRemoveParams) -> Empty;
+    // A group's "Delete all" (hosts ≥ 0.10.0, `CleanupReport.deleteAll`): what deleting each worktree loses, asked now.
+    "cleanup.plan" => CleanupPlanReq(CleanupPlanParams) -> CleanupPlan;
     "cleanup.storage" => CleanupStorageReq(CleanupStorageParams) -> CleanupStorage;
     "cleanup.storageRun" => CleanupStorageRun(CleanupStorageRunParams) -> CleanupStorage;
     // Idle shells (cleanup.rs; `HostInfo.idleShells` lists them): the host's settings, closing some.
@@ -1943,6 +2273,8 @@ methods!(HostMethod, "HostMethods", {
     "services.restart" => ServicesRestart(ServiceRef) -> Service;
 
     "ai.complete" => AiComplete(AiCompleteParams) -> AiCompleteResult;
+    "ai.wait" => AiWait(AiWaitParams) -> AiCompleteResult;
+    "ai.cancel" => AiCancel(AiCancelParams) -> AiCancelResult;
     "ai.prewarm" => AiPrewarm(AiPrewarmParams) -> AiPrewarmResult;
 
     "upload.begin" => UploadBegin(UploadBeginParams) -> UploadBegun;
@@ -1982,6 +2314,8 @@ methods!(HostMethod, "HostMethods", {
     "mcp.reload" => McpReloadReq(McpReloadParams) -> McpReload;
     "mcp.authStart" => McpAuthStart(McpServerRef) -> AuthFlow;
     "mcp.signOut" => McpSignOut(McpServerRef) -> McpChanged;
+    // The MCP Registry's servers from the host's copy (hosts ≥ 0.10.0): search, filters, pages.
+    "mcp.catalog" => McpCatalogReq(McpCatalogParams) -> McpCatalog;
 
     // omp's skills and plugins (plugins.rs): installed and registry skills, packages and
     // marketplace plugins, catalogs, installs and switches, reload of running sessions.
@@ -1991,6 +2325,11 @@ methods!(HostMethod, "HostMethods", {
     "skills.update" => SkillsUpdate(SkillUpdateParams) -> SkillsChanged;
     "skills.remove" => SkillsRemove(SkillRemoveParams) -> SkillsChanged;
     "skills.setEnabled" => SkillsSetEnabled(SkillEnableParams) -> SkillsChanged;
+    // Skills from an uploaded `.zip` / `.skill` (hosts ≥ 0.10.0): read it, unpack chosen skills as
+    // plain folders in omp's skill folders, delete such a folder again.
+    "skills.inspectArchive" => SkillsInspectArchive(SkillArchiveParams) -> SkillArchive;
+    "skills.installArchive" => SkillsInstallArchive(SkillArchiveInstallParams) -> SkillsChanged;
+    "skills.removeUploaded" => SkillsRemoveUploaded(SkillRemoveUploadedParams) -> SkillsChanged;
     "plugins.list" => PluginsListReq(PluginsListParams) -> PluginList;
     "plugins.discover" => PluginsDiscover(PluginDiscoverParams) -> PluginCatalog;
     "plugins.install" => PluginsInstall(PluginInstallParams) -> PluginsChanged;
@@ -2001,6 +2340,13 @@ methods!(HostMethod, "HostMethods", {
     "plugins.marketplaceRemove" => PluginsMarketplaceRemove(MarketplaceRefParams) -> PluginsChanged;
     "plugins.marketplaceUpdate" => PluginsMarketplaceUpdate(MarketplaceRefParams) -> PluginsChanged;
     "plugins.reload" => PluginsReload(McpReloadParams) -> McpReload;
+    // omp's rules (rules.rs, hosts ≥ 0.10.0): every rule a session loads with its source, the
+    // files of omp's user and project rules folders written with a content-hash check, switches.
+    "rules.list" => RulesListReq(RulesListParams) -> RuleList;
+    "rules.save" => RulesSave(RuleSaveParams) -> RulesChanged;
+    "rules.remove" => RulesRemove(RuleRemoveParams) -> RulesChanged;
+    "rules.setEnabled" => RulesSetEnabled(RuleEnableParams) -> RulesChanged;
+    "rules.setBuiltin" => RulesSetBuiltin(RuleBuiltinParams) -> RulesChanged;
 
     // "Make this host like that one" (hostsync.rs): omp settings, roles, MCP servers, sealed secrets.
     "hostSync.export" => HostSyncExport(Empty) -> SyncProfile;
@@ -2113,6 +2459,9 @@ methods!(AppMethod, "AppMethods", {
     "app.notifyRead" => AppNotifyRead(NotifyReadParams) -> Empty;
     // What the UI sees of the user; the app core reports the device's presence to its hosts.
     "app.presence" => AppPresence(UiPresence) -> Empty;
+    // This device's power source (then `AppEvent::Power`); `unsupported` where the core can't
+    // read it (the devserver, the Android app): the page asks its browser.
+    "app.power" => AppPowerReq(Empty) -> PowerState;
     // Self-update: handled by the Tauri shell (src-tauri/src/update), `unsupported` elsewhere.
     "app.updateStatus" => AppUpdateStatus(Empty) -> UpdateStatus;
     "app.updateCheck" => AppUpdateCheck(UpdateCheckParams) -> UpdateStatus;
@@ -2151,6 +2500,12 @@ methods!(AppMethod, "AppMethods", {
     "wsl.distros" => WslDistros(Empty) -> WslDistrosResult;
     "settings.get" => SettingsGet(Empty) -> Settings;
     "settings.set" => SettingsSet(Settings) -> Settings;
+    // Tailscale in TeleFlock (tf-client tailnet.rs): the Android app's own Tailscale node;
+    // `unsupported` without `AppCapabilities.tailnet`.
+    "tailnet.status" => TailnetStatusReq(Empty) -> TailnetStatus;
+    "tailnet.signIn" => TailnetSignIn(TailnetSignInParams) -> TailnetStatus;
+    "tailnet.signOut" => TailnetSignOut(Empty) -> TailnetStatus;
+    "tailnet.setDeviceName" => TailnetSetDeviceName(TailnetDeviceNameParams) -> TailnetStatus;
     "tunnel.open" => TunnelOpen(TunnelOpenParams) -> TunnelInfo;
     "tunnel.close" => TunnelClose(TunnelRef) -> Empty;
     "tunnel.list" => TunnelList(Empty) -> TunnelListResult;
@@ -2183,6 +2538,16 @@ methods!(AppMethod, "AppMethods", {
     "browser.handBack" => BrowserHandBack(BrowserTabParams) -> BrowserStatus;
     "browser.lendTab" => BrowserLendTab(BrowserLendParams) -> BrowserStatus;
     "browser.lockTab" => BrowserLockTab(BrowserLockParams) -> BrowserStatus;
+    // Extensions (0.10.0): the profile's, and Chrome Web Store extensions TeleFlock adds itself
+    // (inspected first: what it is and what it may do); the toolbar button of one for a tab.
+    "browser.extensions" => BrowserExtensionsReq(Empty) -> BrowserExtensions;
+    "browser.extensionInspect" => BrowserExtensionInspect(BrowserExtensionSourceParams) -> BrowserExtensionOffer;
+    // Adds exactly the package the user approved (id, version, hash of the inspection's offer).
+    "browser.extensionAdd" => BrowserExtensionAdd(BrowserExtensionAddParams) -> BrowserExtensions;
+    "browser.extensionRemove" => BrowserExtensionRemove(BrowserExtensionRef) -> BrowserExtensions;
+    // An update that wants more access is held: the user keeps the version they approved.
+    "browser.extensionKeep" => BrowserExtensionKeep(BrowserExtensionRef) -> BrowserExtensions;
+    "browser.extensionAction" => BrowserExtensionAction(BrowserExtensionActionParams) -> Empty;
     // Session recording (recording.rs): this device records its own browser tabs, voice and the
     // UI's event log, and keeps them in its data dir until the user sends one.
     "recording.start" => RecordingStart(RecordingStartParams) -> RecordingInfo;
@@ -2264,7 +2629,7 @@ mod tests {
         assert_eq!(serde_json::to_value(AutomationWorktreeKind::Run).unwrap(), "run");
     }
 
-    /// Triggers on the wire: tagged by `kind`; a draft from an app before 0.9.11 has none (its
+    /// Triggers on the wire: tagged by `kind`; a draft from an app before 0.10.0 has none (its
     /// `schedule` is its schedule trigger); runs and lists from older hosts lack the new fields.
     #[test]
     fn automation_triggers_parse() {
@@ -2284,15 +2649,28 @@ mod tests {
         let triggers = draft.triggers.unwrap();
         assert_eq!(triggers[0], AutomationTriggerSpec::Schedule { cron: "0 9 * * 1-5".into() });
         assert_eq!(triggers[1], AutomationTriggerSpec::Once { at: 5 });
-        let AutomationTriggerSpec::Github { repo, event, actions, filters } = &triggers[2] else { panic!("{:?}", triggers[2]) };
+        let AutomationTriggerSpec::Github { repo, event, actions, filters, authors } = &triggers[2] else { panic!("{:?}", triggers[2]) };
         assert_eq!((repo, event, actions.as_slice()), (&None, &GithubEvent::PullRequest, [GithubAction::ReadyForReview].as_slice()));
         assert_eq!(filters[1], GithubFilter { field: GithubField::Reviewers, op: GithubOp::Equals, values: vec!["@me".into()] });
+        assert!(authors.is_empty(), "saved before the author filter: anyone's");
         assert_eq!(triggers[3], AutomationTriggerSpec::Api {});
         // A GitHub trigger without actions or filters: any action, no filter.
         let bare: AutomationTriggerSpec = serde_json::from_value(serde_json::json!({ "kind": "github", "repo": "o/r", "event": "release" })).unwrap();
-        assert_eq!(bare, AutomationTriggerSpec::Github { repo: Some("o/r".into()), event: GithubEvent::Release, actions: vec![], filters: vec![] });
+        assert_eq!(bare, AutomationTriggerSpec::Github { repo: Some("o/r".into()), event: GithubEvent::Release, actions: vec![], filters: vec![], authors: vec![] });
         assert_eq!(serde_json::to_value(GithubAction::ReadyForReview).unwrap(), "readyForReview");
         assert_eq!(serde_json::to_value(GithubField::BaseBranch).unwrap(), "baseBranch");
+        // Whose changes start it: write access, GitHub's associations, camelCase; none sent when anyone's.
+        let trusted = AutomationTriggerSpec::Github {
+            repo: Some("o/r".into()),
+            event: GithubEvent::PullRequest,
+            actions: vec![],
+            filters: vec![],
+            authors: vec![GithubAuthor::WriteAccess, GithubAuthor::FirstTimeContributor],
+        };
+        let v = serde_json::to_value(&trusted).unwrap();
+        assert_eq!(v["authors"], serde_json::json!(["writeAccess", "firstTimeContributor"]));
+        assert_eq!(serde_json::from_value::<AutomationTriggerSpec>(v).unwrap(), trusted);
+        assert!(serde_json::to_value(&bare).unwrap().get("authors").is_none());
 
         let old: AutomationDraft = serde_json::from_value(serde_json::json!({
             "name": "n", "enabled": true, "schedule": "0 3 * * *", "cwd": "/r", "worktree": true, "prompt": "p", "plan": false, "catchUp": false
@@ -2303,7 +2681,36 @@ mod tests {
             "event": { "summary": "#12 Fix login · ready for review", "url": "https://github.com/o/r/pull/12", "repo": "o/r", "number": 12, "actions": ["readyForReview"] } }))
         .unwrap();
         assert_eq!((run.trigger, run.event.unwrap().number), (AutomationTrigger::Github, Some(12)));
-        // Run now from an app before 0.9.11: no text.
+        // Run now from an app before 0.10.0: no text.
         assert!(matches!(HostMethod::parse("automation.run", serde_json::json!({ "id": "au1" })).unwrap(), HostMethod::AutomationRunNow(AutomationRunParams { text: None, .. })));
+    }
+
+    /// GitLab triggers (hosts ≥ 0.10.0): a kind of their own, with GitHub's events, actions and
+    /// filters and GitLab roles as `authors`; their watches and events say `forge: gitlab`, GitHub's
+    /// say nothing (as before).
+    #[test]
+    fn gitlab_triggers_on_the_wire() {
+        let t: AutomationTriggerSpec = serde_json::from_value(serde_json::json!({
+            "kind": "gitlab", "repo": "group/sub/app", "event": "pullRequest", "actions": ["opened", "readyForReview"],
+            "filters": [{ "field": "labels", "op": "oneOf", "values": ["bug"] }], "authors": ["owner", "maintainer", "developer"]
+        }))
+        .unwrap();
+        let AutomationTriggerSpec::Gitlab { repo, event, actions, filters, authors } = &t else { panic!("{t:?}") };
+        assert_eq!((repo.as_deref(), *event, actions.len(), filters.len()), (Some("group/sub/app"), GithubEvent::PullRequest, 2, 1));
+        assert_eq!(authors, &[GitlabAccess::Owner, GitlabAccess::Maintainer, GitlabAccess::Developer]);
+        assert_eq!(serde_json::to_value(&t).unwrap()["kind"], "gitlab");
+        let bare: AutomationTriggerSpec = serde_json::from_value(serde_json::json!({ "kind": "gitlab", "event": "release" })).unwrap();
+        assert_eq!(bare, AutomationTriggerSpec::Gitlab { repo: None, event: GithubEvent::Release, actions: vec![], filters: vec![], authors: vec![] });
+        assert!(serde_json::to_value(&bare).unwrap().get("authors").is_none(), "anyone's: none sent");
+        assert_eq!(serde_json::to_value(GitlabAccess::None).unwrap(), "none");
+        assert_eq!(serde_json::to_value(AutomationTriggerKind::Gitlab).unwrap(), "gitlab");
+        assert_eq!(serde_json::to_value(AutomationTrigger::Gitlab).unwrap(), "gitlab");
+        let watch: GithubWatch = serde_json::from_value(serde_json::json!({ "repo": "o/r", "checkedAt": 5 })).unwrap();
+        assert_eq!((watch.forge, watch.checked_at), (None, Some(5)), "a host before 0.10.0: GitHub");
+        assert!(serde_json::to_value(&watch).unwrap().get("forge").is_none());
+        let gitlab = GithubWatch { forge: Some(Forge::Gitlab), ..watch };
+        assert_eq!(serde_json::to_value(&gitlab).unwrap()["forge"], "gitlab");
+        let event: AutomationEvent = serde_json::from_value(serde_json::json!({ "summary": "!12 Fix · opened", "repo": "group/app", "forge": "gitlab", "number": 12 })).unwrap();
+        assert_eq!((event.forge, event.number), (Some(Forge::Gitlab), Some(12)));
     }
 }

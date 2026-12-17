@@ -1,4 +1,4 @@
-import { agentKey, getTranscript, markAgentNotificationsRead, navigate } from "@/core";
+import { agentKey, getHostStates, getTranscript, markAgentNotificationsRead, navigate } from "@/core";
 import type { HostPage, Notification } from "@/core/gen";
 import { MOBILE_MAX_WIDTH } from "@/design";
 import { focusDecisions } from "@/features/autoAnswer/reviewFocus";
@@ -9,7 +9,7 @@ import { openDoc } from "@/features/session/artifacts/viewer";
 import { notificationDocument } from "./presented";
 
 /** Action ids that name a host's page (tf_proto `HostPage::action_id`). */
-const PAGES: Record<string, HostPage | undefined> = { "open:idleShells": "idleShells", "open:decisions": "decisions" };
+const PAGES: Record<string, HostPage | undefined> = { "open:idleShells": "idleShells", "open:decisions": "decisions", "open:pulls": "pulls" };
 
 /** The host's page a notification opens instead of an agent: its first action without an answer that names one (tf_proto `HostPage::of`). */
 export function notificationPage(n: Pick<Notification, "actions">): HostPage | undefined {
@@ -35,6 +35,12 @@ export function openHostPage(hostId: string, page: HostPage, notificationId?: st
       focusDecisions(hostId, notificationId);
       navigate({ name: "inbox" });
       return;
+    case "pulls": {
+      // The set the notification announced (`PullSetSummary.notificationId`), else every set.
+      const set = getHostStates()[hostId]?.info.pulls?.sets.find((s) => s.notificationId === notificationId);
+      navigate(set ? { name: "pulls", hostId, setId: set.id } : { name: "pulls" });
+      return;
+    }
   }
 }
 

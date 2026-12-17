@@ -1,14 +1,15 @@
 /** One-line summaries a collapsed inspector card shows in place of its body (pure; the cards add the markup). */
-import type { ChangedFile, Subagent, TodoPhase } from "@/core/gen";
+import type { ChangedFile, ContextUsage, Subagent, TodoPhase } from "@/core/gen";
+import { contextLabel } from "@/design";
 import { completedSummary, tallySubagents } from "../subagents/grouping";
 import { todoCounts } from "../tools/TodoList";
 
 const plural = (n: number, one: string, many = `${one}s`): string => `${n} ${n === 1 ? one : many}`;
 
 /** Session card: context, subscription left, spend and live output, whichever are known. */
-export function overviewSummary(v: { ctxPct?: number; limitLeft?: number; usd?: number; tps?: number }): string {
+export function overviewSummary(v: { ctx?: ContextUsage; limitLeft?: number; usd?: number; tps?: number }): string {
   const parts: string[] = [];
-  if (v.ctxPct != null) parts.push(`ctx ${Math.round(v.ctxPct)}%`);
+  if (v.ctx) parts.push(`ctx ${contextLabel(v.ctx)}`);
   if (v.limitLeft != null) parts.push(`limit ${Math.round(v.limitLeft * 100)}% left`);
   if (v.usd != null) parts.push(`$${v.usd.toFixed(2)}`);
   if (v.tps != null && v.tps > 0) parts.push(`${Math.round(v.tps)} tok/s`);

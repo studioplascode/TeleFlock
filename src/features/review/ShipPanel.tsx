@@ -18,7 +18,8 @@ import {
 } from "lucide-react";
 import { type KeyboardEvent, type ReactNode, useEffect, useRef, useState } from "react";
 import { agentKey, core, draftKey, drafts, navigate, openSession, suggestCommitMessage, suggestPullRequest, useAgent, useAiNaming, useCore, useDraft, useSession, useUi } from "@/core";
-import type { Agent, ChangedFile, GitDiffResult, GitStatusResult, MergeMethod, PrInfo, PrStatusResult, Workspace } from "@/core/gen";
+import { type ForgeWords, forgeWords, prForge } from "@/core/forge";
+import type { Agent, ChangedFile, Forge, GitDiffResult, GitStatusResult, MergeMethod, PrInfo, PrStatusResult, Workspace } from "@/core/gen";
 import { Badge, Button, Input, Kbd, SegmentedControl, Shimmer, Spinner, Switch, Textarea, Tooltip, cn, spring, toast } from "@/design";
 import { archiveWithUndo, markDoneAndRemove } from "@/features/board/agentActions";
 import { Term } from "@/features/shell/Term";
@@ -28,7 +29,7 @@ import { AiMark, SuggestButton } from "../workspace/shared/ai";
 import { describeError } from "../workspace/shared/errors";
 import { type HostQuery, useHostQuery } from "../workspace/shared/useHostQuery";
 import { fileList, patchExcerpt } from "./diff/excerpt";
-import { prNext } from "./fix";
+import { mergeChecking, prNext } from "./fix";
 import { FixActions } from "./FixPanel";
 
 const COMMIT_PROMPT = [
@@ -43,16 +44,25 @@ function extractMessage(text: string): string {
   return (fence?.[1] ?? text).trim();
 }
 
-export const SHIP_STAGES: readonly { icon: LucideIcon; label: string }[] = [
+export type ShipStage = { icon: LucideIcon; label: string };
+
+const stagesWith = (pr: string): readonly ShipStage[] => [
   { icon: GitCommitHorizontal, label: "Commit" },
   { icon: ArrowUpFromLine, label: "Push" },
-  { icon: GitPullRequest, label: "PR" },
+  { icon: GitPullRequest, label: pr },
   { icon: GitMerge, label: "Merge" },
   { icon: CircleCheckBig, label: "Done" },
 ];
+const GITHUB_STAGES = stagesWith("PR");
+const GITLAB_STAGES = stagesWith("MR");
+
+/** The ship stages: commit, push, the pull request ("MR" on GitLab), merge, done. */
+export function shipStages(forge?: Forge): readonly ShipStage[] {
+  return forge === "gitlab" ? GITLAB_STAGES : GITHUB_STAGES;
+}
 
 export interface ShipState {
-  /** Index into SHIP_STAGES of the first step not yet satisfied. */
+  /** Index into the ship stages of the first step not yet satisfied. */
   stage: number;
   dirty: boolean;
   unpushed: boolean;
@@ -61,10 +71,17 @@ export interface ShipState {
   blocked?: string;
   /** One-line "what's next" for compact surfaces (header button, mobile bar). */
   next: string;
+  /** The repository's forge (`gitlab`: merge requests); absent: GitHub. */
+  forge?: Forge;
 }
 
-/** Where a worktree is in commit → push → PR → merge → done. */
-export function shipState(status: GitStatusResult, pr: PrInfo | undefined): ShipState {
+/**
+ * Where a worktree is in commit → push → PR → merge → done. `forge`: the repository's, before it has a pull
+ * request (`PrStatusResult.forge`, else the workspace's `RepoInfo.forge`); its pull request's own wins.
+ */
+export function shipState(status: GitStatusResult, pr: PrInfo | undefined, forge?: Forge): ShipState {
+  const f = prForge(pr) ?? forge;
+  const w = forgeWords(f);
   const dirty = status.files.length > 0;
   const unpushed = status.ahead > 0 || (!status.upstream && !!status.branch && status.branch !== status.defaultBranch);
   const merged = pr?.state === "MERGED";
@@ -72,22 +89,22 @@ export function shipState(status: GitStatusResult, pr: PrInfo | undefined): Ship
   // An open PR with new local commits still needs commit/push first.
   const stage = merged ? 4 : dirty ? 0 : unpushed ? 1 : !pr ? 2 : 3;
   const n = status.files.length;
-  const blocked = stage === 2 && onDefault ? `On ${status.branch}: pull requests need a feature branch` : undefined;
+  const blocked = stage === 2 && onDefault ? `On ${status.branch}: ${w.noun}s need a feature branch` : undefined;
   const next = [
     `Commit ${n} file${n === 1 ? "" : "s"}`,
     status.ahead > 0 ? `Push ${status.ahead} commit${status.ahead === 1 ? "" : "s"}` : `Push ${status.branch ?? "branch"}`,
-    blocked ? "Nothing to ship" : "Open PR",
+    blocked ? "Nothing to ship" : `Open ${w.short}`,
     pr ? prNext(pr) : "Merge",
     `Merged · ${ACTIONS.markDone.label}`,
   ][stage] as string;
-  return { stage, dirty, unpushed, merged, blocked, next };
+  return { stage, dirty, unpushed, merged, blocked, next, ...(f ? { forge: f } : {}) };
 }
 
 /** PR status for a worktree, polled while it's open (checks and mergeability change server-side). */
 export function usePrStatus(hostId: string, cwd: string | undefined): HostQuery<PrStatusResult> {
   const pr = useHostQuery(hostId, "gh.prStatus", cwd ? { cwd } : null);
   const info = pr.data?.pr;
-  const pending = !!info && info.state === "OPEN" && ((info.checks?.pending ?? 0) > 0 || info.mergeable === undefined);
+  const pending = !!info && info.state === "OPEN" && ((info.checks?.pending ?? 0) > 0 || mergeChecking(info));
   const open = info?.state === "OPEN";
   useEffect(() => {
     if (!open) return;
@@ -118,7 +135,8 @@ export function ShipPanel({ hostId, workspace, cwd, status, pr, agents, diff, fo
   const [lastCommit, setLastCommit] = useState<string>();
   const rootRef = useRef<HTMLDivElement>(null);
   const info = pr.data?.pr;
-  const st = shipState(status, info);
+  const st = shipState(status, info, pr.data?.forge ?? workspace.repo?.forge);
+  const words = forgeWords(st.forge);
   const { stage, dirty, unpushed, merged } = st;
   const prBlocked = dirty ? `Commit ${status.files.length === 1 ? "the change" : `${status.files.length} files`} first` : unpushed ? `Push ${status.branch ?? "the branch"} first` : st.blocked;
 
@@ -132,7 +150,7 @@ export function ShipPanel({ hostId, workspace, cwd, status, pr, agents, diff, fo
 
   return (
     <div ref={rootRef} className="flex flex-col gap-3">
-      <ShipStepper stage={stage} blocked={!!st.blocked} />
+      <ShipStepper stage={stage} blocked={!!st.blocked} forge={st.forge} />
       <CommitCard
         hostId={hostId}
         cwd={cwd}
@@ -148,9 +166,9 @@ export function ShipPanel({ hostId, workspace, cwd, status, pr, agents, diff, fo
       />
       <PushCard hostId={hostId} cwd={cwd} status={status} unpushed={unpushed} dirty={dirty} onPushed={() => (onChanged(), pr.reload())} active={stage === 1} />
       {info ? (
-        <PrCard hostId={hostId} cwd={cwd} workspace={workspace} defaultBranch={status.defaultBranch} pr={info} loading={pr.loading} onMerged={() => (pr.reload(), onChanged())} active={stage === 3} />
+        <PrCard hostId={hostId} cwd={cwd} workspace={workspace} defaultBranch={status.defaultBranch} pr={info} words={words} loading={pr.loading} onMerged={() => (pr.reload(), onChanged())} active={stage === 3} />
       ) : st.blocked && !dirty && !unpushed ? (
-        <DefaultBranchCard hostId={hostId} cwd={cwd} reason={st.blocked} />
+        <DefaultBranchCard hostId={hostId} cwd={cwd} reason={st.blocked} words={words} />
       ) : (
         <CreatePrCard
           key={lastCommit}
@@ -161,17 +179,18 @@ export function ShipPanel({ hostId, workspace, cwd, status, pr, agents, diff, fo
           lastCommit={lastCommit}
           blockedReason={prBlocked}
           error={pr.error?.message}
+          words={words}
           onCreated={pr.reload}
           active={stage === 2}
         />
       )}
-      <DoneCard hostId={hostId} workspace={workspace} agents={agents} merged={merged} />
+      <DoneCard hostId={hostId} workspace={workspace} agents={agents} merged={merged} words={words} />
     </div>
   );
 }
 
 function StageNode({ index, stage, blocked, size = 28 }: { index: number; stage: number; blocked: boolean; size?: number }) {
-  const s = SHIP_STAGES[index];
+  const s = shipStages()[index];
   if (!s) return null;
   const done = index < stage || (index === 4 && stage === 4);
   const current = index === stage && !done;
@@ -196,11 +215,11 @@ function StageNode({ index, stage, blocked, size = 28 }: { index: number; stage:
   );
 }
 
-/** Horizontal pipeline with labels; connectors fill as stages complete. `dots` drops the labels. */
-export function ShipStepper({ stage, blocked, dots = false }: { stage: number; blocked: boolean; dots?: boolean }) {
+/** Horizontal pipeline with labels; connectors fill as stages complete. `dots` drops the labels. `forge`: the repository's (GitLab: "MR"). */
+export function ShipStepper({ stage, blocked, dots = false, forge }: { stage: number; blocked: boolean; dots?: boolean; forge?: Forge }) {
   return (
     <ol className="isolate grid grid-cols-5 pt-1.5" aria-label="Ship progress">
-      {SHIP_STAGES.map((s, i) => {
+      {shipStages(forge).map((s, i) => {
         const done = i < stage || (i === 4 && stage === 4);
         return (
           <li
@@ -233,7 +252,7 @@ export function ShipStrip({ state, onOpen }: { state: ShipState; onOpen: (stage:
   const blocked = !!state.blocked;
   return (
     <ol className="isolate flex min-w-0 items-center" aria-label="Ship progress">
-      {SHIP_STAGES.map((s, i) => {
+      {shipStages(state.forge).map((s, i) => {
         const done = i < state.stage || (i === 4 && state.stage === 4);
         const current = i === state.stage && !done;
         return (
@@ -288,12 +307,14 @@ function Section({ icon, title, meta, active, done, stage, children }: { icon: R
 }
 
 /** On the default branch with nothing local: there's no PR to open from here. */
-function DefaultBranchCard({ hostId, cwd, reason }: { hostId: string; cwd: string; reason: string }) {
+function DefaultBranchCard({ hostId, cwd, reason, words }: { hostId: string; cwd: string; reason: string; words: ForgeWords }) {
   const ui = useUi();
   return (
     <Section icon={<TriangleAlert />} title="Nothing to ship" active={false} stage={2}>
       <div className="flex flex-col gap-2.5">
-        <p className="text-xs text-mute">{reason}. Start a worktree to ship changes through a pull request.</p>
+        <p className="text-xs text-mute">
+          {reason}. Start a worktree to ship changes through a {words.noun}.
+        </p>
         <Button size="sm" icon={<GitBranchPlus />} onClick={() => ui.openDialog({ kind: "newWorktree", hostId, cwd })} className="self-start">
           New worktree
         </Button>
@@ -555,7 +576,30 @@ function PushCard({ hostId, cwd, status, unpushed, dirty, onPushed, active }: { 
   );
 }
 
-function CreatePrCard({ hostId, cwd, status, diff, lastCommit, blockedReason, error, onCreated, active }: { hostId: string; cwd: string; status: GitStatusResult; diff?: GitDiffResult; lastCommit?: string; blockedReason?: string; error?: string; onCreated: () => void; active: boolean }) {
+function CreatePrCard({
+  hostId,
+  cwd,
+  status,
+  diff,
+  lastCommit,
+  blockedReason,
+  error,
+  words,
+  onCreated,
+  active,
+}: {
+  hostId: string;
+  cwd: string;
+  status: GitStatusResult;
+  diff?: GitDiffResult;
+  lastCommit?: string;
+  blockedReason?: string;
+  error?: string;
+  /** The repository's forge's words (GitLab: a merge request). */
+  words: ForgeWords;
+  onCreated: () => void;
+  active: boolean;
+}) {
   const humanBranch = (status.branch ?? "").replace(/^[\w-]+\//, "").replace(/[-_]+/g, " ");
   const branch = status.branch ?? "";
   const titleKey = draftKey("review.prTitle", hostId, cwd, branch);
@@ -596,13 +640,14 @@ function CreatePrCard({ hostId, cwd, status, diff, lastCommit, blockedReason, er
     setBusy(true);
     try {
       const info = await core.host(hostId).call("gh.prCreate", { cwd, title: title.trim(), body, draft, base: status.defaultBranch });
-      toast({ title: `Opened PR #${info.number}`, description: info.title, status: "review", action: { label: "Open on GitHub", onClick: () => void core.app("app.openExternal", { url: info.url }) } });
+      const made = forgeWords(prForge(info) ?? words.forge);
+      toast({ title: `Opened ${made.short} ${made.ref(info.number)}`, description: info.title, status: "review", action: { label: `Open on ${made.name}`, onClick: () => void core.app("app.openExternal", { url: info.url }) } });
       clearTitle();
       clearBody();
       onCreated();
     } catch (e) {
       const d = describeError(e);
-      toast({ title: "Couldn't create the PR", description: d.hint ?? d.title, status: "error" });
+      toast({ title: `Couldn't create the ${words.short}`, description: d.hint ?? d.title, status: "error" });
     } finally {
       setBusy(false);
     }
@@ -615,18 +660,28 @@ function CreatePrCard({ hostId, cwd, status, diff, lastCommit, blockedReason, er
     }
   };
   return (
-    <Section icon={<GitPullRequest />} title="Pull request" active={active} meta={status.defaultBranch ? `into ${status.defaultBranch}` : undefined} stage={2}>
+    <Section icon={<GitPullRequest />} title={words.label} active={active} meta={status.defaultBranch ? `into ${status.defaultBranch}` : undefined} stage={2}>
       {error ? (
         <p className="flex items-start gap-2 text-xs text-mute">
           <TriangleAlert className="mt-px size-3.5 shrink-0 text-warn" />
           {error}
         </p>
       ) : blockedReason ? (
-        <p className="text-xs text-mute">{blockedReason}, then open the pull request here.</p>
+        <p className="text-xs text-mute">
+          {blockedReason}, then open the {words.noun} here.
+        </p>
       ) : (
         <div className="flex flex-col gap-2">
-          <Input value={title} onChange={(e) => setTitle(e.target.value)} onKeyDown={onSendKey} placeholder="PR title" aria-label="PR title" />
-          <Textarea value={body} onChange={(e) => setBody(e.target.value)} onKeyDown={onSendKey} placeholder="What changed and why (markdown)" maxHeight={160} className="min-h-[3lh] text-xs" aria-label="PR description" />
+          <Input value={title} onChange={(e) => setTitle(e.target.value)} onKeyDown={onSendKey} placeholder={`${words.short} title`} aria-label={`${words.short} title`} />
+          <Textarea
+            value={body}
+            onChange={(e) => setBody(e.target.value)}
+            onKeyDown={onSendKey}
+            placeholder="What changed and why (markdown)"
+            maxHeight={160}
+            className="min-h-[3lh] text-xs"
+            aria-label={`${words.short} description`}
+          />
           {(ai || aiMade) && (
             <div className="flex flex-wrap items-center justify-end gap-x-2 gap-y-1">
               {aiMade && (
@@ -634,12 +689,12 @@ function CreatePrCard({ hostId, cwd, status, diff, lastCommit, blockedReason, er
                   <AiMark /> Drafted by the <Term id="tinyModel">tiny model</Term>
                 </span>
               )}
-              {ai && <SuggestButton run={writeIt} onValue={applyAi} label="Write title & description" title="Draft the title and description with omp's tiny model (edit them before you create the PR)" />}
+              {ai && <SuggestButton run={writeIt} onValue={applyAi} label="Write title & description" title={`Draft the title and description with omp's tiny model (edit them before you create the ${words.short})`} />}
             </div>
           )}
           <div className="flex items-center gap-2">
             <label className="flex items-center gap-2 text-xs font-semibold text-mute">
-              <Switch checked={draft} onCheckedChange={setDraft} label="Draft PR" />
+              <Switch checked={draft} onCheckedChange={setDraft} label={`Draft ${words.short}`} />
               Draft
             </label>
             <span className="flex flex-1 items-center justify-end gap-1 text-2xs text-mute-2">
@@ -653,7 +708,7 @@ function CreatePrCard({ hostId, cwd, status, diff, lastCommit, blockedReason, er
               )}
             </span>
             <Button size="sm" variant={active ? "primary" : "secondary"} icon={<GitPullRequestArrow />} onClick={() => void create()} loading={busy} disabled={!title.trim()}>
-              Create PR
+              Create {words.short}
             </Button>
           </div>
         </div>
@@ -687,36 +742,76 @@ function ChecksBar({ checks }: { checks: NonNullable<PrInfo["checks"]> }) {
   );
 }
 
-function PrCard({ hostId, cwd, workspace, defaultBranch, pr, loading, onMerged, active }: { hostId: string; cwd: string; workspace: Workspace; defaultBranch?: string; pr: PrInfo; loading: boolean; onMerged: () => void; active: boolean }) {
-  const [method, setMethod] = useState<MergeMethod>("squash");
+/** GitHub's merge methods; GitLab merges with a merge commit or a squash (its project's merge method decides the rest). */
+const MERGE_METHODS: Record<Forge, { value: MergeMethod; label: string }[]> = {
+  github: [
+    { value: "squash", label: "Squash" },
+    { value: "merge", label: "Merge" },
+    { value: "rebase", label: "Rebase" },
+  ],
+  gitlab: [
+    { value: "squash", label: "Squash" },
+    { value: "merge", label: "Merge" },
+  ],
+};
+
+function PrCard({
+  hostId,
+  cwd,
+  workspace,
+  defaultBranch,
+  pr,
+  words: repoWords,
+  loading,
+  onMerged,
+  active,
+}: {
+  hostId: string;
+  cwd: string;
+  workspace: Workspace;
+  defaultBranch?: string;
+  pr: PrInfo;
+  /** The repository's forge's words; the pull request's own forge wins. */
+  words: ForgeWords;
+  loading: boolean;
+  onMerged: () => void;
+  active: boolean;
+}) {
+  const words = forgeWords(prForge(pr) ?? repoWords.forge);
+  const methods = MERGE_METHODS[words.forge];
+  const [picked, setMethod] = useState<MergeMethod>("squash");
+  const method = methods.some((m) => m.value === picked) ? picked : "squash";
   const [deleteBranch, setDeleteBranch] = useState(true);
   const [busy, setBusy] = useState(false);
   const merged = pr.state === "MERGED";
   const closed = pr.state === "CLOSED";
   const failing = (pr.checks?.failed ?? 0) > 0;
+  const ref = words.ref(pr.number);
   const merge = async () => {
     setBusy(true);
     try {
-      await core.host(hostId).call("gh.prMerge", { cwd, method, deleteBranch });
-      toast({ title: `Merged #${pr.number}`, description: pr.title, status: "done" });
+      // Pinned to the head shown here: a push since then is not merged unseen (hosts ≥ 0.10.0; older ones ignore it).
+      await core.host(hostId).call("gh.prMerge", { cwd, method, deleteBranch, ...(pr.headSha ? { head: pr.headSha } : {}) });
+      toast({ title: `Merged ${ref}`, description: pr.title, status: "done" });
       onMerged();
     } catch (e) {
       const d = describeError(e);
-      toast({ title: `Couldn't merge #${pr.number}`, description: d.hint ?? d.title, status: "error" });
+      toast({ title: `Couldn't merge ${ref}`, description: d.hint ?? d.title, status: "error" });
     } finally {
       setBusy(false);
     }
   };
+  const branchSwitch = words.forge === "gitlab" ? { label: "Delete source branch after merge", text: "Delete source branch" } : { label: "Delete branch after merge", text: "Delete branch" };
   return (
     <Section
       icon={<GitMerge />}
-      title={`#${pr.number}`}
+      title={ref}
       active={active}
       done={merged}
       stage={3}
       meta={
         <>
-          {loading && <Spinner size={11} label="Refreshing PR" />}
+          {loading && <Spinner size={11} label={`Refreshing ${words.short}`} />}
           <Badge tone={merged ? "done" : closed ? "error" : pr.draft ? "idle" : "review"}>{pr.draft && !merged ? "draft" : pr.state.toLowerCase()}</Badge>
         </>
       }
@@ -731,32 +826,24 @@ function PrCard({ hostId, cwd, workspace, defaultBranch, pr, loading, onMerged, 
         {!merged && !closed && (
           <div className="flex flex-col gap-2">
             <div className="flex flex-wrap items-center gap-2">
-              <SegmentedControl
-                size="sm"
-                value={method}
-                onValueChange={setMethod}
-                options={[
-                  { value: "squash", label: "Squash" },
-                  { value: "merge", label: "Merge" },
-                  { value: "rebase", label: "Rebase" },
-                ]}
-                aria-label="Merge method"
-              />
+              <SegmentedControl size="sm" value={method} onValueChange={setMethod} options={methods} aria-label="Merge method" />
               <label className="flex items-center gap-2 text-xs font-semibold text-mute">
-                <Switch checked={deleteBranch} onCheckedChange={setDeleteBranch} label="Delete branch after merge" />
-                Delete branch
+                <Switch checked={deleteBranch} onCheckedChange={setDeleteBranch} label={branchSwitch.label} />
+                {branchSwitch.text}
               </label>
             </div>
             <div className="flex items-center gap-2">
               <span className="flex-1 text-2xs text-mute-2">
                 {pr.draft
-                  ? "Draft — mark it ready for review on GitHub to merge"
+                  ? words.forge === "gitlab"
+                    ? "Draft — mark it ready on GitLab to merge"
+                    : "Draft — mark it ready for review on GitHub to merge"
                   : failing
                     ? "Checks are failing — merge anyway?"
                     : (pr.checks?.pending ?? 0) > 0
                       ? "Checks still running"
                       : pr.mergeable === false
-                        ? "GitHub reports conflicts"
+                        ? `${words.name} reports conflicts`
                         : "Ready to merge"}
               </span>
               <Button size="sm" variant={failing ? "danger" : "primary"} icon={<GitMerge />} onClick={() => void merge()} loading={busy} disabled={pr.mergeable === false || pr.draft}>
@@ -774,7 +861,7 @@ function PrCard({ hostId, cwd, workspace, defaultBranch, pr, loading, onMerged, 
  * Done: Mark done (Undo toast) or Mark done & remove worktree (asks first). Always offered, so a
  * branch that ships elsewhere can be finished too; once the PR is merged it's the glowing next step.
  */
-function DoneCard({ hostId, workspace, agents, merged }: { hostId: string; workspace: Workspace; agents: Agent[]; merged: boolean }) {
+function DoneCard({ hostId, workspace, agents, merged, words }: { hostId: string; workspace: Workspace; agents: Agent[]; merged: boolean; words: ForgeWords }) {
   const [busy, setBusy] = useState<"done" | "remove" | null>(null);
   const live = agents.filter((a) => !a.archived);
   const keys = live.map((a) => agentKey(hostId, a.id));
@@ -844,7 +931,9 @@ function DoneCard({ hostId, workspace, agents, merged }: { hostId: string; works
         />
       ))}
       <p className="font-display text-lg font-bold">Shipped 🎉</p>
-      <p className="mt-0.5 mb-3 text-xs text-ink/75">The PR is merged. {live.length > 0 ? "Mark it done?" : "All done here."}</p>
+      <p className="mt-0.5 mb-3 text-xs text-ink/75">
+        The {words.short} is merged. {live.length > 0 ? "Mark it done?" : "All done here."}
+      </p>
       {actions}
     </motion.section>
   );

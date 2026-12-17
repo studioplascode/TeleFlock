@@ -25,6 +25,7 @@ on:
       - '!packaging/**'
       - '!scripts/**'
       - 'scripts/build-hostd.sh'
+      - 'scripts/build-tailnet.sh'
       - '!.github/**'
       - '.github/workflows/android.yml'
       - '.github/workflows/hostd.yml'
@@ -81,6 +82,26 @@ jobs:
         with:
           bun-version: latest
 
+      # libtf_tailnet (Tailscale in TeleFlock): keep in sync with GO_VERSION in scripts/build-tailnet.sh.
+      - uses: actions/setup-go@v5
+        with:
+          go-version: '1.27.5'
+          cache: false
+
+      - uses: actions/cache@v4
+        with:
+          path: |
+            ${{ runner.temp }}/go-mod
+            ${{ runner.temp }}/go-build
+          key: tailnet-go-${{ hashFiles('crates/tf-transport/tailnet/go.sum') }}
+          restore-keys: tailnet-go-
+
+      - name: libtf_tailnet (Go, arm64)
+        env:
+          GOMODCACHE: ${{ runner.temp }}/go-mod
+          GOCACHE: ${{ runner.temp }}/go-build
+        run: scripts/build-tailnet.sh android
+
       - uses: dtolnay/rust-toolchain@stable
         with:
           targets: aarch64-linux-android
@@ -115,12 +136,13 @@ jobs:
       - name: Build APK (arm64-v8a)
         run: bun tauri android build --apk --ci --target aarch64
 
-      - name: arm64-v8a is the only ABI
+      - name: arm64-v8a is the only ABI, with both native libraries
         run: |
           for apk in src-tauri/gen/android/app/build/outputs/apk/universal/release/*.apk; do
             libs="$(unzip -Z1 "$apk" | grep '^lib/')"
             echo "$apk:" $libs
-            grep -qx 'lib/arm64-v8a/libteleflock_lib.so' <<<"$libs" && ! grep -qv '^lib/arm64-v8a/' <<<"$libs" || exit 1
+            grep -qx 'lib/arm64-v8a/libteleflock_lib.so' <<<"$libs" && grep -qx 'lib/arm64-v8a/libtf_tailnet.so' <<<"$libs" &&
+              ! grep -qv '^lib/arm64-v8a/' <<<"$libs" || exit 1
           done
 
       - name: Sign with apksigner if Gradle left it unsigned

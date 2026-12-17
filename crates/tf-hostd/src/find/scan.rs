@@ -105,7 +105,7 @@ pub fn scan_file(path: &Path, needle: &Needle, pf: &mut Prefilter, budget: &mut 
             if out.snippets.len() < SNIPPETS_MAX
                 && let Some((before, hit, after)) = snippet(&part.text, needle)
             {
-                out.snippets.push(SearchSnippet { kind: part.kind, before, hit, after, tool: part.tool.map(str::to_owned), row_id: part.row_id.clone(), at: part.at });
+                out.snippets.push(SearchSnippet { kind: part.kind, before, hit, after, tool: part.tool.map(str::to_owned), row_id: part.row_id.clone(), at: part.at, transcript: None, file: None });
             }
         });
         if out.matches >= MATCHES_MAX && out.snippets.len() >= SNIPPETS_MAX {
@@ -118,7 +118,7 @@ pub fn scan_file(path: &Path, needle: &Needle, pf: &mut Prefilter, budget: &mut 
 }
 
 /// The `type` of an omp JSONL entry from its first bytes (`{"type":"message",…`).
-fn line_type(line: &[u8]) -> Option<&str> {
+pub(crate) fn line_type(line: &[u8]) -> Option<&str> {
     let rest = line.strip_prefix(b"{\"type\":\"")?;
     let end = memchr::memchr(b'"', rest)?;
     std::str::from_utf8(&rest[..end]).ok()

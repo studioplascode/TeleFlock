@@ -2,4 +2,14 @@
 import type { ModelInfo } from "./ModelInfo";
 import type { RoleBinding } from "./RoleBinding";
 
-export type ModelCatalog = { models: Array<ModelInfo>, roles: Array<RoleBinding>, };
+export type ModelCatalog = { models: Array<ModelInfo>, 
+/**
+ * The roles a new agent runs: omp's `modelRoles`, and on omp ≥ 19.6.1 under a default model
+ * preset (`preset`) the preset's roles in their place (a role it unsets is left out).
+ */
+roles: Array<RoleBinding>, 
+/**
+ * The omp model preset new sessions start on (omp ≥ 19.6.1 `modelPreset`, set by
+ * `/modelpreset switch`), when it exists (hosts ≥ 0.10.0).
+ */
+preset?: string, };

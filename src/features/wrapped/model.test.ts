@@ -15,6 +15,7 @@ import {
   shortModel,
   topSubagent,
   unionSpans,
+  type WrappedFacts,
   weekOf,
 } from "./model";
 
@@ -179,7 +180,22 @@ describe("hosts add up", () => {
     expect(f.prs).toBeNull();
     const card = buildCard(f, weekOf(at(2026, 10, 28)), 1);
     const prs = card.stats.find((s) => s.key === "prs");
-    expect([prs?.value, prs?.empty]).toEqual(["—", true]);
+    expect([prs?.value, prs?.empty, prs?.detail]).toEqual(["—", true, "GitHub not reachable"]);
+  });
+
+  test("GitLab merge requests count beside pull requests; the card names the forge that could not answer", () => {
+    const mr = { url: "https://gitlab.com/demo/tools/omp-plugins/-/merge_requests/19", number: 19, title: "", repo: "demo/tools/omp-plugins", mergedAt: at(2026, 10, 29, 9), forge: "gitlab" as const };
+    const both = mergeReports([report({ prs: [{ url: "u/7", number: 7, title: "Wrapped card", repo: "acme/teleflock", mergedAt: at(2026, 10, 28, 9) }, mr] })]);
+    expect([both.prs?.length, both.forges]).toEqual([2, ["github", "gitlab"]]);
+    const card = (f: WrappedFacts) => buildCard(f, weekOf(at(2026, 10, 28)), 1).stats.find((s) => s.key === "prs")?.detail;
+    // the latest has no title: its reference, GitLab's `!19`
+    expect(card(both)).toBe("Latest: !19");
+    const noGlab = "The GitLab CLI (glab) is missing on this host: install it and sign in to GitLab from Host setup to count merged merge requests.";
+    expect(card(mergeReports([report({ prsNote: noGlab })]))).toBe("GitLab not reachable");
+    expect(card(mergeReports([report({ prsNote: `gh is not signed in on this host: run \`gh auth login\` there to count merged pull requests. ${noGlab}` })]))).toBe("GitHub and GitLab not reachable");
+    expect(card(mergeReports([report({ pending: true, prsNote: "GitLab did not answer for omp-plugins." })]))).toBe("Asking GitLab…");
+    // no forge at all is not GitLab's failure
+    expect(mergeReports([report({ prsNote: "None of the repositories the agents worked in is on GitHub or GitLab." })]).forges).toEqual([]);
   });
 
   test("the card", () => {

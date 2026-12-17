@@ -1,28 +1,34 @@
 import { afterEach, beforeEach, describe, expect, test, vi } from "bun:test";
-import type { AiOutcome, RambleInput } from "./ai";
+import type { RambleInput, RambleOutcome } from "./ai";
 import { aiTesting, RAMBLE_MAX_CHARS, suggestRamble } from "./ai";
 import { apiError } from "./errors";
-import type { AiCompleteParams, AiCompleteResult } from "./gen";
-import { createRambler } from "./rambler";
+import type { AiCompleteParams, AiCompleteResult, AiProgress } from "./gen";
+import { createRambler, type RambleCall } from "./rambler";
 
 beforeEach(() => vi.useFakeTimers());
 afterEach(() => {
   vi.useRealTimers();
   aiTesting.setComplete(null);
+  aiTesting.setWait(null);
+  aiTesting.setCancel(null);
   aiTesting.reset();
 });
 
-/** A rewrite the test answers by hand: `calls` are the inputs seen, `answer(i, …)` resolves call i. */
+/** A rewrite the test answers by hand: `calls` are the inputs seen (`ctl` what came with each), `answer(i, …)` resolves call i. */
 function manual() {
   const calls: RambleInput[] = [];
-  const answers: ((o: AiOutcome<string>) => void)[] = [];
-  const rewrite = (input: RambleInput) => {
+  const ctl: RambleCall[] = [];
+  const answers: ((o: RambleOutcome) => void)[] = [];
+  const rewrite = (input: RambleInput, call: RambleCall) => {
     calls.push(input);
-    return new Promise<AiOutcome<string>>((resolve) => answers.push(resolve));
+    ctl.push(call);
+    return new Promise<RambleOutcome>((resolve) => answers.push(resolve));
   };
-  const ok = (value: string): AiOutcome<string> => ({ ok: true, value });
-  return { calls, rewrite, answer: (i: number, o: AiOutcome<string>) => answers[i]?.(o), ok };
+  const ok = (value: string): RambleOutcome => ({ ok: true, value });
+  return { calls, ctl, rewrite, answer: (i: number, o: RambleOutcome) => answers[i]?.(o), ok };
 }
+
+const THINKING: AiProgress = { phase: "thinking", role: "smol", model: "openai-codex/gpt-6-luna", thinking: "max", elapsedMs: 42_000, idleMs: 300 };
 
 /** The rewrite the app uses (`suggestRamble`), down to the host's `ai.complete`: every call reaching the host is recorded. */
 function host(reply: () => Promise<Omit<AiCompleteResult, "model">>) {
@@ -44,11 +50,11 @@ describe("one call, once the dictation ends", () => {
     r.push("and add a test");
     vi.advanceTimersByTime(10 * 60_000);
     expect(h.calls).toHaveLength(0);
-    expect(r.state()).toEqual({ raw: "fix the login bug in auth dot ts and add a test", thinking: false, error: null });
+    expect(r.state()).toEqual({ raw: "fix the login bug in auth dot ts and add a test", thinking: false, error: null, since: null, progress: null });
 
     const done = r.finish();
     expect(r.state().thinking).toBe(true);
-    expect(await done).toEqual({ text: "Fix the login bug in auth.ts and add a test.", raw: "fix the login bug in auth dot ts and add a test", cleaned: true, error: null });
+    expect(await done).toEqual({ text: "Fix the login bug in auth.ts and add a test.", raw: "fix the login bug in auth dot ts and add a test", cleaned: true, error: null, role: "tiny" });
     expect(h.calls).toHaveLength(1);
     expect(h.calls[0]?.prompt).toContain("<transcript>\nfix the login bug in auth dot ts and add a test\n</transcript>");
     expect(h.calls[0]?.prompt).toContain("<context>\nRepository: teleflock\n</context>");
@@ -139,13 +145,15 @@ describe("failures fall back to the raw words", () => {
     expect(await r.finish()).toMatchObject({ text: "x", cleaned: false, error: "link down" });
   });
 
-  test("a model that is too slow: the raw transcript; its late answer changes nothing", async () => {
+  test("past the controller's own limit: the raw transcript, the call stopped, named as far as the host said; its late answer changes nothing", async () => {
     const m = manual();
-    const r = createRambler({ rewrite: m.rewrite, timeoutMs: 20 });
+    const r = createRambler({ rewrite: m.rewrite, timeoutMs: 2_000 });
     r.push("slow one");
     const done = r.finish();
-    vi.advanceTimersByTime(20);
-    expect(await done).toEqual({ text: "slow one", raw: "slow one", cleaned: false, error: "The model took too long" });
+    m.ctl[0]!.onProgress(THINKING);
+    vi.advanceTimersByTime(2_000);
+    expect(await done).toEqual({ text: "slow one", raw: "slow one", cleaned: false, error: "smol (gpt-6-luna:max) took longer than 2 s" });
+    expect(m.ctl[0]!.signal.aborted).toBe(true);
     expect(r.state().thinking).toBe(false);
     m.answer(0, m.ok("late"));
     expect(await r.finish()).toMatchObject({ text: "slow one", cleaned: false });
@@ -160,6 +168,57 @@ describe("failures fall back to the raw words", () => {
     expect(res).toMatchObject({ cleaned: false, error: expect.stringContaining("Too long") });
     expect(res.text).toHaveLength(RAMBLE_MAX_CHARS + 1);
     expect(h.calls).toHaveLength(0);
+  });
+});
+
+describe("a model that takes its time", () => {
+  test("is waited for well past a minute, the state saying since when and where the call is", async () => {
+    const m = manual();
+    const r = createRambler({ rewrite: m.rewrite });
+    r.push("tidy this up please");
+    const done = r.finish();
+    expect(r.state()).toMatchObject({ thinking: true, since: expect.any(Number), progress: null });
+    m.ctl[0]!.onProgress(THINKING);
+    expect(r.state().progress).toEqual(THINKING);
+    vi.advanceTimersByTime(5 * 60_000);
+    expect(r.state().thinking).toBe(true);
+    m.answer(0, { ok: true, value: "Tidy this up.", role: "smol", model: "openai-codex/gpt-6-luna" });
+    expect(await done).toEqual({ text: "Tidy this up.", raw: "tidy this up please", cleaned: true, error: null, role: "smol", model: "openai-codex/gpt-6-luna" });
+    expect(r.state()).toMatchObject({ thinking: false, since: null, progress: null });
+    // Progress after the answer changes nothing.
+    m.ctl[0]!.onProgress({ ...THINKING, phase: "writing" });
+    expect(r.state().progress).toBeNull();
+  });
+
+  test("a cancel while it works stops the call on the host and gives the raw words back at once", async () => {
+    const m = manual();
+    const r = createRambler({ rewrite: m.rewrite });
+    r.push("never mind");
+    const done = r.finish();
+    m.ctl[0]!.onProgress(THINKING);
+    r.cancel();
+    expect(m.ctl[0]!.signal.aborted).toBe(true);
+    expect(await done).toEqual({ text: "never mind", raw: "never mind", cleaned: false, error: null });
+    m.answer(0, m.ok("Never mind."));
+    expect(await r.finish()).toMatchObject({ text: "never mind", cleaned: false });
+  });
+
+  test("through suggestRamble: each pending answer from the host is the state's progress, then the rewrite lands", async () => {
+    const answers: AiCompleteResult[] = [
+      { text: "", ms: 2_000, role: "smol", pending: true, progress: { ...THINKING, phase: "waiting", elapsedMs: 2_000 } },
+      { text: "", ms: 42_000, role: "smol", pending: true, progress: THINKING },
+      { text: "Add a retry to the uploader.", ms: 70_000, role: "smol", model: "openai-codex/gpt-6-luna" },
+    ];
+    const seen: (AiProgress | null)[] = [];
+    aiTesting.setComplete(async () => answers.shift()!);
+    aiTesting.setWait(async () => {
+      seen.push(r.state().progress);
+      return answers.shift()!;
+    });
+    const r = createRambler({ rewrite: (input, call) => suggestRamble("h", input, { role: "smol", onProgress: call.onProgress, signal: call.signal }) });
+    r.push("um add a retry to the uploader");
+    expect(await r.finish()).toMatchObject({ text: "Add a retry to the uploader.", cleaned: true, role: "smol", model: "openai-codex/gpt-6-luna" });
+    expect(seen.map((p) => p?.phase)).toEqual(["waiting", "thinking"]);
   });
 });
 

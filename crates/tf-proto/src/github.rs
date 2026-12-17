@@ -9,9 +9,10 @@
 use crate::AuthFlow;
 
 wire_struct! {
-    /// One account `gh auth status --json hosts` lists.
+    /// One account `gh auth status --json hosts` lists (also each host `glab auth status` lists,
+    /// in `glab.authStatus`).
     pub struct GhAccount {
-        /// `github.com`, or a GitHub Enterprise host.
+        /// `github.com`, or a GitHub Enterprise host (glab: `gitlab.com` or a self-managed host).
         pub host: String,
         pub login: String,
         /// The account gh uses for its host.

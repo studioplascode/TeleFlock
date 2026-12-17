@@ -11,6 +11,7 @@ import type {
   CommandInfo,
   ConnPhase,
   ConnStatus,
+  FreshOmp,
   FsEntry,
   GitBadge,
   HistoryPage,
@@ -37,8 +38,11 @@ import type {
   Workspace,
   WorktreeEntry,
   WorktreeList,
+  CloseResult,
 } from "@/core/gen";
 import { apiError } from "../errors";
+import { demoForge } from "./forgeRefs";
+import { forgeWords } from "../forge";
 import { demoSecrets, simSecrets, storeDemoSecret } from "./secrets";
 import { ircOf } from "../irc";
 import { OMP_COMMAND_NAMES, ompCommand, ompCommandName } from "../ompCommands";
@@ -47,17 +51,23 @@ import { AgentSim, type SimHost } from "./agent";
 import { demoAiComplete, demoAiLatency } from "./ai";
 import { DemoAutomations } from "./automations";
 import { DemoBestOf } from "./bestOf";
+import { DemoPulls } from "./pulls";
+import { DemoPrFeedback } from "./prFeedback";
+import { DemoRadar } from "./radar";
 import { DemoAccounts } from "./accounts";
 import { DemoAuthFlows } from "./auth";
 import { DemoGithub } from "./github";
+import { DemoGitlab } from "./gitlab";
 import type { DemoClock } from "./clock";
 import { fileBody, fileDiff } from "./codegen";
 import { demoDoc } from "./docs";
 import { demoMediaPath, demoMediaRead } from "./media";
+import { DemoOmpRecommendations } from "./ompRecommend";
 import { DemoOmpSettings } from "./ompSettings";
 import { type AgentOmp, agentOmpOf, selectorParts } from "./roleModels";
 import { DemoMcp } from "./mcp";
 import { DemoPlugins } from "./plugins";
+import { DemoRules, omfgSteps } from "./rules";
 import { demoHostSync } from "./hostSync";
 import { DemoCleanup } from "./cleanup";
 import { DemoIdleShells } from "./idleShells";
@@ -71,9 +81,11 @@ import {
   WORKTREES,
   MODELS,
   modelByRef,
+  prUrlOf,
   REPOS,
   type RepoDef,
   repoByName,
+  repoForge,
   repoForPath,
   slug,
   STUDIO_AGENTS,
@@ -96,11 +108,13 @@ import {
 } from "./scripts";
 import { boardReportSteps } from "./presented";
 import { historyFor, longHistory } from "./seeds";
+import { BUSY_BACKDATE_MS, busyKnob, busyTurn } from "./busy";
 import { LV_BACKDATE_MS } from "./shellTrace";
 import { demoProgram, seedDemoShells, withPaneProcesses } from "./shells";
 import { DemoParking } from "./parking";
 import { DemoResume } from "./resume";
 import { DemoRefusal } from "./refusal";
+import { DemoReplies } from "./replies";
 import { DemoAgentTools } from "./agentTools";
 import { DemoBrowserAgents } from "./browserAgents";
 import { DemoAgentChat } from "./agentChat";
@@ -112,13 +126,15 @@ import { DemoTerm } from "./term";
 import { DemoQuickRuns, type ShellContext } from "./quickRuns";
 import { DemoHerdr } from "./herdrHealth";
 import { DemoTools } from "./tools";
+import { demoFresh, demoIdle, RESTART_MS, restartedOmp, restartingOmp } from "./freshOmp";
 import { DemoAgentLoads } from "./agentLoads";
 import { DemoUploads } from "./uploads";
 import { DemoJobs } from "./jobs";
 import { demoUsageReport } from "./usage";
 import { demoWrapped } from "./wrapped";
 import { demoInsight } from "./insight";
-import { demoDigest } from "./digest";
+import { demoDigest, demoSubagentDigest } from "./digest";
+import { demoVocabulary } from "./vocabulary";
 import { type DemoPr, demoPrView, greenTurn, rebaseTarget, rebaseTurn } from "./fixes";
 import { DEMO_VERSION } from "./version";
 
@@ -143,6 +159,8 @@ export interface HostEnv {
   tunnelOpen?(hostId: string, port: number): boolean;
   /** The host read these notifications on every device (tf-hostd's `notifyDone`; the core reports them read). */
   notificationsRead?(hostId: string, ids: string[]): void;
+  /** The device the demo's app reports (Settings → device name). */
+  device?(): string;
 }
 
 const OTHER_DEVICE = "Pixel 9";
@@ -152,7 +170,7 @@ const DEMO_PANE_GRID = { cols: 110, rows: 32 };
 const OFFLINE: ConnPhase[] = ["offline", "error", "reconnecting", "authRequired", "hostKey", "idle"];
 const B64 = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
 /** Host setup fixes that install software: they run after the `host.setupApply` reply, like on a real host. */
-const SETUP_INSTALLS: Record<string, true> = { "install-omp": true, "install-bun": true, "install-herdr": true, "install-git": true, "install-gh": true, "install-ffmpeg": true };
+const SETUP_INSTALLS: Record<string, true> = { "install-omp": true, "install-bun": true, "install-herdr": true, "install-git": true, "install-gh": true, "install-glab": true, "install-ffmpeg": true };
 const SETUP_INSTALL_MS = 3500;
 
 interface WsModel {
@@ -161,6 +179,20 @@ interface WsModel {
   /** Linked worktree path, when a worktree workspace. */
   path: string;
   shellPanes: string[];
+}
+
+/** A demo merge request's pipeline: its e2e and review-app jobs run this long after it opened. */
+const PIPELINE_MS = 30 * 60_000;
+
+/**
+ * What tf-hostd answers for a demo GitLab merge request (glab's, in GitHub's words): the head pipeline's jobs as
+ * checks, two still running for its first half hour (GitLab's `ci_still_running`: BLOCKED, mergeability left out),
+ * then all passed and mergeable.
+ */
+function gitlabView(view: PrInfo, pr: DemoPr, now: number): PrInfo {
+  if (view.state !== "OPEN") return view;
+  if (now - pr.createdAt < PIPELINE_MS) return { ...view, checks: { passed: 6, failed: 0, pending: 2 }, mergeable: undefined, mergeState: "BLOCKED" };
+  return { ...view, checks: { passed: 8, failed: 0, pending: 0 }, mergeable: true, mergeState: "CLEAN" };
 }
 
 /** One simulated `/btw` conversation (omp's BTW history topic). `stop` cancels the turn answering. */
@@ -218,6 +250,8 @@ export class DemoHost implements SimHost {
   /** `/btw` conversations per agent, oldest first (seeded with one asked "in the terminal"). */
   private readonly btws = new Map<string, DemoBtw[]>();
   private promptIdx = 0;
+  /** When the demo's own run began (end of `build`): the director files away only cards that reached Review since, never the seeded showcase cards. */
+  private builtAt = Number.POSITIVE_INFINITY;
   private nextWs = 20;
   private nextPane = 2;
   private nextTerm = 1;
@@ -231,9 +265,22 @@ export class DemoHost implements SimHost {
   private keyTrusted = false;
   private everOnline = false;
   private readonly tools: DemoTools;
+  /** Restarts onto a newer omp under way, by agent (./freshOmp): messages sent meanwhile follow them. */
+  private readonly restarts = new Map<string, Promise<void>>();
   /** herdr's server health and its methods (`./herdrHealth`). */
   private readonly herdr: DemoHerdr;
   private readonly ompSettings = new DemoOmpSettings();
+  /** TeleFlock's recommended omp settings (`HostInfo.ompRecommendations`, `omp.recommend*`; `./ompRecommend`). */
+  private readonly ompRecs = new DemoOmpRecommendations(
+    this.ompSettings,
+    () => this.now(),
+    (ompRecommendations) => {
+      this.info = { ...this.info, ompRecommendations };
+      if (!this.online) return;
+      this.rev += 1;
+      this.env.emit({ type: "hostPatch", hostId: this.id, rev: this.rev, ops: [{ op: "info", info: { ...this.info, setup: this.setup } }] });
+    },
+  );
   /** Each agent's own omp model roles and fallback chains (launch spec, `agent.setRoleModels`). */
   private readonly agentOmp = new Map<string, AgentOmp>();
   /** Sign-ins (`auth.*`, `./auth`): account links here, MCP OAuth from the MCP demo. */
@@ -242,6 +289,8 @@ export class DemoHost implements SimHost {
   private readonly accounts: DemoAccounts;
   /** gh's sign-in and git's identity (`gh.authStatus`, `gh.authStart`, `git.identity`, `git.setIdentity`; `./github`). */
   private readonly github: DemoGithub;
+  /** glab's sign-in (`glab.authStatus`, `glab.authStart`; `./gitlab`): forge only, studio-pc plays a tf-hostd before 0.10.0. */
+  private readonly gitlab?: DemoGitlab;
   /** Done agents' lifecycle (`./parking`): Mark done closes panes, parked agents resume, pruned ones go. */
   private readonly parking = new DemoParking({
     now: () => this.now(),
@@ -258,14 +307,8 @@ export class DemoHost implements SimHost {
       const m = this.wss.get(wsId);
       if (!m) return;
       for (const tab of m.ws.tabs) for (const p of tab.panes) if (p.id === paneId) p.agentId = undefined;
-      try {
-        this.closePaneIn(m, paneId);
-      } catch {
-        // a primary with linked worktrees keeps its last pane: it stays as a shell
-        for (const tab of m.ws.tabs) for (const p of tab.panes) if (p.id === paneId) p.title = "zsh";
-        m.shellPanes.push(paneId);
-        this.dirtyWs.add(m.ws.id);
-      }
+      // a main checkout's last pane closes its workspace alone: the worktrees grouped under it stay
+      this.closePaneIn(m, paneId);
     },
     parkWorktree: (wsId) => {
       const m = this.wss.get(wsId);
@@ -346,6 +389,21 @@ export class DemoHost implements SimHost {
   });
   /** TeleFlock's agent tools (`./agentTools`): the host's policy per group; studio-pc plays a tf-hostd before 0.9.8. */
   private readonly agentTools = new DemoAgentTools(() => this.variant === "forge");
+  /** Suggested replies and follow-ups (`./replies`): `retries` in Needs you, `purge` in Review; studio-pc plays a tf-hostd before 0.10.0. */
+  private readonly replies = new DemoReplies({
+    supported: () => this.variant === "forge",
+    now: () => this.now(),
+    ompSim: (id) => this.ompSim(id),
+    seedSim: (def, wsId) => this.addAgent(def, wsId, this.addPane(wsId, null)),
+    prompt: (p) => this.prompt(p),
+    changed: (id) => this.agentChanged(id),
+    setInfo: (replies) => {
+      this.info = { ...this.info, replies };
+      if (!this.online) return;
+      this.rev += 1;
+      this.env.emit({ type: "hostPatch", hostId: this.id, rev: this.rev, ops: [{ op: "info", info: { ...this.info, setup: this.setup } }] });
+    },
+  });
   /** The TeleFlock Browser (`./browserAgents`): agents attached to a device's browser and their requests; the demo's app core (`./browser`) drives it. studio-pc plays a tf-hostd before 0.9.0. */
   readonly browser = new DemoBrowserAgents({
     supported: () => this.variant === "forge",
@@ -369,14 +427,24 @@ export class DemoHost implements SimHost {
       this.rev += 1;
       this.env.emit({ type: "hostPatch", hostId: this.id, rev: this.rev, ops: [{ op: "info", info: { ...this.info, setup: this.setup } }] });
     },
-    setDecisions: (decisions) => {
-      const info: HostInfo = { ...this.info, decisions };
+    setDecisions: (decisions, declines) => {
+      const info: HostInfo = { ...this.info, decisions, declines };
       if (decisions.length === 0) delete info.decisions;
+      if (declines.length === 0) delete info.declines;
       this.info = info;
       if (!this.online) return;
       this.rev += 1;
       this.env.emit({ type: "hostPatch", hostId: this.id, rev: this.rev, ops: [{ op: "info", info: { ...this.info, setup: this.setup } }] });
     },
+    // Away until (tf-hostd ≥ 0.10.0): forge; studio-pc plays an older tf-hostd.
+    supportsAway: () => this.variant === "forge",
+    setAway: (away) => {
+      this.info = { ...this.info, away };
+      if (!this.online) return;
+      this.rev += 1;
+      this.env.emit({ type: "hostPatch", hostId: this.id, rev: this.rev, ops: [{ op: "info", info: { ...this.info, setup: this.setup } }] });
+    },
+    device: () => this.env.device?.() ?? "Demo browser",
     sessions: () => this.pastSessions(undefined, 1000),
     changed: (id) => this.agentChanged(id),
     activity: (id, kind, title, detail) => this.activity(id, kind, title, detail),
@@ -388,6 +456,12 @@ export class DemoHost implements SimHost {
   private automations?: DemoAutomations;
   /** A fan-out's best of (`fanout.*`, `./bestOf`); studio-pc plays a host whose tf-hostd predates it. */
   private bestOf?: DemoBestOf;
+  /** Pull requests agents presented for review (`pulls.*`, `HostInfo.pulls`, `./pulls`); studio-pc plays a tf-hostd before 0.10.0. */
+  private pulls?: DemoPulls;
+  /** PR feedback finds its agent (`prFeedback.*`, `HostInfo.prFeedback`, `./prFeedback`); studio-pc plays a tf-hostd before 0.10.0. */
+  private prFeedback?: DemoPrFeedback;
+  /** The collision radar (`radar.*`, `HostInfo.radar`, `./radar`); studio-pc plays a tf-hostd before 0.10.0. */
+  private radar?: DemoRadar;
   /** `upload.*` (files for prompts, terminal pastes): offsets only, nothing stored. */
   private uploads?: DemoUploads;
   /** Background jobs and daemon services (`jobs.*`, `services.*`, `./jobs`). */
@@ -408,6 +482,18 @@ export class DemoHost implements SimHost {
   private mcp?: DemoMcp;
   /** omp's skills and plugins (`skills.*`, `plugins.*`, `./plugins`); studio-pc plays a host whose tf-hostd predates them. */
   private plugins?: DemoPlugins;
+  /** omp's rules (`rules.*`, `./rules`); studio-pc plays a host whose tf-hostd predates them (its omp's `/omfg` still saves). */
+  private rules?: DemoRules;
+  private rulesSim(): DemoRules {
+    return (this.rules ??= new DemoRules({
+      supported: this.variant === "forge",
+      clock: this.env.clock,
+      home: HOME,
+      agents: () => this.agentsList(),
+      ompVersion: () => this.info.omp?.version,
+      folderExists: (path) => this.isDir(path),
+    }));
+  }
   /** The notification routing (`notify.*`, `./notify`); studio-pc plays a host older than 0.7.0. */
   private notifyRouting?: DemoNotify;
   /** omp's quick commands of the agents (`agent.shell`, or typed in their terminals; `./quickRuns`). */
@@ -492,13 +578,25 @@ export class DemoHost implements SimHost {
       home: HOME,
       auth: this.auth,
       changed: () => {
-        this.setup = this.github.applyTo(this.setup);
+        this.setup = this.gitItems(this.setup);
         this.publishSetup();
       },
     });
-    this.setup = this.github.applyTo(this.setup);
+    // forge's board has repositories on GitHub and GitLab, glab installed but signed out.
+    if (variant === "forge")
+      this.gitlab = new DemoGitlab({
+        home: HOME,
+        auth: this.auth,
+        changed: () => {
+          this.setup = this.gitItems(this.setup);
+          this.publishSetup();
+        },
+      });
+    this.setup = this.gitItems(this.setup);
     this.tools = new DemoTools(variant, env.clock, (tools, installed) => {
       this.info = { ...this.info, tools, ...(installed === "omp" && this.info.omp ? { omp: { ...this.info.omp, version: tools.omp.current ?? this.info.omp.version } } : {}) };
+      // A newer omp, or the restart setting changed: what a message to each agent would restart (./freshOmp).
+      this.refreshFresh();
       if (!this.online) return;
       this.rev += 1;
       this.env.emit({ type: "hostPatch", hostId: this.id, rev: this.rev, ops: [{ op: "info", info: { ...this.info, setup: this.setup } }] });
@@ -529,12 +627,15 @@ export class DemoHost implements SimHost {
       tools: this.tools.status(),
       herdrHealth: this.herdr.status(),
       autoAnswer: this.decide.hostDefault(),
+      ...(variant === "forge" ? { away: this.decide.awayInfo() } : {}),
       ...(this.chats ? { chats: CHATS } : {}),
       // forge's tf-hostd (root, systemd) runs itself, sshd and tailscaled above the agents (§3.36);
       // studio-pc plays a tf-hostd before 0.9.5, which does not report it.
       ...(variant === "forge" ? { priority: { raised: ["TeleFlock", "SSH server", "Tailscale"], checkedAt: now - 2 * 60_000 } } : {}),
-      // forge plays a current tf-hostd: it runs a fan-out's best of (hosts ≥ 0.9.11).
+      // forge plays a current tf-hostd: it runs a fan-out's best of (hosts ≥ 0.10.0).
       ...(variant === "forge" ? { bestOf: true } : {}),
+      ...(variant === "forge" ? { pulls: this.pullsSim().info() } : {}),
+      ...(variant === "forge" ? { prFeedback: this.prFeedbackSim().info() } : {}),
     };
     // studio-pc's disk is nearly full: once it is online the board warns (low-disk notice → Cleanup).
     const disk = variant === "forge" ? { diskFree: 412e9, diskTotal: 1000e9 } : { diskFree: 6.4e9, diskTotal: 512e9 };
@@ -542,6 +643,12 @@ export class DemoHost implements SimHost {
     this.usageTotals = { costUsd: 0, tokens: 0, input: 0, output: 0 };
     this.status = { phase: "idle", since: now, attempt: 0 };
     this.build();
+    // forge's collision radar: its worktrees whose changes meet, main moving under the redesign (./radar).
+    if (variant === "forge") this.info = { ...this.info, radar: this.radarSim().info() };
+    // forge: `assets` still runs an older omp than the host, so a message restarts it first (./freshOmp).
+    const older = variant === "forge" ? this.sims.get("assets")?.agent.omp : undefined;
+    if (older) older.version = "18.12.1";
+    this.refreshFresh();
     this.loadRng = new Rng(env.seed ^ hash(`${profile.id}:loads`));
     this.health = { ...this.health, agents: this.loads.next(this.agentsList(), this.health.cores, this.loadRng) };
     const idleShells = this.idleShells.status();
@@ -549,6 +656,9 @@ export class DemoHost implements SimHost {
     const agentMesh = this.agentChat.tickMesh();
     if (agentMesh) this.info = { ...this.info, agentMesh };
     if (idleShells) this.info = { ...this.info, idleShells };
+    // TeleFlock's recommended omp settings: forge runs on omp's default (open), studio-pc kept it a week ago.
+    if (variant === "studio") this.ompRecs.decline("task.maxRecursionDepth", this.now() - 7 * 86_400_000);
+    this.info = { ...this.info, ompRecommendations: this.ompRecs.status() };
   }
 
   now(): number {
@@ -575,6 +685,7 @@ export class DemoHost implements SimHost {
       const steps = historyFor(def);
       if (def.id === "push") steps.push({ t: "ui", ui: PUSH_ASK, then: pushAfter });
       if (def.id === "limits") steps.push({ t: "ui", ui: LIMITS_APPROVAL, then: limitsAfter });
+      if (def.id === "reconnect") steps.push(...DemoPulls.presentSteps());
       const long = def.id === "pool" ? (this.env.longTranscript ?? 0) : 0;
       if (long > 0) sim.seed(longHistory(long), from - long * 15_000, from);
       sim.seed(steps, from, to);
@@ -588,7 +699,9 @@ export class DemoHost implements SimHost {
     if (this.variant === "forge") {
       // kanban ends its turn presenting the board's test report (a `presented` notification); the director asks for a new version now and then
       this.sims.get("kanban")?.resume([...kanbanTurn(), ...boardReportSteps(1)], 2500);
-      this.sims.get("pool")?.resume(poolTurn(), 4000);
+      // `?demo&busy=N`: pool coordinates N live subagents instead (the scroll lab's load, ./busy).
+      const busy = busyKnob();
+      this.sims.get("pool")?.resume(busy > 0 ? busyTurn(busy) : poolTurn(), busy > 0 ? BUSY_BACKDATE_MS : 4000);
       // ci opens in a traced bash call's `sleep 30`, then watches the warm CI run
       this.sims.get("ci")?.resume(ciTurn(), LV_BACKDATE_MS);
       // quota waits out a 429: it is already in omp's retry wait when the demo opens, and has been quiet for 3 minutes
@@ -602,13 +715,26 @@ export class DemoHost implements SimHost {
       this.prs.set("w13", { number: 91, url: "https://github.com/demo/api-gateway/pull/91", title: "Bump Go to 1.25 and drop deprecated helpers", state: "MERGED", draft: false, createdAt: now - 3_000_000 });
       const gobump = this.wss.get("w13")?.ws.repo;
       if (gobump) gobump.ahead = 0;
+      // linear's merge request on GitLab (omp-plugins): its work committed and pushed, the pipeline runs (`gitlabView`)
+      this.sims.get("linear")?.commit();
+      const linear = this.wss.get("w18")?.ws.repo;
+      const plugins = repoByName("omp-plugins");
+      if (linear && plugins) {
+        linear.ahead = 0;
+        const headSha = `${linear.head ?? ""}${new Rng(hash("w18:head")).hex(40)}`.slice(0, 40);
+        this.prs.set("w18", { number: 23, url: prUrlOf(plugins, 23), title: "Linear tool: sync issue states from the agent's todos", state: "OPEN", draft: false, createdAt: now - 240_000, forge: "gitlab", headSha });
+      }
       this.seedActivity(defs);
       this.usageTotals = { costUsd: 18.42, tokens: 2_310_000, input: 2_080_000, output: 230_000 };
       // before parking, which parks the done chat
       if (this.chats) this.seedChats(this.chats);
       this.parking.seed();
+      this.prFeedbackSim().seed();
       this.resumes.seed();
       this.refusals.seed();
+      this.replies.seed();
+      const repliesInfo = this.replies.info();
+      if (repliesInfo) this.info = { ...this.info, replies: repliesInfo };
       this.decide.seed();
       seedOmpPrompts({ now: () => this.now(), seedSim: (def, wsId) => this.addAgent(def, wsId, this.addPane(wsId, null)) });
       seedAskForms({ now: () => this.now(), seedSim: (def, wsId) => this.addAgent(def, wsId, this.addPane(wsId, null)) });
@@ -618,6 +744,7 @@ export class DemoHost implements SimHost {
     }
     for (const id of this.sims.keys()) this.dirtyAgents.delete(id);
     this.dirtyMeta.clear();
+    this.builtAt = now;
   }
 
   private addWorkspace(repoName: string | undefined, branch: string | undefined, worktree: boolean, order: number, id?: string, shellPane = false, cwdOverride?: string, label?: string): WsModel {
@@ -632,11 +759,13 @@ export class DemoHost implements SimHost {
       shellPanes.push(`${wsId}:p2`);
     }
     const tab: Tab = { id: `${wsId}:t1`, label: "main", panes: panes.map((p, i) => ({ id: p, terminalId: `term-${p.replace(":", "-")}`, title: i === 0 ? "omp" : "zsh", cwd: path, focused: i === 0 })) };
+    // forge's tf-hostd (≥ 0.10.0) says where each repository is hosted; studio-pc's predates it
+    const forge = repo && this.variant === "forge" ? repoForge(repo) : undefined;
     const ws: Workspace = {
       id: wsId,
       label: label ?? (worktree ? slug(branch ?? "") : (repo?.name ?? path.split("/").pop() ?? "workspace")),
       cwd: path,
-      repo: repo ? { root: repo.root, name: repo.name, branch, head: new Rng(hash(path)).hex(7), dirty: 0, ahead: worktree ? 3 : 0, behind: 0, remoteUrl: repo.remote } : undefined,
+      repo: repo ? { root: repo.root, name: repo.name, branch, head: new Rng(hash(path)).hex(7), dirty: 0, ahead: worktree ? 3 : 0, behind: 0, remoteUrl: repo.remote, ...(forge ? { forge } : {}) } : undefined,
       worktree: worktree ? { path, branch, primaryWorkspaceId: primary?.ws.id } : undefined,
       tabs: [tab],
       rollup: "idle",
@@ -710,6 +839,34 @@ export class DemoHost implements SimHost {
     this.env.emit({ type: "session", hostId: this.id, agentId, ev });
   }
 
+  /** The collision radar (`./radar`), made on first use; each change goes out in `HostInfo.radar`. */
+  private radarSim(): DemoRadar {
+    return (this.radar ??= new DemoRadar({
+      now: () => this.now(),
+      hostname: () => this.info.hostname,
+      agents: () =>
+        [...this.sims.values()].map((s) => {
+          const m = this.wss.get(s.agent.workspaceId);
+          return {
+            id: s.agent.id,
+            column: s.agent.column,
+            archived: s.agent.archived,
+            chat: s.agent.chat === true,
+            stateSince: s.agent.stateSince,
+            path: m?.repo ? m.path : undefined,
+            remote: m?.repo?.remote,
+            files: s.branchFiles(),
+          };
+        }),
+      publish: (radar) => {
+        this.info = { ...this.info, radar };
+        if (!this.online) return;
+        this.rev += 1;
+        this.env.emit({ type: "hostPatch", hostId: this.id, rev: this.rev, ops: [{ op: "info", info: { ...this.info, setup: this.setup } }] });
+      },
+    }));
+  }
+
   agentChanged(agentId: string): void {
     this.dirtyAgents.add(agentId);
   }
@@ -723,6 +880,48 @@ export class DemoHost implements SimHost {
     const rank: Record<PulseKind, number> = { state: 4, token: 3, tool: 2, thinking: 1, event: 0 };
     if (!cur) this.pulses.set(agentId, { kind, n });
     else this.pulses.set(agentId, { kind: rank[kind] > rank[cur.kind] ? kind : cur.kind, n: cur.n + n });
+  }
+
+  /** PR feedback (`./prFeedback`), made on first use; each change goes out in `HostInfo.prFeedback`. */
+  private prFeedbackSim(): DemoPrFeedback {
+    return (this.prFeedback ??= new DemoPrFeedback({
+      now: () => this.now(),
+      after: (ms, fn) => this.env.clock.after(ms, fn),
+      publish: (prFeedback) => {
+        const info: HostInfo = { ...this.info, prFeedback };
+        if (!prFeedback) delete info.prFeedback;
+        this.info = info;
+        if (!this.online) return;
+        this.rev += 1;
+        this.env.emit({ type: "hostPatch", hostId: this.id, rev: this.rev, ops: [{ op: "info", info: { ...this.info, setup: this.setup } }] });
+      },
+      prompt: (agentId, text) => this.dispatch("agent.prompt", { agentId, text, images: [], delivery: "followUp" }),
+      parked: (agentId) => !!this.sims.get(agentId)?.agent.parked,
+      notify: (notification) => {
+        if (this.online) this.env.emit({ type: "notify", hostId: this.id, notification });
+      },
+      activity: (agentId, title, detail) => this.activity(agentId, "prompted", title, detail),
+    }));
+  }
+
+  /** The pull request sets (`./pulls`), made on first use; each change goes out in `HostInfo.pulls`. */
+  private pullsSim(): DemoPulls {
+    return (this.pulls ??= new DemoPulls({
+      now: () => this.now(),
+      after: (ms, fn) => this.env.clock.after(ms, fn),
+      publish: (pulls) => {
+        this.info = { ...this.info, pulls };
+        if (!this.online) return;
+        this.rev += 1;
+        this.env.emit({ type: "hostPatch", hostId: this.id, rev: this.rev, ops: [{ op: "info", info: { ...this.info, setup: this.setup } }] });
+      },
+      deliver: (agentId, text, steps) => {
+        const sim = this.ompSim(agentId);
+        if (sim.agent.state === "working") sim.followUp(text);
+        else sim.startTurn(text, { steps });
+      },
+      device: () => "this device",
+    }));
   }
 
   notify(agentId: string, kind: NotifyKind, title: string, body: string, ui?: UiRequest, actions?: Notification["actions"], id?: string): void {
@@ -982,6 +1181,8 @@ export class DemoHost implements SimHost {
     this.decide.tick();
     this.idleShells.tick();
     if (this.variant === "forge" && this.tickN % 5 === 0) this.jobsSim().tick();
+    // tf-hostd looks at the board every two seconds; edits move a worktree's index.
+    if (this.variant === "forge" && this.tickN % 20 === 0) this.radar?.tick();
     const now = this.now();
     // Pulses every tick (≤ 10 Hz).
     if (this.pulses.size) {
@@ -1127,7 +1328,7 @@ export class DemoHost implements SimHost {
         s.answer(p.request.id, { choices: rec ? [rec.id] : [], text: rec ? undefined : "Looks good, go ahead.", cancel: false, chat: false }, OTHER_DEVICE);
       }
     }
-    const review = sims.filter((s) => s.agent.column === "review" && s.agent.turns > 0 && !this.resumes.holds(s)).sort((a, b) => a.agent.stateSince - b.agent.stateSince);
+    const review = sims.filter((s) => s.agent.column === "review" && s.agent.turns > 0 && s.agent.stateSince >= this.builtAt && !this.resumes.holds(s)).sort((a, b) => a.agent.stateSince - b.agent.stateSince);
     if (review.length > 3) {
       const oldest = review[0] as AgentSim;
       if (now - oldest.agent.stateSince > 60_000) this.archive(oldest, true, OTHER_DEVICE);
@@ -1154,12 +1355,15 @@ export class DemoHost implements SimHost {
     const p = (params ?? {}) as Record<string, unknown>;
     if (method === "ai.complete") return this.aiComplete(p);
     if (method === "ai.prewarm") return { ready: true };
+    // Demo calls answer within their first request: there is never one to wait for or stop.
+    if (method === "ai.wait") throw apiError("not_found", "This host no longer has that AI call (it ended a while ago, or the host restarted)");
+    if (method === "ai.cancel") return { cancelled: false };
     // session.open takes its snapshot (and subscribes) as it answers: an event in between would
     // reach the app before the session it belongs to, and be dropped there.
     const open = method === "session.open";
     const out = open ? undefined : this.dispatch(method, p);
     // Small, realistic latency so spinners show briefly (creating a worktree takes a moment).
-    const latency = method === "worktree.create" ? 350 : method.startsWith("git.") || method.startsWith("gh.") ? 180 : 40;
+    const latency = method === "worktree.create" ? 350 : method.startsWith("git.") || method.startsWith("gh.") || method.startsWith("glab.") ? 180 : 40;
     await new Promise<void>((resolve) => this.env.clock.after(latency, resolve));
     return open ? this.dispatch(method, p) : out;
   }
@@ -1169,9 +1373,10 @@ export class DemoHost implements SimHost {
     const task = this.str(p, "task");
     const prompt = this.str(p, "prompt");
     this.str(p, "system");
-    const ms = demoAiLatency(prompt, task, typeof p.role === "string" ? p.role : undefined);
+    const role = typeof p.role === "string" ? p.role : "tiny";
+    const ms = demoAiLatency(prompt, task, role);
     await new Promise<void>((resolve) => this.env.clock.after(ms, resolve));
-    return { ...demoAiComplete(task, prompt), ms };
+    return { ...demoAiComplete(task, prompt), ms, role };
   }
 
   private sim(agentId: unknown): AgentSim {
@@ -1199,10 +1404,18 @@ export class DemoHost implements SimHost {
       if (!this.chats) throw apiError("unknown_method", `unknown method \`${method}\``);
       return this.chats.call(method, p);
     }
+    // before parking too: a Done agent's PR feedback revives it (Revive & address), as tf-hostd's does
+    if (method.startsWith("prFeedback.")) {
+      if (this.variant !== "forge") throw apiError("unknown_method", `unknown method \`${method}\``);
+      return this.prFeedbackSim().call(method, p);
+    }
+    if (method === "agent.answer" && String(p.requestId).startsWith("prfb:")) return this.prFeedbackSim().answer(p);
     const parked = this.parking.call(method, p);
     if (parked !== undefined) return parked;
     const resumed = this.resumes.call(method, p);
     if (resumed !== undefined) return resumed;
+    const replied = this.replies.call(method, p);
+    if (replied !== undefined) return replied;
     const refused = this.refusals.call(method, p);
     if (refused !== undefined) return refused;
     const toolPolicy = this.agentTools.call(method, p);
@@ -1212,6 +1425,19 @@ export class DemoHost implements SimHost {
     const searched = this.searches.call(method, p);
     if (searched !== undefined) return searched;
     if (method.startsWith("automation.")) return (this.automations ??= new DemoAutomations({ supported: this.variant === "forge", now: () => this.now(), herdrSession: this.info.herdrSession, call: (m, q) => this.dispatch(m, q) })).call(method, p);
+    if (method.startsWith("radar.")) {
+      if (this.variant !== "forge") throw apiError("unknown_method", `unknown method \`${method}\``);
+      return this.radarSim().call(method, p);
+    }
+    // Issue and pull request references (./forgeRefs): studio-pc plays a tf-hostd before 0.10.0.
+    if (method.startsWith("forge.")) {
+      if (this.variant !== "forge") throw apiError("unknown_method", `unknown method \`${method}\``);
+      return demoForge(method, p, this.now());
+    }
+    if (method.startsWith("pulls.")) {
+      if (this.variant !== "forge") throw apiError("unknown_method", `unknown method \`${method}\``);
+      return this.pullsSim().call(method, p);
+    }
     if (method.startsWith("fanout."))
       return (this.bestOf ??= new DemoBestOf({
         supported: this.variant === "forge",
@@ -1234,6 +1460,16 @@ export class DemoHost implements SimHost {
       const sim = this.ompSim(p.agentId);
       return demoDigest(sim.items, sim.meta());
     }
+    if (method === "session.vocabulary") {
+      // studio-pc plays a tf-hostd before 0.10.0: dictation there knows the app's own names only
+      if (this.variant !== "forge") throw apiError("unknown_method", `unknown method \`${method}\``);
+      return demoVocabulary(typeof p.agentId === "string" ? this.ompSim(p.agentId).items : []);
+    }
+    if (method === "session.subagentDigest") {
+      // studio-pc plays a tf-hostd before 0.10.0: hover cards summarise its subagents from the roster alone
+      if (this.variant !== "forge") throw apiError("unknown_method", `unknown method \`${method}\``);
+      return demoSubagentDigest(this.subagentTranscript(this.ompSim(p.agentId), this.str(p, "subagentId")).items);
+    }
     if (method.startsWith("jobs.") || method.startsWith("services.")) return this.jobsSim().call(method, p);
     if (method.startsWith("cleanup.idleShells")) return this.idleShells.call(method, p);
     if (method.startsWith("cleanup."))
@@ -1241,6 +1477,10 @@ export class DemoHost implements SimHost {
     if (method.startsWith("auth.")) return this.auth.call(method, p);
     if (method.startsWith("accounts.")) return this.accounts.call(method, p);
     if (method.startsWith("gh.auth") || method === "git.identity" || method === "git.setIdentity") return this.github.call(method, p);
+    if (method.startsWith("glab.")) {
+      if (!this.gitlab) throw apiError("unknown_method", `unknown method \`${method}\``);
+      return this.gitlab.call(method, p);
+    }
     if (method.startsWith("notify.")) return (this.notifyRouting ??= new DemoNotify({ supported: this.variant === "forge", now: () => this.now() })).call(method, p);
     if (method.startsWith("hostSync.")) return demoHostSync(this, () => ({ id: this.id, variant: this.variant, clock: this.env.clock, agents: () => this.agentsList(), ompVersion: () => this.info.omp?.version })).call(method, p);
     if (method.startsWith("mcp."))
@@ -1261,7 +1501,9 @@ export class DemoHost implements SimHost {
         agents: () => this.agentsList(),
         ompVersion: () => this.info.omp?.version,
         folderExists: (path) => this.isDir(path),
+        upload: (id) => this.uploads?.finishedFile(id),
       })).call(method, p);
+    if (method.startsWith("rules.")) return this.rulesSim().call(method, p);
     switch (method) {
       case "state.get":
         return this.hostState();
@@ -1339,6 +1581,8 @@ export class DemoHost implements SimHost {
       }
       case "agent.setPlan": {
         const sim = this.ompSim(p.agentId);
+        // As hostd ≥ 0.10.0: omp ≥ 19.6's precise mode excludes plan mode.
+        if (p.on && sim.precise) throw apiError("unsupported", "Precise mode is on", { hint: "Leave it first (/precise): plan and precise modes exclude each other" });
         sim.mode = p.on ? "plan" : "normal";
         this.control(sim, p.on ? "Plan mode on" : "Plan mode off");
         return {};
@@ -1477,6 +1721,10 @@ export class DemoHost implements SimHost {
         this.closePaneIn(m, paneId);
         return {};
       }
+      case "pane.closeOrAsk":
+      case "tab.closeOrAsk":
+      case "workspace.closeOrAsk":
+        return this.closeOrAsk(method.split(".")[0] as "pane" | "tab" | "workspace", this.str(p, "id"), Boolean(p.stop));
       case "worktree.list":
         return this.worktreeList(this.str(p, "cwd"));
       case "worktree.create":
@@ -1508,7 +1756,7 @@ export class DemoHost implements SimHost {
       case "gh.prCreate":
         return this.prCreate(p);
       case "gh.prMerge":
-        return this.prMerge(this.str(p, "cwd"));
+        return this.prMerge(p);
       case "term.open":
         return this.termOpen(p);
       case "term.resize": {
@@ -1546,7 +1794,11 @@ export class DemoHost implements SimHost {
       case "omp.settings":
         return this.ompSettings.get();
       case "omp.settingsSet":
-        return this.ompSettings.set(p.changes);
+        return this.ompRecs.settingsChanged(this.ompSettings.set(p.changes));
+      case "omp.recommendApply":
+        return this.ompRecs.apply(String(p.key));
+      case "omp.recommendDecline":
+        return this.ompRecs.decline(String(p.key));
       case "omp.settingValues":
         return this.ompSettings.values(p.keys);
       case "host.sessions":
@@ -1582,11 +1834,54 @@ export class DemoHost implements SimHost {
 
   private prompt(p: Record<string, unknown>): unknown {
     const sim = this.ompSim(p.agentId);
+    // A restart onto the host's newer omp runs: this message follows it, as tf-hostd's do.
+    const restarting = this.restarts.get(sim.agent.id);
+    if (restarting) return restarting.then(() => this.prompt(p));
     if (!sim.caps.prompt) throw apiError("permission_denied", "Prompting is disabled for this session (read-only link)", { hint: "Open the terminal to type directly" });
     const text = this.str(p, "text").trim();
     if (!text) throw apiError("invalid_params", "Empty prompt");
-    const delivery = typeof p.delivery === "string" ? p.delivery : "auto";
     if (sim.agent.state === "blocked") throw apiError("agent_blocked", `${sim.agent.name} is waiting for an answer`, { hint: "Answer the pending question first" });
+    const fresh = sim.agent.omp?.fresh;
+    if (fresh && this.tools.status().restartIdle === true && demoIdle(sim.agent)) return this.restartFirst(sim, fresh, p);
+    return this.deliverPrompt(sim, p);
+  }
+
+  /** `OmpInfo.fresh` of every omp agent (./freshOmp): what a message would restart it onto. */
+  private refreshFresh(): void {
+    const enabled = this.tools.status().restartIdle === true;
+    for (const sim of this.sims.values()) {
+      const o = sim.agent.omp;
+      if (!o || this.restarts.has(sim.agent.id)) continue;
+      const fresh = demoFresh(sim.agent, this.info.omp?.version, enabled);
+      if (fresh?.ompFrom === o.fresh?.ompFrom && fresh?.ompTo === o.fresh?.ompTo) continue;
+      sim.agent.omp = { ...o, fresh };
+      this.agentChanged(sim.agent.id);
+    }
+  }
+
+  /** tf-hostd's restart onto the host's newer omp before a message (./freshOmp), then the message. */
+  private restartFirst(sim: AgentSim, fresh: FreshOmp, p: Record<string, unknown>): Promise<unknown> {
+    const id = sim.agent.id;
+    const o = sim.agent.omp;
+    if (o) sim.agent.omp = restartingOmp(o, fresh, this.now());
+    this.agentChanged(id);
+    const done = new Promise<void>((resolve) =>
+      this.env.clock.after(RESTART_MS, () => {
+        const cur = sim.agent.omp;
+        if (cur) sim.agent.omp = restartedOmp(cur, fresh, this.now());
+        this.restarts.delete(id);
+        this.activity(id, "started", `Restarted on omp ${fresh.ompTo}`, `omp ${fresh.ompFrom} → ${fresh.ompTo}, before your message`);
+        this.agentChanged(id);
+        resolve();
+      }),
+    );
+    this.restarts.set(id, done);
+    return done.then(() => this.deliverPrompt(sim, p));
+  }
+
+  private deliverPrompt(sim: AgentSim, p: Record<string, unknown>): unknown {
+    const text = this.str(p, "text").trim();
+    const delivery = typeof p.delivery === "string" ? p.delivery : "auto";
     const onto = rebaseTarget(text);
     if (sim.agent.state === "working") {
       if (delivery === "followUp") sim.followUp(text);
@@ -1754,9 +2049,23 @@ export class DemoHost implements SimHost {
         this.control(sim, `Fast mode ${sim.fast ? "on" : "off"}`);
         break;
       case "plan":
+        if (sim.precise) {
+          this.control(sim, "Exit precise mode first.");
+          break;
+        }
         sim.mode = sim.mode === "plan" ? "planPaused" : sim.mode === "planPaused" ? "normal" : "plan";
         this.control(sim, `Plan mode: ${sim.mode}`);
         if (arg && sim.mode === "plan") sim.startTurn(arg);
+        break;
+      case "precise":
+        // omp ≥ 19.6: exclusive with plan and goal modes.
+        if (sim.mode !== "normal" || sim.goal) {
+          this.control(sim, `Exit ${sim.goal ? "goal" : "plan"} mode first.`);
+          break;
+        }
+        sim.precise = !sim.precise;
+        this.control(sim, `Precise mode ${sim.precise ? "enabled" : "disabled"}.`);
+        if (arg && sim.precise) sim.startTurn(arg);
         break;
       case "compact":
         sim.compact(arg || undefined);
@@ -1786,6 +2095,15 @@ export class DemoHost implements SimHost {
         if (sim.busy) sim.followUp(arg);
         else sim.startTurn(arg);
         break;
+      case "omfg": {
+        // omp forges a rule from the complaint, shows it in its question of where to save it, saves it (`./rules`).
+        this.control(sim, `Ran ${command}`);
+        if (!arg || sim.busy) break;
+        const cwd = sim.agent.cwd && sim.agent.cwd !== HOME ? sim.agent.cwd : undefined;
+        sim.resume(omfgSteps(arg, { project: cwd, home: HOME, save: (at, name, text) => this.rulesSim().omfgSave(at, cwd, name, text) }), 0, true);
+        sim.setState("working");
+        break;
+      }
       case "":
         // Prompt templates, skills and extension commands expand into a prompt.
         if (sim.busy) sim.steer(command);
@@ -2205,16 +2523,39 @@ export class DemoHost implements SimHost {
   }
 
   /**
+   * tf-hostd's one Close (`ops/workspace/close.rs`, §3.5 "Closing"): an agent's own pane is refused; with something
+   * running (an agent of a tab or workspace, a program in a shell) it answers `confirm` naming it unless `stop`; then
+   * it closes, a repository's main checkout alone (`closePaneIn`), its worktrees staying open.
+   */
+  private closeOrAsk(kind: "pane" | "tab" | "workspace", id: string, stop: boolean): CloseResult {
+    const m = [...this.wss.values()].find((x) => (kind === "workspace" ? x.ws.id === id : x.ws.tabs.some((t) => (kind === "tab" ? t.id === id : t.panes.some((pp) => pp.id === id)))));
+    if (!m) return { outcome: "gone" };
+    const panes = m.ws.tabs.flatMap((t) => t.panes.filter((pp) => kind === "workspace" || (kind === "tab" ? t.id === id : pp.id === id)));
+    const agentOf = (paneId: string) => [...this.sims.values()].find((s) => s.agent.paneId === paneId)?.agent.name;
+    const agents = panes.map((pp) => agentOf(pp.id)).filter((a): a is string => !!a);
+    if (kind === "pane" && agents[0]) throw apiError("busy", `${agents[0]} is working in this pane.`, { hint: "Stop it or mark it done from its card." });
+    // a demo shell's program runs until Ctrl+C returns it to zsh (`./shells`)
+    const running = panes.filter((pp) => !agentOf(pp.id) && pp.process && pp.process !== "zsh").map((pp) => pp.title ?? pp.process ?? "");
+    if (!stop && (agents.length || running.length)) return { outcome: "confirm", running, agents };
+    for (const pp of panes) {
+      for (const tab of m.ws.tabs) for (const x of tab.panes) if (x.id === pp.id) x.agentId = undefined;
+      if (this.wss.has(m.ws.id)) this.closePaneIn(m, pp.id);
+    }
+    return { outcome: "closed" };
+  }
+
+  /**
    * herdr semantics: closing a pane kills its process (agent included); an emptied tab goes away,
-   * and closing the last pane of a workspace closes the workspace (refused for a primary with
-   * linked worktrees, like `workspace.close` without `group`).
+   * and closing the last pane of a workspace closes the workspace. A repository's main checkout
+   * closes alone, the way tf-hostd closes it (`ops/workspace/close.rs`): the linked worktree
+   * workspaces grouped under it stay open, no longer grouped under anything.
    */
   private closePaneIn(m: WsModel, paneId: string): void {
     const total = m.ws.tabs.reduce((n, t) => n + t.panes.length, 0);
     if (total <= 1) {
-      const linked = this.linkedOf(m);
-      if (linked.length) {
-        throw apiError("herdr_error", `workspace_group_close_required: closing the last pane closes ${m.ws.label}, which has ${linked.length} linked worktree workspace(s)`, { hint: "Close the whole workspace group instead" });
+      for (const l of this.linkedOf(m)) {
+        if (l.ws.worktree) l.ws.worktree = { ...l.ws.worktree, primaryWorkspaceId: undefined };
+        this.dirtyWs.add(l.ws.id);
       }
       this.closeWs(m);
       return;
@@ -2238,11 +2579,13 @@ export class DemoHost implements SimHost {
 
   private workspaceClose(p: Record<string, unknown>): unknown {
     const m = this.wsModel(p.workspaceId);
-    const linked = this.linkedOf(m);
-    if (linked.length && !p.group) {
-      throw apiError("herdr_error", `workspace_group_close_required: ${m.ws.label} has ${linked.length} linked worktree workspace(s)`, { hint: "Close the whole group, or close the linked worktrees first" });
-    }
-    for (const l of linked) this.closeWs(l);
+    // Without `group` a main checkout closes alone (tf-hostd ≥ 0.10.0): its worktrees stay open.
+    if (p.group) for (const l of this.linkedOf(m)) this.closeWs(l);
+    else
+      for (const l of this.linkedOf(m)) {
+        if (l.ws.worktree) l.ws.worktree = { ...l.ws.worktree, primaryWorkspaceId: undefined };
+        this.dirtyWs.add(l.ws.id);
+      }
     this.closeWs(m);
     return {};
   }
@@ -2516,6 +2859,8 @@ export class DemoHost implements SimHost {
     const rev = this.str(p, "rev");
     const path = this.str(p, "path");
     if (path.includes("\\") || path.split("/").some((c) => c === "" || c === "." || c === "..")) throw apiError("invalid_params", `\`${path}\` is not a path inside the repository`);
+    const pulled = this.pulls?.show(rev, path);
+    if (pulled) return pulled;
     const read = demoMediaRead(path, "before", typeof p.offset === "number" ? p.offset : 0, typeof p.maxBytes === "number" ? p.maxBytes : undefined);
     if (!read) throw apiError("not_found", `\`${path}\` is not in \`${rev}\``);
     return read;
@@ -2560,40 +2905,68 @@ export class DemoHost implements SimHost {
     const sim = pr.fixAgent ? this.sims.get(pr.fixAgent) : undefined;
     const ended = sim?.agent.omp?.lastTurnEndedAt;
     const fixedAt = pr.fixAt !== undefined && ended !== undefined && ended > pr.fixAt && !sim?.busy ? ended : undefined;
-    return demoPrView(pr, this.now(), fixedAt);
+    const view = demoPrView(pr, this.now(), fixedAt);
+    return pr.forge === "gitlab" ? gitlabView(view, pr, this.now()) : view;
   }
 
+  /** `gh.prStatus`: on a GitLab repository (omp-plugins) glab's merge request, and the forge even without one. */
   private prStatus(cwd: string): unknown {
     const abs = this.resolve(cwd);
     const parked = this.parkedPrs.get(abs);
     // a parked agent's worktree has no workspace any more: its PR is known by path
-    if (parked && ![...this.wss.values()].some((m) => m.path === abs)) return { pr: this.prView(parked) };
+    if (parked && ![...this.wss.values()].some((m) => m.path === abs)) return { pr: this.prView(parked), ...(parked.forge === "gitlab" ? { forge: parked.forge } : {}) };
     const m = this.wsForCwd(cwd);
     const pr = this.prs.get(m.ws.id);
-    return pr ? { pr: this.prView(pr) } : {};
+    const forge = m.repo && repoForge(m.repo) === "gitlab" ? { forge: "gitlab" as const } : {};
+    return pr ? { pr: this.prView(pr), ...forge } : forge;
   }
 
   private prCreate(p: Record<string, unknown>): unknown {
     const m = this.wsForCwd(this.str(p, "cwd"));
-    if (!m.ws.worktree) throw apiError("gh_error", "pull request create failed: head branch is the default branch", { hint: "Create the PR from a feature branch" });
-    if (this.prs.has(m.ws.id)) throw apiError("gh_error", `a pull request for branch "${m.ws.repo?.branch}" already exists`);
+    const gitlab = !!m.repo && repoForge(m.repo) === "gitlab";
+    if (gitlab) {
+      if (!m.ws.worktree) throw apiError("glab_error", "could not create merge request: the source branch is the target branch", { hint: "Create the MR from a feature branch" });
+      const open = this.prs.get(m.ws.id);
+      if (open) throw apiError("glab_error", `Another open merge request already exists for this source branch: !${open.number}`, { hint: "A merge request for this branch already exists." });
+    } else {
+      if (!m.ws.worktree) throw apiError("gh_error", "pull request create failed: head branch is the default branch", { hint: "Create the PR from a feature branch" });
+      if (this.prs.has(m.ws.id)) throw apiError("gh_error", `a pull request for branch "${m.ws.repo?.branch}" already exists`);
+    }
     const num = this.nextPr++;
+    const url = m.repo ? prUrlOf(m.repo, num) : `https://github.com/demo/repo/pull/${num}`;
+    const forge = gitlab ? { forge: "gitlab" as const, headSha: `${m.ws.repo?.head ?? ""}${this.rng.hex(40)}`.slice(0, 40) } : {};
     // The hero branch's first CI run fails (lint + a reduced-motion test): Review offers "Make it green".
-    const pr: DemoPr = { number: num, url: `${m.repo?.remote.replace("git@github.com:", "https://github.com/").replace(/\.git$/, "")}/pull/${num}`, title: this.str(p, "title"), state: "OPEN", draft: Boolean(p.draft), mergeable: false, createdAt: this.now(), ...(m.ws.id === "w9" ? { problem: "checks" as const } : {}) };
+    const pr: DemoPr = { number: num, url, title: this.str(p, "title"), state: "OPEN", draft: Boolean(p.draft), mergeable: false, createdAt: this.now(), ...forge, ...(m.ws.id === "w9" ? { problem: "checks" as const } : {}) };
     this.prs.set(m.ws.id, pr);
     const agent = [...this.sims.values()].find((s) => s.agent.workspaceId === m.ws.id);
-    this.activity(agent?.agent.id ?? "", "committed", `PR #${num} opened`, pr.title);
+    const w = forgeWords(pr.forge);
+    this.activity(agent?.agent.id ?? "", "committed", `${w.short} ${w.ref(num)} opened`, pr.title);
     return this.prView(pr);
   }
 
-  private prMerge(cwd: string): unknown {
-    const m = this.wsForCwd(cwd);
+  /** `gh.prMerge`: GitLab (glab, as tf-hostd) merges or squashes only, and only the head the app showed. */
+  private prMerge(p: Record<string, unknown>): unknown {
+    const m = this.wsForCwd(this.str(p, "cwd"));
     const pr = this.prs.get(m.ws.id);
-    if (!pr) throw apiError("gh_error", "no pull requests found for this branch");
-    if (this.now() - pr.createdAt < 10_000) throw apiError("gh_error", "Pull request is not mergeable: required checks are pending", { retryable: true });
+    if (m.repo && repoForge(m.repo) === "gitlab") {
+      if (p.method === "rebase") {
+        throw apiError("invalid_params", "GitLab merges with a merge commit or a squash", { hint: "Pick Merge or Squash: the project's merge method (merge commit, semi-linear, fast-forward) decides the rest." });
+      }
+      if (!pr || pr.state !== "OPEN") throw apiError("glab_error", "there is no open merge request for this branch", { hint: "Create one first." });
+      if (typeof p.head === "string" && p.head && pr.headSha && p.head !== pr.headSha) {
+        throw apiError("glab_error", `SHA does not match HEAD of source branch: ${pr.headSha}`, { hint: "The branch moved since you looked: read it again before merging." });
+      }
+      if ((this.prView(pr).checks?.pending ?? 0) > 0) {
+        throw apiError("glab_error", "405 Method Not Allowed: the pipeline must succeed", { hint: "GitLab can't merge it yet: conflicts, a pipeline that must pass, missing approvals, unresolved threads, or a rebase the project needs." });
+      }
+    } else {
+      if (!pr) throw apiError("gh_error", "no pull requests found for this branch");
+      if (this.now() - pr.createdAt < 10_000) throw apiError("gh_error", "Pull request is not mergeable: required checks are pending", { retryable: true });
+    }
     pr.state = "MERGED";
     const agent = [...this.sims.values()].find((s) => s.agent.workspaceId === m.ws.id);
-    this.activity(agent?.agent.id ?? "", "committed", `PR #${pr.number} merged`, pr.title);
+    const w = forgeWords(pr.forge);
+    this.activity(agent?.agent.id ?? "", "committed", `${w.short} ${w.ref(pr.number)} merged`, pr.title);
     return {};
   }
 
@@ -2777,6 +3150,12 @@ export class DemoHost implements SimHost {
       ? { ...this.setup, applying, failed: [...(this.setup.failed ?? []), { id, error }] }
       : { ...this.setup, applying, issues: this.setup.issues.filter((i) => i.id !== id) };
     this.publishSetup();
+  }
+
+  /** Host setup's GitHub items, then GitLab's with the board's forges (tf-hostd's order). */
+  private gitItems(setup: SetupStatus): SetupStatus {
+    const github = this.github.applyTo(setup);
+    return this.gitlab ? this.gitlab.applyTo(github, ["github", "gitlab"]) : github;
   }
 
   private publishSetup(): void {

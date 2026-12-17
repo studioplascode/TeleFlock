@@ -1,6 +1,6 @@
 import { useEffect, useRef, useState } from "react";
 import { core, toApiError, useHosts } from "@/core";
-import type { ApiError, Automation, AutomationDraft, AutomationList, SchedulePreview } from "@/core/gen";
+import type { ApiError, Automation, AutomationDraft, AutomationList, GlabAuthStatus, SchedulePreview } from "@/core/gen";
 import { ghLogin } from "@/features/hosts/github";
 import { useHostQuery } from "@/features/workspace/shared/useHostQuery";
 
@@ -62,7 +62,7 @@ export function useAutomations(hostId: string | undefined): AutomationsQuery {
 
 /**
  * The editable draft of a saved automation: everything it saved (the card's switch flips `enabled` on it), its
- * `worktreeMode` too where the host sent one (hosts ≥ 0.9.7), and its `triggers` where the host sent them (hosts ≥ 0.9.11;
+ * `worktreeMode` too where the host sent one (hosts ≥ 0.9.7), and its `triggers` where the host sent them (hosts ≥ 0.10.0;
  * one without triggers sends none, and its `schedule` "" keeps it so).
  */
 export function toDraft(a: Automation): AutomationDraft {
@@ -94,6 +94,17 @@ export function useGhLogin(hostId: string, wanted: boolean): { login?: string; s
   const q = useHostQuery(hostId, "gh.authStatus", wanted ? {} : null);
   const login = q.data && ghLogin(q.data);
   return { login, signedOut: !!q.data && !login };
+}
+
+/**
+ * Who `@me` is for a GitLab trigger on `host` (gitlab.com's when it names none), from `glab.authStatus`: the username of
+ * glab's working account there (else its first working one), `signedOut` when glab has none that works, `missing` when
+ * glab is not installed; none of them while unknown (not asked yet, or a tf-hostd before 0.10.0).
+ */
+export function glabLogin(s: GlabAuthStatus | undefined, host = "gitlab.com"): { login?: string; signedOut: boolean; missing: boolean } {
+  const ok = s?.accounts.filter((a) => a.ok) ?? [];
+  const login = (ok.find((a) => a.host === host) ?? ok[0])?.login;
+  return { login, signedOut: !!s?.installed && !login, missing: s?.installed === false };
 }
 
 export interface PreviewState {

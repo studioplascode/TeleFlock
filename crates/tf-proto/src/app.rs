@@ -125,6 +125,12 @@ wire_struct! {
         pub hostd_version: Option<String>,
         /// Unconfirmed host key (phase `hostKey`).
         pub host_key: Option<HostKeyInfo>,
+        /// The connection goes through Tailscale in TeleFlock (the Android app's own Tailscale
+        /// node, `tailnet.*`), not the device's network. Absent: the device's network.
+        pub app_tailnet: Option<bool>,
+        /// Android: parked while TeleFlock is in the background (phase `offline`); it connects
+        /// again by itself when the app is back. Absent otherwise.
+        pub paused: Option<bool>,
     }
 }
 
@@ -140,8 +146,36 @@ wire_enum! {
 }
 
 wire_struct! {
+    /// This device's power source (`app.power`, `AppEvent::Power`; apps ≥ 0.10.0), read by the
+    /// app core where the system tells it: the desktop apps on Windows, macOS and Linux. The
+    /// animation level follows it with [`Settings::motion_on_battery`]. A core that cannot tell
+    /// (the devserver, whose page may run on another device; the Android app) answers
+    /// `app.power` with `unsupported`, and the page asks its browser instead.
+    pub struct PowerState {
+        /// A battery powers this device (laptop, phone, a desktop's UPS); not a mouse's or a
+        /// headset's.
+        pub has_battery: bool,
+        /// It runs on that battery now: no charger connected.
+        pub on_battery: bool,
+        /// The system's battery saver is on: Windows battery or energy saver, macOS Low Power
+        /// Mode, Linux's power-saver profile (power-profiles-daemon). Absent: this system does
+        /// not say.
+        pub saver: Option<bool>,
+    }
+}
+
+wire_struct! {
     pub struct Settings {
+        /// The animation level; with [`Settings::motion_on_battery`], the level while the device
+        /// is plugged in.
         pub motion: MotionPref,
+        /// The animation level while the device runs on battery (Settings → Appearance →
+        /// Animation, "Depends on power", offered where a battery is reported; apps ≥ 0.10.0).
+        /// Absent: `motion` whatever powers the device.
+        pub motion_on_battery: Option<MotionPref>,
+        /// With `motion_on_battery`: the system's battery saver ([`PowerState::saver`]) counts as
+        /// running on battery, plugged in or not. Absent: on.
+        pub motion_saver: Option<bool>,
         pub notify_needs: bool,
         pub notify_finished: bool,
         pub notify_errors: bool,
@@ -152,8 +186,12 @@ wire_struct! {
         /// `HH:MM` local time; notifications are silent between start and end.
         pub quiet_start: Option<String>,
         pub quiet_end: Option<String>,
-        /// Android: keep host connections alive in a foreground service while backgrounded.
-        pub keep_alive: bool,
+        /// Android: Keep me posted. On: TeleFlock stays connected in the background (a foreground
+        /// service with a silent, minimized notification), so agents' notifications arrive while
+        /// the app is closed. Off: connections end 30 s after the app leaves the screen. Absent:
+        /// off (the app core loads a saved `keepAlive` of apps before 0.10.0 into it).
+        #[serde(default)]
+        pub keep_posted: bool,
         pub terminal_font_size: u16,
         pub default_model: Option<String>,
         pub default_thinking: Option<ThinkingLevel>,
@@ -282,7 +320,11 @@ wire_struct! {
         pub wsl: bool,
         pub tunnels: bool,
         pub notifications: bool,
-        pub keep_alive: bool,
+        /// Keep me posted (`Settings::keep_posted`) works here (Android).
+        pub keep_posted: bool,
+        /// Tailscale in TeleFlock (`tailnet.*`, Android): this app core can run its own Tailscale
+        /// node. `TailnetStatus.state` says whether it can now.
+        pub tailnet: bool,
     }
 }
 
@@ -403,6 +445,9 @@ pub enum AppEvent {
     OpenPresented { host_id: String, agent_id: String, name: String },
     /// Tray / notification "Answer next": the frontend opens the Answer-next HUD.
     AnswerNext,
+    /// Tray "Before you go…": the frontend opens the Before you go sheet (what could stall while
+    /// the user is away, and Away until).
+    BeforeYouGo,
     /// Self-update progress (emitted by the app shell; `app.updateStatus` returns the same).
     Update { status: UpdateStatus },
     /// On-device dictation models and choices changed: a download progressed (at most ~4 times a
@@ -411,4 +456,10 @@ pub enum AppEvent {
     Dictation { state: crate::dictation::DictationState },
     /// An event of the live dictation session the page named `session` in `dictation.start`.
     DictationSession { session: String, event: crate::dictation::DictationEvent },
+    /// This device's power source changed (`app.power` returns the same; part of the replay on
+    /// cores that read it).
+    Power { power: PowerState },
+    /// Tailscale in TeleFlock changed (`tailnet.status` returns the same; part of the replay on
+    /// cores with `AppCapabilities.tailnet`).
+    Tailnet { status: crate::tailnet::TailnetStatus },
 }

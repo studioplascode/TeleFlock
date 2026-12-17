@@ -109,7 +109,7 @@ fn parse_version(first_line: &str) -> Option<String> {
     Some(v.to_string())
 }
 
-fn version_at_least(v: &str, min: (u32, u32, u32)) -> Option<bool> {
+pub(crate) fn version_at_least(v: &str, min: (u32, u32, u32)) -> Option<bool> {
     let mut parts = v.trim_start_matches('v').split(['.', '-', '+']).map(|p| p.parse::<u32>());
     let major = parts.next()?.ok()?;
     let minor = parts.next()?.ok()?;
@@ -346,12 +346,12 @@ async fn auth_entries(bin: &Path, env: &[(&str, &str)], version: Option<&str>) -
 }
 
 /// git hands HTTPS credentials to gh (`gh auth setup-git` added `!gh auth git-credential` as a
-/// `credential.<url>.helper`).
+/// `credential.<url>.helper`; glab's helper doesn't count).
 async fn credential_helper(extra: &[(&str, &str)]) -> bool {
     let Some(git) = resolve_bin("git") else { return false };
     let env = env_with(GIT_ENV, extra);
     match run_cmd(&git, &["config", "--global", "--get-regexp", r"^credential\..*helper$"], None, &env, None, LOCAL_TIMEOUT).await {
-        Ok(out) if out.ok() => out.stdout_str().lines().any(|l| l.contains("auth git-credential")),
+        Ok(out) if out.ok() => out.stdout_str().lines().any(|l| l.split_once(' ').is_some_and(|(_, v)| crate::forge::cli::helper_runs(v, "gh"))),
         _ => false,
     }
 }
@@ -669,8 +669,9 @@ fn done_message(host: &str, login: Option<&str>, plain_text: bool, git: Option<R
     msg
 }
 
-/// gh's host names: `github.com`, `ghe.example.com[:port]`.
-fn check_host(h: &str) -> Result<String, ApiError> {
+/// A forge host name as gh and glab take it (`github.com`, `gitlab.example.com[:port]`),
+/// lowercased; `Err` with the lowercased text otherwise.
+pub(crate) fn host_name(h: &str) -> Result<String, String> {
     let h = h.trim().to_ascii_lowercase();
     let (name, port) = match h.rsplit_once(':') {
         Some((n, p)) => (n, Some(p)),
@@ -680,7 +681,12 @@ fn check_host(h: &str) -> Result<String, ApiError> {
         && name.len() <= 253
         && name.split('.').all(|l| !l.is_empty() && !l.starts_with('-') && !l.ends_with('-') && l.chars().all(|c| c.is_ascii_alphanumeric() || c == '-'));
     let port_ok = port.is_none_or(|p| p.parse::<u16>().is_ok_and(|p| p > 0));
-    if name_ok && port_ok { Ok(h) } else { Err(ApiError::new("invalid_params", format!("hostname: `{h}` is not a GitHub host name"))) }
+    if name_ok && port_ok { Ok(h) } else { Err(h) }
+}
+
+/// gh's host names: `github.com`, `ghe.example.com[:port]`.
+fn check_host(h: &str) -> Result<String, ApiError> {
+    host_name(h).map_err(|h| ApiError::new("invalid_params", format!("hostname: `{h}` is not a GitHub host name")))
 }
 
 /// What a sign-in runs with.

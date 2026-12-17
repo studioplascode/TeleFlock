@@ -3,4 +3,4 @@
 /**
  * The trigger kinds a host offers (`AutomationList.triggerKinds`).
  */
-export type AutomationTriggerKind = "schedule" | "once" | "github" | "api";
+export type AutomationTriggerKind = "schedule" | "once" | "github" | "gitlab" | "api";

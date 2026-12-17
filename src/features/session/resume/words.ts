@@ -210,11 +210,17 @@ export function badgeText(ar: AutoResume, now: number, o: TicketOptions = {}): s
 
 /**
  * Why a retry found nothing to run, from what the board knows of the agent. `refused`: its last turn ended on a provider
- * refusal, which omp cannot retry (the turn is gone from its context).
+ * refusal, which omp cannot retry (the turn is gone from its context). A working agent had no provider request in flight
+ * to restart either (omp's F5 mid-request, `OmpInfo.requestRestart`), or its omp can't restart one.
  */
-export function nothingReason(agent: { column: string; needs?: unknown } | undefined, refused = false): string {
+export function nothingReason(agent: F5Facts | undefined, refused = false): string {
   if (!agent) return "The agent isn't on this host anymore.";
-  if (agent.column === "running") return "It's working right now.";
+  if (agent.column === "running") {
+    const tool = agent.live?.tool?.name;
+    if (tool) return `It's running ${tool}, not waiting on the provider.`;
+    if (agent.omp?.retry) return "omp tries the provider again by itself.";
+    return "It's working right now.";
+  }
   if (agent.needs) return "It's waiting for your answer.";
   if (refused) return "It ended on a provider refusal, which omp can't retry. Switch to another model to continue it.";
   return "Its last turn neither failed nor was stopped.";
@@ -223,8 +229,66 @@ export function nothingReason(agent: { column: string; needs?: unknown } | undef
 /** The toast for a retry's answer; none when it simply started (the agent visibly runs again). */
 export function retryToast(r: RetryResult, why: string): { title: string; description?: string; status: "done" | "idle" } | null {
   if (r.via === "command") return { title: "Sent /retry to omp", description: "omp runs the last turn again if it failed or was stopped.", status: "done" };
+  // omp's F5 mid-request: the agent works on, so say it took.
+  if (r.via === "request") {
+    return r.started
+      ? { title: "Restarted the request", description: "omp sends it to the provider again.", status: "done" }
+      : { title: "Already restarting", description: "omp is aborting the request to send it again.", status: "idle" };
+  }
   if (!r.started) return { title: "Nothing to resume", description: why, status: "idle" };
   return null;
+}
+
+// ───────────────── omp's F5 from a menu, and mid-request (`OmpInfo.retryable`, `OmpInfo.requestRestart`) ─────────────────
+
+/** What the F5 helpers read of an agent (an `AgentView` has it). */
+export interface F5Facts {
+  column: string;
+  needs?: unknown;
+  autoResume?: unknown;
+  parked?: unknown;
+  live?: { lastEventAt?: number; tool?: { name: string } };
+  omp?: { link: string; retryable?: boolean; requestRestart?: boolean; retry?: unknown; jobs?: { waiting?: unknown }; turnStartedAt?: number };
+}
+
+/** Silence from which a session offers to restart its request in flight: omp's connection line warns from 30 s without data. */
+export const STALL_AFTER_MS = 30_000;
+
+/**
+ * Since when the agent's provider request has sent nothing (its last event), while omp's F5 can restart it: the agent
+ * works and waits on the provider (no tool runs, nothing is asked, no background job or retry wait of omp's own holds it),
+ * and its session's bridge restarts requests (`OmpInfo.requestRestart`). Undefined otherwise.
+ */
+export function stalledSince(a: F5Facts | undefined): number | undefined {
+  const omp = a?.omp;
+  if (!a || !omp?.requestRestart || omp.link !== "live" || a.column !== "running") return undefined;
+  if (a.needs || a.autoResume || a.parked || a.live?.tool || omp.retry || omp.jobs?.waiting) return undefined;
+  return a.live?.lastEventAt ?? omp.turnStartedAt;
+}
+
+/**
+ * What a menu (card, sidebar row) offers as omp's F5 for the agent: `resume` its failed or stopped turn (the host says
+ * there is one, `OmpInfo.retryable`), `restart` the request that sent nothing for `STALL_AFTER_MS`, or nothing (an
+ * auto-resume ticket offers Resume now itself).
+ */
+export function f5Offer(a: F5Facts | undefined, now: number): "resume" | "restart" | null {
+  if (!a?.omp || a.omp.link !== "live" || a.autoResume || a.needs || a.parked) return null;
+  if (a.column !== "running") return a.omp.retryable === true ? "resume" : null;
+  const since = stalledSince(a);
+  return since !== undefined && now - since >= STALL_AFTER_MS ? "restart" : null;
+}
+
+/** The stall strip's line: "No data from the provider for 0:45". */
+export function stallText(silentMs: number): string {
+  return `No data from the provider for ${countdown(silentMs)}`;
+}
+
+/** Its tooltip: what the silence is, and what F5 does about it. */
+export function stallDetail(silentMs: number): string[] {
+  return [
+    `omp is waiting on the provider, which has sent nothing for ${countdown(silentMs)}.`,
+    "Restart request (F5) fails it as a stalled stream, and omp sends it again by itself; a model that was still thinking starts over.",
+  ];
 }
 
 /** The toast after Don't auto-resume / Don't auto-continue: the ticket stays, waiting for a hand. */

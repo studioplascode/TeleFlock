@@ -1,4 +1,5 @@
-import type { UsageSpan, WrappedModel, WrappedPr, WrappedReport, WrappedSubagent } from "@/core/gen";
+import { forgeWords, prForge } from "@/core/forge";
+import type { Forge, UsageSpan, WrappedModel, WrappedPr, WrappedReport, WrappedSubagent } from "@/core/gen";
 import { formatCompact } from "@/design/lib/format";
 
 /*
@@ -11,7 +12,8 @@ import { formatCompact } from "@/design/lib/format";
  * - Lines changed: added + removed lines of your non-merge commits in the week, in the
  *   repositories the agents worked in (lock files and GitHub's merge commits left out); a commit
  *   two hosts both have counts once.
- * - PRs merged: your pull requests merged in the week in those repositories (gh on each host).
+ * - PRs merged: your pull requests merged in the week in those repositories (gh on each host), and your
+ *   merge requests in the GitLab ones (glab, hosts ≥ 0.10.0).
  * - Longest overnight streak: the longest stretch with an agent working (pauses ≤ 10 min) that
  *   ran through part of a night (00:00–06:00 local).
  * - Fastest model: the highest average output speed (omp's tokens/s per request) among models
@@ -93,11 +95,16 @@ export interface WrappedFacts {
   removed: number;
   /** Most changed first. */
   repos: RepoLines[];
-  /** `null`: no host could ask GitHub. Newest first. */
+  /** `null`: no host could ask GitHub (or GitLab). Newest first. */
   prs: WrappedPr[] | null;
-  /** Why something is missing (gh, unreadable repositories), once each. */
+  /**
+   * The forges the merged requests came from or the notes say could not answer, GitHub first: the card names
+   * them ("Asking GitHub and GitLab…"). Empty: none said (GitHub's words then).
+   */
+  forges: Forge[];
+  /** Why something is missing (gh, glab, unreadable repositories), once each. */
   notes: string[];
-  /** A host still asks git or GitHub. */
+  /** A host still asks git, GitHub or GitLab. */
   pending: boolean;
   /** A host's omp index is syncing: figures may still grow. */
   indexing: boolean;
@@ -107,7 +114,7 @@ export interface WrappedFacts {
 
 /** Adds the hosts' answers up; `hosts[i]` names `reports[i]` in the notes. */
 export function mergeReports(reports: readonly WrappedReport[], hosts: readonly string[] = []): WrappedFacts {
-  const f: WrappedFacts = { agents: 0, subagents: 0, automationRuns: 0, workMs: 0, busy: [], models: [], crew: [], commits: 0, added: 0, removed: 0, repos: [], prs: null, notes: [], pending: false, indexing: false, unindexed: 0 };
+  const f: WrappedFacts = { agents: 0, subagents: 0, automationRuns: 0, workMs: 0, busy: [], models: [], crew: [], commits: 0, added: 0, removed: 0, repos: [], prs: null, forges: [], notes: [], pending: false, indexing: false, unindexed: 0 };
   const spans: UsageSpan[] = [];
   const models = new Map<string, WrappedModel>();
   const crew = new Map<string, WrappedSubagent>();
@@ -115,6 +122,7 @@ export function mergeReports(reports: readonly WrappedReport[], hosts: readonly 
   const repos = new Map<string, RepoLines>();
   const prs = new Map<string, WrappedPr>();
   const notes = new Set<string>();
+  const forges = new Set<Forge>();
   let askedGitHub = false;
   for (const [i, r] of reports.entries()) {
     const from = hosts[i] ? `${hosts[i]}: ` : "";
@@ -147,9 +155,17 @@ export function mergeReports(reports: readonly WrappedReport[], hosts: readonly 
     for (const repo of r.code?.repos ?? []) if (repo.error) notes.add(`${from}git could not read ${repo.name} (${repo.error})`);
     if (r.prs) {
       askedGitHub = true;
-      for (const p of r.prs) if (!prs.has(p.url)) prs.set(p.url, p);
+      for (const p of r.prs) {
+        if (!prs.has(p.url)) prs.set(p.url, p);
+        forges.add(prForge(p) ?? "github");
+      }
     }
-    if (r.prsNote) notes.add(`${from}${r.prsNote}`);
+    if (r.prsNote) {
+      notes.add(`${from}${r.prsNote}`);
+      // tf-hostd's notes name the CLI that could not answer (`ops/wrapped`): gh, or glab for GitLab repositories
+      if (/\bgh\b|GitHub did not answer/.test(r.prsNote)) forges.add("github");
+      if (/\bglab\b|GitLab did not answer/.test(r.prsNote)) forges.add("gitlab");
+    }
     if (r.pending) f.pending = true;
     if (r.index?.syncing) f.indexing = true;
     if (r.index && !r.index.ready) f.unindexed += 1;
@@ -159,8 +175,14 @@ export function mergeReports(reports: readonly WrappedReport[], hosts: readonly 
   f.crew = [...crew.values()];
   f.repos = [...repos.values()].toSorted((a, b) => b.added + b.removed - (a.added + a.removed) || a.name.localeCompare(b.name));
   f.prs = askedGitHub ? [...prs.values()].toSorted((a, b) => b.mergedAt - a.mergedAt) : null;
+  f.forges = (["github", "gitlab"] as const).filter((x) => forges.has(x));
   f.notes = [...notes];
   return f;
+}
+
+/** "GitHub", "GitLab" or "GitHub and GitLab": the forges the facts are about (GitHub when none is said). */
+export function forgeNames(forges: readonly Forge[]): string {
+  return forges.length ? forges.map((x) => forgeWords(x).name).join(" and ") : forgeWords(undefined).name;
 }
 
 /** Local midnights from the one at or before `start` through `end`. */
@@ -309,7 +331,13 @@ export function buildCard(f: WrappedFacts, week: Week, hosts: number): WrappedCa
       key: "prs",
       label: "PRs merged",
       value: prs ? formatCount(prs.length) : "—",
-      detail: latest ? `Latest: ${latest.title || `#${latest.number}`}` : prs ? "None merged" : f.pending ? "Asking GitHub…" : "GitHub not reachable",
+      detail: latest
+        ? `Latest: ${latest.title || forgeWords(prForge(latest)).ref(latest.number)}`
+        : prs
+          ? "None merged"
+          : f.pending
+            ? `Asking ${forgeNames(f.forges)}…`
+            : `${forgeNames(f.forges)} not reachable`,
       empty: !prs,
     },
     {

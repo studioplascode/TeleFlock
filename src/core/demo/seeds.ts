@@ -23,6 +23,7 @@ const FIRST_PROMPTS: Record<string, string> = {
   flaky: "auth token refresh test fails ~1 in 20 runs on CI. Find out why and fix it.",
   deps: "Bump tailscale and herdr in the Ansible roles to the latest stable versions.",
   gobump: "Bump the gateway to Go 1.25 and replace the helpers it deprecates.",
+  linear: "The Linear tool should move an issue through its workflow states as the agent's todos change. Add tests, then open a merge request (omp-plugins is on GitLab).",
   render: "Batch-render the onboarding video frames at 4K.",
   assets: "Compress the app store screenshots without visible quality loss.",
 };

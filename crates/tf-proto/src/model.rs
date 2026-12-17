@@ -102,7 +102,9 @@ wire_struct! {
     pub struct SetupIssue {
         /// Stable id, also the fix id accepted by `host.setupApply`
         /// (e.g. `install-herdr-integration`, `enable-global-sharing`, `install-global-bridge`,
-        /// `install-omp`, `install-bun`, `install-herdr`, `install-gh`, `install-git`, `install-ffmpeg`).
+        /// `install-omp`, `install-bun`, `install-herdr`, `install-gh`, `install-glab` (hosts ≥
+        /// 0.10.0), `install-git`, `install-ffmpeg`). Items no fix completes: `sign-in-gh`,
+        /// `set-git-identity`, `sign-in-glab` (hosts ≥ 0.10.0).
         pub id: String,
         pub severity: Severity,
         pub title: String,
@@ -151,6 +153,16 @@ wire_struct! {
         /// git's `user.name` and `user.email` are set (issue `set-git-identity`, fixed with
         /// `git.setIdentity`). Absent: git is not installed, or an older daemon.
         pub git_identity: Option<bool>,
+        /// The GitLab CLI is signed in on the host (`glab auth status`; issue `sign-in-glab`,
+        /// completed with `glab.authStart`). Absent: glab is not installed, or a daemon before
+        /// 0.10.0.
+        pub glab_signed_in: Option<bool>,
+        /// The forges the host's repositories are on (the board's workspaces and agents, by their
+        /// remotes; §3.41): Host setup's Git hosting section shows the CLI of each. Absent: none
+        /// known yet, or a daemon before 0.10.0 (GitHub only).
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        #[ts(as = "Option<Vec<crate::forge::Forge>>", optional)]
+        pub forges: Vec<crate::forge::Forge>,
     }
 }
 
@@ -197,6 +209,17 @@ wire_struct! {
         #[serde(default, skip_serializing_if = "Vec::is_empty")]
         #[ts(as = "Option<Vec<crate::autoanswer::AutoDecision>>", optional)]
         pub decisions: Vec<crate::autoanswer::AutoDecision>,
+        /// Requests decide for me declined because no app was connected for their whole wait
+        /// (§3.23 "Unreachable", hosts ≥ 0.10.0), not reviewed yet, oldest first: `AutoDecision`s
+        /// with `declined`, reviewed with `host.autoAnswerReview` as `decisions` are. Kept apart
+        /// from `decisions` so apps before 0.10.0 never show them as picks.
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        #[ts(as = "Option<Vec<crate::autoanswer::AutoDecision>>", optional)]
+        pub declines: Vec<crate::autoanswer::AutoDecision>,
+        /// "Away until <time>" (§3.23 "Away", `host.awaySet`; hosts ≥ 0.10.0, where it is always
+        /// present): the window that holds, or the last one for a day after it ended. Absent from
+        /// older daemons, so apps offer no "Away until" for them.
+        pub away: Option<crate::autoanswer::AwayInfo>,
         /// What tf-hostd does so the host stays responsive while agents load it (§3.35, hosts
         /// ≥ 0.9.5): TeleFlock's own processes, the SSH server and Tailscale run above the agents'
         /// work. Absent from older daemons.
@@ -204,9 +227,29 @@ wire_struct! {
         /// omp's agent mesh on this host (§3.34, hosts ≥ 0.9.8): what `host.agentMesh` holds now,
         /// so apps fetch it again when it moves. Absent from older daemons.
         pub agent_mesh: Option<crate::mesh::AgentMeshInfo>,
-        /// `true` on daemons that run a fan-out's best of (`fanout.bestOf`, hosts ≥ 0.9.11), so
+        /// `true` on daemons that run a fan-out's best of (`fanout.bestOf`, hosts ≥ 0.10.0), so
         /// apps offer "Use the best of these" only there.
         pub best_of: Option<bool>,
+        /// The sets of pull requests agents presented for review in this herdr session (§3.40,
+        /// hosts ≥ 0.10.0): its presence says the host reviews pull requests (`pulls.*`). Absent
+        /// from older daemons, so apps hide the feature for them.
+        pub pulls: Option<crate::pulls::PullsInfo>,
+        /// omp settings TeleFlock recommends a value for on this host (§3.10 "Recommendations",
+        /// hosts ≥ 0.10.0): open, declined or already in place. Absent from older daemons and
+        /// while omp's settings schema can't be read on the host, so apps show nothing then.
+        pub omp_recommendations: Option<crate::recommend::OmpRecommendations>,
+        /// Suggested replies and follow-ups (§3.42, hosts ≥ 0.10.0): on or off on this host
+        /// (`host.repliesSet`). Absent from older daemons, so apps hide the setting for them.
+        pub replies: Option<crate::replies::RepliesInfo>,
+        /// PR feedback finds its agent (§3.46, hosts ≥ 0.10.0): the outside feedback on agents'
+        /// pull requests that waits for the user, and the pull requests watched. Present only
+        /// while the feature is on for the host (`prFeedback.configSet`); older daemons never send
+        /// it, and answer `prFeedback.*` with `unknown_method`.
+        pub pr_feedback: Option<crate::prfeedback::PrFeedbackInfo>,
+        /// Collision radar (§3.44, hosts ≥ 0.10.0): worktrees of this host whose changes meet,
+        /// "main moved under you", the ignore list and the ignored pairs; `rev` says when to read
+        /// `radar.get` again. Absent from older daemons, so apps show no radar for their agents.
+        pub radar: Option<crate::radar::RadarInfo>,
     }
 }
 
@@ -264,6 +307,11 @@ wire_struct! {
         pub omp: ToolUpdate,
         pub herdr: ToolUpdate,
         pub next_check_at: Option<Millis>,
+        /// Restart an idle agent TeleFlock launched onto this host's newer omp and TeleFlock bridge
+        /// before it takes the next message sent to it (§3.9 "Restarts onto a newer omp", default
+        /// on; `host.toolsConfig {restartIdle}`). Absent from hosts before 0.10.0, whose agents keep
+        /// their omp until they restart, so apps hide the setting for them.
+        pub restart_idle: Option<bool>,
     }
 }
 
@@ -318,6 +366,9 @@ wire_struct! {
         /// When `git worktree add` made this checkout, for a linked worktree (its `.git` file is
         /// written once then; hosts ≥ 0.9.6). Absent for a main checkout.
         pub worktree_created_at: Option<Millis>,
+        /// The forge `remote_url` is on (GitHub, GitLab; §3.41). Absent: on neither, no remote, or
+        /// a host before 0.10.0.
+        pub forge: Option<crate::forge::Forge>,
     }
 }
 
@@ -383,8 +434,10 @@ wire_struct! {
 wire_struct! {
     pub struct ContextUsage {
         pub tokens: u64,
+        /// The window omp lists for the model; 0 when omp does not know it.
         pub window: u64,
-        /// 0..=100.
+        /// omp's share of the window. Above 100 when the model takes more than the window omp
+        /// lists for it (`tokens > window`): meters then show the tokens, not a percentage.
         pub pct: f32,
     }
 }
@@ -555,6 +608,16 @@ wire_struct! {
         /// omp is waiting to retry a provider error (rate limit, usage limit, overload); the
         /// agent is not stuck and nobody has to answer. Absent otherwise.
         pub retry: Option<RetryWait>,
+        /// omp's F5 has a turn to run again (`agent.retry`, §3.22): the last turn failed or was
+        /// stopped (Esc, Stop, a provider error omp gave up on; not a refusal, which omp cannot
+        /// retry), nothing runs and omp does not wait to retry it itself. Hosts ≥ 0.10.0 say it for
+        /// every omp session they follow; absent from older daemons (apps read the transcript) and
+        /// for parked agents.
+        pub retryable: Option<bool>,
+        /// `true` where omp's F5 mid-request works: `agent.retry` while a provider request is in
+        /// flight fails it as a stalled stream, so omp's automatic retry sends it again
+        /// (TeleFlock's bridge ≥ 2.10.0 in omp ≥ 19.5). Absent otherwise, and from older daemons.
+        pub request_restart: Option<bool>,
         pub queue: QueueInfo,
         pub turn_started_at: Option<Millis>,
         pub last_turn_ended_at: Option<Millis>,
@@ -566,6 +629,28 @@ wire_struct! {
         /// (TeleFlock's bridge ≥ 2.6.0 asks it the way omp's completion probe asks subagents).
         /// Absent until it answers, and once the turn ends.
         pub progress: Option<AgentProgress>,
+        /// The agent runs an older omp or TeleFlock bridge than this host has now, and the next
+        /// message sent to it while it is idle restarts it onto them first (§3.9 "Restarts onto a
+        /// newer omp", hosts ≥ 0.10.0). Only for agents TeleFlock launched and can resume while the
+        /// host's `ToolUpdates.restartIdle` is on; a message to a busy agent goes the normal way.
+        /// Absent otherwise, and from older hosts.
+        pub fresh: Option<FreshOmp>,
+    }
+}
+
+wire_struct! {
+    /// [`OmpInfo::fresh`]: what a restart brings the agent, and whether one runs now.
+    pub struct FreshOmp {
+        /// The omp the agent runs and the host's newer one; both absent while omp is current.
+        pub omp_from: Option<String>,
+        pub omp_to: Option<String>,
+        /// The TeleFlock bridge the agent runs and the host's newer one; both absent while the
+        /// bridge is current.
+        pub bridge_from: Option<String>,
+        pub bridge_to: Option<String>,
+        /// TeleFlock is restarting it onto them right now, before the message it was sent (host
+        /// time it began).
+        pub restarting_since: Option<Millis>,
     }
 }
 
@@ -730,6 +815,13 @@ wire_struct! {
         /// The TeleFlock Browser (§3.33, hosts ≥ 0.9.0): the agent's pending request to use the
         /// user's browser, and whose browser it drives now.
         pub browser: Option<crate::browser::AgentBrowser>,
+        /// Suggested replies to the last message of its latest turn (§3.42, hosts ≥ 0.10.0): while
+        /// it waits after a turn whose last message asks something. Absent otherwise, and from older
+        /// hosts.
+        pub replies: Option<crate::replies::TurnReplies>,
+        /// What it left for later that nobody sent, drafted or dismissed yet (§3.42, hosts
+        /// ≥ 0.10.0), newest turn first. Absent while there is none, and from older hosts.
+        pub follow_ups: Option<Vec<crate::replies::FollowUp>>,
     }
 }
 
@@ -926,6 +1018,9 @@ wire_enum! {
         /// The Inbox's "Decided for you" (`HostInfo.decisions`), at the decision of the opened
         /// notification (`AutoDecision.notificationId`; apps and hosts ≥ 0.9.0).
         Decisions,
+        /// The set of pull requests an agent presented whose notification was opened
+        /// (`PullSet.notificationId`, §3.40; apps and hosts ≥ 0.10.0; older apps open the agent).
+        Pulls,
     }
 }
 
@@ -935,12 +1030,16 @@ impl HostPage {
         match self {
             HostPage::IdleShells => "open:idleShells",
             HostPage::Decisions => "open:decisions",
+            HostPage::Pulls => "open:pulls",
         }
     }
 
     /// The page a notification opens: its first action without an answer that names one.
     pub fn of(n: &Notification) -> Option<HostPage> {
-        n.actions.iter().filter(|a| a.answer.is_none()).find_map(|a| [HostPage::IdleShells, HostPage::Decisions].into_iter().find(|p| p.action_id() == a.id))
+        n.actions
+            .iter()
+            .filter(|a| a.answer.is_none())
+            .find_map(|a| [HostPage::IdleShells, HostPage::Decisions, HostPage::Pulls].into_iter().find(|p| p.action_id() == a.id))
     }
 }
 

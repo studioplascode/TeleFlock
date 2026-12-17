@@ -127,7 +127,7 @@ impl PaneProcs {
 /// A job's command line as shown: arguments joined by spaces, at most [`JOB_CHARS`] characters.
 const JOB_CHARS: usize = 200;
 
-fn job_text(line: &str) -> Option<String> {
+pub(crate) fn job_text(line: &str) -> Option<String> {
     let line = line.split_whitespace().collect::<Vec<_>>().join(" ");
     if line.is_empty() {
         return None;
@@ -149,7 +149,7 @@ fn job_line(info: &ProcessInfo) -> Option<String> {
 }
 
 /// `/proc/<pid>/cmdline`, arguments joined by spaces.
-fn read_cmdline(pid: u32) -> Option<String> {
+pub(crate) fn read_cmdline(pid: u32) -> Option<String> {
     let raw = std::fs::read(format!("/proc/{pid}/cmdline")).ok()?;
     job_text(&String::from_utf8_lossy(&raw).replace('\0', " "))
 }

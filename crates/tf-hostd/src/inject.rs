@@ -15,7 +15,7 @@ use tf_proto::ApiError;
 use crate::ops::{herdr_err, Ctx};
 
 /// The omp TUI builtins and aliases TeleFlock runs (omp `slash-commands/builtin-*.ts` and its
-/// bundled custom commands `review`, `green`, `annotate`, checked against omp 19.4.8: `seance` left
+/// bundled custom commands `review`, `green`, `annotate`, checked against omp 19.7.0: `seance` left
 /// with omp 18.20.3, newer ones are gated by [`SINCE`]; the `subagents` alias is not offered yet).
 /// Anything else would reach the model as a prompt (rule I3). Commands that open a selector, panel
 /// or dashboard are included: the client opens the agent's terminal next to them, and later
@@ -23,13 +23,14 @@ use crate::ops::{herdr_err, Ctx};
 pub const CATALOG: &[&str] = &[
     // modes and model
     "model", "models", "switch", "effort", "fast", "ultrafast", "slow", "sampling", "plan", "plan-review", "goal",
-    "guided-goal", "vibe", "loop", "queue", "skillful", "extended-context", "computer", "prewalk", "modelpreset",
-    "ratchet", "security", "settings", "setup", "providers", "secrets",
+    "guided-goal", "vibe", "precise", "loop", "queue", "skillful", "extended-context", "computer", "prewalk",
+    "modelpreset", "ratchet", "security", "settings", "setup", "providers", "secrets",
     // session
     "new", "resume", "fork", "branch", "rewind", "tree", "rename", "handoff", "compact", "shake", "clear", "fresh",
-    "delete", "btw", "tan", "pin", "unpin", "schedule", "commit", "local", "todo", "session", "context", "tools",
-    "jobs", "usage", "changelog", "hotkeys", "stats", "trace", "export", "dump", "share", "copy", "open", "agents",
-    "hub", "extensions", "status", "debug", "git", "move", "cd", "wt", "worktree", "add-dir", "remove-dir", "dirs",
+    "refresh", "delete", "btw", "tan", "pin", "unpin", "schedule", "commit", "local", "todo", "session", "context",
+    "tools", "jobs", "usage", "changelog", "hotkeys", "stats", "perf", "trace", "export", "dump", "share", "copy",
+    "open", "agents", "hub", "extensions", "status", "debug", "git", "move", "cd", "wt", "worktree", "add-dir",
+    "remove-dir", "dirs",
     "login", "logout", "mcp", "memory", "skills", "advisor", "collab", "join", "leave", "force", "pause", "live",
     "record", "forget-approvals", "marketplace", "plugins", "plugin", "reload-plugins", "retry", "restart", "exit",
     "quit", "q", "browser", "ssh", "omfg", "cleanse", "review", "green", "annotate",
@@ -75,6 +76,9 @@ const SINCE: &[(&str, (u32, u32, u32))] = &[
     ("sampling", (19, 4, 2)),
     ("secrets", (19, 4, 2)),
     ("cd", (19, 4, 7)),
+    ("perf", (19, 4, 10)),
+    ("precise", (19, 6, 0)),
+    ("refresh", (19, 7, 0)),
 ];
 
 /// [`validate`] for an agent whose omp reports `omp_version` (its bridge's hello; `None`: not
@@ -726,6 +730,13 @@ mod tests {
         assert!(validate_for("/move /srv/app", Some("19.4.6")).is_ok());
         assert!(validate_for("/cd /srv/app", Some("19.4.6")).unwrap_err().message.contains("needs omp 19.4.7"));
         assert!(validate_for("/commit tidy subject", Some("19.3.0")).is_ok());
+        // omp 19.4.10 – 19.7.0's commands: on the omp before each, the name would reach the model.
+        assert!(validate_for("/perf 7", Some("19.4.10")).is_ok());
+        assert!(validate_for("/perf", Some("19.4.9")).unwrap_err().message.contains("needs omp 19.4.10"));
+        assert!(validate_for("/precise fix the flaky test", Some("19.6.0")).is_ok());
+        assert_eq!(validate_for("/precise", Some("19.5.1")).unwrap_err().code, "unsupported");
+        assert!(validate_for("/refresh", Some("19.7.0")).is_ok());
+        assert!(validate_for("/refresh", Some("19.6.1")).unwrap_err().message.contains("needs omp 19.7.0"));
     }
 
     #[test]

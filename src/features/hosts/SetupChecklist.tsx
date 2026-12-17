@@ -1,9 +1,11 @@
-import { AlertTriangle, Check, ChevronDown, ShieldCheck, Wrench, X } from "lucide-react";
+import { AlertTriangle, Check, ChevronDown, GitPullRequest, ShieldCheck, Wrench, X } from "lucide-react";
 import { AnimatePresence, motion } from "motion/react";
 import { type ReactNode, useCallback, useEffect, useRef, useState } from "react";
 import { Badge, Button, cn, Skeleton, Spinner, spring, Switch, toast } from "@/design";
 import { core, useHostState } from "@/core";
 import type { SetupFixError, SetupIssue, SetupStatus } from "@/core/gen";
+import { openRecommendations } from "@/features/ompSettings/recommend";
+import { RecommendedSettings } from "@/features/ompSettings/RecommendedSettings";
 import { errorHint, errorMessage } from "@/features/shell/errors";
 import { haptic } from "@/features/shell/haptics";
 import { Term } from "@/features/shell/Term";
@@ -11,6 +13,8 @@ import { Ticks } from "@/features/shell/Ticks";
 import { ExtLink } from "./CopyCommand";
 import { useGhAuth } from "./github";
 import { GithubSignInButton, GithubSignInSheet, GitIdentityForm } from "./GithubSetup";
+import { gitlabHosts, showsGitlab, useGlabAuth } from "./gitlab";
+import { GitlabSignInButton, GitlabSignInSheet } from "./GitlabSetup";
 import { OMP_MIN_VERSION, OMP_URL } from "./kinds";
 
 /**
@@ -66,6 +70,10 @@ const ITEMS: Record<string, { name: ReactNode; consequence: ReactNode }> = {
     name: "GitHub CLI (gh)",
     consequence: "Without gh the board shows no pull request status, checks or merges for this host.",
   },
+  "install-glab": {
+    name: "GitLab CLI (glab)",
+    consequence: "Without glab the board shows no merge request status, pipelines or merges for this host's repositories on GitLab.",
+  },
   "install-ffmpeg": {
     name: "ffmpeg",
     consequence: "Without ffmpeg and ffprobe, omp can't read video attachments.",
@@ -77,6 +85,10 @@ const ITEMS: Record<string, { name: ReactNode; consequence: ReactNode }> = {
   "sign-in-gh": {
     name: "GitHub CLI signed in",
     consequence: "Without a sign-in the board shows no pull request status, checks or merges for this host.",
+  },
+  "sign-in-glab": {
+    name: "GitLab CLI signed in",
+    consequence: "Without a sign-in the board shows no merge request status, pipelines or merges for this host's repositories on GitLab.",
   },
   "set-git-identity": {
     name: "git name and email",
@@ -134,6 +146,12 @@ const CONSENT: Record<string, { kind: "global" | "install"; what: string; why: s
     why: "The board reads pull request status, checks and merges through gh. Afterwards, sign in to GitHub from this checklist (or run `gh auth login` on the host).",
     undo: "To uninstall, delete ~/.local/bin/gh.",
   },
+  "install-glab": {
+    kind: "install",
+    what: "Downloads the latest GitLab CLI release for this host from gitlab.com, checks it against the release's published checksums and copies glab into ~/.local/bin, as your user. No root, no package manager.",
+    why: "The board reads merge request status, pipelines and merges of repositories on GitLab through glab. Afterwards, sign in to GitLab from this checklist (or run `glab auth login` on the host).",
+    undo: "To uninstall, delete ~/.local/bin/glab.",
+  },
   "install-git": {
     kind: "install",
     what: "Runs the host's package manager with the command shown above (as root or with passwordless sudo; Homebrew as your user). It installs git for the whole system.",
@@ -147,6 +165,11 @@ const CONSENT: Record<string, { kind: "global" | "install"; what: string; why: s
     undo: "To uninstall, remove the package with the same package manager.",
   },
 };
+
+/** Host setup's Git hosting items: the forge CLIs and git's identity, in their own section. */
+const GIT_HOSTING: Record<string, true> = { "install-gh": true, "sign-in-gh": true, "set-git-identity": true, "install-glab": true, "sign-in-glab": true };
+/** Which forge a Git hosting item is for, named when the section shows both (git's identity is git's own). */
+const FORGE_OF: Record<string, string> = { "install-gh": "GitHub", "sign-in-gh": "GitHub", "install-glab": "GitLab", "sign-in-glab": "GitLab" };
 
 interface CheckRow {
   id: string;
@@ -185,6 +208,7 @@ function IssueRow({
   running,
   failure,
   action,
+  forge,
   onToggle,
 }: {
   issue: SetupIssue;
@@ -195,6 +219,8 @@ function IssueRow({
   failure?: SetupFixError;
   /** Done right here instead of with "Apply" (a sign-in, a form). */
   action?: ReactNode;
+  /** The forge a Git hosting item is for (`GitHub`, `GitLab`), when the section shows both. */
+  forge?: string;
   onToggle: (on: boolean) => void;
 }) {
   const consent = CONSENT[issue.id];
@@ -208,6 +234,7 @@ function IssueRow({
         <div className="min-w-0 flex-1">
           <div className="flex flex-wrap items-center gap-2">
             <span className="text-sm font-bold text-ink">{item?.name ?? issue.title}</span>
+            {forge && <Badge>{forge}</Badge>}
             {item && /^update\b/i.test(issue.title) && <Badge>Update</Badge>}
             {install && issue.fixable && <Badge>Install</Badge>}
             {issue.recommended && <Badge tone="accent">Recommended</Badge>}
@@ -306,6 +333,7 @@ export function SetupChecklist({ hostId }: { hostId: string }) {
   const [consented, setConsented] = useState(false);
   const [applying, setApplying] = useState(false);
   const [signIn, setSignIn] = useState(false);
+  const [glabSignIn, setGlabSignIn] = useState(false);
   /** Fixes the last apply requested, until their outcome has been reported. */
   const requested = useRef<string[] | null>(null);
 
@@ -328,18 +356,24 @@ export function SetupChecklist({ hostId }: { hostId: string }) {
   useEffect(load, [load]);
 
   const info = state?.info;
+  const recommended = openRecommendations(info?.ompRecommendations);
   const live = info?.setup;
   // While fixes run on the host, follow the checklist tf-hostd republishes after each one; also
-  // once GitHub or git's identity changes there (a sign-in from another device).
+  // once GitHub, GitLab or git's identity changes there (a sign-in from another device).
   useEffect(() => {
     if (!live) return;
+    const changed = (now: boolean | undefined, before: boolean | undefined) => now !== undefined && now !== before;
     setStatus((prev) =>
-      prev && (prev.applying?.length || (live.ghSignedIn !== undefined && live.ghSignedIn !== prev.ghSignedIn) || (live.gitIdentity !== undefined && live.gitIdentity !== prev.gitIdentity))
+      prev && (prev.applying?.length || changed(live.ghSignedIn, prev.ghSignedIn) || changed(live.gitIdentity, prev.gitIdentity) || changed(live.glabSignedIn, prev.glabSignedIn))
         ? live
         : prev,
     );
   }, [live]);
   const gh = useGhAuth(hostId, status);
+  const glab = useGlabAuth(hostId, status);
+  // GitLab's items: a repository on GitLab, or glab installed (hosts ≥ 0.10.0; older ones report neither).
+  const gitlab = showsGitlab(status);
+  const glabMissing = status?.issues.some((i) => i.id === "install-glab") ?? false;
 
   // Report the outcome once nothing the last apply asked for is still running.
   useEffect(() => {
@@ -378,9 +412,29 @@ export function SetupChecklist({ hostId }: { hostId: string }) {
     { id: "relay", label: <Term id="collab">Collab relay</Term>, ok: status ? status.relay : null, detail: info ? `127.0.0.1:${info.relayPort}` : undefined },
     { id: "sharing", label: ITEMS["enable-global-sharing"]?.name, ok: status ? status.globalSharing : null },
     { id: "bridge", label: ITEMS["install-global-bridge"]?.name, ok: status ? status.globalBridge : null },
+    // TeleFlock's recommended omp settings (hosts ≥ 0.10.0): the open ones are listed below the rows.
+    ...(info?.ompRecommendations
+      ? [{ id: "omp-recommended", label: "omp settings as TeleFlock recommends", ok: recommended.length === 0, detail: recommended.length ? `${recommended.length} to review` : undefined }]
+      : []),
+  ];
+  // Git hosting: GitHub's CLI and git's identity as always, GitLab's CLI when the host uses GitLab.
+  const gitRows: CheckRow[] = [
     ...(status?.ghSignedIn !== undefined ? [{ id: "gh", label: ITEMS["sign-in-gh"]?.name, ok: status.ghSignedIn, detail: status.ghSignedIn ? gh.login : undefined }] : []),
     ...(status?.gitIdentity !== undefined ? [{ id: "git-identity", label: ITEMS["set-git-identity"]?.name, ok: status.gitIdentity }] : []),
+    ...(gitlab
+      ? [
+          {
+            id: "glab",
+            label: ITEMS["sign-in-glab"]?.name,
+            ok: status?.glabSignedIn ?? (glabMissing ? false : null),
+            detail: status?.glabSignedIn ? glab.login : glabMissing ? "not installed" : undefined,
+          },
+        ]
+      : []),
+    ...(gitlab && status?.glabSignedIn && glab.gitHelper !== undefined ? [{ id: "glab-git", label: "git over HTTPS through glab", ok: glab.gitHelper }] : []),
   ];
+  const ownIssues = status?.issues.filter((i) => !GIT_HOSTING[i.id]) ?? [];
+  const gitIssues = status?.issues.filter((i) => GIT_HOSTING[i.id]) ?? [];
 
   const running = new Set(status?.applying ?? []);
   const chosen = status?.issues.filter((i) => selected.has(i.id) && !running.has(i.id)) ?? [];
@@ -411,6 +465,34 @@ export function SetupChecklist({ hostId }: { hostId: string }) {
       .finally(() => setApplying(false));
   };
 
+  const issueRow = (issue: SetupIssue) => (
+    <IssueRow
+      key={issue.id}
+      issue={issue}
+      selected={selected.has(issue.id)}
+      running={running.has(issue.id)}
+      failure={status?.failed?.find((f) => f.id === issue.id)}
+      forge={gitlab ? FORGE_OF[issue.id] : undefined}
+      action={
+        issue.id === "sign-in-gh" && !gh.unsupported ? (
+          <GithubSignInButton onClick={() => setSignIn(true)} />
+        ) : issue.id === "set-git-identity" ? (
+          <GitIdentityForm hostId={hostId} onSaved={load} />
+        ) : issue.id === "sign-in-glab" && !glab.unsupported ? (
+          <GitlabSignInButton onClick={() => setGlabSignIn(true)} />
+        ) : undefined
+      }
+      onToggle={(on) =>
+        setSelected((prev) => {
+          const next = new Set(prev);
+          if (on) next.add(issue.id);
+          else next.delete(issue.id);
+          return next;
+        })
+      }
+    />
+  );
+
   return (
     <section className="flex flex-col gap-3" aria-label="Host setup">
       <ul className="grid gap-x-6 sm:grid-cols-2">
@@ -418,6 +500,7 @@ export function SetupChecklist({ hostId }: { hostId: string }) {
           <CheckLine key={r.id} row={r} index={i} />
         ))}
       </ul>
+      <RecommendedSettings hostId={hostId} />
       {loading && !status && <Skeleton className="h-16 rounded-lg" />}
       {error && (
         <div className="flex items-center gap-3 rounded-md bg-error/8 p-2.5 text-sm text-error-ink">
@@ -427,39 +510,39 @@ export function SetupChecklist({ hostId }: { hostId: string }) {
           </Button>
         </div>
       )}
-      {status && status.issues.length === 0 && (
+      {status && status.issues.length === 0 && recommended.length === 0 && (
         <motion.div initial={{ opacity: 0, y: 6 }} animate={{ opacity: 1, y: 0 }} className="flex items-center gap-2 rounded-md bg-done/10 p-2.5 text-sm font-bold text-done">
           <ShieldCheck className="size-4" /> Everything TeleFlock needs is in place.
         </motion.div>
       )}
+      {ownIssues.length > 0 && <ul className="flex flex-col gap-2">{ownIssues.map(issueRow)}</ul>}
+      {(gitRows.length > 0 || gitIssues.length > 0) && (
+        <section className="flex flex-col gap-2 border-t border-line pt-3" aria-label="Git hosting">
+          <h3 className="flex items-center gap-2 text-sm font-bold text-ink">
+            <GitPullRequest className="size-4 text-mute" /> Git hosting
+          </h3>
+          <p className="-mt-1 text-xs text-mute">
+            {gitlab
+              ? "Pull requests on GitHub come from the host's GitHub CLI (gh), merge requests on GitLab from the GitLab CLI (glab). GitHub gets every feature; GitLab the ones glab can do."
+              : "Pull request status, checks and merges on the board come from the host's GitHub CLI (gh)."}
+          </p>
+          {gitRows.length > 0 && (
+            <ul className="grid gap-x-6 sm:grid-cols-2">
+              {gitRows.map((r, i) => (
+                <CheckLine key={r.id} row={r} index={i} />
+              ))}
+            </ul>
+          )}
+          {gitlab && status?.glabSignedIn && !glab.unsupported && (
+            <div className="flex justify-end">
+              <GitlabSignInButton subtle label="Sign in to another GitLab" onClick={() => setGlabSignIn(true)} />
+            </div>
+          )}
+          {gitIssues.length > 0 && <ul className="flex flex-col gap-2">{gitIssues.map(issueRow)}</ul>}
+        </section>
+      )}
       {status && status.issues.length > 0 && (
         <>
-          <ul className="flex flex-col gap-2">
-            {status.issues.map((issue) => (
-              <IssueRow
-                key={issue.id}
-                issue={issue}
-                selected={selected.has(issue.id)}
-                running={running.has(issue.id)}
-                failure={status.failed?.find((f) => f.id === issue.id)}
-                action={
-                  issue.id === "sign-in-gh" && !gh.unsupported ? (
-                    <GithubSignInButton onClick={() => setSignIn(true)} />
-                  ) : issue.id === "set-git-identity" ? (
-                    <GitIdentityForm hostId={hostId} onSaved={load} />
-                  ) : undefined
-                }
-                onToggle={(on) =>
-                  setSelected((prev) => {
-                    const next = new Set(prev);
-                    if (on) next.add(issue.id);
-                    else next.delete(issue.id);
-                    return next;
-                  })
-                }
-              />
-            ))}
-          </ul>
           <AnimatePresence initial={false}>
             {needsConsent && (
               <motion.label
@@ -495,6 +578,7 @@ export function SetupChecklist({ hostId }: { hostId: string }) {
         </>
       )}
       <GithubSignInSheet hostId={hostId} open={signIn} onOpenChange={setSignIn} onDone={load} />
+      {gitlab && <GitlabSignInSheet hostId={hostId} hosts={gitlabHosts(state?.workspaces ?? [], glab.accounts)} open={glabSignIn} onOpenChange={setGlabSignIn} onDone={load} />}
     </section>
   );
 }

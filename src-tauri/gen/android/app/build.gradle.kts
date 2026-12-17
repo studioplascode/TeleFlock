@@ -81,6 +81,14 @@ android {
     buildFeatures {
         buildConfig = true
     }
+    sourceSets {
+        getByName("main") {
+            // libtf_tailnet.so (arm64-v8a), the embedded Tailscale node of Tailscale in TeleFlock:
+            // built by scripts/build-tailnet.sh into the repo's target/, next to the Rust library
+            // Tauri links into src/main/jniLibs.
+            jniLibs.srcDir("../../../../target/android-tailnet/jniLibs")
+        }
+    }
 }
 
 kotlin {

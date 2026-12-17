@@ -14,7 +14,7 @@ export interface MediaSource {
   root: string;
   /** Repository-relative path of this version (a renamed file's base version has its old path). */
   path: string;
-  /** Old side: the revision it is read from. */
+  /** The revision it is read from: the old side's base; the new side's only when it is not the working tree (a pull request's head). */
   rev?: string;
   /**
    * What the bytes are: a blob id from the patch, else a value that changes whenever they may have
@@ -193,7 +193,7 @@ export class MediaLoader {
 
   private reader(src: MediaSource): RangeReader {
     const host = this.host;
-    if (src.side === "new") {
+    if (src.side === "new" && !src.rev) {
       const path = `${src.root.replace(/[\\/]$/, "")}/${src.path}`;
       return async (offset, maxBytes) => {
         const r = await host.call("fs.read", { path, maxBytes, offset });

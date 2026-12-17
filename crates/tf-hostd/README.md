@@ -31,7 +31,7 @@ tf-hostd --version                                           # "tf-hostd 0.1.0 p
 - Internal control lines on the socket: `{"ctl":"info"|"stop","version":"<--version line>","force":bool}`
   (used by `stop` / `--replace`). `info` reports `version`, `exe`, `pid` and `clients` (connected now);
   a refused `stop` answers `"ok":false,"refused":"<why>"`. `{"ctl":"fire","version":…,"automation":"<id or
-  name>","text":…}` (`tf-hostd fire`, hosts ≥ 0.9.11; it starts the daemon like `ensure` when none runs and
+  name>","text":…}` (`tf-hostd fire`, hosts ≥ 0.10.0; it starts the daemon like `ensure` when none runs and
   waits ≤ 10 min) runs an automation that is on and has an API trigger, with trigger `api`, and answers
   once the run is recorded (after a launch of the automation in flight):
   `{"ok":true,"run":<AutomationRun>,"name":<automation>,"agent":<agent name>}`, or

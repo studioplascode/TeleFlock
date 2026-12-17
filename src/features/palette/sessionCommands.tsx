@@ -20,7 +20,7 @@ import {
 } from "lucide-react";
 import type { ReactNode } from "react";
 import { agentKey, core, navigate, useUi } from "@/core";
-import { MOBILE_MAX_WIDTH, toast } from "@/design";
+import { contextLabel, contextPct, MOBILE_MAX_WIDTH, toast } from "@/design";
 import { openTerminal } from "@/features/board/agentActions";
 import { canRenameAgain, renameAgain } from "@/features/board/renameAgain";
 import { runSlash } from "@/features/session/composer/slash";
@@ -121,7 +121,7 @@ export function sessionCommands(hostId: string, agent: Agent): SessionCommand[] 
       title: ACTIONS.compact.label,
       keywords: ["/compact", "summarize", "context"],
       icon: <Minimize2 />,
-      hint: [omp.context ? `${Math.round(omp.context.pct)}% used` : undefined, ACTIONS.compact.description].filter(Boolean).join(" · "),
+      hint: [omp.context ? (contextPct(omp.context) != null ? `${contextLabel(omp.context)} used` : `${contextLabel(omp.context)} tokens`) : undefined, ACTIONS.compact.description].filter(Boolean).join(" · "),
       page: {
         kind: "text",
         title: "Compact",

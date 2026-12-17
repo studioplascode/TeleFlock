@@ -1,6 +1,7 @@
 import { describe, expect, test } from "bun:test";
+import { Virtualizer } from "@tanstack/react-virtual";
 import type { ToolItem, TranscriptItem } from "@/core/gen";
-import { estimateRowHeight, initialScrollOffset, wrappedLines } from "./estimate";
+import { estimateRowHeight, heldEstimates, initialScrollOffset, wrappedLines } from "./estimate";
 
 const tool = (over: Partial<ToolItem>): TranscriptItem => ({ kind: "tool", id: "t", at: 0, callId: "c", tool: "read", title: "x", args: {}, status: "ok", truncated: false, ...over });
 const user = (text: string): TranscriptItem => ({ kind: "user", id: "u", at: 0, text, images: [], steering: false, synthetic: false });
@@ -114,5 +115,35 @@ describe("initialScrollOffset", () => {
   test("a transcript shorter than the viewport starts at the top; a longer one at its bottom", () => {
     expect(initialScrollOffset(520, 892)).toBe(0);
     expect(initialScrollOffset(5000, 892)).toBe(4108);
+  });
+});
+
+describe("heldEstimates", () => {
+  test("a message measured at its estimate keeps the row below in place while its text streams on", () => {
+    // The transcript's virtualiser, a message measured at one line (exactly its estimate) and a row
+    // below it; then the text grows past what the estimate puts on one line, the row still one line.
+    const ids = ["msg", "next"];
+    let text = "x".repeat(60);
+    const items = () => [said(text), said("next")];
+    const held = new Map<string, number>();
+    const options = () => ({
+      count: 2,
+      gap: 12,
+      getItemKey: (i: number) => ids[i] as string,
+      estimateSize: heldEstimates(held, ids, (i) => estimateRowHeight(items()[i], false)),
+      getScrollElement: () => null,
+      scrollToFn: () => {},
+      observeElementRect: () => () => {},
+      observeElementOffset: () => () => {},
+    });
+    const list = new Virtualizer<Element, Element>(options());
+    list.getTotalSize();
+    list.resizeItem(0, estimateRowHeight(said(text), false));
+    const below = list.measurementsCache[1]?.start;
+    text = "x".repeat(120);
+    expect(estimateRowHeight(said(text), false)).toBeGreaterThan(estimateRowHeight(said("x".repeat(60)), false));
+    list.setOptions(options());
+    list.getTotalSize();
+    expect(list.measurementsCache[1]?.start).toBe(below);
   });
 });

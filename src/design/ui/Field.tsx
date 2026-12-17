@@ -41,18 +41,26 @@ export interface TextareaProps extends TextareaHTMLAttributes<HTMLTextAreaElemen
   invalid?: boolean;
   /** Toolbar row rendered under the text (composer buttons). */
   footer?: ReactNode;
+  /**
+   * Drawn under the text and over the box's background, positioned against the box (a composer's reference
+   * chips, a mirror of the text that lays out as it does).
+   */
+  backdrop?: ReactNode;
   ref?: Ref<HTMLTextAreaElement>;
 }
 
 /** Auto-growing textarea (CSS field-sizing) in a well. */
-export function Textarea({ maxHeight = 240, boxClassName, className, invalid, footer, style, ...rest }: TextareaProps) {
+export function Textarea({ maxHeight = 240, boxClassName, className, invalid, footer, backdrop, style, ...rest }: TextareaProps) {
   return (
-    <div aria-invalid={invalid || undefined} className={cn(fieldBox, "flex flex-col px-3 py-2.5", boxClassName)}>
+    <div aria-invalid={invalid || undefined} className={cn(fieldBox, "flex flex-col px-3 py-2.5", backdrop !== undefined && "relative", boxClassName)}>
+      {backdrop}
       <textarea
         aria-invalid={invalid || undefined}
         data-autofocus={rest.autoFocus || undefined}
         className={cn(
           "min-h-[1.5lh] w-full resize-none bg-transparent leading-normal outline-none [field-sizing:content] placeholder:text-mute-2 focus-visible:outline-none",
+          // Positioned: it paints over the backdrop, which is positioned too.
+          backdrop !== undefined && "relative",
           className,
         )}
         style={{ maxHeight, ...style }}

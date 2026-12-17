@@ -1,6 +1,6 @@
 import { describe, expect, test } from "bun:test";
 import type { Agent, PrInfo } from "@/core/gen";
-import { type FixRun, fixBlocker, fixOffer, fixPhase, prNext, rebaseOnto, rebasePrompt, START_GRACE_MS, worktreeAgent } from "./fix";
+import { type FixRun, fixBlocker, fixOffer, fixPhase, mergeChecking, PIPELINE_PROMPT, prNext, rebaseOnto, rebasePrompt, START_GRACE_MS, worktreeAgent } from "./fix";
 
 const pr = (p: Partial<PrInfo> = {}): PrInfo => ({ number: 7, url: "u", title: "t", state: "OPEN", draft: false, mergeable: true, checks: { passed: 5, failed: 0, pending: 0 }, ...p });
 
@@ -30,6 +30,32 @@ describe("ship: make it green / rebase", () => {
     expect(rebasePrompt("origin/main", "behind")).toContain("--force-with-lease");
   });
 
+  test("a GitLab merge request: the same offers, in its own words", () => {
+    const mr = (p: Partial<PrInfo> = {}) => pr({ forge: "gitlab", url: "https://gitlab.com/g/sub/r/-/merge_requests/7", ...p });
+    expect(fixOffer(mr({ mergeable: false, mergeState: "DIRTY" }))).toEqual({ green: false, rebase: "conflicts" });
+    expect(fixOffer(mr({ mergeState: "BEHIND" }))).toEqual({ green: false, rebase: "behind" });
+    expect(prNext(mr({ checks: { passed: 3, failed: 2, pending: 0 } }))).toBe("Make !7 green");
+    expect(prNext(mr({ checks: { passed: 3, failed: 0, pending: 2 } }))).toBe("!7 checks running");
+    expect(prNext(mr({ mergeable: false }))).toBe("Rebase !7");
+    expect(prNext(mr())).toBe("Merge !7");
+    expect(prNext(mr({ state: "CLOSED" }))).toBe("MR !7 closed");
+    // an address alone tells a merge request
+    expect(prNext(pr({ url: "https://gitlab.example.com/g/r/-/merge_requests/7" }))).toBe("Merge !7");
+    expect(rebasePrompt("origin/main", "conflicts", "gitlab")).toContain("GitLab reports merge conflicts between this branch's merge request and origin/main.");
+    expect(rebasePrompt("origin/main", "behind", "gitlab")).toContain("This branch's merge request is behind origin/main, and the project requires");
+    expect(rebasePrompt("origin/main", "conflicts")).toContain("GitHub reports merge conflicts between this branch's pull request and origin/main.");
+  });
+
+  test("still checking whether it merges: GitHub's unknown mergeable, GitLab's checking; GitLab's other blocks are known", () => {
+    expect(mergeChecking(pr({ mergeable: undefined }))).toBe(true);
+    expect(mergeChecking(pr({ mergeable: undefined, mergeState: "BLOCKED" }))).toBe(true);
+    expect(mergeChecking(pr())).toBe(false);
+    expect(mergeChecking(pr({ forge: "gitlab", mergeable: undefined, mergeState: "UNKNOWN" }))).toBe(true);
+    expect(mergeChecking(pr({ forge: "gitlab", mergeable: undefined }))).toBe(true);
+    expect(mergeChecking(pr({ forge: "gitlab", mergeable: undefined, mergeState: "BLOCKED" }))).toBe(false);
+    expect(mergeChecking(pr({ forge: "gitlab", mergeable: undefined, mergeState: "DRAFT" }))).toBe(false);
+  });
+
   test("the worktree's agent: live in the workspace (idle first), else the latest parked one in its checkout", () => {
     const ws = { id: "w1", cwd: "/r", worktree: { path: "/wt/x", branch: "x", repoRoot: "/r", main: false, locked: false, prunable: false } } as never;
     const busy = agent("busy", { column: "running", stateSince: 9 });
@@ -43,6 +69,10 @@ describe("ship: make it green / rebase", () => {
     expect(fixBlocker(agent("nb", { omp: { link: "live", bridge: false, fast: false, mode: "normal", queue: { steering: [], followUp: [] } } }), "green")).toContain("bridge");
     expect(fixBlocker(old, "green")).toBeUndefined();
     expect(fixBlocker(undefined, "rebase")).toBeDefined();
+    // a GitLab merge request's agent is asked in words (omp's /green watches GitHub's runs): no bridge needed
+    expect(fixBlocker(agent("nb", { omp: { link: "live", bridge: false, fast: false, mode: "normal", queue: { steering: [], followUp: [] } } }), "green", "gitlab")).toBeUndefined();
+    expect(PIPELINE_PROMPT).toContain("glab ci status --live");
+    expect(PIPELINE_PROMPT).not.toContain("gh ");
   });
 
   test("progress follows the agent, then the pull request", () => {
@@ -60,5 +90,9 @@ describe("ship: make it green / rebase", () => {
     expect(fixPhase(rebase, agent("a"), pr({ mergeable: false }), 1)).toBe("stopped");
     expect(fixPhase(rebase, agent("a"), pr({ mergeState: "CLEAN" }), 1)).toBe("done");
     expect(fixPhase(rebase, agent("a"), pr({ state: "MERGED" }), 1)).toBe("done");
+    // GitLab: rebased and waiting for approval is done; still checking is a recheck; still behind is not done
+    expect(fixPhase(rebase, agent("a"), pr({ forge: "gitlab", mergeable: undefined, mergeState: "BLOCKED" }), 1)).toBe("done");
+    expect(fixPhase(rebase, agent("a"), pr({ forge: "gitlab", mergeable: undefined, mergeState: "UNKNOWN" }), 1)).toBe("recheck");
+    expect(fixPhase(rebase, agent("a"), pr({ forge: "gitlab", mergeable: true, mergeState: "BEHIND" }), 1)).toBe("stopped");
   });
 });

@@ -50,9 +50,6 @@ impl Platform for DevPlatform {
         Err(ApiError::new("unsupported", format!("the devserver cannot open `{url}`"))
             .with_hint("open the link from the browser"))
     }
-    fn set_keep_alive(&self, on: bool) {
-        log::debug!("keep-alive {on}");
-    }
     fn set_badge(&self, b: BadgeState) {
         log::debug!("badge needs={} running={}", b.needs, b.running);
     }

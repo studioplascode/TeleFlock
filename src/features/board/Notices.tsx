@@ -11,6 +11,7 @@ import { LowDiskNotice } from "@/features/cleanup/LowDiskNotice";
 import { connAction } from "@/features/hosts/ConnStatusCard";
 import { HerdrNotice } from "@/features/hosts/HerdrNotice";
 import { setupHash } from "@/features/hosts/setupFocus";
+import { OmpRecommendNotice } from "@/features/ompSettings/RecommendNotice";
 import { PHASE_TEXT, phaseBusy } from "@/features/shell/status";
 import { Term } from "@/features/shell/Term";
 import { connWords } from "./FlockActions";
@@ -193,7 +194,8 @@ function useShownHosts(): string[] {
 /**
  * Every notice for the hosts in view, most urgent first (`noticeRank`): hosts that aren't online (their
  * cards are cached, desaturated and read-only), hosts whose herdr server isn't up (agents ended or unseen),
- * hosts whose omp has no account to run agents with, setup gaps, idle shells a host leaves open, then the demo.
+ * hosts whose omp has no account to run agents with, setup gaps, omp settings TeleFlock recommends another value
+ * for, idle shells a host leaves open, then the demo.
  * Dismissible ones stay hidden per host (the Hosts view keeps showing them).
  */
 function NoticeRows() {
@@ -214,6 +216,9 @@ function NoticeRows() {
       ))}
       {shown.map((id, i) => (
         <SetupGap key={`setup:${id}`} hostId={id} order={i} />
+      ))}
+      {shown.map((id, i) => (
+        <OmpRecommendNotice key={`recommend:${id}`} hostId={id} order={i} />
       ))}
       {shown.map((id, i) => (
         <IdleShellsNotice key={`shells:${id}`} hostId={id} order={i} />

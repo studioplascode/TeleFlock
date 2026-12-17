@@ -73,9 +73,36 @@ Top to bottom: **＋ New task** (`D`, opens Dispatch) · launcher row (New workt
 Open folder · Past sessions; labelled from 240 px, wrapping onto a second or third row, icon-only below; drag the right edge to
 resize, double-click resets) · nav Board · Inbox (badge = needs plus decided-for-you count, sunset while something needs
 you, calm neutral with only decisions; dot = unread updates) · Activity · Usage (Flock Wrapped opens from it) · Automations ·
-Wall · Browser (not on Android) · HOSTS (header "Manage ›" → Hosts; each row: orb · colour swatch · name · latency, then
-CPU sparkline + RAM bar, or the phase/reason and a Connect/Retry/Sign in/Verify button) · WORKSPACES tree
-(all remaining height) · footer ⚙ Settings + collapse. Labels, keys and tooltips come from `vocab.ts`.
+Wall · Browser (not on Android) · WORKSPACES tree (all remaining height) · footer ⚙ Settings + collapse. Labels, keys and
+tooltips come from `vocab.ts`. Hosts are not in the sidebar: the title bar's host pill (`HostPill`, `TitleBarParts.tsx`) is the one
+place for them. Its menu has a row per host (colour swatch · name · latency, with CPU sparkline + RAM bar while online; ✓ when
+the flock is filtered to it): clicking filters to that host (again: back to all hosts), a host that isn't online shows its
+phase and verb (Connect / Retry / Sign in / Verify) and clicking runs it; below: Connect/Disconnect and Edit for the filtered host,
+Add host…, Manage hosts (Ctrl 5).
+
+**Live host load in the title bar** (`HostLoad`, `TitleBarParts.tsx`, right of the host pill; from `xl` = 1280 px up, hidden
+below). It replaces the sidebar's CPU/RAM rows and reads the same data (`useHostStates()` health, history via
+`healthHistory.ts`'s `useHealthHistory`, the same `Sparkline` and RAM bar): per online host a colour swatch, a CPU sparkline,
+CPU % and a RAM bar (amber from 90 %). Filtered to a host: that host; "All hosts": the first online host below `2xl` (1536 px)
+plus "+k", three from `2xl` plus "+k" (hosts keep their own order so numbers never swap places). Fixed widths and tabular
+digits: no layout shift. A host that isn't online shows no numbers (a filtered one that is down says "‹name› offline").
+Hover/focus: CPU % and cores, RAM used/total, load, latency; click opens Hosts. The sparkline and bar animate only in
+Lively with the window active (the design system's motion gates), so reduced motion / Calm just jump.
+
+**Multi-selection.** Ctrl/⌘-click on an agent row toggles it in the selection (the board's `useBoard.picked`, so the board's
+cards and its floating SelectionBar show the same set) without opening it; Shift-click selects the range from the anchor
+(the row last clicked plainly or toggled) to the row in the sidebar's visible order (`visibleAgentKeys`: the rows in the DOM, so
+collapsed repos are skipped), replacing the selection; Ctrl/⌘+Shift-click adds the range. A plain click clears the selection
+and opens the agent. Esc clears it (capture phase, so it wins over the session's stop-turn Esc; not while typing or an overlay
+is open). Selected rows are accent-tinted with `aria-selected`; panes and workspace rows never join. Right-click on a selected
+row with 2+ selected opens the bulk menu ("N agents selected": Mark N done with the Undo toast, Reopen N, Stop N turns, Mute/Unmute N,
+Clear selection; no "open in split", the split shows one session); right-click on a row outside a selection replaces the
+selection with that row and shows the single-agent menu. Agents that vanish leave the selection. The pure range/toggle logic is
+`src/features/board/selection.ts`.
+
+**Hover cards.** Resting the pointer (or keyboard focus, or Ctrl/⌘+I) on an agent row opens its hover card beside the
+sidebar: everything about the agent and omp's tiny model's summary (`features/peek`, architecture §6.30). Agent rows
+leave out their native tooltip where the card is.
 
 **WORKSPACES tree.** Repo → worktree/folder → its agents and shells. A worktree or folder with exactly one row (one agent,
 or one shell: `soleRow` in `sidebarTree.ts`) takes one line: that pane's row carries the worktree's name (branch, else

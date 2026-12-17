@@ -2,7 +2,8 @@
 //! preview (`search.read`), parked agents (their `session.find`) and the `session.digest` of a
 //! session tf-hostd holds no copy of, mapped exactly like a live replica rebuilds them
 //! (`tf_collab::replica::transcript_page`). The last few files read are kept while they are
-//! unchanged (path, size, mtime), so paging a preview re-reads nothing.
+//! unchanged (path, size, mtime), so paging a preview re-reads nothing. A session omp archived
+//! (`.jsonl.gz`) is read decompressed.
 
 use std::io::{Read, Seek, SeekFrom};
 use std::path::{Path, PathBuf};
@@ -40,7 +41,7 @@ pub fn rows(path: &Path) -> std::io::Result<Arc<Vec<TranscriptItem>>> {
             return Ok(rows);
         }
     }
-    let text = read_tail(path, READ_MAX)?;
+    let text = if is_gz(path) { read_tail_gz(path, READ_MAX)? } else { read_tail(path, READ_MAX)? };
     let rows = Arc::new(tf_collab::replica::transcript_page(&text).items);
     let mut cache = CACHE.lock().unwrap_or_else(|p| p.into_inner());
     cache.retain(|c| c.path != path);
@@ -67,22 +68,61 @@ pub(crate) fn read_tail(path: &Path, max: u64) -> std::io::Result<String> {
     Ok(String::from_utf8_lossy(&buf).into_owned())
 }
 
-/// A `.jsonl` inside omp's sessions folder `root` (symlinks resolved), else `invalid_params`.
-pub fn session_file(root: &Path, file: &str) -> Result<PathBuf, ApiError> {
+/// An archived (gzip-compressed) transcript.
+pub fn is_gz(path: &Path) -> bool {
+    path.extension().is_some_and(|e| e == "gz")
+}
+
+/// The decompressed text of an archived transcript, its last `max` bytes from a line start.
+fn read_tail_gz(path: &Path, max: u64) -> std::io::Result<String> {
+    let mut d = flate2::read::MultiGzDecoder::new(std::fs::File::open(path)?);
+    let mut buf: Vec<u8> = Vec::new();
+    let mut chunk = vec![0u8; 1 << 20];
+    let mut cut = false;
+    loop {
+        let n = d.read(&mut chunk)?;
+        if n == 0 {
+            break;
+        }
+        buf.extend_from_slice(&chunk[..n]);
+        if buf.len() as u64 > 2 * max {
+            buf.drain(..buf.len() - max as usize);
+            cut = true;
+        }
+    }
+    if buf.len() as u64 > max {
+        buf.drain(..buf.len() - max as usize);
+        cut = true;
+    }
+    if cut {
+        let start = buf.iter().position(|b| *b == b'\n').map_or(buf.len(), |i| i + 1);
+        buf.drain(..start);
+    }
+    Ok(String::from_utf8_lossy(&buf).into_owned())
+}
+
+/// A transcript `search.read` may open (symlinks resolved): a `.jsonl` or an archived `.jsonl.gz`
+/// inside one of omp's session folders `roots`, or a file the session index holds (`known`: one
+/// omp recorded outside its folders), else `invalid_params`.
+pub fn session_file(roots: &[&Path], file: &str, known: &dyn Fn(&str) -> bool) -> Result<PathBuf, ApiError> {
     let p = Path::new(file);
     let bad = || ApiError::new("invalid_params", format!("{file} is not an omp session file"));
-    if !p.is_absolute() || p.extension().and_then(|e| e.to_str()) != Some("jsonl") {
+    if !p.is_absolute() || !p.file_name().is_some_and(|n| n.to_str().is_some_and(|n| n.ends_with(".jsonl") || n.ends_with(".jsonl.gz"))) {
         return Err(bad());
     }
     let real = std::fs::canonicalize(p).map_err(|e| match e.kind() {
         std::io::ErrorKind::NotFound => ApiError::new("not_found", format!("the omp session file {file} was deleted")),
         _ => crate::ops::fs::io_error(e, p),
     })?;
-    let root = std::fs::canonicalize(root).unwrap_or_else(|_| root.to_owned());
-    if !real.starts_with(&root) || !real.is_file() {
+    if !real.is_file() {
         return Err(bad());
     }
-    Ok(real)
+    let inside = roots.iter().any(|root| real.starts_with(std::fs::canonicalize(root).unwrap_or_else(|_| root.to_path_buf())));
+    let recorded = || std::fs::symlink_metadata(p).is_ok_and(|m| m.is_file()) && known(file);
+    if inside || recorded() {
+        return Ok(real);
+    }
+    Err(bad())
 }
 
 /// The rows `p` asks for (`around` / `aroundAt` / `before` / `after`, else the newest).
@@ -166,16 +206,42 @@ mod tests {
         std::fs::write(&inside, "{}\n").unwrap();
         let outside = dir.path().join("b.jsonl");
         std::fs::write(&outside, "{}\n").unwrap();
-        assert!(session_file(&root, &inside.display().to_string()).is_ok());
-        assert_eq!(session_file(&root, &outside.display().to_string()).unwrap_err().code, "invalid_params");
-        assert_eq!(session_file(&root, "relative.jsonl").unwrap_err().code, "invalid_params");
-        assert_eq!(session_file(&root, &root.join("-w/gone.jsonl").display().to_string()).unwrap_err().code, "not_found");
+        let archive = dir.path().join("archive/sessions");
+        std::fs::create_dir_all(archive.join("-w")).unwrap();
+        let archived = archive.join("-w/old.jsonl.gz");
+        std::fs::write(&archived, "").unwrap();
+        let none = |_: &str| false;
+        let roots = [root.as_path(), archive.as_path()];
+        let open = |f: &Path, known: &dyn Fn(&str) -> bool| session_file(&roots, &f.display().to_string(), known).map_err(|e| e.code);
+        assert!(open(&inside, &none).is_ok());
+        assert!(open(&archived, &none).is_ok(), "an archived session");
+        assert_eq!(open(&outside, &none).unwrap_err(), "invalid_params");
+        assert!(open(&outside, &|f| f == outside.display().to_string()).is_ok(), "a session file the index holds (omp recorded it)");
+        assert_eq!(session_file(&roots, "relative.jsonl", &none).unwrap_err().code, "invalid_params");
+        assert_eq!(open(&root.join("-w/gone.jsonl"), &none).unwrap_err(), "not_found");
+        let other = root.join("-w/notes.md");
+        std::fs::write(&other, "x").unwrap();
+        assert_eq!(open(&other, &|_| true).unwrap_err(), "invalid_params", "only transcripts");
         #[cfg(unix)]
         {
             let link = root.join("-w/link.jsonl");
             std::os::unix::fs::symlink(&outside, &link).unwrap();
-            assert_eq!(session_file(&root, &link.display().to_string()).unwrap_err().code, "invalid_params", "a link out of the folder");
+            assert_eq!(open(&link, &none).unwrap_err(), "invalid_params", "a link out of the folder");
+            assert_eq!(open(&link, &|_| true).unwrap_err(), "invalid_params", "a link is never a recorded file");
         }
+    }
+
+    #[test]
+    fn archived_sessions_are_read_decompressed() {
+        use std::io::Write;
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("s.jsonl.gz");
+        let prompt = |t: i64, text: &str| serde_json::json!({ "type": "message", "id": format!("e{t}"), "message": { "role": "user", "timestamp": t, "content": text } }).to_string();
+        let mut gz = flate2::write::GzEncoder::new(std::fs::File::create(&path).unwrap(), flate2::Compression::default());
+        writeln!(gz, "{}\n{}", prompt(1, "hello"), prompt(2, "again")).unwrap();
+        gz.finish().unwrap();
+        assert_eq!(rows(&path).unwrap().iter().map(|r| r.id().to_owned()).collect::<Vec<_>>(), ["u1", "u2"]);
+        assert_eq!(read_tail_gz(&path, 120).unwrap(), format!("{}\n", prompt(2, "again")), "the tail starts at a line");
     }
 
     #[test]

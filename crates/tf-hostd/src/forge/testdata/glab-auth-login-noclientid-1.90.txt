@@ -1,0 +1,6 @@
+- Signing into localhost:8443
+          
+   ERROR  
+          
+  Set 'client_id' first with `glab config set client_id <client_id> -g --host localhost:8443`.                        
+

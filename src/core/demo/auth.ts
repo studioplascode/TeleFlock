@@ -15,7 +15,7 @@ import { apiError } from "../errors";
 import type { DemoClock } from "./clock";
 
 export interface DemoAuthScript {
-  kind: "account" | "mcp" | "gh";
+  kind: "account" | "mcp" | "gh" | "glab";
   title: string;
   subject?: string;
   method: "browser" | "device" | "paste" | "prompt";

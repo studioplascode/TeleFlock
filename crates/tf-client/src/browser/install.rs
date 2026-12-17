@@ -64,8 +64,9 @@ pub(super) fn installed(engine_dir: &Path) -> Option<PathBuf> {
     program(engine_dir).filter(|p| p.is_file())
 }
 
-/// rustls on ring with the webpki roots, like the app's updater.
-fn client() -> Result<reqwest::Client, String> {
+/// rustls on ring with the webpki roots, like the app's updater (also the Chrome Web Store's
+/// downloads, `super::extensions`).
+pub(super) fn client() -> Result<reqwest::Client, String> {
     let provider = Arc::new(rustls::crypto::ring::default_provider());
     let roots = rustls::RootCertStore { roots: webpki_roots::TLS_SERVER_ROOTS.to_vec() };
     let tls = rustls::ClientConfig::builder_with_provider(provider)

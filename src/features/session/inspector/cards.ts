@@ -2,7 +2,7 @@
  * Device-local state of the inspector's cards (`tf.inspector`): which cards are collapsed, the side
  * questions (btw) the user dismissed or collapsed per session, and the subagent branches the user
  * opened or closed per session. The pure reducers below carry the logic (and the tests); the store
- * only persists their results.
+ * only persists their results. Groups inside a card that start collapsed keep only what the user opened.
  */
 import { create } from "zustand";
 import { createJSONStorage, persist } from "zustand/middleware";
@@ -10,6 +10,9 @@ import { deviceStorage } from "@/core/deviceStorage";
 
 /** Card ids: the inspector tabs plus the Session card's own tiles. */
 export type CardId = "overview" | "spend" | "throughput" | "resources" | "btw" | "todos" | "agents" | "jobs" | "artifacts" | "files" | "chat" | "tree" | "secrets";
+
+/** Groups inside a card that start collapsed (the Artifacts card's Logs and Subagent outputs); only the ones the user opened are stored. */
+export type GroupId = "outputs" | "logs";
 
 /** Marks kept per session (side questions, subagent branches), and sessions kept: the oldest fall out, so the store stays small. */
 export const MAX_MARK_IDS = 300;
@@ -97,12 +100,15 @@ export function markSub(state: SubsState, scope: string, id: string, open: boole
 interface CardsState {
   /** Collapsed cards (only collapsed ones are stored: everything is open by default). */
   collapsed: Partial<Record<CardId, true>>;
+  /** Collapsed-by-default groups the user opened, per device (not per session: it is a taste, not a place). */
+  groupsOpen: Partial<Record<GroupId, true>>;
   btw: BtwState;
   subs: SubsState;
   setCollapsed(id: CardId, collapsed: boolean): void;
   toggle(id: CardId): void;
   markBtw(scope: string, field: keyof BtwMarks, ids: readonly string[], on: boolean): void;
   markSub(scope: string, id: string, open: boolean): void;
+  toggleGroup(id: GroupId): void;
 }
 
 function withCollapsed(map: CardsState["collapsed"], id: CardId, collapsed: boolean): CardsState["collapsed"] {
@@ -115,14 +121,20 @@ export const useInspectorCards = create<CardsState>()(
   persist(
     (set) => ({
       collapsed: {},
+      groupsOpen: {},
       btw: {},
       subs: {},
       setCollapsed: (id, collapsed) => set((s) => ({ collapsed: withCollapsed(s.collapsed, id, collapsed) })),
       toggle: (id) => set((s) => ({ collapsed: withCollapsed(s.collapsed, id, !s.collapsed[id]) })),
       markBtw: (scope, field, ids, on) => set((s) => ({ btw: markBtw(s.btw, scope, field, ids, on) })),
       markSub: (scope, id, open) => set((s) => ({ subs: markSub(s.subs, scope, id, open) })),
+      toggleGroup: (id) =>
+        set((s) => {
+          const { [id]: was, ...rest } = s.groupsOpen;
+          return { groupsOpen: was ? rest : { ...rest, [id]: true } };
+        }),
     }),
-    { name: "tf.inspector", version: 1, storage: createJSONStorage(() => deviceStorage), partialize: ({ collapsed, btw, subs }) => ({ collapsed, btw, subs }) },
+    { name: "tf.inspector", version: 1, storage: createJSONStorage(() => deviceStorage), partialize: ({ collapsed, groupsOpen, btw, subs }) => ({ collapsed, groupsOpen, btw, subs }) },
   ),
 );
 
@@ -131,6 +143,13 @@ export function useCardCollapsed(id: CardId): [boolean, () => void] {
   const collapsed = useInspectorCards((s) => !!s.collapsed[id]);
   const toggle = useInspectorCards((s) => s.toggle);
   return [collapsed, () => toggle(id)];
+}
+
+/** `[open, toggle]` of a group that starts collapsed: closed until the user opens it, then open on this device until they close it. */
+export function useGroupOpen(id: GroupId): [boolean, () => void] {
+  const open = useInspectorCards((s) => !!s.groupsOpen[id]);
+  const toggle = useInspectorCards((s) => s.toggleGroup);
+  return [open, () => toggle(id)];
 }
 
 /** Opens a card (a request to look at it: a slash command, a tab pick). */

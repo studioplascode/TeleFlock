@@ -17,13 +17,16 @@
 //!   `irm https://herdr.dev/install.ps1 | iex`) → `~/.local/bin/herdr`, then the session's server.
 //! - `install-gh`: the latest GitHub CLI release archive for this OS/arch, checked against the
 //!   release's checksums → `~/.local/bin/gh` (no root).
+//! - `install-glab`: offered when a repository on the board is on GitLab (`ops::host`): the
+//!   latest GitLab CLI release archive for this OS/arch from gitlab.com, checked against the
+//!   release's checksums → `~/.local/bin/glab` (no root).
 //! - `install-git`, `install-ffmpeg`: the system package manager (apt-get, dnf, pacman, zypper,
 //!   apk) as root or through passwordless `sudo -n`, else Homebrew as the user; otherwise the issue
 //!   is not fixable and names the command to run.
 //!
 //! Installer scripts are downloaded into the hostd home first (curl, else wget) and run from
 //! there, so a failed download never runs half a script. omp's, bun's and herdr's scripts download
-//! with curl themselves: without curl only gh can be installed.
+//! with curl themselves: without curl only gh and glab can be installed.
 //!
 //! Lab hook: with `TF_HOSTD_TEST_INSTALLERS=<dir>`, a fix whose `<dir>/<fix id>.sh` exists runs
 //! that script (with sh) instead of its real procedure; everything around it stays the same.
@@ -49,9 +52,10 @@ pub const FIX_BUN: &str = "install-bun";
 pub const FIX_HERDR: &str = "install-herdr";
 pub const FIX_GIT: &str = "install-git";
 pub const FIX_GH: &str = "install-gh";
+pub const FIX_GLAB: &str = "install-glab";
 pub const FIX_FFMPEG: &str = "install-ffmpeg";
 /// Every install fix, in the order a batch runs them.
-pub const FIXES: [&str; 6] = [FIX_BUN, FIX_OMP, FIX_HERDR, FIX_GIT, FIX_GH, FIX_FFMPEG];
+pub const FIXES: [&str; 7] = [FIX_BUN, FIX_OMP, FIX_HERDR, FIX_GIT, FIX_GH, FIX_GLAB, FIX_FFMPEG];
 
 const OMP_INSTALLER: &str = "https://omp.sh/install";
 const BUN_INSTALLER: &str = "https://bun.sh/install";
@@ -59,8 +63,10 @@ const HERDR_INSTALLER: &str = "https://herdr.dev/install.sh";
 const OMP_INSTALL_PS: &str = "& ([scriptblock]::Create((irm https://omp.sh/install.ps1))) -Binary";
 const HERDR_INSTALL_PS: &str = "irm https://herdr.dev/install.ps1 | iex";
 const GH_LATEST: &str = "https://api.github.com/repos/cli/cli/releases/latest";
+/// The latest GitLab CLI release (GitLab's releases API, `permalink/latest`).
+const GLAB_LATEST: &str = "https://gitlab.com/api/v4/projects/gitlab-org%2Fcli/releases/permalink/latest";
 
-/// One installer script or the gh install, downloads included.
+/// One installer script or the gh or glab install, downloads included.
 const SCRIPT_TIMEOUT: Duration = Duration::from_secs(10 * 60);
 /// One package-manager run.
 const PM_TIMEOUT: Duration = Duration::from_secs(15 * 60);
@@ -207,6 +213,27 @@ fn gh_issue(fetch: bool, pkgs: &Packages) -> SetupIssue {
         ),
     };
     SetupIssue { id: FIX_GH.into(), severity: Severity::Info, title: "Install the GitHub CLI (gh)".into(), detail: format!("{why}{how}"), fixable, recommended: false }
+}
+
+/// glab is missing and a repository on the board is on GitLab (`ops::host::setup_status`).
+pub(crate) fn glab_issue() -> SetupIssue {
+    let why = "Merge request status, pipelines and merges on the board come from the GitLab CLI (glab) for repositories on GitLab.";
+    let pkgs = Packages::find();
+    let target = GlabTarget::of(std::env::consts::OS, std::env::consts::ARCH);
+    let (fixable, how) = match target {
+        _ if cfg!(windows) => (false, " Install it with `winget install --id glab.glab -e`, then sign in from Host setup in the app (or run `glab auth login` on the host).".to_string()),
+        None => (false, " There is no GitLab CLI release for this OS and architecture; see https://gitlab.com/gitlab-org/cli.".to_string()),
+        Some(_) if Fetcher::find().is_none() => (false, needs("Downloading it", Pkg::Curl, &pkgs)),
+        Some(_) if resolve_bin("tar").is_none() => (false, needs("Unpacking it", Pkg::Tar, &pkgs)),
+        Some(t) => (
+            true,
+            format!(
+                " Downloads the latest GitLab CLI release for {}/{} from gitlab.com, checks it against the release's checksums and installs glab in ~/.local/bin (no root). Then sign in from Host setup in the app (or run `glab auth login` on the host).",
+                t.os, t.arch
+            ),
+        ),
+    };
+    SetupIssue { id: FIX_GLAB.into(), severity: Severity::Info, title: "Install the GitLab CLI (glab)".into(), detail: format!("{why}{how}"), fixable, recommended: false }
 }
 
 fn package_issue(pkg: Pkg, pkgs: &Packages, sudo: bool) -> SetupIssue {
@@ -433,6 +460,7 @@ pub(crate) async fn apply(ctx: &Ctx, fix: &str) -> Result<(), ApiError> {
                 FIX_BUN => install_bun(ctx).await,
                 FIX_HERDR => install_herdr(ctx).await,
                 FIX_GH => install_gh(ctx).await,
+                FIX_GLAB => install_glab(ctx).await,
                 FIX_GIT => install_package(Pkg::Git).await,
                 FIX_FFMPEG => install_package(Pkg::Ffmpeg).await,
                 other => Err(ApiError::new("invalid_params", format!("unknown install `{other}`"))),
@@ -464,6 +492,7 @@ fn verify(ctx: &Ctx, fix: &str) -> Result<(), ApiError> {
         FIX_BUN => ("bun", userenv::on_path("bun").is_some()),
         FIX_HERDR => ("herdr", is_executable(ctx.herdr.binary())),
         FIX_GH => ("gh", resolve_bin("gh").is_some()),
+        FIX_GLAB => ("glab", resolve_bin("glab").is_some()),
         FIX_GIT => ("git", resolve_bin("git").is_some()),
         _ => ("ffmpeg and ffprobe", resolve_bin("ffmpeg").is_some() && resolve_bin("ffprobe").is_some()),
     };
@@ -700,6 +729,100 @@ async fn install_gh(ctx: &Ctx) -> Result<(), ApiError> {
     Ok(())
 }
 
+// ───────────────────────────── glab ─────────────────────────────
+
+/// A GitLab CLI release archive for one OS/arch: `glab_<version>_<os>_<arch>.tar.gz`, `bin/glab`
+/// in it; `linux_amd64`, `darwin_arm64` since glab 1.50, `Linux_x86_64`, `macOS_arm64` before.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct GlabTarget {
+    /// `linux`, `darwin`.
+    os: &'static str,
+    /// `amd64`, `arm64`, `386`, `armv6`.
+    arch: &'static str,
+    /// The same in glab ≤ 1.46's names: `Linux`, `macOS`; `x86_64`, `arm64`, `i386`, `armv6`.
+    old_os: &'static str,
+    old_arch: &'static str,
+}
+
+impl GlabTarget {
+    fn of(os: &str, arch: &str) -> Option<GlabTarget> {
+        let (os, old_os, mac) = match os {
+            "linux" => ("linux", "Linux", false),
+            "macos" => ("darwin", "macOS", true),
+            _ => return None,
+        };
+        let (arch, old_arch) = match (arch, mac) {
+            ("x86_64", _) => ("amd64", "x86_64"),
+            ("aarch64", _) => ("arm64", "arm64"),
+            ("x86", false) => ("386", "i386"),
+            ("arm", false) => ("armv6", "armv6"),
+            _ => return None,
+        };
+        Some(GlabTarget { os, arch, old_os, old_arch })
+    }
+
+    /// The archive's names in `version`'s release: today's, then glab ≤ 1.46's.
+    fn archives(self, version: &str) -> [String; 2] {
+        [format!("glab_{version}_{}_{}.tar.gz", self.os, self.arch), format!("glab_{version}_{}_{}.tar.gz", self.old_os, self.old_arch)]
+    }
+}
+
+/// The parts of a release the install uses.
+#[derive(Debug, PartialEq)]
+struct GlabRelease {
+    version: String,
+    archive: String,
+    archive_url: String,
+    checksums_url: String,
+}
+
+/// Picks `target`'s archive and the checksums file from GitLab's releases API answer
+/// (`{tag_name, assets: {links: [{name, direct_asset_url, url}]}}`).
+fn parse_glab_release(json: &str, target: GlabTarget) -> Result<GlabRelease, String> {
+    let v: Value = serde_json::from_str(json).map_err(|e| format!("unreadable release: {e}"))?;
+    let tag = v.get("tag_name").and_then(Value::as_str).ok_or("the release has no tag")?;
+    let version = tag.trim_start_matches('v').to_string();
+    let links = v.pointer("/assets/links").and_then(Value::as_array).ok_or_else(|| format!("release {tag} lists no downloads"))?;
+    let url_of = |name: &str| {
+        links
+            .iter()
+            .find(|l| l.get("name").and_then(Value::as_str) == Some(name))
+            .and_then(|l| l.get("direct_asset_url").or_else(|| l.get("url")).and_then(Value::as_str))
+            .map(str::to_string)
+    };
+    let names = target.archives(&version);
+    let (archive, archive_url) = names.iter().find_map(|n| url_of(n).map(|u| (n.clone(), u))).ok_or_else(|| format!("release {tag} has no {}", names[0]))?;
+    let checksums_url = url_of("checksums.txt").ok_or_else(|| format!("release {tag} has no checksums"))?;
+    Ok(GlabRelease { version, archive, archive_url, checksums_url })
+}
+
+async fn install_glab(ctx: &Ctx) -> Result<(), ApiError> {
+    let fail = |m: String| ApiError::new("install_failed", m);
+    let target = GlabTarget::of(std::env::consts::OS, std::env::consts::ARCH).ok_or_else(|| fail("no GitLab CLI release for this OS and architecture".into()))?;
+    let scratch = Scratch::new(ctx, FIX_GLAB)?;
+    let listing = scratch.download(GLAB_LATEST, "release.json").await?;
+    let release = parse_glab_release(&std::fs::read_to_string(&listing).map_err(|e| fail(e.to_string()))?, target).map_err(fail)?;
+    let archive = scratch.download(&release.archive_url, &release.archive).await?;
+    let sums = scratch.download(&release.checksums_url, "checksums.txt").await?;
+    let want = std::fs::read_to_string(&sums).ok().and_then(|s| checksum_for(&s, &release.archive).map(str::to_ascii_lowercase));
+    let have = sha256_file(&archive).map_err(|e| fail(format!("read {}: {e}", archive.display())))?;
+    if want.as_deref() != Some(have.as_str()) {
+        return Err(fail(format!("{} does not match the release's checksum", release.archive)));
+    }
+    let tar = resolve_bin("tar").ok_or_else(|| fail("tar is not installed".into()))?;
+    let into = scratch.dir.join("glab");
+    std::fs::create_dir_all(&into).map_err(|e| fail(format!("create {}: {e}", into.display())))?;
+    let (file, into_s) = (archive.to_string_lossy().into_owned(), into.to_string_lossy().into_owned());
+    let out = tools::run(&tar, &["-xzf", file.as_str(), "-C", into_s.as_str()], FETCH_TIMEOUT, &[], &[]).await.map_err(fail)?;
+    if out.code != 0 {
+        return Err(failure(&out));
+    }
+    let dest_dir = crate::paths::home_dir().join(".local").join("bin");
+    place_executable(&into.join("bin").join("glab"), &dest_dir.join("glab")).map_err(|e| fail(format!("install glab into {}: {e}", dest_dir.display())))?;
+    info!(version = %release.version, "installed glab into {}", dest_dir.display());
+    Ok(())
+}
+
 /// Copies `src` to `dst` (0755) through a temp file + rename.
 fn place_executable(src: &Path, dst: &Path) -> std::io::Result<()> {
     let dir = dst.parent().ok_or_else(|| std::io::Error::other("no parent dir"))?;
@@ -846,6 +969,46 @@ mod tests {
         let sums = "aaa  gh_2.103.3_linux_386.tar.gz\nBBB  gh_2.103.3_linux_amd64.tar.gz\n";
         assert_eq!(checksum_for(sums, "gh_2.103.3_linux_amd64.tar.gz"), Some("BBB"));
         assert_eq!(checksum_for(sums, "gh_2.103.3_macOS_arm64.zip"), None);
+    }
+
+    #[test]
+    fn glab_release_assets() {
+        assert_eq!(GlabTarget::of("linux", "x86_64").map(|t| (t.os, t.arch)), Some(("linux", "amd64")));
+        assert_eq!(
+            GlabTarget::of("macos", "aarch64").map(|t| t.archives("1.140.0")),
+            Some(["glab_1.140.0_darwin_arm64.tar.gz".to_string(), "glab_1.140.0_macOS_arm64.tar.gz".to_string()])
+        );
+        assert_eq!(GlabTarget::of("linux", "x86").map(|t| t.archives("1.46.0")[1].clone()).as_deref(), Some("glab_1.46.0_Linux_i386.tar.gz"));
+        assert_eq!(GlabTarget::of("macos", "x86"), None);
+        assert_eq!(GlabTarget::of("windows", "x86_64"), None);
+        // GitLab's answer for glab 1.140.0 (trimmed): downloads under `assets.links`.
+        let json = r#"{"name":"v1.140.0","tag_name":"v1.140.0","assets":{"count":4,"sources":[{"format":"zip","url":"https://x/src.zip"}],"links":[
+            {"id":1,"name":"glab_1.140.0_linux_amd64.deb","url":"https://x/deb","direct_asset_url":"https://gitlab.com/gitlab-org/cli/-/releases/v1.140.0/downloads/glab_1.140.0_linux_amd64.deb","link_type":"other"},
+            {"id":2,"name":"checksums.txt","url":"https://x/api/checksums.txt","direct_asset_url":"https://gitlab.com/gitlab-org/cli/-/releases/v1.140.0/downloads/checksums.txt","link_type":"other"},
+            {"id":3,"name":"glab_1.140.0_linux_amd64.tar.gz","url":"https://x/api/tgz","direct_asset_url":"https://gitlab.com/gitlab-org/cli/-/releases/v1.140.0/downloads/glab_1.140.0_linux_amd64.tar.gz","link_type":"other"},
+            {"id":4,"name":"glab_1.140.0_darwin_arm64.tar.gz","url":"https://x/api/darwin"}]}}"#;
+        let linux = GlabTarget::of("linux", "x86_64").unwrap();
+        assert_eq!(
+            parse_glab_release(json, linux).unwrap(),
+            GlabRelease {
+                version: "1.140.0".into(),
+                archive: "glab_1.140.0_linux_amd64.tar.gz".into(),
+                archive_url: "https://gitlab.com/gitlab-org/cli/-/releases/v1.140.0/downloads/glab_1.140.0_linux_amd64.tar.gz".into(),
+                checksums_url: "https://gitlab.com/gitlab-org/cli/-/releases/v1.140.0/downloads/checksums.txt".into()
+            }
+        );
+        // A link without `direct_asset_url` falls back to its `url`.
+        assert_eq!(parse_glab_release(json, GlabTarget::of("macos", "aarch64").unwrap()).unwrap().archive_url, "https://x/api/darwin");
+        assert!(parse_glab_release(json, GlabTarget::of("linux", "aarch64").unwrap()).unwrap_err().contains("has no glab_1.140.0_linux_arm64.tar.gz"));
+        // glab ≤ 1.46 named its archives the older way.
+        let old = r#"{"tag_name":"v1.46.0","assets":{"links":[{"name":"checksums.txt","direct_asset_url":"https://x/sums"},{"name":"glab_1.46.0_Linux_x86_64.tar.gz","direct_asset_url":"https://x/old"}]}}"#;
+        assert_eq!(parse_glab_release(old, linux).unwrap().archive, "glab_1.46.0_Linux_x86_64.tar.gz");
+        assert!(parse_glab_release(r#"{"tag_name":"v1.0.0","assets":{"links":[]}}"#, linux).is_err());
+        assert!(parse_glab_release("{}", linux).is_err());
+        // Its checksums file (glab 1.140.0, two lines of it).
+        let sums = "33dadc388df24208e5f2366d1886d098ee1e5c679dd48d33f013336ed3c590b7  glab_1.140.0_darwin_amd64.tar.gz\n122d79b077a23cebe169e9fc529b2fb94dcb7591babf9dfd6ece0ef32ef12b3c  glab_1.140.0_linux_amd64.tar.gz\n";
+        assert_eq!(checksum_for(sums, "glab_1.140.0_linux_amd64.tar.gz"), Some("122d79b077a23cebe169e9fc529b2fb94dcb7591babf9dfd6ece0ef32ef12b3c"));
+        assert_eq!(checksum_for(sums, "glab_1.140.0_linux_arm64.tar.gz"), None);
     }
 
     #[test]

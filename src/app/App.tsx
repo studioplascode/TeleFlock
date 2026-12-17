@@ -5,6 +5,7 @@ import { QuickCaptureBridge } from "@/features/capture/QuickCaptureBridge";
 import { NewAgentDialog } from "@/features/workspace/NewAgentDialog";
 import { MoveDialog } from "@/features/move/MoveDialog";
 import { DecideDialog } from "@/features/autoAnswer/DecideDialog";
+import { BeforeYouGo } from "@/features/beforeYouGo/BeforeYouGo";
 import { QueueAllDialog } from "@/features/board/QueueAllDialog";
 import { NewWorktreeDialog } from "@/features/worktree/NewWorktreeDialog";
 import { PastSessionsDialog } from "@/features/history/PastSessionsDialog";
@@ -16,8 +17,11 @@ import { Onboarding } from "@/features/hosts/Onboarding";
 import { useNotifyBridge } from "@/features/notify/useNotifyBridge";
 import { usePresenceReporter } from "@/features/notify/usePresenceReporter";
 import { CommandPalette } from "@/features/palette/CommandPalette";
+import { startPowerSource } from "@/features/settings/power";
 import { ArtifactOverlay } from "@/features/session/artifacts/ArtifactOverlay";
+import { useResumeKeys } from "@/features/session/resume/useResumeKeys";
 import { AgentChatOverlay } from "@/features/session/irc/boardUi";
+import { RefCardLayer } from "@/features/refs/RefCardLayer";
 import { useOverlayBack } from "@/features/shell/backButton";
 import { DesktopShell } from "@/features/shell/DesktopShell";
 import { useGlobalShortcuts } from "@/features/shell/keyboard";
@@ -40,6 +44,7 @@ function GlobalOverlays() {
       <MoveDialog />
       <DecideDialog />
       <QueueAllDialog />
+      <BeforeYouGo />
       <PastSessionsDialog />
       <FanOutDialog />
       <HostEditor />
@@ -49,18 +54,22 @@ function GlobalOverlays() {
       <WhatsNew />
       <ArtifactOverlay />
       <AgentChatOverlay />
+      <RefCardLayer />
     </>
   );
 }
 
-/** Keep the design system's motion preference in sync with the saved `Settings.motion`. */
+/** Keep the design system's motion preference in sync with the saved setting (`Settings.motion`, the level on battery) and this device's power source. */
 function useMotionSettingSync(): void {
   const motion = useSettings((s) => s.motion);
+  const onBattery = useSettings((s) => s.motionOnBattery ?? null);
+  const saver = useSettings((s) => s.motionSaver !== false);
   const loaded = useSettings((s) => s.loaded);
-  const setPreference = useMotionPreference((s) => s.setPreference);
+  const setMotion = useMotionPreference((s) => s.setMotion);
   useEffect(() => {
-    if (loaded) setPreference(motion);
-  }, [loaded, motion, setPreference]);
+    if (loaded) setMotion({ preference: motion, onBattery, saver });
+  }, [loaded, motion, onBattery, saver, setMotion]);
+  useEffect(startPowerSource, []);
 }
 
 function Splash() {
@@ -88,6 +97,8 @@ function Frame() {
   useWhatsNewCheck();
   useGlobalPulseFeed();
   useGlobalShortcuts();
+  // F5 / Alt+R: omp's retry for the agent or subagent in focus, anywhere in the window.
+  useResumeKeys();
   useOverlayBack(mobile);
 
   if (route.name === "design") {

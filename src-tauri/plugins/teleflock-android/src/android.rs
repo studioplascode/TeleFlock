@@ -3,11 +3,12 @@ use std::sync::{
     Mutex, OnceLock,
     atomic::{AtomicBool, Ordering},
 };
+use std::time::Duration;
 
 use jni::{
-    JNIEnv,
-    objects::{JClass, JString},
-    sys::{JNI_FALSE, JNI_TRUE, jboolean, jint},
+    JNIEnv, JavaVM,
+    objects::{GlobalRef, JClass, JObject, JString, JValue},
+    sys::{JNI_FALSE, JNI_TRUE, jboolean, jint, jlong},
 };
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
 use tauri::{
@@ -15,7 +16,7 @@ use tauri::{
     plugin::{PermissionState, PluginHandle, mobile::PluginInvokeError},
 };
 
-use crate::{NativeEvent, NotificationAction, NotificationRef, Notify};
+use crate::{ActionOutcome, ActionReply, NativeEvent, NotificationAction, NotificationRef, Notify};
 
 /// Ids (`WryActivity.id`) of this process's live activities, reported by `MainActivity`.
 static ACTIVITIES: Mutex<BTreeSet<i32>> = Mutex::new(BTreeSet::new());
@@ -23,7 +24,7 @@ static ACTIVITIES: Mutex<BTreeSet<i32>> = Mutex::new(BTreeSet::new());
 /// `MainActivity` is resumed (between `onResume` and `onPause`).
 static FOREGROUND: AtomicBool = AtomicBool::new(false);
 
-/// Whether an activity is alive. Kotlin commands (and windows) need one, but the keep-alive
+/// Whether an activity is alive. Kotlin commands (and windows) need one, but Keep me posted's
 /// service keeps the process and its Rust core running after the last activity is destroyed
 /// (swiped away from recents).
 pub fn has_activity() -> bool {
@@ -37,20 +38,6 @@ pub fn in_foreground() -> bool {
 }
 
 pub struct TeleFlockAndroid<R: Runtime>(pub PluginHandle<R>);
-
-#[derive(Serialize)]
-struct KeepAlive<'a> {
-    title: &'a str,
-    text: &'a str,
-}
-
-#[derive(Serialize)]
-#[serde(rename_all = "camelCase")]
-struct Retract<'a> {
-    id: i32,
-    tag: &'a str,
-    notification_id: &'a str,
-}
 
 #[derive(Debug, Clone, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -71,26 +58,6 @@ impl<R: Runtime> TeleFlockAndroid<R> {
             .unwrap_or(Err(PluginInvokeError::UnreachableWebview))
     }
 
-    /// Starts (or refreshes the text of) the keep-alive foreground service. Must be called while
-    /// the app is visible the first time (Android 12+ background-start restriction).
-    pub fn start_keep_alive(&self, title: &str, text: &str) -> Result<(), PluginInvokeError> {
-        self.run("startKeepAlive", KeepAlive { title, text })
-    }
-    /// Updates the ongoing keep-alive notification if the service runs; no-op otherwise.
-    pub fn update_keep_alive(&self, title: &str, text: &str) -> Result<(), PluginInvokeError> {
-        self.run("updateKeepAlive", KeepAlive { title, text })
-    }
-    pub fn stop_keep_alive(&self) -> Result<(), PluginInvokeError> {
-        self.run("stopKeepAlive", ())
-    }
-    pub fn notify(&self, n: &Notify) -> Result<(), PluginInvokeError> {
-        self.run("showNotification", n)
-    }
-    /// Removes the notification `(tag, id)` if it still shows `notification_id` (a newer one of
-    /// the same agent stays), and updates or removes the group summary.
-    pub fn retract(&self, id: i32, tag: &str, notification_id: &str) -> Result<(), PluginInvokeError> {
-        self.run("retract", Retract { id, tag, notification_id })
-    }
     pub fn notification_permission(&self) -> Result<Permission, PluginInvokeError> {
         self.run("notificationPermission", ())
     }
@@ -158,13 +125,167 @@ impl<R: Runtime, T: Manager<R>> TeleFlockAndroidExt<R> for T {
     }
 }
 
+// ── Rust → Kotlin ─────────────────────────────────────────────────────────────────────────────
+
+/// What Rust needs to call Kotlin from any thread, handed over by `RustBridge.register`
+/// (`MainActivity.onCreate`, before Tauri sets the core up). A thread Rust attached to the JVM
+/// can't look up app classes (`FindClass` there sees only the system class loader), so the
+/// class comes along.
+struct Bridge {
+    vm: JavaVM,
+    /// `dev.teleflock.android.RustCalls`.
+    calls: GlobalRef,
+    /// The application context.
+    context: GlobalRef,
+}
+
+static BRIDGE: OnceLock<Bridge> = OnceLock::new();
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+struct Retract<'a> {
+    id: i32,
+    tag: &'a str,
+    notification_id: &'a str,
+}
+
+/// Posts (or replaces) a notification. No activity needed; any thread.
+pub fn post_notification(n: &Notify) -> Result<(), String> {
+    let json = serde_json::to_string(n).map_err(|e| e.to_string())?;
+    call_kotlin(|env, b| {
+        let json = env.new_string(json)?;
+        env.call_static_method(
+            &b.calls,
+            "post",
+            "(Landroid/content/Context;Ljava/lang/String;)V",
+            &[JValue::Object(b.context.as_obj()), JValue::Object(&json)],
+        )?;
+        Ok(())
+    })
+}
+
+/// Removes the notification `(tag, id)` if it still shows `notification_id` (a newer one of the
+/// same agent stays), and updates or removes the group summary. No activity needed; any thread.
+pub fn retract_notification(id: i32, tag: &str, notification_id: &str) -> Result<(), String> {
+    let json = serde_json::to_string(&Retract { id, tag, notification_id }).map_err(|e| e.to_string())?;
+    call_kotlin(|env, b| {
+        let json = env.new_string(json)?;
+        env.call_static_method(
+            &b.calls,
+            "retract",
+            "(Landroid/content/Context;Ljava/lang/String;)V",
+            &[JValue::Object(b.context.as_obj()), JValue::Object(&json)],
+        )?;
+        Ok(())
+    })
+}
+
+/// Starts Keep me posted's foreground service; a running one stays as it is, so calling it again
+/// is cheap. `Ok(false)`: Android refused, as it does while TeleFlock is in the background
+/// (Android 12+); try again when it comes to the front. Any thread.
+pub fn start_keep_posted() -> Result<bool, String> {
+    call_kotlin(|env, b| {
+        env.call_static_method(
+            &b.calls,
+            "startKeepPosted",
+            "(Landroid/content/Context;)Z",
+            &[JValue::Object(b.context.as_obj())],
+        )?
+        .z()
+    })
+}
+
+/// Stops Keep me posted's foreground service (one still starting stops once it started). Any
+/// thread.
+pub fn stop_keep_posted() -> Result<(), String> {
+    call_kotlin(|env, b| {
+        env.call_static_method(
+            &b.calls,
+            "stopKeepPosted",
+            "(Landroid/content/Context;)V",
+            &[JValue::Object(b.context.as_obj())],
+        )?;
+        Ok(())
+    })
+}
+
+/// Runs `f` with this thread attached to the JVM (for good if it was not: the core's threads
+/// call again, and detach when they end) inside a local frame, so the references it creates are
+/// freed. A Java exception becomes `Err` with its `toString()`.
+fn call_kotlin<T>(f: impl FnOnce(&mut JNIEnv, &Bridge) -> jni::errors::Result<T>) -> Result<T, String> {
+    let bridge = BRIDGE.get().ok_or("the Kotlin bridge is not registered: no activity was created in this process")?;
+    let mut env = bridge
+        .vm
+        .attach_current_thread_as_daemon()
+        .map_err(|e| format!("attaching to the JVM: {e}"))?;
+    env.with_local_frame(8, |env| -> jni::errors::Result<Result<T, String>> {
+        Ok(match f(env, bridge) {
+            Ok(v) => Ok(v),
+            Err(jni::errors::Error::JavaException) => Err(take_exception(env)),
+            Err(e) => Err(e.to_string()),
+        })
+    })
+    .map_err(|e| e.to_string())?
+}
+
+/// Clears the pending Java exception and describes it.
+fn take_exception(env: &mut JNIEnv) -> String {
+    let throwable = env.exception_occurred();
+    let _ = env.exception_clear();
+    let text = throwable.and_then(|t| {
+        let s = env.call_method(&t, "toString", "()Ljava/lang/String;", &[])?.l()?;
+        env.get_string(&JString::from(s)).map(String::from)
+    });
+    text.unwrap_or_else(|_| {
+        let _ = env.exception_clear();
+        "a Java exception".to_owned()
+    })
+}
+
+// ── Kotlin → Rust ─────────────────────────────────────────────────────────────────────────────
+
 type Sink = Box<dyn Fn(NativeEvent) + Send + Sync>;
 static SINK: OnceLock<Sink> = OnceLock::new();
 
 /// Installs the receiver for [`NativeEvent`]s. Call once, before the Tauri builder runs. The
-/// callback runs on the Android main thread: it must not block.
+/// callback runs on an Android thread (the main thread; a notification action's worker): it
+/// must not block.
 pub fn set_sink(f: impl Fn(NativeEvent) + Send + Sync + 'static) {
     let _ = SINK.set(Box::new(f));
+}
+
+/// Hands `ev` to the sink; false when there is none yet (the core is not set up).
+fn deliver(ev: NativeEvent) -> jboolean {
+    match SINK.get() {
+        Some(sink) => {
+            sink(ev);
+            JNI_TRUE
+        }
+        None => JNI_FALSE,
+    }
+}
+
+/// `RustBridge.onRegister(RustCalls::class.java, applicationContext)` from `RustBridge.register`.
+/// The first registration in a process wins: both are the same for every activity.
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_dev_teleflock_android_RustBridge_onRegister(
+    env: JNIEnv,
+    _class: JClass,
+    calls: JClass,
+    context: JObject,
+) {
+    if BRIDGE.get().is_some() {
+        return;
+    }
+    let bridge = env.get_java_vm().and_then(|vm| {
+        Ok(Bridge { vm, calls: env.new_global_ref(&calls)?, context: env.new_global_ref(&context)? })
+    });
+    match bridge {
+        Ok(bridge) => {
+            let _ = BRIDGE.set(bridge);
+        }
+        Err(e) => log::error!("teleflock-android: registering the Kotlin bridge failed: {e}"),
+    }
 }
 
 /// `RustBridge.onActivityCreated(id)`, after `WryActivity.onCreate` registered the activity.
@@ -194,41 +315,74 @@ pub extern "system" fn Java_dev_teleflock_android_RustBridge_onActivityResumed(
     needs_window: jboolean,
 ) -> jboolean {
     FOREGROUND.store(true, Ordering::Release);
-    match SINK.get() {
-        Some(sink) => {
-            sink(NativeEvent::ActivityResumed { needs_window: needs_window != JNI_FALSE });
-            JNI_TRUE
-        }
-        None => JNI_FALSE,
-    }
+    deliver(NativeEvent::ActivityResumed { needs_window: needs_window != JNI_FALSE })
 }
 
-/// `RustBridge.onActivityPaused()` from `MainActivity.onPause`: the app left the front.
+/// `RustBridge.onActivityPaused()` from `MainActivity.onPause`: the activity left the front.
 #[unsafe(no_mangle)]
 pub extern "system" fn Java_dev_teleflock_android_RustBridge_onActivityPaused(_env: JNIEnv, _class: JClass) {
     FOREGROUND.store(false, Ordering::Release);
 }
 
-/// `RustBridge.onNotificationAction(json)`: a button or inline reply on one of our notifications.
-/// Returns false when the core is not ready (no sink), so Kotlin can tell the user.
+/// `RustBridge.onAppForeground(foreground)`: `ProcessLifecycleOwner` ON_START / ON_STOP.
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_dev_teleflock_android_RustBridge_onAppForeground(
+    _env: JNIEnv,
+    _class: JClass,
+    foreground: jboolean,
+) -> jboolean {
+    deliver(NativeEvent::AppForeground(foreground != JNI_FALSE))
+}
+
+/// `RustBridge.onAppClosed()` from `MainActivity.onDestroy` when it is finishing.
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_dev_teleflock_android_RustBridge_onAppClosed(_env: JNIEnv, _class: JClass) -> jboolean {
+    deliver(NativeEvent::AppClosed)
+}
+
+/// `RustBridge.onKeepPosted(on)`: the tile, the notification's Stop, or a launch from the tile.
+/// Returns false when no core runs, so Kotlin can act without it.
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_dev_teleflock_android_RustBridge_onKeepPosted(
+    _env: JNIEnv,
+    _class: JClass,
+    on: jboolean,
+) -> jboolean {
+    deliver(NativeEvent::KeepPosted(on != JNI_FALSE))
+}
+
+/// `RustBridge.onNotificationAction(json, waitMs)`: a button or inline reply on one of our
+/// notifications, on `ActionReceiver`'s worker thread. Waits until the core answers the
+/// [`ActionReply`] or `waitMs` passed. The result codes are Kotlin's `ActionOutcome`.
 #[unsafe(no_mangle)]
 pub extern "system" fn Java_dev_teleflock_android_RustBridge_onNotificationAction(
     mut env: JNIEnv,
     _class: JClass,
     json: JString,
-) -> jboolean {
-    let Ok(json) = env.get_string(&json) else { return JNI_FALSE };
-    let json: String = json.into();
-    let Some(sink) = SINK.get() else { return JNI_FALSE };
-    match serde_json::from_str::<NotificationAction>(&json) {
-        Ok(action) => {
-            sink(NativeEvent::Action(action));
-            JNI_TRUE
-        }
+    wait_ms: jlong,
+) -> jint {
+    const NOT_READY: jint = 0;
+    const DELIVERED: jint = 1;
+    const FAILED: jint = 2;
+    const PENDING: jint = 3;
+    let Some(sink) = SINK.get() else { return NOT_READY };
+    let action = env
+        .get_string(&json)
+        .map_err(|e| e.to_string())
+        .and_then(|json| serde_json::from_str::<NotificationAction>(&String::from(json)).map_err(|e| e.to_string()));
+    let action = match action {
+        Ok(action) => action,
         Err(e) => {
             log::warn!("teleflock-android: bad notification action payload: {e}");
-            JNI_FALSE
+            return FAILED;
         }
+    };
+    let (reply, wait) = ActionReply::pair();
+    sink(NativeEvent::Action { action, reply });
+    match wait.wait(Duration::from_millis(u64::try_from(wait_ms).unwrap_or(0))) {
+        Some(ActionOutcome::Delivered) => DELIVERED,
+        Some(ActionOutcome::Failed) => FAILED,
+        None => PENDING,
     }
 }
 
@@ -241,12 +395,11 @@ pub extern "system" fn Java_dev_teleflock_android_RustBridge_onNotificationDismi
 ) -> jboolean {
     let Ok(json) = env.get_string(&json) else { return JNI_FALSE };
     let json: String = json.into();
-    let Some(sink) = SINK.get() else { return JNI_FALSE };
+    if SINK.get().is_none() {
+        return JNI_FALSE;
+    }
     match serde_json::from_str::<NotificationRef>(&json) {
-        Ok(r) => {
-            sink(NativeEvent::Dismissed(r));
-            JNI_TRUE
-        }
+        Ok(r) => deliver(NativeEvent::Dismissed(r)),
         Err(e) => {
             log::warn!("teleflock-android: bad notification dismissal payload: {e}");
             JNI_FALSE
@@ -260,11 +413,5 @@ pub extern "system" fn Java_dev_teleflock_android_RustBridge_onNetworkChanged(
     _env: JNIEnv,
     _class: JClass,
 ) -> jboolean {
-    match SINK.get() {
-        Some(sink) => {
-            sink(NativeEvent::NetworkChanged);
-            JNI_TRUE
-        }
-        None => JNI_FALSE,
-    }
+    deliver(NativeEvent::NetworkChanged)
 }

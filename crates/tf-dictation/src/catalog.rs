@@ -22,6 +22,15 @@ pub struct File {
     pub sha256: &'static str,
 }
 
+/// The BPE vocabulary that lets sherpa-onnx encode hotwords for a NeMo transducer
+/// ([`crate::hotwords`]): a file of the model's repository, pinned by a commit of its own (it was
+/// added after the model files). Optional: a model without it decodes as before, unbiased.
+#[derive(Debug)]
+pub struct Vocab {
+    pub file: File,
+    pub commit: &'static str,
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum DeviceClass {
     Desktop,
@@ -61,6 +70,8 @@ pub struct Model {
     pub accuracy: u8,
     pub notes: &'static str,
     pub recommended: &'static [DeviceClass],
+    /// Hotwords can bias it: the vocabulary they are encoded with.
+    pub vocab: Option<Vocab>,
 }
 
 impl Model {
@@ -70,6 +81,11 @@ impl Model {
 
     pub fn url(&self, file: &File) -> String {
         format!("https://huggingface.co/{}/resolve/{}/{}", self.repo, self.commit, file.name)
+    }
+
+    /// Where its hotword vocabulary comes from.
+    pub fn vocab_url(&self) -> Option<String> {
+        self.vocab.as_ref().map(|v| format!("https://huggingface.co/{}/resolve/{}/{}", self.repo, v.commit, v.file.name))
     }
 
     pub fn recommended_for(&self, device: DeviceClass) -> bool {
@@ -133,6 +149,11 @@ pub const CATALOG: &[Model] = &[
         accuracy: 4,
         notes: "Fastest of the accurate ones: a sentence in 0.3–0.7 s on a desktop CPU. 2 % of words wrong in English and German dictation, 14 % in German full of English terms.",
         recommended: &[DeviceClass::Desktop],
+        // The model's own tokenizer (`tokens.txt` is the same file at both commits).
+        vocab: Some(Vocab {
+            file: File { name: "bpe.vocab", size: 117_408, sha256: "41d5e71b3591642eff088151efd7acd4e750124cc0054c8ba9fa3245187a4804" },
+            commit: "47ae16ffe8296c615b38407145d645adf5f9e8c0",
+        }),
     },
     Model {
         id: "canary-180m-flash",
@@ -154,6 +175,7 @@ pub const CATALOG: &[Model] = &[
         accuracy: 4,
         notes: "A sentence in 0.5–1 s on a desktop CPU. 5 % of words wrong in English read speech, 7 % in German; drops more in German mixed with English terms.",
         recommended: &[DeviceClass::Phone],
+        vocab: None,
     },
     Model {
         id: "whisper-turbo",
@@ -175,6 +197,7 @@ pub const CATALOG: &[Model] = &[
         accuracy: 5,
         notes: "The fewest mistakes in German read speech (4 %), but each utterance costs a full 30 s Whisper window: seconds per sentence on a CPU.",
         recommended: &[],
+        vocab: None,
     },
     Model {
         id: "whisper-small",
@@ -196,6 +219,7 @@ pub const CATALOG: &[Model] = &[
         accuracy: 3,
         notes: "A sentence in 4–5 s on a desktop CPU. 5 % of words wrong in English read speech, 10 % in German.",
         recommended: &[],
+        vocab: None,
     },
     Model {
         id: "whisper-base",
@@ -217,6 +241,7 @@ pub const CATALOG: &[Model] = &[
         accuracy: 2,
         notes: "A sentence in 1–1.5 s on a desktop CPU. 7 % of words wrong in English read speech, 27 % in German.",
         recommended: &[],
+        vocab: None,
     },
     Model {
         id: "moonshine-base-en",
@@ -238,6 +263,7 @@ pub const CATALOG: &[Model] = &[
         accuracy: 3,
         notes: "A sentence in about 0.3 s on a desktop CPU; 8 % of words wrong in English read speech. English only.",
         recommended: &[],
+        vocab: None,
     },
 ];
 
@@ -319,6 +345,13 @@ mod tests {
             }
             assert!(m.url(&m.files[0]).starts_with("https://huggingface.co/"));
             assert!(m.url(&m.files[0]).contains(m.commit));
+            // A hotword vocabulary: pinned like the files, a file of its own, for the decoder that uses it.
+            if let Some(v) = &m.vocab {
+                assert_eq!(m.kind, Kind::NemoTransducer, "{}: only NeMo transducers take hotwords", m.id);
+                assert!(v.commit.len() == 40 && v.commit.chars().all(|c| c.is_ascii_hexdigit()), "{}", m.id);
+                assert!(v.file.sha256.len() == 64 && v.file.size > 0 && !names.contains(v.file.name), "{}", m.id);
+                assert!(m.vocab_url().unwrap().ends_with(&format!("/{}/{}", v.commit, v.file.name)));
+            }
         }
     }
 

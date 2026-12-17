@@ -1,6 +1,7 @@
 import { Bot, ExternalLink, FolderGit2, GitBranch, GitPullRequest, Lock, Trash2 } from "lucide-react";
-import { navigate } from "@/core";
-import type { CleanupOwner, CleanupWorktree, WorktreeUse } from "@/core/gen";
+import { navigate, useCore } from "@/core";
+import { type ForgeWords, forgeWords, prForge } from "@/core/forge";
+import type { CleanupOwner, CleanupWorktree, Forge, WorktreeUse } from "@/core/gen";
 import { formatBytes } from "@/core/upload";
 import { Button, Chip, Tooltip, cn, formatAge } from "@/design";
 import type { Status } from "@/design/tokens";
@@ -17,25 +18,40 @@ const USE_WORDS: Record<WorktreeUse, string> = {
   files: "its uncommitted changes were written",
 };
 
-const KIND: Record<WorktreeKind, { label: string; tone: "neutral" | "accent" | Status; about: string }> = {
-  merged: { label: "Merged", tone: "done", about: "Its pull request is merged" },
-  closed: { label: "Closed", tone: "idle", about: "Its pull request was closed without merging" },
-  missing: { label: "Folder gone", tone: "idle", about: "The checkout folder no longer exists; only git's record of it is left" },
-  stale: { label: "Stale", tone: "review", about: "No pull request, not open anywhere, untouched for a while" },
-  open: { label: "PR open", tone: "accent", about: "Its pull request is open" },
-  active: { label: "In use", tone: "neutral", about: "Open in herdr, an agent is in it, or it was used recently" },
-  busy: { label: "Agent working", tone: "running", about: "An agent is working or waiting for you in it: it is never removed then" },
-};
+type KindWords = Record<WorktreeKind, { label: string; tone: "neutral" | "accent" | Status; about: string }>;
 
-function prLine(w: CleanupWorktree, now: number): { text: string; url?: string } {
+/** The chip of each kind, in the words of the worktree's forge (a GitLab repository's merge requests). */
+function kindWords(w: ForgeWords): KindWords {
+  return {
+    merged: { label: "Merged", tone: "done", about: `Its ${w.noun} is merged` },
+    closed: { label: "Closed", tone: "idle", about: `Its ${w.noun} was closed without merging` },
+    missing: { label: "Folder gone", tone: "idle", about: "The checkout folder no longer exists; only git's record of it is left" },
+    stale: { label: "Stale", tone: "review", about: `No ${w.noun}, not open anywhere, untouched for a while` },
+    open: { label: `${w.short} open`, tone: "accent", about: `Its ${w.noun} is open` },
+    active: { label: "In use", tone: "neutral", about: "Open in herdr, an agent is in it, or it was used recently" },
+    busy: { label: "Agent working", tone: "running", about: "An agent is working or waiting for you in it: it is never removed then" },
+  };
+}
+
+const KIND: Record<Forge, KindWords> = { github: kindWords(forgeWords("github")), gitlab: kindWords(forgeWords("gitlab")) };
+
+/**
+ * The forge of the repository at `root` as the board knows it (`RepoInfo.forge` of a workspace in it, hosts
+ * ≥ 0.10.0), so a worktree without a merge request still says MR on GitLab.
+ */
+export function useRepoForge(hostId: string, root: string | undefined): Forge | undefined {
+  return useCore((s) => (root ? s.hosts[hostId]?.state.workspaces.find((x) => x.repo?.forge && x.repo.root === root)?.repo?.forge : undefined));
+}
+
+function prLine(w: CleanupWorktree, now: number, words: ForgeWords): { text: string; url?: string } {
   if (w.pr) {
     const when = w.pr.closedAt ? ` ${formatAge(now - w.pr.closedAt)}` : "";
     const state = w.pr.state === "MERGED" ? `merged${when}` : w.pr.state === "CLOSED" ? `closed${when}` : w.pr.draft ? "draft" : "open";
-    return { text: `#${w.pr.number} ${state}`, url: w.pr.url };
+    return { text: `${words.ref(w.pr.number)} ${state}`, url: w.pr.url };
   }
-  if (w.prError) return { text: "PR unknown" };
-  if (w.prCheckedAt !== undefined) return { text: "no PR" };
-  return { text: w.branch ? "PR …" : "detached" };
+  if (w.prError) return { text: `${words.short} unknown` };
+  if (w.prCheckedAt !== undefined) return { text: `no ${words.short}` };
+  return { text: w.branch ? `${words.short} …` : "detached" };
 }
 
 /** One linked worktree: what it is, its facts, and its own Delete. */
@@ -81,8 +97,10 @@ export function WorktreeRow({
   /** Listed under the automation that made it: the row doesn't name it again, only marks its own worktree. */
   inAutomation?: boolean;
 }) {
-  const kind = KIND[verdict.kind];
-  const pr = prLine(w, now);
+  const repoForge = useRepoForge(hostId, w.repoRoot);
+  const words = forgeWords(prForge(w.pr) ?? repoForge);
+  const kind = KIND[words.forge][verdict.kind];
+  const pr = prLine(w, now, words);
   const idle = w.activeAt ?? w.createdAt;
   const changes =
     w.dirty === undefined ? (w.missing ? null : "changes unknown") : w.dirty > 0 ? `${w.dirty} uncommitted change${w.dirty === 1 ? "" : "s"}` : "clean";

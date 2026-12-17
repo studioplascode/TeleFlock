@@ -2,6 +2,7 @@
 import type { AgentProgress } from "./AgentProgress";
 import type { ContextUsage } from "./ContextUsage";
 import type { CostInfo } from "./CostInfo";
+import type { FreshOmp } from "./FreshOmp";
 import type { GoalInfo } from "./GoalInfo";
 import type { IdleRecap } from "./IdleRecap";
 import type { JobsSummary } from "./JobsSummary";
@@ -45,7 +46,21 @@ jobs?: JobsSummary,
  * omp is waiting to retry a provider error (rate limit, usage limit, overload); the
  * agent is not stuck and nobody has to answer. Absent otherwise.
  */
-retry?: RetryWait, queue: QueueInfo, turnStartedAt?: number, lastTurnEndedAt?: number, 
+retry?: RetryWait, 
+/**
+ * omp's F5 has a turn to run again (`agent.retry`, §3.22): the last turn failed or was
+ * stopped (Esc, Stop, a provider error omp gave up on; not a refusal, which omp cannot
+ * retry), nothing runs and omp does not wait to retry it itself. Hosts ≥ 0.10.0 say it for
+ * every omp session they follow; absent from older daemons (apps read the transcript) and
+ * for parked agents.
+ */
+retryable?: boolean, 
+/**
+ * `true` where omp's F5 mid-request works: `agent.retry` while a provider request is in
+ * flight fails it as a stalled stream, so omp's automatic retry sends it again
+ * (TeleFlock's bridge ≥ 2.10.0 in omp ≥ 19.5). Absent otherwise, and from older daemons.
+ */
+requestRestart?: boolean, queue: QueueInfo, turnStartedAt?: number, lastTurnEndedAt?: number, 
 /**
  * omp's idle recap of where the session stands (history.db `session_recaps`, written
  * after `recap.idleSeconds` idle), while nothing happened in the session since; absent
@@ -57,4 +72,12 @@ recap?: IdleRecap,
  * (TeleFlock's bridge ≥ 2.6.0 asks it the way omp's completion probe asks subagents).
  * Absent until it answers, and once the turn ends.
  */
-progress?: AgentProgress, };
+progress?: AgentProgress, 
+/**
+ * The agent runs an older omp or TeleFlock bridge than this host has now, and the next
+ * message sent to it while it is idle restarts it onto them first (§3.9 "Restarts onto a
+ * newer omp", hosts ≥ 0.10.0). Only for agents TeleFlock launched and can resume while the
+ * host's `ToolUpdates.restartIdle` is on; a message to a busy agent goes the normal way.
+ * Absent otherwise, and from older hosts.
+ */
+fresh?: FreshOmp, };

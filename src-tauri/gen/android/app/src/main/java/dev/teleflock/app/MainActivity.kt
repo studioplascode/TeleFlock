@@ -6,10 +6,10 @@ import androidx.activity.enableEdgeToEdge
 import dev.teleflock.android.RustBridge
 
 /**
- * The keep-alive service can keep the process (and the Rust core) running after this activity is
- * destroyed, e.g. swiped away from recents. The launcher then creates a new activity in that
- * process, but Tauri creates its windows (and plugins) once per process: without help the new
- * activity stays on its blank window background until the app is force-stopped
+ * Keep me posted's foreground service can keep the process (and the Rust core) running after
+ * this activity is destroyed, e.g. swiped away from recents. The launcher then creates a new
+ * activity in that process, but Tauri creates its windows (and plugins) once per process: without
+ * help the new activity stays on its blank window background until the app is force-stopped
  * (tauri-apps/tauri#15671).
  */
 class MainActivity : TauriActivity() {
@@ -30,6 +30,9 @@ class MainActivity : TauriActivity() {
     // Not a configuration change (that restores its state and keeps its window).
     val relaunched = laterActivity && savedInstanceState == null
     super.onCreate(savedInstanceState)
+    // Rust's calls into Kotlin (notifications, Keep me posted) and the app's foreground state, once
+    // per process. Before the core: Tauri sets it up only after this activity's launch.
+    RustBridge.register(this)
     RustBridge.activityCreated(id)
     processHadActivity = true
     // Plugins only ever see the first activity's launch intent and later onNewIntent ones: hand
@@ -57,7 +60,12 @@ class MainActivity : TauriActivity() {
   override fun onDestroy() {
     // Before super, which reports the window destroyed: from now on Rust must not reach this
     // activity (plugin calls) or wait for it to come back.
-    if (!isChangingConfigurations) RustBridge.activityDestroyed(id)
+    if (!isChangingConfigurations) {
+      RustBridge.activityDestroyed(id)
+      // Closed for good (swiped away from recents, Back at the root): without Keep me posted the
+      // connections end now, not after the background grace.
+      if (isFinishing) RustBridge.appClosed()
+    }
     super.onDestroy()
   }
 

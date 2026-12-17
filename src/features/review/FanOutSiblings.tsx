@@ -4,6 +4,8 @@ import { useMemo } from "react";
 import { navigate, useHostState } from "@/core";
 import type { Column } from "@/core/gen";
 import { StatusOrb, type Status, cn, spring } from "@/design";
+import { BestOfChip, useBestOfs } from "../worktree/BestOfChip";
+import { bestOfFor, judgeFolders } from "../worktree/bestOf";
 import { parseFanOutBranch } from "../worktree/FanOutDialog";
 import { DiffBar } from "./diff/DiffViewer";
 
@@ -12,27 +14,31 @@ const COLUMN_STATUS: Record<Column, Status> = { running: "running", needs: "need
 /**
  * "Compare siblings": every worktree of the same fan-out (`fanout/<slug>/<variant>` branches in the
  * same repo) with its agent state and diffstat; click to review that variant. The best of's worktree
- * comes last, marked with a trophy. Renders nothing for ordinary worktrees.
+ * comes last, marked with a trophy; a best of still waiting for the variants shows with its Cancel.
+ * Renders nothing for ordinary worktrees.
  */
 export function FanOutSiblings({ hostId, workspaceId, className }: { hostId: string; workspaceId: string; className?: string }) {
   const host = useHostState(hostId);
+  const bestOfs = useBestOfs(hostId, !!parseFanOutBranch(host?.workspaces.find((w) => w.id === workspaceId)?.worktree?.branch));
   const siblings = useMemo(() => {
     const self = host?.workspaces.find((w) => w.id === workspaceId);
     const mine = parseFanOutBranch(self?.worktree?.branch);
     if (!host || !self || !mine) return null;
     const repo = self.repo?.root;
+    const judges = judgeFolders(bestOfs.items);
     return host.workspaces
       .filter((w) => w.repo?.root === repo && parseFanOutBranch(w.worktree?.branch)?.slug === mine.slug)
       .map((w) => {
         const agent = host.agents.find((a) => a.workspaceId === w.id);
         const variant = parseFanOutBranch(w.worktree?.branch)?.variant ?? w.label;
-        // The best of's worktree (`fanout/<slug>/best`, `best-2`… when taken), where its judge brought the best variant.
-        return { ws: w, variant, best: /^best(-\d+)?$/.test(variant), agent, current: w.id === workspaceId };
+        // The worktree tf-hostd made for the best of's judge (`fanout/<slug>/best`, `best-2`… when taken), where it brings the best variant.
+        return { ws: w, variant, best: judges.has(w.worktree?.path ?? ""), agent, current: w.id === workspaceId };
       })
       .sort((a, b) => Number(a.best) - Number(b.best) || a.variant.localeCompare(b.variant));
-  }, [host, workspaceId]);
+  }, [host, workspaceId, bestOfs.items]);
   if (!siblings || siblings.length < 2) return null;
   const slug = parseFanOutBranch(siblings[0]?.ws.worktree?.branch)?.slug;
+  const bestOf = bestOfFor(bestOfs.items, siblings.flatMap((s) => s.ws.worktree?.path ?? []));
 
   return (
     <nav aria-label="Compare fan-out siblings" className={cn("flex min-w-0 items-center gap-2", className)}>
@@ -61,6 +67,7 @@ export function FanOutSiblings({ hostId, workspaceId, className }: { hostId: str
           </button>
         ))}
       </div>
+      <BestOfChip hostId={hostId} best={bestOf} onChange={bestOfs.reload} />
     </nav>
   );
 }

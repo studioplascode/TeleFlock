@@ -1,6 +1,6 @@
 //! TeleFlock app shell: embeds the `tf_client` engine and wires it to the webview and the OS
 //! (tray, taskbar, OS notifications on Windows/Linux/macOS, deep links, single instance on
-//! desktop; foreground service, notifications, haptics on Android).
+//! desktop; Keep me posted, notifications, haptics and Tailscale in TeleFlock on Android).
 
 #[cfg(desktop)]
 mod badge;
@@ -13,6 +13,7 @@ mod drafts;
 #[cfg(desktop)]
 mod frames;
 mod platform;
+mod power;
 mod present;
 #[cfg(windows)]
 mod toast;
@@ -225,26 +226,28 @@ fn setup(app: &mut App<Wry>) -> Result<(), Box<dyn std::error::Error>> {
     Ok(())
 }
 
-/// Keeps the tray and taskbar animation in line with the user's motion preference: only Lively
-/// (`full`) animates them; Calm (`system`, the default) and Reduced keep them still.
+/// Keeps the tray and taskbar animation in line with the animation level in force (the one the
+/// power source picks when the user set a level for battery, `tf_client::power::motion`): only
+/// Lively (`full`) animates them; Calm (`system`, the default) and Reduced keep them still.
 #[cfg(desktop)]
 fn watch_motion(core: CoreState, tray: Arc<tray::Tray<Wry>>) {
-    use tf_proto::{MotionPref, Settings};
-    let lively = |s: &Settings| s.motion == MotionPref::Full;
+    use tf_proto::{MotionPref, PowerState, Settings};
+    let lively = |s: &Option<Settings>, p: &Option<PowerState>| s.as_ref().is_some_and(|s| tf_client::power::motion(s, p.as_ref()) == MotionPref::Full);
     tauri::async_runtime::spawn(async move {
         let mut rx = core.engine.subscribe();
-        // `settings.get` takes `{}`; `null` fails to parse as its empty params.
-        if let Ok(v) = core.engine.call(None, "settings.get", serde_json::json!({})).await
-            && let Ok(s) = serde_json::from_value::<Settings>(v)
-        {
-            tray.set_lively(lively(&s));
-        }
+        // `settings.get` and `app.power` take `{}`; `null` fails to parse as their empty params.
+        let mut settings: Option<Settings> = core.engine.call(None, "settings.get", serde_json::json!({})).await.ok().and_then(|v| serde_json::from_value(v).ok());
+        // Unsupported on a platform without a power source: the plugged-in level then.
+        let mut power: Option<PowerState> = core.engine.call(None, "app.power", serde_json::json!({})).await.ok().and_then(|v| serde_json::from_value(v).ok());
+        tray.set_lively(lively(&settings, &power));
         loop {
             match rx.recv().await {
-                Ok(AppEvent::Settings { settings }) => tray.set_lively(lively(&settings)),
-                Ok(_) | Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => {}
+                Ok(AppEvent::Settings { settings: s }) => settings = Some(s),
+                Ok(AppEvent::Power { power: p }) => power = Some(p),
+                Ok(_) | Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => continue,
                 Err(tokio::sync::broadcast::error::RecvError::Closed) => break,
             }
+            tray.set_lively(lively(&settings, &power));
         }
     });
 }
@@ -274,50 +277,85 @@ fn before_exit(app: &AppHandle<Wry>) {
     }
 }
 
-/// Android: notification buttons / replies, network changes and activity lifecycle arrive over
-/// JNI, independent of the WebView. Installed before the builder so a tap right after launch is
-/// not lost.
+/// Android: Keep me posted asked for before the core existed (a cold launch from the Quick
+/// Settings tile); the core applies it once it runs (`apply_early_keep_posted`).
+#[cfg(target_os = "android")]
+static EARLY_KEEP_POSTED: std::sync::Mutex<Option<bool>> = std::sync::Mutex::new(None);
+
+/// Android: notification buttons / replies, network changes, the app's and the activity's
+/// lifecycle and Keep me posted toggles arrive over JNI, independent of the WebView. Installed
+/// before the builder so a tap right after launch is not lost.
 #[cfg(target_os = "android")]
 fn install_android_sink() -> Arc<std::sync::OnceLock<AppHandle<Wry>>> {
-    use tauri_plugin_teleflock_android::NativeEvent;
+    use tauri_plugin_teleflock_android::{ActionOutcome, NativeEvent};
     let cell: Arc<std::sync::OnceLock<AppHandle<Wry>>> = Arc::default();
     let sink_cell = Arc::clone(&cell);
     tauri_plugin_teleflock_android::set_sink(move |ev| {
-        let Some(app) = sink_cell.get() else {
-            // Cold start: Tauri is about to create the window itself, and resumes don't matter yet.
-            if !matches!(ev, NativeEvent::ActivityResumed { .. }) {
-                log::warn!("native event before the core started: {ev:?}");
+        let core = sink_cell.get().and_then(|app| app.try_state::<CoreState>().map(|c| Arc::clone(&c)));
+        match (ev, core) {
+            // The core starts with the app on screen and its lifecycle assumes so.
+            (NativeEvent::AppForeground(_) | NativeEvent::ActivityResumed { .. }, None) => {}
+            (NativeEvent::KeepPosted(on), None) => {
+                *EARLY_KEEP_POSTED.lock().unwrap_or_else(|p| p.into_inner()) = Some(on);
             }
-            return;
-        };
-        if let NativeEvent::ActivityResumed { needs_window } = ev {
-            // We are on the Android main thread, which must not block: windows are built, and
-            // Kotlin commands wait for this thread, on the event loop (whose "main thread" this
-            // is not).
-            let handle = app.clone();
-            if let Err(e) = app.run_on_main_thread(move || activity_resumed(&handle, needs_window)) {
-                log::warn!("activity resume not handled: {e}");
+            (NativeEvent::ActivityResumed { needs_window }, Some(_)) => {
+                // We are on the Android main thread, which must not block: windows are built,
+                // and Kotlin commands wait for this thread, on the event loop (whose "main
+                // thread" this is not).
+                let Some(app) = sink_cell.get() else { return };
+                let handle = app.clone();
+                if let Err(e) = app.run_on_main_thread(move || activity_resumed(&handle, needs_window)) {
+                    log::warn!("activity resume not handled: {e}");
+                }
             }
-            return;
-        }
-        let Some(core) = app.try_state::<CoreState>() else {
-            log::warn!("native event before the core started: {ev:?}");
-            return;
-        };
-        match ev {
-            NativeEvent::Action(a) => core.notification_action(a.host_id, a.notification_id, a.action_id, a.reply),
-            NativeEvent::Dismissed(r) => core.engine.notification_dismissed(&r.host_id, &r.notification_id),
-            NativeEvent::NetworkChanged => core.engine.resume(Resume::Network),
-            NativeEvent::ActivityResumed { .. } => {}
+            (NativeEvent::AppForeground(on), Some(core)) => {
+                core.engine.app_foreground(on);
+                if on && let Some(p) = sink_cell.get().and_then(|a| a.try_state::<Arc<TauriPlatform>>()) {
+                    p.sync_keep_posted();
+                }
+            }
+            (NativeEvent::AppClosed, Some(core)) => core.engine.app_closed(),
+            (NativeEvent::KeepPosted(on), Some(core)) => {
+                tauri::async_runtime::spawn(async move {
+                    if let Err(e) = core.engine.set_keep_posted(on).await {
+                        log::warn!("Keep me posted {on}: {}", e.message);
+                    }
+                });
+            }
+            (NativeEvent::Action { action: a, reply }, Some(core)) => {
+                // The receiver waits (bounded) for how it ended, to tell the user in the shade.
+                tauri::async_runtime::spawn(async move {
+                    let done = core.engine.notification_action(&a.host_id, &a.notification_id, a.action_id.as_deref(), a.reply).await;
+                    if let Err(e) = &done {
+                        log::warn!("notification action {}/{:?} on {} failed: {e}", a.notification_id, a.action_id, a.host_id);
+                    }
+                    reply.send(if done.is_ok() { ActionOutcome::Delivered } else { ActionOutcome::Failed });
+                });
+            }
+            (NativeEvent::Dismissed(r), Some(core)) => core.engine.notification_dismissed(&r.host_id, &r.notification_id),
+            (NativeEvent::NetworkChanged, Some(core)) => core.engine.resume(Resume::Network),
+            (ev, None) => log::warn!("native event before the core started: {ev:?}"),
         }
     });
     cell
 }
 
-/// Android: the app came to the front (`MainActivity.onResume`; Tauri's `RunEvent::Resumed`
-/// never fires there). Verifies the links, retries a foreground-service start or stop refused
-/// earlier, resumes a pending update install (or checks for one), and gives a new activity its
-/// window back.
+/// Android: Keep me posted toggled from the tile before the core ran.
+#[cfg(target_os = "android")]
+fn apply_early_keep_posted(app: &AppHandle<Wry>) {
+    let Some(on) = EARLY_KEEP_POSTED.lock().unwrap_or_else(|p| p.into_inner()).take() else { return };
+    let Some(core) = app.try_state::<CoreState>().map(|c| Arc::clone(&c)) else { return };
+    tauri::async_runtime::spawn(async move {
+        if let Err(e) = core.engine.set_keep_posted(on).await {
+            log::warn!("Keep me posted {on}: {}", e.message);
+        }
+    });
+}
+
+/// Android: the main activity came to the front (`MainActivity.onResume`; Tauri's
+/// `RunEvent::Resumed` never fires there). Verifies the links, resumes a pending update install
+/// (or checks for one), and gives a new activity its window back. The app as a whole coming back
+/// (parked connections, the Keep me posted service) is `NativeEvent::AppForeground`.
 /// Event loop thread.
 #[cfg(target_os = "android")]
 fn activity_resumed(app: &AppHandle<Wry>, needs_window: bool) {
@@ -327,19 +365,16 @@ fn activity_resumed(app: &AppHandle<Wry>, needs_window: bool) {
     if let Some(core) = app.try_state::<CoreState>() {
         core.engine.resume(Resume::Foreground);
     }
-    if let Some(p) = app.try_state::<Arc<TauriPlatform>>() {
-        p.sync_keep_alive();
-    }
     if let Some(u) = app.try_state::<update::UpdaterState>() {
         u.resumed();
     }
 }
 
 /// Android: gives an activity without a window the main window back. Tauri creates the
-/// configured windows once per process, in `setup`, but the keep-alive service keeps the process
-/// running after its activity is destroyed (swiped away from recents): the next activity the
-/// launcher creates had no WebView and stayed blank until a force stop (tauri-apps/tauri#15671).
-/// The new window binds to that activity. Event loop thread only.
+/// configured windows once per process, in `setup`, but Keep me posted keeps the process running
+/// after its activity is destroyed (swiped away from recents): the next activity the launcher
+/// creates had no WebView and stayed blank until a force stop (tauri-apps/tauri#15671). The new
+/// window binds to that activity. Event loop thread only.
 #[cfg(target_os = "android")]
 fn restore_main_window(app: &AppHandle<Wry>) {
     // No state yet: `setup` has not run, and creates the window itself.
@@ -478,13 +513,16 @@ pub fn run() {
         .expect("error while building TeleFlock");
 
     #[cfg(target_os = "android")]
-    let _ = android_app.set(app.handle().clone());
+    {
+        let _ = android_app.set(app.handle().clone());
+        apply_early_keep_posted(app.handle());
+    }
 
     app.run(|app, event| match event {
         RunEvent::ExitRequested { code: None, api, .. } => {
-            // Desktop: the tray keeps the app alive. Android: the core must outlive the
-            // activity while the keep-alive service runs.
-            let keep = cfg!(desktop) || app.try_state::<Arc<TauriPlatform>>().is_some_and(|p| p.keep_alive_wanted());
+            // Desktop: the tray keeps the app alive. Android: the core outlives the activity
+            // (closed from recents) only for Keep me posted; otherwise nothing runs on.
+            let keep = cfg!(desktop) || app.try_state::<Arc<TauriPlatform>>().is_some_and(|p| p.keep_posted());
             if keep {
                 api.prevent_exit();
             }

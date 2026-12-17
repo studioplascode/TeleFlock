@@ -155,6 +155,64 @@ pub async fn delete(ctx: &Ctx, p: SecretRef) -> Result<SecretList, ApiError> {
     listing(ctx, &sid).await
 }
 
+/// The omp session a done card owns: the one its bridge follows now, else `recorded` (the parked
+/// record's, taken from the board when it was parked). Never an earlier session of its pane: a
+/// `/resume` or `/new` leaves that one to whoever runs it.
+pub fn own_session(ctx: &Ctx, agent_id: &str, recorded: Option<&str>) -> Option<String> {
+    super::agent::bridge_sid(ctx, agent_id).or_else(|| recorded.map(str::to_owned))
+}
+
+/// Who else still names omp session `sid`: another board agent, a parked or ended card, or an
+/// entry of the restart ledger, each under an agent id other than `agent_id` (its own card names
+/// it, of course). `None` when nobody does.
+fn named_elsewhere(ctx: &Ctx, agent_id: &str, sid: &str) -> Option<String> {
+    let board = ctx.state.snapshot();
+    if let Some(a) = board.agents.iter().find(|a| a.id != agent_id && a.omp.as_ref().and_then(|o| o.session_id.as_deref()) == Some(sid)) {
+        return Some(format!("agent {}", a.name));
+    }
+    if let Some(r) = ctx.state.parked_all().into_iter().find(|r| r.agent_id != agent_id && r.session_id.as_deref() == Some(sid)) {
+        return Some(format!("{} card {}", if r.ended.is_some() { "ended" } else { "parked" }, r.name));
+    }
+    let book = crate::restart::ledger::book(&ctx.paths.home, &ctx.herdr_session);
+    let book = crate::restart::ledger::open(&book);
+    book.entries.iter().find(|(k, e)| k.as_str() != agent_id && e.runs(None, Some(sid))).map(|(_, e)| format!("restart ledger entry {}", e.record.name))
+}
+
+/// Mark done took the agent off the board for good (§3.38): deletes the secrets of its own omp
+/// session `own` ([`own_session`]) and no other session's. Kept, with a log line naming who, when
+/// another agent, card or ledger entry still names that session (it runs elsewhere or can be
+/// resumed there). A folder that is not there is fine. Returns how many secrets went.
+pub async fn forget_agent(ctx: &Ctx, agent_id: &str, own: Option<String>) -> u32 {
+    let Some(sid) = own.filter(|s| crate::secrets::valid_session_id(s)) else { return 0 };
+    if let Some(who) = named_elsewhere(ctx, agent_id, &sid) {
+        info!(agent = %agent_id, session_id = %sid, %who, "a done agent's secrets kept: another card still names its session");
+        return 0;
+    }
+    let (home, at) = (ctx.paths.home.clone(), sid.clone());
+    let gone = blocking("removing a done agent's secrets", move || {
+        let n = crate::secrets::count(&home, &at);
+        crate::secrets::forget_session(&home, &at).map(|_| n)
+    })
+    .await;
+    let n = match gone {
+        Ok(n) => n,
+        Err(e) => {
+            warn!(agent = %agent_id, session_id = %sid, "{}", e.message);
+            return 0;
+        }
+    };
+    refresh_count(ctx, &sid);
+    if n > 0 {
+        info!(agent = %agent_id, session_id = %sid, secrets = n, "a done agent's secrets deleted");
+    }
+    n
+}
+
+/// The note on the activity entry of a Mark done that deleted secrets.
+pub fn deleted_note(n: u32) -> String {
+    format!("Its {n} secret{} deleted", if n == 1 { " was" } else { "s were" })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

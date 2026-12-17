@@ -9,12 +9,15 @@ import { MODE_ICON, RunChip, TRIGGER_ICON } from "./parts";
 /** What the runs list says before a run's branch or folder. */
 const PLACE: Record<AutomationWorktreeMode, string> = { perRun: "new worktree", dedicated: "own worktree", inPlace: "in" };
 
-/** What started an event run: the GitHub item (its page, when the host sent one) or the text's first line. */
+/**
+ * What started an event run: the GitHub or GitLab item (its page, when the host sent one; a merge request goes by `!12`)
+ * or the text's first line.
+ */
 function EventLine({ event }: { event: AutomationEvent }) {
   const link = linkProps(event.url);
   return (
     <div className="flex min-w-0 items-center gap-1.5 text-2xs text-mute-2 [&_svg]:size-3 [&_svg]:shrink-0">
-      {event.repo ? TRIGGER_ICON.github : <MessageSquareText />}
+      {event.repo ? TRIGGER_ICON[event.forge ?? "github"] : <MessageSquareText />}
       {event.repo && <span className="shrink-0 font-mono">{event.repo}</span>}
       {link ? (
         <a {...link} title={`${event.summary}\n${event.url}`} className="min-w-0 truncate rounded-xs font-semibold text-accent-hi underline decoration-accent-hi/40 underline-offset-2 focus-ring hover:decoration-accent-hi">
@@ -38,7 +41,7 @@ export interface RunsListProps {
   /** Automation id, or "all". */
   filter: string;
   onFilter(id: string): void;
-  /** The host has triggers (tf-hostd ≥ 0.9.11), not a schedule alone. */
+  /** The host has triggers (tf-hostd ≥ 0.10.0), not a schedule alone. */
   withTriggers?: boolean;
   className?: string;
 }

@@ -140,6 +140,12 @@ struct Inner {
     chats: Option<crate::chats::ChatRoot>,
     /// agent id → whose TeleFlock Browser it drives now (`crate::browser`, §3.33).
     browser_lent: HashMap<String, tf_proto::BrowserLent>,
+    /// agent id → what a restart onto a newer omp would bring it (`OmpInfo.fresh`,
+    /// `crate::restart::fresh`, §3.9).
+    fresh: HashMap<String, tf_proto::FreshOmp>,
+    /// agent id → its card as it was when TeleFlock stopped its omp to start it on a newer one, and
+    /// what that brings: shown while herdr has no agent in its pane (`crate::restart::fresh`).
+    restarting: HashMap<String, (Agent, tf_proto::FreshOmp)>,
 }
 
 struct Store {
@@ -159,6 +165,8 @@ struct Store {
     /// Routes notifications by presence (`crate::notify`); set once by the session's context.
     /// Unset (tests): every client gets every notification, as before.
     notifier: std::sync::OnceLock<crate::notify::Notifier>,
+    /// Suggested replies and follow-ups (`crate::replies`, §3.42); set once by the session's context.
+    replies: std::sync::OnceLock<crate::replies::Replies>,
 }
 
 /// Cheap, cloneable handle to the store of one herdr session.
@@ -195,6 +203,8 @@ impl StateHandle {
                     recaps: HashMap::new(),
                     chats: None,
                     browser_lent: HashMap::new(),
+                    fresh: HashMap::new(),
+                    restarting: HashMap::new(),
                 }),
                 dirty: Notify::new(),
                 resnap: Notify::new(),
@@ -202,6 +212,7 @@ impl StateHandle {
                 connected: Notify::new(),
                 auto_answer: std::sync::OnceLock::new(),
                 notifier: std::sync::OnceLock::new(),
+                replies: std::sync::OnceLock::new(),
             }),
         }
     }
@@ -214,6 +225,18 @@ impl StateHandle {
     /// Hands the store the daemon's notification router (once, by the session's context).
     pub fn route_notifications(&self, notifier: crate::notify::Notifier) {
         let _ = self.inner.notifier.set(notifier);
+    }
+
+    /// Hands the store the session's suggested replies (once, by the session's context): turns that
+    /// end are handed to it, and every agent built gets what its turns left (§3.42).
+    pub fn set_replies(&self, replies: crate::replies::Replies) {
+        let _ = self.inner.replies.set(replies);
+        self.mark_dirty();
+    }
+
+    /// The session's suggested replies, once its context set them.
+    pub fn replies(&self) -> Option<crate::replies::Replies> {
+        self.inner.replies.get().cloned()
     }
 
     /// Hands the store the chats folder (once, by the session's context): every agent built in a
@@ -363,10 +386,51 @@ impl StateHandle {
         info.herdr_health = m.published.info.herdr_health.clone();
         info.idle_shells = m.published.info.idle_shells.clone();
         info.decisions = m.published.info.decisions.clone();
+        info.declines = m.published.info.declines.clone();
+        info.away = m.published.info.away.clone();
         info.priority = m.published.info.priority.clone();
         info.agent_mesh = m.published.info.agent_mesh.clone();
+        info.omp_recommendations = m.published.info.omp_recommendations.clone();
+        info.replies = m.published.info.replies.clone();
+        info.pr_feedback = m.published.info.pr_feedback.clone();
+        info.radar = m.published.info.radar.clone();
+        keep_newer_pulls(&mut info, &m.published.info);
         if m.published.info != info {
             m.published.info = info.clone();
+            broadcast_patch(&mut m, vec![StatePatch::Info { info }]);
+        }
+    }
+
+    /// Publishes the session's pull request sets (`HostInfo.pulls`, `ops::pulls`), unless what is
+    /// published is newer (their `rev` only moves forward).
+    pub fn set_pulls(&self, pulls: Option<tf_proto::PullsInfo>) {
+        let mut m = self.lock();
+        let older = matches!((&m.published.info.pulls, &pulls), (Some(have), Some(new)) if new.rev < have.rev);
+        if !older && m.published.info.pulls != pulls {
+            m.published.info.pulls = pulls;
+            let info = m.published.info.clone();
+            broadcast_patch(&mut m, vec![StatePatch::Info { info }]);
+        }
+    }
+
+    /// Publishes the session's PR feedback (`HostInfo.prFeedback`, `crate::prfeedback`), unless
+    /// what is published is newer (its `rev` only moves forward); `None` while the feature is off.
+    pub fn set_pr_feedback(&self, feedback: Option<tf_proto::PrFeedbackInfo>) {
+        let mut m = self.lock();
+        let older = matches!((&m.published.info.pr_feedback, &feedback), (Some(have), Some(new)) if new.rev < have.rev);
+        if !older && m.published.info.pr_feedback != feedback {
+            m.published.info.pr_feedback = feedback;
+            let info = m.published.info.clone();
+            broadcast_patch(&mut m, vec![StatePatch::Info { info }]);
+        }
+    }
+
+    /// Publishes the collision radar of this session (`HostInfo.radar`, `crate::radar`).
+    pub fn set_radar(&self, radar: Option<tf_proto::RadarInfo>) {
+        let mut m = self.lock();
+        if m.published.info.radar != radar {
+            m.published.info.radar = radar;
+            let info = m.published.info.clone();
             broadcast_patch(&mut m, vec![StatePatch::Info { info }]);
         }
     }
@@ -411,6 +475,17 @@ impl StateHandle {
         }
     }
 
+    /// Publishes TeleFlock's recommended omp settings (`HostInfo.ompRecommendations`,
+    /// `ops::omp_recommend`).
+    pub fn set_omp_recommendations(&self, recs: Option<tf_proto::OmpRecommendations>) {
+        let mut m = self.lock();
+        if m.published.info.omp_recommendations != recs {
+            m.published.info.omp_recommendations = recs;
+            let info = m.published.info.clone();
+            broadcast_patch(&mut m, vec![StatePatch::Info { info }]);
+        }
+    }
+
     /// Publishes what the host-wide view of omp's agent mesh holds (`HostInfo.agentMesh`,
     /// `crate::mesh`).
     pub fn set_agent_mesh(&self, mesh: Option<tf_proto::AgentMeshInfo>) {
@@ -431,24 +506,37 @@ impl StateHandle {
         info.herdr_health = m.published.info.herdr_health.take();
         info.idle_shells = m.published.info.idle_shells.take();
         info.decisions = std::mem::take(&mut m.published.info.decisions);
+        info.declines = std::mem::take(&mut m.published.info.declines);
+        info.away = m.published.info.away.take();
         info.priority = m.published.info.priority.take();
         info.agent_mesh = m.published.info.agent_mesh.take();
+        info.omp_recommendations = m.published.info.omp_recommendations.take();
+        info.pr_feedback = m.published.info.pr_feedback.take();
+        info.radar = m.published.info.radar.take();
+        keep_newer_pulls(&mut info, &m.published.info);
         m.published.info = info;
     }
 
     /// Decide for me's review items changed: publishes the unreviewed ones (`HostInfo.decisions`,
-    /// in the snapshot of every app that connects). They are read under the store's lock (the
-    /// store, then decide for me: the rebuild's order), so changes made at the same time publish
-    /// in the order they happened.
+    /// and the requests it declined while nobody was connected, `HostInfo.declines`, in the
+    /// snapshot of every app that connects). They are read under the store's lock (the store,
+    /// then decide for me: the rebuild's order), so changes made at the same time publish in the
+    /// order they happened.
     pub fn decisions_changed(&self) {
         let Some(aa) = self.inner.auto_answer.get() else { return };
         let mut m = self.lock();
-        let decisions = aa.decisions();
-        if m.published.info.decisions != decisions {
+        let (decisions, declines) = aa.review_items();
+        if m.published.info.decisions != decisions || m.published.info.declines != declines {
             m.published.info.decisions = decisions;
+            m.published.info.declines = declines;
             let info = m.published.info.clone();
             broadcast_patch(&mut m, vec![StatePatch::Info { info }]);
         }
+    }
+
+    /// The devices of the apps connected to this session, oldest connection first.
+    pub fn client_devices(&self) -> Vec<String> {
+        self.lock().sinks.iter().filter(|c| !c.is_closed()).map(|c| c.info().device.clone()).collect()
     }
 
     /// herdr's server went away (`crate::herdr_health`), and every pane process of the session
@@ -515,6 +603,48 @@ impl StateHandle {
             };
         }
         self.mark_dirty();
+    }
+
+    /// What a restart onto a newer omp would bring each agent (`OmpInfo.fresh`), as the restart
+    /// worker found it (`crate::restart::fresh::publish`).
+    pub fn set_fresh(&self, fresh: HashMap<String, tf_proto::FreshOmp>) {
+        {
+            let mut m = self.lock();
+            if m.fresh == fresh {
+                return;
+            }
+            m.fresh = fresh;
+        }
+        self.mark_dirty();
+    }
+
+    /// TeleFlock stops `card`'s omp to start it on a newer one (`crate::restart::fresh`): until
+    /// [`restart_ended`](Self::restart_ended) the card shows `fresh` (with `restartingSince`), and
+    /// stays as it was while herdr has no agent in its pane.
+    pub fn restart_began(&self, card: Agent, fresh: tf_proto::FreshOmp) {
+        self.lock().restarting.insert(card.id.clone(), (card, fresh));
+        self.mark_dirty();
+    }
+
+    pub fn restart_ended(&self, agent_id: &str) {
+        let ended = {
+            let mut m = self.lock();
+            m.fresh.remove(agent_id);
+            m.restarting.remove(agent_id).is_some()
+        };
+        if ended {
+            self.mark_dirty();
+        }
+    }
+
+    /// TeleFlock is restarting the agent onto a newer omp right now.
+    pub fn restarting(&self, agent_id: &str) -> bool {
+        self.lock().restarting.contains_key(agent_id)
+    }
+
+    /// The host's omp as the latest host probe found it (`HostInfo.omp`).
+    pub fn host_omp(&self) -> Option<tf_proto::VersionInfo> {
+        self.lock().published.info.omp.clone()
     }
 
     /// Whether a connected client of this session has the TeleFlock Browser (wire feature
@@ -643,6 +773,9 @@ impl StateHandle {
         let mut seen = HashSet::new();
         let mut new_turns: Vec<String> = Vec::new();
         let mut stopped_turns: HashSet<String> = HashSet::new();
+        // agent id → the key of its turn whose message is being sorted (`crate::replies`): the
+        // turn's "finished" notification waits for it.
+        let mut sorting: HashMap<String, String> = HashMap::new();
         let mut started: Vec<(String, String)> = Vec::new();
         let mut model_changes: Vec<(String, String, String)> = Vec::new();
         let mut recheck = false;
@@ -746,6 +879,13 @@ impl StateHandle {
                 if std::mem::take(&mut track.turn_aborted) {
                     stopped_turns.insert(id.clone());
                 }
+                // Suggested replies (§3.42): what the turn's last message asks and leaves for later.
+                let session = view.as_ref().and_then(|v| store.omp.session(&v.session_id));
+                if let (Some(r), Some(s), false) = (store.replies.get(), session, stopped_turns.contains(&id)) {
+                    if let Some(key) = r.turn_ended(&id, &s.session_id, &s, now) {
+                        sorting.insert(id.clone(), key);
+                    }
+                }
             }
             let archived_at = persisted
                 .archived
@@ -819,7 +959,15 @@ impl StateHandle {
                 cfg_wait,
             };
             let mut agent = build::build_agent(&inputs);
+            // What a restart onto a newer omp brings it, or is bringing it now (`crate::restart::fresh`).
+            if let Some(o) = agent.omp.as_mut() {
+                o.fresh = m.restarting.get(&id).map(|(_, f)| f).or_else(|| m.fresh.get(&id)).cloned();
+            }
             agent.auto_answer = store.auto_answer.get().and_then(|aa| aa.observe(&agent, now, apps));
+            // After decide for me looked: a suggested reply is never its question (§3.42).
+            if let (Some(r), Some(v)) = (store.replies.get(), view.as_ref()) {
+                r.attach(&mut agent, &v.session_id, v.last_turn_row_at);
+            }
             if let Some(t) = view.as_ref().and_then(|v| v.last_turn_row_at) {
                 last_rows.insert(id.clone(), t);
             }
@@ -867,15 +1015,28 @@ impl StateHandle {
             }
             agents.push(agent);
         }
+        // An agent whose omp TeleFlock stopped to start it on a newer one keeps its card (and its
+        // bookkeeping here) while herdr has no agent in its pane (`crate::restart::fresh`).
+        for (id, (card, fresh)) in &m.restarting {
+            if seen.insert(id.clone()) {
+                agent_by_pane.insert(card.pane_id.clone(), id.clone());
+                agents.push(crate::restart::fresh::placeholder(card, fresh));
+            }
+        }
         m.tracks.retain(|k, _| seen.contains(k));
         m.omp_of = omp_of;
         parked::merge_into(self, m, &persisted, &seen, &mut agents);
+        if let Some(r) = store.replies.get() {
+            r.attach_parked(&mut agents);
+        }
         // Chats (§3.31), live or parked: marked, never with a repo or branch.
         if let Some(chats) = &m.chats {
             crate::chats::mark_agents(chats, &mut agents);
         }
         recaps::attach(&mut agents, &m.recaps, &last_rows);
         crate::recovery::attach(&store.session, &mut agents);
+        // PR feedback held back by auto-send's round cap asks the user (Needs you, §3.46).
+        crate::prfeedback::attach(&store.session, &mut agents);
 
         // Persist turns, first-seen, auto-unarchive.
         if !new_turns.is_empty() || !unarchive.is_empty() || seen.iter().any(|id| !persisted.first_seen.contains_key(id)) {
@@ -922,6 +1083,9 @@ impl StateHandle {
         info.setup.issues.extend(store.omp.relay_issue());
         info.pruned = persisted.pruned.clone();
         info.auto_answer = store.auto_answer.get().map(|aa| aa.host_default());
+        info.replies = store.replies.get().map(|r| r.info());
+        // Present wherever decide for me runs (§3.23 "Away"), so apps offer Away until only there.
+        info.away = store.auto_answer.get().map(|aa| aa.away_info());
 
         // Diff.
         let mut ops = Vec::new();
@@ -967,7 +1131,12 @@ impl StateHandle {
                 if stopped_turns.contains(&agent.id) {
                     acts.push((agent.id.clone(), agent.name.clone(), ActivityKind::Stopped, "Turn stopped".into(), agent.live.line.clone()));
                 } else {
-                    notes.push(build::finished_notification(&agent, now));
+                    let note = build::finished_notification(&agent, now);
+                    // Its message is being sorted: one notification, once it is (`crate::replies`).
+                    match (store.replies.get(), sorting.get(&agent.id)) {
+                        (Some(r), Some(key)) => r.hold(&agent.id, key, note, now),
+                        _ => notes.push(note),
+                    }
                     acts.push((agent.id.clone(), agent.name.clone(), ActivityKind::Finished, agent.title.clone(), agent.live.line.clone()));
                 }
             }
@@ -1175,6 +1344,8 @@ fn initial_info(session: &str, relay_port: u16, relay: bool) -> HostInfo {
             failed: vec![],
             gh_signed_in: None,
             git_identity: None,
+            glab_signed_in: None,
+            forges: vec![],
         },
         tools: None,
         auto_answer: None,
@@ -1184,10 +1355,32 @@ fn initial_info(session: &str, relay_port: u16, relay: bool) -> HostInfo {
         idle_shells: None,
         pruned: Vec::new(),
         decisions: Vec::new(),
+        declines: Vec::new(),
+        away: None,
         priority: None,
         // `set_agent_mesh`, by `crate::mesh`.
         agent_mesh: None,
         best_of: None,
+        // `set_pulls`, by `ops::pulls`, and the host probe.
+        pulls: None,
+        // `set_omp_recommendations`, by `ops::omp_recommend`.
+        omp_recommendations: None,
+        // Every rebuild, from the session's suggested replies (`crate::replies`).
+        replies: None,
+        // `set_pr_feedback`, by `crate::prfeedback`.
+        pr_feedback: None,
+        // `set_radar`, by `crate::radar`.
+        radar: None,
+    }
+}
+
+/// `ops::pulls` publishes `HostInfo.pulls` whenever a set changes, and the host probe reads it too:
+/// the newer of the two (by `rev`) stands.
+fn keep_newer_pulls(info: &mut HostInfo, published: &HostInfo) {
+    if let Some(p) = &published.pulls
+        && info.pulls.as_ref().is_none_or(|i| i.rev < p.rev)
+    {
+        info.pulls = Some(p.clone());
     }
 }
 
@@ -2041,6 +2234,7 @@ mod tests {
                 behind: None,
                 remote_url: None,
                 worktree_created_at: None,
+                forge: None,
             };
             for (cwd, name) in [(home.display().to_string(), "dotfiles"), (chat.clone(), "dotfiles"), (app.clone(), "app")] {
                 m.repos.insert(cwd, RepoEntry { info: Some(repo(name)), top: None, at: Some(Instant::now()) });

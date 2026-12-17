@@ -240,7 +240,8 @@ scales images > 3 MB to ≤ 2560 px and adds them within the caps, as the sessio
   existing: false, trust, agent: { kind: "omp", name: slug, model, thinking, plan, prompt | command, images?, roleModels?, fallbackChains?, autoAnswer? } }`
   (in place: `agent.start { target: { kind: "cwd", cwd: root, label: slug }, spec }` with that agent spec).
   The agent options menu (the model pill) picks the main model: **Host default** (its hint: what the host's default role
-  runs), each of omp's **model roles** as `@<role>` (`@smol · Fast`, `@slow · Thinking`, `@plan · Architect`, custom
+  runs, `· preset NAME` added when omp ≥ 19.6.1's default model preset decides it: `host.models` applies that preset to
+  `ModelCatalog.roles` and names it in `preset`), each of omp's **model roles** as `@<role>` (`@smol · Fast`, `@slow · Thinking`, `@plan · Architect`, custom
   roles; the host's bindings with the agent's own from More options over them, never `default` or the kind roles such
   as image or web search; `features/agentRoles/mainModel.ts` `mainRoles`), or a model of the catalog. A role goes as
   `model: "@slow"` and omp resolves it when the agent starts, as its own `--model @slow` (tf-hostd ≥ 0.9.6: an older
@@ -303,6 +304,16 @@ scales images > 3 MB to ≤ 2560 px and adds them within the caps, as the sessio
   (update it, or start the message with a space to send it as text), Auto leaves such hosts out. The thread shows
   the message as typed with the command in mono; one that starts no turn (`/fast on`) stops showing "Starting agent"
   once the agent's link has been up 10 s. The thread has no reply box: later messages to the agent go through its session.
+- Issues (`issues.ts`, architecture §6.34; `#` refs from `features/refs`): `#` opens the repository's open issues and
+  pull requests (merge requests on GitLab); a pick inserts `#142`. A task naming issues (`#142, keep it small`) says so
+  above the text, carries them (`DispatchEntry.issues`, `SendRequest.issues`), is named after the issue when it names
+  one (`issue-142-<title words>`, no AI naming) and, when its agent starts, gets each issue's text, comments and image
+  links (`forge.issue`, read again on Retry; only the forge's own uploads offered as images) as quoted `<issue>`
+  blocks after the task (references alone become `Work on issue #142; its title and text are in the quoted block
+  below.`: the title never stands outside the block), then how to close it
+  (`Fixes #142`, GitLab `Closes #142`). Checked issues → **Start one per issue (N)** → a confirm step listing each
+  issue, the host it goes to (Auto: `planSpread`, each counting the ones before), agents already on a branch named
+  after it, and the note every task gets (the rest of the draft). The card shows its issues as origin chips.
 - Sends never wait for each other: up to 3 creates per thread run at once, more wait as "Queued".
   The composer clears and keeps focus. Enter dispatches on desktop (Shift+Enter newline); on phones
   Enter is a newline and the send button dispatches. Ctrl/⌘+Z and Ctrl/⌘+Shift+Z (Ctrl+Y) undo and redo every edit

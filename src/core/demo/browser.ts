@@ -11,12 +11,20 @@
  * the agent's turn. Engines, the Chrome for Testing download (with Cancel), clearing data and the
  * config are simulated: nothing touches this computer.
  *
+ * Extensions (`browser.extension*`) come from the demo's Chrome Web Store (`DEMO_EXTENSIONS`):
+ * TeleFlock's Example Pass (its popup fills the mail sign-in form; a newer version that wants the
+ * browsing history is held) and the browser's own Night Mode (a button without a popup). Inspecting
+ * one "downloads and checks" it for a moment and stages the offer; adding takes exactly that offer
+ * (version and hash) within 15 minutes. A button for a tab goes to the fake browser
+ * (`triggerDemoExtensionAction`), which opens the popup over that tab.
+ *
  * Demo knob (the page's URL): `?demo&browser=blocked`: this computer's policy blocks remote control
  * of its browsers (Google Chrome and Chromium; Chrome for Testing reads a policy of its own). It
  * opens on the block the app found when it started the browser: TeleFlock's own browser is not
  * downloaded, so it is offered; nothing is attached and expenses still asks. "Use TeleFlock's
  * browser" downloads it, chooses it and starts it; once it is there, a start of a blocked engine
- * runs it instead.
+ * runs it instead. `?demo&browser=old`: the browser found is Chromium 142, too old for extensions
+ * from TeleFlock (149 or newer): the list says so, and inspecting, adding and buttons fail.
  *
  * `?demo&signin=…` shows Settings → Browser as on a Windows computer, with "Sign in to Microsoft
  * with your Windows account" (`BrowserConfig.microsoftSignIn`, off until turned on): `windows` the
@@ -31,6 +39,11 @@ import type {
   BrowserConfig,
   BrowserDownload,
   BrowserEngine,
+  BrowserExtension,
+  BrowserExtensionHeld,
+  BrowserExtensionOffer,
+  BrowserExtensionSource,
+  BrowserExtensions,
   BrowserFallback,
   BrowserInstall,
   BrowserMicrosoftSignIn,
@@ -43,13 +56,13 @@ import type {
 import { apiError, type CoreError } from "../errors";
 import { formatBytes } from "../upload";
 import type { AgentSim } from "./agent";
-import { DEMO_BROWSER_TABS, DEMO_BROWSER_WS, openDemoAgentTab } from "./browserTabs";
+import { DEMO_BROWSER_TABS, DEMO_BROWSER_WS, DEMO_EXTENSIONS, DEMO_NIGHT_MODE, DEMO_PASS, type DemoExtension, demoExtension, openDemoAgentTab, triggerDemoExtensionAction } from "./browserTabs";
 import type { DemoClock } from "./clock";
 import type { DemoHost } from "./host";
 import { hash } from "./rng";
 
-/** `?demo&browser=blocked`. */
-export type DemoBrowserKnob = "blocked" | null;
+/** `?demo&browser=blocked` / `?demo&browser=old`. */
+export type DemoBrowserKnob = "blocked" | "old" | null;
 
 /** `?demo&signin=…`: Microsoft sign-in with the Windows account, as on a Windows computer. */
 export type DemoSignInKnob = "windows" | "org-off" | "org-on" | "profile" | "edge" | "other" | null;
@@ -95,6 +108,25 @@ interface Waiting {
   scope: BrowserScope;
 }
 
+/** One of the profile's extensions (`browser.extensions`). */
+interface ExtensionItem {
+  readonly ext: DemoExtension;
+  version: string;
+  readonly source: BrowserExtensionSource;
+  /** TeleFlock's: what the user approved adding it; a newer version that wants more is held. */
+  approved?: readonly string[];
+  held?: BrowserExtensionHeld;
+  checked?: number;
+}
+
+/** An inspected extension waiting for `browser.extensionAdd`: the package the user reviews. */
+interface Staged {
+  ext: DemoExtension;
+  version: string;
+  hash: string;
+  at: number;
+}
+
 const DATA_DIR = "/home/demo/.local/share/dev.teleflock.app/browser";
 const DOWNLOAD_DIR = "/home/demo/Downloads";
 const CDP_PORT = 39_222;
@@ -102,11 +134,22 @@ const CAP_DEFAULT = 4;
 const CAP_MAX = 16;
 const CFT_VERSION = "156.0.7531.40";
 const CFT_SIZE = 201_329_937;
+/** The browsers this computer has. */
 const FOUND: readonly BrowserEngine[] = [
   { name: "Google Chrome", path: "/usr/bin/google-chrome-stable", version: "156.0.7531.42" },
   { name: "Chromium", path: "/usr/bin/chromium", version: "155.0.7489.118" },
 ];
 const CFT: BrowserEngine = { name: "Chrome for Testing", path: `${DATA_DIR}/engine/chrome-linux64/chrome`, version: CFT_VERSION, builtin: true };
+/** `?demo&browser=old`: the only browser found. */
+const OLD_CHROMIUM: BrowserEngine = { name: "Chromium", path: "/usr/bin/chromium", version: "142.0.7300.50" };
+/** The first Chromium that loads extensions for TeleFlock and opens their popups. */
+const EXTENSIONS_MAJOR = 149;
+/** Inspecting an extension downloads and checks its package, about this long. */
+const INSPECT_MS = 900;
+/** An inspected extension waits this long for `browser.extensionAdd`. */
+const STAGED_MS = 15 * 60_000;
+const HOUR_MS = 3_600_000;
+const EXTENSION_ID = /^[a-p]{32}$/;
 /** Launching, as a real Chromium takes about this long. */
 const START_MS = 1200;
 /** A browser the organization's policy blocks says so about this soon; the core stops it at once. */
@@ -131,6 +174,40 @@ function str(p: Record<string, unknown>, k: string): string {
   return v;
 }
 
+/**
+ * The extension a source names: its id, or the address of its page in the Chrome Web Store
+ * (`chromewebstore.google.com/detail/<name>/<id>`, the older `chrome.google.com/webstore/detail/…`),
+ * with or without `https://`, query and fragment.
+ */
+function extensionIdOf(source: string): string | undefined {
+  const s = source.trim();
+  if (EXTENSION_ID.test(s)) return s;
+  let u: URL;
+  try {
+    u = new URL(/^https?:\/\//i.test(s) ? s : `https://${s}`);
+  } catch {
+    return undefined;
+  }
+  const parts = u.pathname.split("/").filter(Boolean);
+  const path = u.hostname === "chromewebstore.google.com" ? parts : u.hostname === "chrome.google.com" && parts[0] === "webstore" ? parts.slice(1) : [];
+  return path[0] === "detail" ? path.slice(1).find((p) => EXTENSION_ID.test(p)) : undefined;
+}
+
+/** The SHA-256 the demo gives a package: 64 hex digits, the same for an extension's version every time. */
+function packageHash(id: string, version: string): string {
+  let out = "";
+  for (let i = 0; i < 8; i++) out += hash(`${id}@${version}#${i}`).toString(16).padStart(8, "0");
+  return out;
+}
+
+/** Toolbar icons: each extension's letter on a rounded square in its colour. */
+const ICONS: ReadonlyMap<string, string> = new Map(
+  DEMO_EXTENSIONS.map((e) => [
+    e.id,
+    `data:image/svg+xml,${encodeURIComponent(`<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 32 32"><rect width="32" height="32" rx="8" fill="${e.color}"/><text x="16" y="22.5" text-anchor="middle" font-family="Inter, system-ui, sans-serif" font-size="18" font-weight="700" fill="#ffffff">${e.letter}</text></svg>`)}`,
+  ]),
+);
+
 /** What the demo takes for a program: a known engine, or an absolute path to a file. */
 function runnable(path: string): boolean {
   return FOUND.some((e) => e.path === path) || path === CFT.path || (/^(\/|[A-Za-z]:[\\/])/.test(path) && !/[\\/]$/.test(path));
@@ -139,7 +216,7 @@ function runnable(path: string): boolean {
 function readKnob(): DemoBrowserKnob {
   try {
     const v = typeof location === "undefined" ? null : new URLSearchParams(location.search).get("browser");
-    return v === "blocked" ? v : null;
+    return v === "blocked" || v === "old" ? v : null;
   } catch {
     return null;
   }
@@ -176,6 +253,8 @@ export class DemoBrowser {
   private download: { cancel(): void; start: boolean } | null = null;
   /** `?demo&browser=blocked`: this computer's policy blocks remote control of the browsers it has (not of Chrome for Testing). */
   private readonly policy: boolean;
+  /** The browsers this computer has (`?demo&browser=old`: an old Chromium only). */
+  private readonly found: readonly BrowserEngine[];
   /** Engines a start found blocked here (paths); Automatic passes over them. */
   private readonly blockedPaths = new Set<string>();
   /** The last start found an engine blocked (until the next start or stop), and what the status says. */
@@ -197,11 +276,24 @@ export class DemoBrowser {
   private nextWindow = 10;
   private tabSeq = 0;
   private readonly stopDrive: () => void;
+  /** TeleFlock's extensions in the order they were added, and the browser's own. */
+  private ours: ExtensionItem[];
+  private theirs: ExtensionItem[];
+  private readonly staged = new Map<string, Staged>();
+  /** `BrowserStatus.extensionsRev`, and the `browser.extensions` answer it counts. */
+  private extensionsSeen = { rev: 1, key: "" };
 
   constructor(private readonly env: DemoBrowserEnv) {
-    this.policy = (env.knob === undefined ? readKnob() : env.knob) === "blocked";
+    const knob = env.knob === undefined ? readKnob() : env.knob;
+    this.policy = knob === "blocked";
+    this.found = knob === "old" ? [OLD_CHROMIUM] : FOUND;
     this.signIn = env.signIn === undefined ? readSignInKnob() : env.signIn;
     this.stopDrive = env.clock.every(DRIVE_MS, () => this.drive());
+    // Example Pass checked the store 3 hours ago and found a version that also wants the browsing history.
+    const now = env.clock.now();
+    const added = ["Read your browsing history"];
+    this.ours = [{ ext: DEMO_PASS, version: "3.2.1", source: "teleflock", approved: DEMO_PASS.permissions.filter((p) => !added.includes(p)), held: { version: DEMO_PASS.version, added, at: now - HOUR_MS }, checked: now - 3 * HOUR_MS }];
+    this.theirs = [{ ext: DEMO_NIGHT_MODE, version: DEMO_NIGHT_MODE.version, source: "browser" }];
   }
 
   dispose(): void {
@@ -235,7 +327,7 @@ export class DemoBrowser {
   // ---------------------------------------------------------------- status
 
   private engines(): BrowserEngine[] {
-    return (this.cftInstalled ? [...FOUND, CFT] : [...FOUND]).map((e) => (this.blockedPaths.has(e.path) ? { ...e, blocked: true } : e));
+    return (this.cftInstalled ? [...this.found, CFT] : [...this.found]).map((e) => (this.blockedPaths.has(e.path) ? { ...e, blocked: true } : e));
   }
 
   /** The engine `browser.start` would run: the configured one, else the first found that isn't blocked. */
@@ -270,7 +362,16 @@ export class DemoBrowser {
       requests: this.requests(),
       tabs: this.tabs(),
       lockedTabs: this.locked.size > 0 ? [...this.locked].sort() : undefined,
+      extensionsRev: this.extensionsRev(),
     };
+  }
+
+  /** One more whenever `browser.extensions` would answer differently than at the status before. */
+  private extensionsRev(): number {
+    const key = JSON.stringify(this.extensions());
+    const seen = this.extensionsSeen;
+    if (key !== seen.key) this.extensionsSeen = { rev: seen.key ? seen.rev + 1 : seen.rev, key };
+    return this.extensionsSeen.rev;
   }
 
   private requests(): BrowserRequest[] {
@@ -360,6 +461,19 @@ export class DemoBrowser {
       case "browser.lockTab":
         this.lock(str(p, "targetId"), p.locked);
         break;
+      case "browser.extensions":
+        return this.extensions();
+      case "browser.extensionInspect":
+        return this.inspectExtension(str(p, "source"));
+      case "browser.extensionAdd":
+        return this.addExtension(str(p, "id"), str(p, "version"), str(p, "hash"));
+      case "browser.extensionRemove":
+        return this.removeExtension(str(p, "id"));
+      case "browser.extensionKeep":
+        return this.keepExtension(str(p, "id"));
+      case "browser.extensionAction":
+        this.extensionAction(str(p, "id"), str(p, "targetId"));
+        return {};
       default:
         throw apiError("unknown_method", `Unknown app method ${method}`);
     }
@@ -435,7 +549,7 @@ export class DemoBrowser {
     // After `ms`: whether this start is still the current one. Executor form: tsconfig lib is ES2023, so Promise.withResolvers is not typed.
     const current = (ms: number) => new Promise<boolean>((resolve) => this.env.clock.after(ms, () => resolve(gen === this.gen)));
     const engine = this.preferred();
-    const refusing = engine && this.policy && FOUND.some((e) => e.path === engine.path) ? engine : undefined;
+    const refusing = engine && this.policy && this.found.some((e) => e.path === engine.path) ? engine : undefined;
     // One wait for the refusal and TeleFlock's own browser starting right after (a demo clock fires timers, not what they lead to).
     if (!(await current(refusing ? BLOCK_MS + (this.cftInstalled ? START_MS : 0) : START_MS))) return "stopped";
     if (refusing && this.refused(refusing) === "offer") return apiError("browser_blocked", this.message ?? "");
@@ -748,5 +862,121 @@ export class DemoBrowser {
   private useOwn(): void {
     this.config = { ...this.config, enginePath: CFT.path };
     void this.start(this.config.headed).catch(() => this.emit());
+  }
+
+  // ---------------------------------------------------------------- extensions
+
+  /** `browser.extensions`: TeleFlock's in the order they were added, then the browser's own by name. */
+  private extensions(): BrowserExtensions {
+    const why = this.tooOld();
+    const theirs = [...this.theirs].sort((a, b) => a.ext.name.localeCompare(b.ext.name));
+    const items = [...this.ours, ...theirs].map((x): BrowserExtension => ({
+      id: x.ext.id,
+      name: x.ext.name,
+      version: x.version,
+      source: x.source,
+      icon: ICONS.get(x.ext.id),
+      action: true,
+      popup: x.ext.popup?.page,
+      // An engine too old doesn't load TeleFlock's; the browser's own are its business.
+      enabled: !why || x.source === "browser",
+      held: x.held,
+      checked: x.checked,
+    }));
+    return { supported: !why, message: why, items };
+  }
+
+  /** Why the engine that runs (or would run) can't take extensions from TeleFlock: a Chromium before 149. */
+  private tooOld(): string | undefined {
+    const e = this.run === "running" ? this.engine : this.preferred();
+    const major = Number.parseInt(e?.version ?? "", 10);
+    if (!e || !(major < EXTENSIONS_MAJOR)) return undefined;
+    return `${e.name} ${major} is too old for extensions in TeleFlock: they need version ${EXTENSIONS_MAJOR} or newer. Update ${e.name}, or use TeleFlock's own browser.`;
+  }
+
+  private mustTakeExtensions(): void {
+    const why = this.tooOld();
+    if (why) throw apiError("browser_failed", why);
+  }
+
+  /** One of TeleFlock's extensions; else what removing it says: the browser's own are removed in its own window. */
+  private teleflockExtension(id: string): ExtensionItem {
+    const item = this.ours.find((x) => x.ext.id === id);
+    if (item) return item;
+    if (this.theirs.some((x) => x.ext.id === id)) throw apiError("invalid_params", "This extension was installed in the browser's own window: remove it there (Open in its own window, then chrome://extensions)");
+    throw apiError("not_found", "no such extension");
+  }
+
+  /**
+   * `browser.extensionInspect`: the store's extension a page address or id names, downloaded and
+   * checked (a moment), with Chrome's install-prompt words; the offer waits for `browser.extensionAdd`.
+   */
+  private async inspectExtension(source: string): Promise<BrowserExtensionOffer> {
+    const id = extensionIdOf(source);
+    if (!id) throw apiError("invalid_params", "Paste the address of the extension's page in the Chrome Web Store (chromewebstore.google.com/detail/…) or its id");
+    this.mustTakeExtensions();
+    // Executor form: tsconfig lib is ES2023, so Promise.withResolvers is not typed.
+    await new Promise<void>((resolve) => this.env.clock.after(INSPECT_MS, resolve));
+    const ext = demoExtension(id);
+    if (!ext) throw apiError("browser_failed", "the Chrome Web Store has no extension with that id for this browser");
+    const have = this.ours.find((x) => x.ext.id === id) ?? this.theirs.find((x) => x.ext.id === id);
+    const approved = have?.approved;
+    const added = approved ? ext.permissions.filter((p) => !approved.includes(p)) : [];
+    const offer: Staged = { ext, version: ext.version, hash: packageHash(id, ext.version), at: this.env.clock.now() };
+    this.staged.set(id, offer);
+    return { id, name: ext.name, version: offer.version, description: ext.description, icon: ICONS.get(id), permissions: [...ext.permissions], installed: have?.source, hash: offer.hash, added: added.length > 0 ? added : undefined };
+  }
+
+  /**
+   * `browser.extensionAdd`: exactly the package the user reviewed (the staged offer, under 15
+   * minutes old) joins TeleFlock's extensions, or updates the one it is. The browser need not run:
+   * it loads at its next start.
+   */
+  private addExtension(id: string, version: string, hash: string): BrowserExtensions {
+    this.mustTakeExtensions();
+    const offer = this.staged.get(id);
+    if (!offer || this.env.clock.now() - offer.at >= STAGED_MS) {
+      this.staged.delete(id);
+      throw apiError("stale", "This offer expired: TeleFlock checks the extension again before adding it");
+    }
+    if (offer.version !== version || offer.hash !== hash) throw apiError("invalid_params", "That isn't the package you reviewed: check the extension again");
+    this.staged.delete(id);
+    const now = this.env.clock.now();
+    const have = this.ours.find((x) => x.ext.id === id);
+    if (have) {
+      have.version = version;
+      have.approved = offer.ext.permissions;
+      have.held = undefined;
+      have.checked = now;
+    } else {
+      // One the browser installed itself is TeleFlock's from now on.
+      this.theirs = this.theirs.filter((x) => x.ext.id !== id);
+      this.ours.push({ ext: offer.ext, version, source: "teleflock", approved: offer.ext.permissions, checked: now });
+    }
+    this.emit();
+    return this.extensions();
+  }
+
+  /** `browser.extensionRemove`: one of TeleFlock's leaves the profile. */
+  private removeExtension(id: string): BrowserExtensions {
+    this.teleflockExtension(id);
+    this.ours = this.ours.filter((x) => x.ext.id !== id);
+    this.emit();
+    return this.extensions();
+  }
+
+  /** `browser.extensionKeep`: one of TeleFlock's stays at the version the user approved; the update that wants more is dropped. */
+  private keepExtension(id: string): BrowserExtensions {
+    this.teleflockExtension(id).held = undefined;
+    this.emit();
+    return this.extensions();
+  }
+
+  /** `browser.extensionAction`: the extension's toolbar button for the tab whose page is `targetId` (the fake browser opens its popup over it). */
+  private extensionAction(id: string, targetId: string): void {
+    this.mustRun();
+    if (!this.ours.some((x) => x.ext.id === id) && !this.theirs.some((x) => x.ext.id === id)) throw apiError("not_found", "no such extension");
+    this.mustTakeExtensions();
+    if (!triggerDemoExtensionAction({ extensionId: id, targetId })) throw apiError("not_found", "that tab is not open in the browser");
   }
 }

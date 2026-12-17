@@ -51,9 +51,7 @@ pub(super) async fn actor(inner: Weak<Inner>, mut rx: mpsc::UnboundedReceiver<Cm
         match ev {
             Ev::Cmd(None) => {
                 if let Some(p) = proc.take() {
-                    if let Some(px) = super::proxy_of(&inner) {
-                        px.close_agents_tabs().await;
-                    }
+                    before_stop(&inner).await;
                     launch::stop(p).await;
                 }
                 return;
@@ -62,10 +60,7 @@ pub(super) async fn actor(inner: Weak<Inner>, mut rx: mpsc::UnboundedReceiver<Cm
                 retry = None;
                 if let Some(p) = proc.take() {
                     log::info!("browser {}: stopping", p.pid);
-                    // The agents' own tabs close first: the next start restores the user's session.
-                    if let Some(px) = super::proxy_of(&inner) {
-                        px.close_agents_tabs().await;
-                    }
+                    before_stop(&inner).await;
                     launch::stop(p).await;
                 }
                 lock = None;
@@ -81,9 +76,7 @@ pub(super) async fn actor(inner: Weak<Inner>, mut rx: mpsc::UnboundedReceiver<Cm
                 }
                 if let Some(p) = proc.take() {
                     log::info!("browser {}: relaunching {}", p.pid, if headed { "in its own window" } else { "headless" });
-                    if let Some(px) = super::proxy_of(&inner) {
-                        px.close_agents_tabs().await;
-                    }
+                    before_stop(&inner).await;
                     launch::stop(p).await;
                 }
                 match start(&inner, headed, &mut lock).await {
@@ -136,6 +129,15 @@ pub(super) async fn actor(inner: Weak<Inner>, mut rx: mpsc::UnboundedReceiver<Cm
     }
 }
 
+/// Before a clean stop or relaunch: the user's tabs are saved as they are ([`super::restore`]),
+/// then the agents' own tabs close, so the session the browser restores is the user's alone.
+async fn before_stop(inner: &Inner) {
+    super::restore::save_now(inner);
+    if let Some(px) = super::proxy_of(inner) {
+        px.close_agents_tabs().await;
+    }
+}
+
 /// The browser ended by itself or failed to start again: schedule the next start, or give up.
 fn after_failure(inner: &Inner, restarts: &mut Restarts, lock: &mut Option<File>, ran: Duration, headed: bool, why: &str) -> Option<(Instant, bool)> {
     match restarts.on_exit(ran) {
@@ -170,7 +172,7 @@ async fn start(inner: &Arc<Inner>, headed: bool, lock: &mut Option<File>) -> Res
             running(inner, &p, engine, None);
             return Ok(p);
         }
-        Err(SpawnError::Failed(e)) => return Err(StartError::Failed(e)),
+        Err(SpawnError::Failed(e) | SpawnError::ProfileBusy(e)) => return Err(StartError::Failed(e)),
         Err(SpawnError::Blocked) => {}
     }
     let own = match on_blocked(inner, &engine).await {
@@ -185,7 +187,7 @@ async fn start(inner: &Arc<Inner>, headed: bool, lock: &mut Option<File>) -> Res
             running(inner, &p, own, Some(notice));
             Ok(p)
         }
-        Err(SpawnError::Failed(e)) => Err(StartError::Failed(e)),
+        Err(SpawnError::Failed(e) | SpawnError::ProfileBusy(e)) => Err(StartError::Failed(e)),
         Err(SpawnError::Blocked) => {
             on_blocked(inner, &own).await;
             Err(blocked(inner, &engine, BrowserFallback::Unavailable))
@@ -210,10 +212,24 @@ async fn run_engine(inner: &Arc<Inner>, engine: &BrowserEngine, headed: bool) ->
     let origins = b.origins();
     let args = launch::args(&launch::Flags { profile: &profile, headed, origins: &origins, os: &b.os, root: launch::is_root() });
     log::info!("browser: starting {} {} ({})", engine.name, engine.version.as_deref().unwrap_or("?"), if headed { "own window" } else { "headless" });
-    let p = launch::spawn(Path::new(&engine.path), &args, &profile, headed).await?;
+    let exe = Path::new(&engine.path);
+    let p = match launch::spawn(exe, &args, &profile, headed).await {
+        // A browser process still had the profile (the old one of a relaunch that is slow to go,
+        // one an earlier app run left): it gets time to go, then the launch runs once more.
+        Err(SpawnError::ProfileBusy(why)) => {
+            log::warn!("browser: {why}; waiting for it to let go of the profile");
+            launch::free_profile(&profile).await;
+            launch::wait_released(&profile, BUSY_WAIT).await;
+            launch::spawn(exe, &args, &profile, headed).await?
+        }
+        r => r?,
+    };
     unblock(inner, &engine.path).await;
     Ok(p)
 }
+
+/// How long a launch that met another browser process on the profile waits for it to go.
+const BUSY_WAIT: Duration = Duration::from_secs(10);
 
 /// `<dir>/profile.lock`, locked: no other app core runs a browser on this profile meanwhile
 /// (the desktop app and a devserver on the same data dir).

@@ -39,4 +39,9 @@ background?: CleanupBackground,
 /**
  * What the last finished scan looked at and what it had to work out again (hosts ≥ 0.9.6).
  */
-stats?: CleanupScanStats, };
+stats?: CleanupScanStats, 
+/**
+ * The host deletes a whole group whatever its state (hosts ≥ 0.10.0): `cleanup.plan`, and
+ * `cleanup.remove` with `discard`. The page offers each group's "Delete all".
+ */
+deleteAll?: boolean, };

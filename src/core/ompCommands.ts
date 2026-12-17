@@ -1,7 +1,8 @@
 /**
- * omp's builtin slash commands (omp 18.12 `slash-commands/builtin-*.ts`; `docs/research/omp.md` §1.3),
- * with how TeleFlock runs each one remotely. hostd keeps the same name list in
- * `crates/tf-hostd/src/inject.rs` (`CATALOG`): keep them in sync.
+ * omp's builtin slash commands (omp `slash-commands/builtin-*.ts`, checked against omp 19.7.0;
+ * `docs/research/omp.md` §1.3), with how TeleFlock runs each one remotely. hostd keeps the same
+ * name list in `crates/tf-hostd/src/inject.rs` (`CATALOG`, with the omp each newer one needs in
+ * `SINCE`): keep them in sync.
  *
  * Modes:
  * - `direct`: injected through `agent.slash`; the effect shows up in the session (transcript, state).
@@ -49,7 +50,7 @@ export interface OmpCommand {
   subs?: OmpSubcommand[];
   /** Its argument text is a task for the agent (`/plan add a settings page`); Dispatch names a new agent after it. */
   task?: true;
-  /** Turns on one of omp's plan, vibe and goal modes, which exclude each other: a new agent it starts gets no Plan option. */
+  /** Turns on one of omp's plan, vibe, precise and goal modes, which exclude each other: a new agent it starts gets no Plan option. */
   sessionMode?: true;
   /** No first message for a brand-new agent (`NotFirst`). */
   notFirst?: NotFirst;
@@ -145,6 +146,15 @@ export const OMP_COMMANDS: OmpCommand[] = [
   },
   { name: "guided-goal", args: "[rough objective]", description: "Interview in chat, then set up goal mode", mode: "direct", task: true, sessionMode: true, group: "Modes" },
   { name: "vibe", args: "[prompt]", description: "Toggle vibe mode (director with worker sessions)", mode: "direct", task: true, sessionMode: true, group: "Modes" },
+  {
+    name: "precise",
+    args: "[prompt]",
+    description: "Toggle precise mode: the turn goes on when omp sees cut corners (omp ≥ 19.6)",
+    mode: "direct",
+    task: true,
+    sessionMode: true,
+    group: "Modes",
+  },
   { name: "loop", args: "[count|duration] [--while|--until '<cmd>'] [prompt]", description: "Re-submit a prompt after every yield", mode: "direct", task: true, group: "Modes" },
   { name: "queue", args: "<message>", description: "Queue a message for after the agent yields", mode: "direct", needsArgs: true, notFirst: "turn", group: "Modes" },
   { name: "skillful", args: "[on|off|status]", description: "List available skills in the system prompt", mode: "direct", subs: ON_OFF_STATUS("the skills listing"), group: "Modes" },
@@ -173,15 +183,17 @@ export const OMP_COMMANDS: OmpCommand[] = [
   },
   {
     name: "modelpreset",
-    args: "[list|save|switch|delete] [name]",
-    description: "Save and switch model presets (role models + thinking)",
+    args: "[list|save|switch|clear|delete] [name]",
+    description: "Save and switch model presets (role models + thinking level)",
     mode: "direct",
     bare: "terminal",
     group: "Modes",
     subs: [
       { name: "list", description: "List saved presets", mode: "report" },
       { name: "save", args: "<name>", description: "Save the current role models and thinking level", notFirst: "host" },
-      { name: "switch", args: "<name>", description: "Apply a saved preset" },
+      // omp ≥ 19.6.1: the session goes on the preset, and new sessions start on it.
+      { name: "switch", args: "<name>", description: "Put this session (and new ones) on a saved preset" },
+      { name: "clear", description: "Leave the preset for the configured role models (omp ≥ 19.6.1)" },
       { name: "delete", args: "<name>", description: "Delete a saved preset", notFirst: "host" },
     ],
   },
@@ -204,7 +216,7 @@ export const OMP_COMMANDS: OmpCommand[] = [
 
   // ── session ──
   { name: "new", description: "Start a new session", mode: "direct", notFirst: "session", group: "Session" },
-  { name: "resume", args: "[session id | @claude | @codex]", description: "Resume a different session in this omp", mode: "direct", bare: "terminal", notFirst: "session", group: "Session" },
+  { name: "resume", args: "[session id | @claude | @codex | @agy]", description: "Resume a different session in this omp", mode: "direct", bare: "terminal", notFirst: "session", group: "Session" },
   {
     name: "fork",
     args: "[pane|window|tab]",
@@ -218,7 +230,7 @@ export const OMP_COMMANDS: OmpCommand[] = [
       { name: "tab", description: "Alias for window" },
     ],
   },
-  { name: "branch", aliases: ["rewind"], description: "Rewind to a previous message (keeps the old path)", mode: "terminal", group: "Session" },
+  { name: "branch", aliases: ["rewind"], description: "Rewind to a previous message, keeping the old path as a branch", mode: "terminal", group: "Session" },
   { name: "tree", description: "Navigate the session tree (switch branches)", mode: "terminal", group: "Session" },
   { name: "rename", args: "[title]", description: "Rename the session (no title: generate one)", mode: "direct", notFirst: "history", group: "Session" },
   { name: "pin", args: "[session id]", description: "Pin or unpin a session in the resume list", mode: "direct", notFirst: "host", group: "Session" },
@@ -310,18 +322,30 @@ export const OMP_COMMANDS: OmpCommand[] = [
   // ── context ──
   {
     name: "compact",
-    args: "[soft|remote|snapcompact] [focus]",
+    args: "[soft|remote|snapcompact|spotlight|shake|smolscan] [focus]",
     description: "Compact the session context",
     mode: "direct",
     notFirst: "history",
     group: "Context",
     subs: [
-      { name: "soft", args: "[focus]", description: "Soft compaction" },
-      { name: "remote", args: "[focus]", description: "Provider-side compaction" },
-      { name: "snapcompact", args: "[focus]", description: "Snapshot compaction" },
+      { name: "soft", args: "[focus]", description: "Summarize locally with the active model" },
+      { name: "remote", args: "[focus]", description: "Provider-side compaction, else a local summary" },
+      // omp refuses focus instructions for snapcompact and shake.
+      { name: "snapcompact", description: "Archive history onto images the model reads back (no LLM call)" },
+      { name: "handoff", args: "[focus]", description: "A handoff summary written in the background, compacted in place" },
+      { name: "spotlight", args: "[focus]", description: "Rank context against a follow-up with Spotlight, trim to budget (omp ≥ 19.4.10)" },
+      { name: "shake", description: "Elide heavy tool results and blocks in place, no LLM call (omp ≥ 19.4.10)" },
+      { name: "smolscan", args: "[focus]", description: "@smol keeps the key turns verbatim for a follow-up (omp ≥ 19.4.10)" },
     ],
   },
-  { name: "handoff", args: "[focus]", description: "Summarize into a handoff document and compact (idle only)", mode: "direct", notFirst: "history", group: "Context" },
+  {
+    name: "handoff",
+    args: "[--local | focus]",
+    description: "Compact with a handoff summary, or export a model-free continuation brief with --local (idle only)",
+    mode: "direct",
+    notFirst: "history",
+    group: "Context",
+  },
   {
     name: "shake",
     args: "[elide|images|thinking]",
@@ -338,6 +362,13 @@ export const OMP_COMMANDS: OmpCommand[] = [
   { name: "clear", description: "Clear the conversation context in place", mode: "direct", confirm: "Clear the whole conversation context?", notFirst: "history", group: "Context" },
   { name: "fresh", description: "Reset provider stream state (transcript kept)", mode: "direct", notFirst: "history", group: "Context" },
   { name: "retry", description: "Retry the last failed turn", mode: "direct", notFirst: "history", group: "Context" },
+  {
+    name: "refresh",
+    description: "Apply held context changes now (tools, MCP, skills, settings); breaks the prompt cache once (omp ≥ 19.7)",
+    mode: "direct",
+    notFirst: "history",
+    group: "Context",
+  },
   { name: "context", description: "Estimated context usage breakdown", mode: "report", group: "Context" },
   {
     name: "memory",
@@ -523,6 +554,7 @@ export const OMP_COMMANDS: OmpCommand[] = [
   },
   { name: "hotkeys", description: "omp TUI keyboard shortcuts", mode: "report", group: "Info" },
   { name: "stats", args: "[--port <port>] [--host <host>]", description: "Launch the stats dashboard on the host", mode: "report", group: "Info" },
+  { name: "perf", args: "[days]", description: "CPU sampling report: top CPU eaters and worst stalls (dev.perfSampling, omp ≥ 19.4.10)", mode: "report", group: "Info" },
   { name: "trace", description: "Open this session's trace in the stats dashboard", mode: "terminal", group: "Info" },
   { name: "agents", description: "Agents hub (per-agent model, prewalk, advisor)", mode: "terminal", group: "Info" },
   { name: "hub", description: "Live Agent Hub", mode: "terminal", group: "Info" },
@@ -544,7 +576,7 @@ export const OMP_COMMANDS: OmpCommand[] = [
     subs: [
       { name: "list", description: "List saved and session-only secrets" },
       { name: "add", args: "[name]", description: "Save a secret, typed into the terminal's hidden input", mode: "terminal" },
-      { name: "rm", args: "<name>", description: "Remove a saved secret", mode: "direct", notFirst: "host" },
+      { name: "rm", args: "<name>|#<n>", description: "Remove a saved secret, or a session-only one by its number", mode: "direct", notFirst: "host" },
     ],
   },
 

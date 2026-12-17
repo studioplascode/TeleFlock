@@ -128,6 +128,10 @@ export function SubagentViewer({ agentKey }: { agentKey: string }) {
                 ref={panel}
                 tabIndex={-1}
                 data-status={SUB_STATUS[sub.status]}
+                // F5 / Alt+R in here retry this subagent, as omp's F5 does in its view (`resume/useResumeKeys`)
+                data-subagent-of={agentKey}
+                data-subagent-id={sub.id}
+                data-subagent-name={sub.name}
                 className={cn(
                   "fixed z-modal flex flex-col overflow-hidden outline-none",
                   mobile

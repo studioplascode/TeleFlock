@@ -18,7 +18,9 @@ export function AgentSaid(props: { text: string; variant: "ask" | "panel" | "car
 // Markdown renderer of the transcript, plan reviews, documents and tool cards. `imageSrc` maps a `![alt](src)` source to what is
 // shown (only `data:image/*` results are; without it only such sources are, everything else shows its alt text). Parsing
 // (markdown/parse.ts `parseBlocks` / `parseInline`) takes time linear in the text, however it is written; nesting past 16
-// block / 8 inline levels stays text.
+// block / 8 inline levels stays text. omp's rich blocks (`:::note` … `:::` callouts, `details` folds, `tabs`, `columns`,
+// `cards`, `steps`, `stats`, `tree`, `> [!TIP]` alerts, `<details>`, the `[INFERENCE]` tag) render as omp 19.7 reads them
+// (markdown/Rich.tsx; architecture §6.11); while `streaming`, a last line that may still become one waits for its end.
 export function Markdown(props: { text: string; streaming?: boolean; className?: string; imageSrc?(src: string): string | undefined }): JSX.Element;
 // Figures (markdown/Figures.tsx): MermaidFigure({ code }), SvgFigure({ code }), InlineMath / DisplayMath({ tex }) for other surfaces.
 // svg.ts: prepareSvg / svgDataUrl / previewKind(path) (svg | mermaid | markdown); tools/preview.ts: previewOf(FileDiff).
@@ -62,6 +64,15 @@ last steer, else the last follow-up), so the pencil and × sit on that chip alon
 (`agent.dequeue` → `{}`) says "Already delivered" and clears this client's settled sends (hostd drops its own list).
 Tests: `bun test src/features/session/composer/queue.test.ts`.
 
+Restart onto a newer omp (`composer/fresh.ts`, `composer/FreshStrip.tsx`; architecture §3.9 "Restarts onto a newer
+omp", hosts ≥ 0.10.0): when the card carries `omp.fresh` and the agent is idle, a line above the composer says
+"omp 19.5.1 → 19.7.0: sending restarts it first"; while the restart runs (`fresh.restartingSince`) every device shows
+"Restarting onto omp 19.7.0…" and the composer waits ("Wait until it is back"). The message itself waits on the host,
+so the draft clears only once it reached the restarted agent. Only a newer omp or TeleFlock bridge makes an agent
+stale: a changed reviewer model (`task.agentModelOverrides`, the model role it uses, an `agents/*.md` definition)
+reaches a running agent's next subagent by itself (omp 19.7, shown in the `scripts/lab/freshomp` lab), so nothing says
+"sending restarts it" for that. Tests: `bun test src/features/session/composer/fresh.test.ts`.
+
 Quick commands (`@/core/quickCommand`, `composer/quick.ts`, `composer/QuickCue.tsx`, `composer/RunStrip.tsx`;
 architecture §3.4): a draft without attachments that omp's composer would read as `!cmd`, `!!cmd`, `$ code` or
 `$$ code` (judged on what was typed, trimmed; a `$` line that reads like a shell command, such as `$ git status`, is
@@ -98,7 +109,8 @@ name, `Shots` under `Lab.Ui`). A parent with subagents gets a rail and a roll-up
 failed") that folds them; a branch is open while anything below it runs or failed, and what the user picks is kept
 per session in `tf.inspector` (`subs`, same caps). Each level: running, then failed (counting what is below), then
 finished, latest end first; branches that finished entirely go into the collapsed "N completed" group (open state
-per agent key while the app runs), the rest stay on top, a done parent of a failed grandchild included. The card's
+per agent key while the app runs), the rest stay on top, a done parent of a failed grandchild included. On a computer a
+row's hover card (`features/peek`, architecture §6.30) opens when the pointer or keyboard focus rests on it. The card's
 header and collapsed summary count every depth (`tallySubagents`). The viewer's `[` / `]` follow the tree order
 (`treeOrder`) and its header shows "under Lab › Ui" (each opens that parent) and the roll-up, which opens the first
 child. Changed files lists the repository's files only: `repoFiles` drops
@@ -169,7 +181,16 @@ settings stay as they are; an older bridge (`unsupported`) or hostd (`unknown_me
 Above the roles, the model presets (`ModelPresetsSection` with `session`, `features/agentRoles`): a preset fills the
 dialog's maps (its main model becomes the Default role, `sessionMaps`; nothing applies before Save), Save as preset
 keeps what the dialog shows (`sessionFields`), One model for every role sets Default and every chat role, Reset all
-clears the session's own roles and chains.
+clears the session's own roles and chains. A session on an omp model preset (omp ≥ 19.6.1, bridge 2.10.0:
+`SessionRoleModels.preset`) shows the preset's roles on the host's side, and a note above the roles names it; Save
+never copies them into the session's own.
+
+Precise mode (omp ≥ 19.6, bridge 2.10.0: `SessionMeta.precise`): the header's Plan chip (`header/Controls.tsx`
+`PlanToggle`) shows "Precise on" instead, and a click leaves it (`agent.slash /precise`). Plan and precise modes exclude
+each other: `/plan` toasts "Precise mode is on", and hostd ≥ 0.10.0 refuses `agent.setPlan {on:true}` with that message
+and a hint for every other way in (the palette's plan command). `/compact <method>` with one of omp's methods
+(`ompCommands.ts`: `soft`, `spotlight`, `shake`, …) goes to omp; any other text after `/compact` is TeleFlock's
+compact focus (`agent.compact`).
 The Model popover's "Roles" rows show the agent's own bindings (`useSessionRoles`: `agent.getRoleModels` over the
 host's `catalog.roles`), so `@smol` names the model picking it switches to; without the call they show the host's.
 
@@ -248,12 +269,20 @@ Tests: `bun test src/features/session/irc src/core/demo/agentChat.test.ts` (`gra
 broadcasts and replies, inactive agents, the timeline at a point, both pacings, snapping, the summary, the layout).
 
 Resume (`resume/`, hosts ≥ 0.7.0), omp's F5: the header (desktop, and the phone top bar) shows **Resume** while the
-agent is idle (not running, nothing asked), `caps.retry` isn't false and its last loaded turn failed or was stopped
-(`@/core/retryable` `lastTurnRetryable`, tested: from the newest row, past notice/mode/compaction/IRC rows, an
-assistant row that ended in an error or abort, or failed/aborted tool calls with no reply after them). The button,
-**F5** and **Alt+R** (focus anywhere in the session view, or on nothing at all for the route's session; always
-`preventDefault`, so the webview never reloads; they run even without the button) and `/retry` call `agent.retry`
-(`resume/actions.ts`): `started:false` toasts "Nothing to resume" and why, `via:"command"` "Sent /retry to omp",
+agent is idle (not running, nothing asked), `caps.retry` isn't false and its last turn failed or was stopped: the
+host says so (`OmpInfo.retryable`, hosts ≥ 0.10.0, which also knows a turn stopped before it wrote anything, a turn no
+row shows), else the loaded rows (`@/core/retryable` `lastTurnRetryable`, tested: from the newest row, past
+notice/mode/compaction/IRC rows, an assistant row that ended in an error or abort, or failed/aborted tool calls with no
+reply after them). The button, **F5** and **Alt+R** (anywhere in the window, `resume/useResumeKeys` mounted once in
+`App`; whom they resume is `resume/target.ts` `resumeTargetAt`, tested: the subagent whose viewer has focus, else the
+session view, sidebar row or board card focus is in, else the open session's agent or the board's selected card;
+menus, dialogs and text fields outside a session keep Alt+R; `preventDefault` whenever they act, so the webview never
+reloads; they run even without the button), the board card and sidebar row menus (Resume, and "Resume N" over a sidebar
+selection, from `OmpInfo.retryable`) and `/retry` call `agent.retry` (`resume/actions.ts`). While the agent works,
+the same call restarts its provider request in flight (omp's F5 mid-request, `OmpInfo.requestRestart`, bridge
+2.10.0): once a request sent nothing for 30 s `RetryStrip` shows "No data from the provider for 0:45 · Restart request
+(F5)", and the menus offer Restart request; `via:"request"` toasts "Restarted the request" (or "Already restarting").
+`started:false` toasts "Nothing to resume" and why (a tool runs, omp retries itself, …), `via:"command"` "Sent /retry to omp",
 and a tf-hostd without the method (`unknown_method`) gets `/retry` typed into omp (`agent.slash`). While the agent
 has an auto-resume ticket (`Agent.autoResume`, any kind) the button gives way to `AutoResumeStrip` under the header
 (wording in `resume/words.ts`, tested): "Usage limit · resumes ~03:00 · +1 subagent" (`~`: an estimate; weekday or
@@ -296,6 +325,15 @@ scroll height drifted −18.5% with 27 jumps up to 24k px before; +2.2% and no j
 A transcript opens at the bottom: the virtualiser starts at its estimated height less one viewport
 (`initialScrollOffset`), so one shorter than the viewport starts at 0 and shows its first rows (a phone used to open a
 short session with its first rows missing and a gap in their place).
+It holds still while rows change size (`transcript/keeper.ts`, tested; architecture §6.26 "Holding still"): one
+correction, the keeper, scrolls in the frame a row changed by what the rows on screen moved (scrolled up: the top one
+stays, also when the reader scrolled in the same frame: what they scrolled to; following the bottom: nothing moves
+down), the browser's own scroll anchoring is off and the virtualiser writes rows' places to the DOM itself. Live rows
+keep their height (subagent cards' live line and meters, the "Working…" footer), and each row keeps its first size
+estimate (`heldEstimates`: a streaming message's growing estimate moved the rows below it). Lab:
+`bun scripts/lab/scroll/jiggle.ts` (`?demo&busy=24`, Chromium and WebKitGTK, what every frame painted for 60 s:
+following, the live card above and inside the view, `older` pages landing while the reader scrolls; `--churn 300`
+resizes a row every 300 ms besides).
 
 Code in tool cards (`tools/CodeCard.tsx`, `tools/evalArgs.ts`, tested): an omp `eval` call opens on its code, as a bash
 call opens on its output: one card per cell (`{language, code, title}`, older omp's `{cells: […]}`) with the language
@@ -340,7 +378,7 @@ to the top, takes the list to the bottom as Jump to latest does. A step back pas
 list catching the bottom, ends that. A button is disabled when there is nothing that way; a stepper shows once its kind
 has a message (a session with earlier rows to page in shows both). Keys (`ACTIONS` `olderAgentMessage` …, the `?` sheet):
 Alt+↑ / Alt+↓ the agent's messages, Alt+Shift+↑ / ↓ the user's (the subagent viewer: its prompts), wherever the session
-view has focus (`inSessionScope`, as F5) or on nothing for the route's session, in the subagent viewer while it has focus;
+view has focus (`inSessionScope`) or on nothing for the route's session, in the subagent viewer while it has focus;
 not in a text field holding text (its caret's), and key repeat walks on from the row being placed. Phones: below 34rem the
 steppers take a row above the pills, with 34 px buttons that grow to 48 px targets on touch. Demo: any session scrolled
 up; `?demo&long=2000` (pool) pages from the first 200 rows.
@@ -412,7 +450,8 @@ hosts) there is no progress and no Back. Tests: `bun test src/features/session/a
 
 ## Artifacts and context X-ray (architecture §3.20)
 
-- `artifacts/`: `session.artifacts` per agent key (zustand list, refreshed when a turn ends, a subagent settles or a plan review opens; ≤ every 3 s), `artifactRows` (pending review pinned, then plans, reports & notes, subagent outputs, handoffs), the rail panel / phone "Docs" tab and the viewer (Markdown, Copy, Copy path, Mention into the composer draft). Presented documents by kind (`ArtifactView.tsx`): pages, Markdown, drawings, Mermaid (`MermaidFigure`), code, tables, JSON, text; images, PDFs (Review's `PdfView`), audio and video (Review's players) read in ranges with progress (`load.ts`, Review's `readMedia`); a file to save as a card with Save and Open (`useDocActions`, `readFile`). Tests: `bun test src/features/session/artifacts` (kinds, file names, what opens as it is, ranged and older-host reads, files).
+- `artifacts/`: `session.artifacts` per agent key (zustand list, refreshed when a turn ends, a subagent settles or a plan review opens; ≤ every 3 s), `artifactRows` (pending review pinned, then plans, reports & notes, subagent outputs, handoffs, logs; omp's `local://<N>.log` spill files and other `.log` files form the Logs group; the Logs header reads "100 newest of 2,053" when the host left older logs out (`SessionArtifacts.logsOmitted`; the card's `+` means only non-log truncation); Logs and Subagent outputs start collapsed, opened state kept per device by `useGroupOpen` in `inspector/cards.ts`), the rail panel / phone "Docs" tab and the viewer (Markdown, Copy, Copy path, Mention into the composer draft). Presented documents by kind (`ArtifactView.tsx`): pages, Markdown, drawings, Mermaid (`MermaidFigure`), code, tables, JSON, text; images, PDFs (Review's `PdfView`), audio and video (Review's players) read in ranges with progress (`load.ts`, Review's `readMedia`); a file to save as a card with Save and Open (`useDocActions`, `readFile`). Tests: `bun test src/features/session/artifacts` (kinds, file names, what opens as it is, ranged and older-host reads, files).
+- Context meters (`ContextMeter` in `subagents/SubagentMeters.tsx` and `board/LiveBits.tsx`, the composer pill, the inspector's `ctx` meter, the X-ray header) all read `design/lib/context.ts`: omp's window for a model can be smaller than what the provider takes (gpt-6-luna: listed 272K, 376K in use), so past the window, or with none, there is no percentage and no warning-coloured bar: "376K ctx" with a tooltip saying omp's window is too small. Never above 100 %.
 - `xray/`: the session dialog `context` (`/context`, the inspector's context meter): omp's `/context` breakdown from `session.context`, Compact with focus (`agent.compact`), Drop images (`agent.slash /shake images` when the answer allows it), jump to a tool row, and the totals + terminal fallback for `unsupported`.
 - Tests: `bun test src/features/session/xray` (rows, shares, bar, focus suggestion, the demo methods).
 

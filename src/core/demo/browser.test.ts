@@ -1,17 +1,22 @@
 import { afterEach, describe, expect, test } from "bun:test";
-import type { AppEvent, BrowserConfig, BrowserStatus, SessionSnapshot, ToolItem } from "../gen";
+import type { AppEvent, BrowserConfig, BrowserExtensionOffer, BrowserExtensions, BrowserStatus, SessionSnapshot, ToolItem } from "../gen";
 import { agentKey } from "../keys";
 import { reduceEvents } from "../store/reduce";
 import { type CoreEvent, type CoreState, initialCoreState } from "../store/state";
 import type { DemoBrowserKnob, DemoSignInKnob } from "./browser";
-import { type DemoBrowserTab, demoAgentTabs, resetDemoAgentTabs } from "./browserTabs";
+import { DEMO_EXTENSIONS, DEMO_NIGHT_MODE, DEMO_PASS, DEMO_TRANSLATE, type DemoBrowserTab, type DemoExtensionAction, demoAgentTabs, onDemoExtensionAction, resetDemoAgentTabs } from "./browserTabs";
 import { ManualClock } from "./clock";
 import { DemoEngine } from "./engine";
 
-/** Engine + manual clock + a store fed through the real reducer; calls get 2 s (a browser start takes 1.2). `browser` plays `?demo&browser=…`, `signIn` `?demo&signin=…`. */
-function rig(browser: DemoBrowserKnob = null, signIn: DemoSignInKnob = null) {
+/**
+ * Engine + manual clock + a store fed through the real reducer; calls get 2 s (a browser start
+ * takes 1.2). `browser` plays `?demo&browser=…`, `signIn` `?demo&signin=…`. `quiet`: the hosts'
+ * agents don't start working, so demo time that passes runs only the browser (15 minutes in a few
+ * milliseconds instead of seconds of scripted agents).
+ */
+function rig(browser: DemoBrowserKnob = null, signIn: DemoSignInKnob = null, { quiet = false } = {}) {
   const clock = new ManualClock();
-  const engine = new DemoEngine({ mode: "backend", clock, browser, signIn });
+  const engine = new DemoEngine({ mode: "backend", clock, browser, signIn, autoStart: !quiet });
   const events: AppEvent[] = [];
   let state: CoreState = initialCoreState("demo");
   engine.subscribe((e) => {
@@ -293,5 +298,167 @@ describe("demo browser", () => {
     expect(s.message).toBeDefined();
     config = await r.call<BrowserConfig>(null, "browser.config");
     expect(config.enginePath).toBe(s.engine?.path);
+  });
+});
+
+const HOUR = 3_600_000;
+const OWN_WINDOW = "This extension was installed in the browser's own window: remove it there (Open in its own window, then chrome://extensions)";
+
+/** The extensions need no working agents: a quiet demo world (`browser` plays `?demo&browser=…`). */
+const quiet = (browser: DemoBrowserKnob = null) => rig(browser, null, { quiet: true });
+
+describe("demo browser extensions", () => {
+  test("TeleFlock's Example Pass with an update held for wanting more, then the browser's own Night Mode; ids as the store gives them", async () => {
+    const started = new ManualClock().now();
+    const r = quiet();
+    expect((await r.status()).extensionsRev).toBe(1);
+    const list = await r.call<BrowserExtensions>(null, "browser.extensions");
+    expect(list.supported).toBe(true);
+    expect(list.message).toBeUndefined();
+    expect(list.items.map((e) => [e.id, e.name, e.source, e.version, e.action, e.popup, e.enabled])).toEqual([
+      [DEMO_PASS.id, "Example Pass", "teleflock", "3.2.1", true, "popup.html", true],
+      [DEMO_NIGHT_MODE.id, "Night Mode", "browser", "4.9.2", true, undefined, true],
+    ]);
+    expect(list.items[0]).toMatchObject({ checked: started - 3 * HOUR, held: { version: "3.3.0", added: ["Read your browsing history"], at: started - HOUR } });
+    expect(list.items.every((e) => e.icon?.startsWith("data:image/svg+xml,"))).toBe(true);
+    expect(DEMO_EXTENSIONS.every((e) => /^[a-p]{32}$/.test(e.id))).toBe(true);
+  });
+
+  test("inspect takes a store address in its forms or an id; anything else is refused, an id the store doesn't have fails", async () => {
+    const r = quiet();
+    const id = DEMO_TRANSLATE.id;
+    const sources = [
+      id,
+      `https://chromewebstore.google.com/detail/example-translate/${id}`,
+      `chromewebstore.google.com/detail/example-translate/${id}?hl=en#details`,
+      ` https://chromewebstore.google.com/detail/${id} `,
+      `https://chrome.google.com/webstore/detail/example-translate/${id}`,
+    ];
+    const hashes = new Set<string>();
+    for (const source of sources) {
+      const offer = await r.call<BrowserExtensionOffer>(null, "browser.extensionInspect", { source });
+      expect(offer).toMatchObject({ id, name: "Example Translate", version: "2.0.4", permissions: ["Read and change your data on docs.example.com and mail.example.com"] });
+      expect(offer.installed).toBeUndefined();
+      expect(offer.added).toBeUndefined();
+      expect(offer.hash).toMatch(/^[0-9a-f]{64}$/);
+      hashes.add(offer.hash);
+    }
+    expect(hashes.size).toBe(1);
+    for (const source of [`https://example.com/detail/example-translate/${id}`, "https://chromewebstore.google.com/category/extensions", `https://chrome.google.com/detail/example-translate/${id}`, id.toUpperCase(), "example translate"]) {
+      await expect(r.call(null, "browser.extensionInspect", { source })).rejects.toMatchObject({
+        code: "invalid_params",
+        message: "Paste the address of the extension's page in the Chrome Web Store (chromewebstore.google.com/detail/…) or its id",
+      });
+    }
+    await expect(r.call(null, "browser.extensionInspect", { source: "a".repeat(32) })).rejects.toMatchObject({ code: "browser_failed", message: "the Chrome Web Store has no extension with that id for this browser" });
+    // In the profile already: one of TeleFlock's says what its newer version wants beyond what the user approved.
+    const pass = await r.call<BrowserExtensionOffer>(null, "browser.extensionInspect", { source: DEMO_PASS.id });
+    expect(pass).toMatchObject({ version: "3.3.0", installed: "teleflock", added: ["Read your browsing history"] });
+    expect(pass.hash).not.toBe([...hashes][0]);
+    const night = await r.call<BrowserExtensionOffer>(null, "browser.extensionInspect", { source: DEMO_NIGHT_MODE.id });
+    expect(night).toMatchObject({ installed: "browser" });
+    expect(night.added).toBeUndefined();
+  });
+
+  test("add takes the package the user reviewed, within 15 minutes; it is TeleFlock's then, and the status counts the change", async () => {
+    const r = quiet();
+    const rev = (await r.status()).extensionsRev ?? 0;
+    const id = DEMO_TRANSLATE.id;
+    await expect(r.call(null, "browser.extensionAdd", { id, version: "2.0.4", hash: "0".repeat(64) })).rejects.toMatchObject({ code: "stale" });
+    let offer = await r.call<BrowserExtensionOffer>(null, "browser.extensionInspect", { source: id });
+    await expect(r.call(null, "browser.extensionAdd", { id, version: "2.0.5", hash: offer.hash })).rejects.toMatchObject({ code: "invalid_params", message: "That isn't the package you reviewed: check the extension again" });
+    await expect(r.call(null, "browser.extensionAdd", { id, version: offer.version, hash: "0".repeat(64) })).rejects.toMatchObject({ code: "invalid_params" });
+    r.clock.advance(15 * 60_000);
+    await expect(r.call(null, "browser.extensionAdd", { id, version: offer.version, hash: offer.hash })).rejects.toMatchObject({
+      code: "stale",
+      message: "This offer expired: TeleFlock checks the extension again before adding it",
+    });
+    offer = await r.call<BrowserExtensionOffer>(null, "browser.extensionInspect", { source: id });
+    let list = await r.call<BrowserExtensions>(null, "browser.extensionAdd", { id, version: offer.version, hash: offer.hash });
+    expect(list.items.map((e) => [e.name, e.source, e.version])).toEqual([
+      ["Example Pass", "teleflock", "3.2.1"],
+      ["Example Translate", "teleflock", "2.0.4"],
+      ["Night Mode", "browser", "4.9.2"],
+    ]);
+    expect(r.state.browser?.extensionsRev).toBe(rev + 1);
+    // An offer adds once.
+    await expect(r.call(null, "browser.extensionAdd", { id, version: offer.version, hash: offer.hash })).rejects.toMatchObject({ code: "stale" });
+    // Adding the held version of Example Pass updates it: the user approved what it wants now.
+    const pass = await r.call<BrowserExtensionOffer>(null, "browser.extensionInspect", { source: DEMO_PASS.id });
+    list = await r.call<BrowserExtensions>(null, "browser.extensionAdd", { id: pass.id, version: pass.version, hash: pass.hash });
+    expect(list.items[0]).toMatchObject({ name: "Example Pass", source: "teleflock", version: "3.3.0" });
+    expect(list.items[0]?.held).toBeUndefined();
+    expect((await r.call<BrowserExtensionOffer>(null, "browser.extensionInspect", { source: DEMO_PASS.id })).added).toBeUndefined();
+    expect((await r.status()).extensionsRev).toBe(rev + 2);
+  });
+
+  test("remove and keep only TeleFlock's: keep drops the held update; the browser's own, added from TeleFlock, is TeleFlock's to remove", async () => {
+    const r = quiet();
+    for (const method of ["browser.extensionRemove", "browser.extensionKeep"]) {
+      await expect(r.call(null, method, { id: DEMO_NIGHT_MODE.id })).rejects.toMatchObject({ code: "invalid_params", message: OWN_WINDOW });
+      await expect(r.call(null, method, { id: DEMO_TRANSLATE.id })).rejects.toMatchObject({ code: "not_found", message: "no such extension" });
+    }
+    const rev = (await r.status()).extensionsRev ?? 0;
+    let list = await r.call<BrowserExtensions>(null, "browser.extensionKeep", { id: DEMO_PASS.id });
+    expect(list.items[0]).toMatchObject({ name: "Example Pass", version: "3.2.1" });
+    expect(list.items[0]?.held).toBeUndefined();
+    expect((await r.status()).extensionsRev).toBe(rev + 1);
+    list = await r.call<BrowserExtensions>(null, "browser.extensionRemove", { id: DEMO_PASS.id });
+    expect(list.items.map((e) => e.name)).toEqual(["Night Mode"]);
+    expect((await r.status()).extensionsRev).toBe(rev + 2);
+    const offer = await r.call<BrowserExtensionOffer>(null, "browser.extensionInspect", { source: DEMO_NIGHT_MODE.id });
+    list = await r.call<BrowserExtensions>(null, "browser.extensionAdd", { id: offer.id, version: offer.version, hash: offer.hash });
+    expect(list.items.map((e) => [e.name, e.source])).toEqual([["Night Mode", "teleflock"]]);
+    list = await r.call<BrowserExtensions>(null, "browser.extensionRemove", { id: DEMO_NIGHT_MODE.id });
+    expect(list.items).toEqual([]);
+  });
+
+  test("a button goes to the fake browser for a tab it has, while the browser runs; adding works while it is off", async () => {
+    const r = quiet();
+    const clicked: DemoExtensionAction[] = [];
+    onDemoExtensionAction((a) => {
+      clicked.push(a);
+      return a.targetId !== "demo-tab-gone";
+    });
+    expect(await r.call(null, "browser.extensionAction", { id: DEMO_PASS.id, targetId: "demo-tab-mail" })).toEqual({});
+    expect(clicked).toEqual([{ extensionId: DEMO_PASS.id, targetId: "demo-tab-mail" }]);
+    await expect(r.call(null, "browser.extensionAction", { id: DEMO_PASS.id, targetId: "demo-tab-gone" })).rejects.toMatchObject({ code: "not_found", message: "that tab is not open in the browser" });
+    await expect(r.call(null, "browser.extensionAction", { id: DEMO_TRANSLATE.id, targetId: "demo-tab-mail" })).rejects.toMatchObject({ code: "not_found", message: "no such extension" });
+    await r.call(null, "browser.stop");
+    await expect(r.call(null, "browser.extensionAction", { id: DEMO_PASS.id, targetId: "demo-tab-mail" })).rejects.toMatchObject({ code: "not_running" });
+    expect(clicked).toHaveLength(2);
+    const offer = await r.call<BrowserExtensionOffer>(null, "browser.extensionInspect", { source: DEMO_TRANSLATE.id });
+    const list = await r.call<BrowserExtensions>(null, "browser.extensionAdd", { id: offer.id, version: offer.version, hash: offer.hash });
+    expect(list.items.map((e) => e.name)).toContain("Example Translate");
+  });
+
+  test("browser=old: Chromium 142 runs, too old for extensions from TeleFlock: the list says so, inspect, add and buttons fail; TeleFlock's own browser takes them", async () => {
+    const why = "Chromium 142 is too old for extensions in TeleFlock: they need version 149 or newer. Update Chromium, or use TeleFlock's own browser.";
+    const r = quiet("old");
+    const s = await r.status();
+    expect(s).toMatchObject({ state: "running", engine: { name: "Chromium", version: "142.0.7300.50" } });
+    let list = await r.call<BrowserExtensions>(null, "browser.extensions");
+    expect(list).toMatchObject({ supported: false, message: why });
+    expect(list.items.map((e) => [e.name, e.enabled])).toEqual([
+      ["Example Pass", false],
+      ["Night Mode", true],
+    ]);
+    await expect(r.call(null, "browser.extensionInspect", { source: DEMO_TRANSLATE.id })).rejects.toMatchObject({ code: "browser_failed", message: why });
+    await expect(r.call(null, "browser.extensionAdd", { id: DEMO_TRANSLATE.id, version: "2.0.4", hash: "0".repeat(64) })).rejects.toMatchObject({ code: "browser_failed", message: why });
+    await expect(r.call(null, "browser.extensionAction", { id: DEMO_PASS.id, targetId: "demo-tab-mail" })).rejects.toMatchObject({ code: "browser_failed", message: why });
+
+    await r.call(null, "browser.installEngine", {});
+    r.clock.advance(7000);
+    const own = (await r.call<BrowserConfig>(null, "browser.config")).engines.find((e) => e.builtin);
+    await r.call<BrowserConfig>(null, "browser.configSet", { enginePath: own?.path });
+    // The running Chromium still can't; the browser that starts next can.
+    expect((await r.call<BrowserExtensions>(null, "browser.extensions")).supported).toBe(false);
+    await r.call(null, "browser.stop");
+    const started = await r.call(null, "browser.start");
+    expect(started.engine?.builtin).toBe(true);
+    expect(started.extensionsRev).toBe((s.extensionsRev ?? 0) + 1);
+    list = await r.call<BrowserExtensions>(null, "browser.extensions");
+    expect(list.supported).toBe(true);
+    expect(list.items.every((e) => e.enabled)).toBe(true);
   });
 });

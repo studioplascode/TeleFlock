@@ -1,0 +1,496 @@
+use std::time::{Duration, Instant};
+
+use serde_json::{Value, json};
+use tf_proto::{
+    ApiError, ChecksSummary, Forge, ForgeItem, ForgeItemKind, ForgeItemState, ForgeItemsParams,
+    ForgeReview,
+};
+
+use super::*;
+use crate::forge::Repo;
+use crate::ops::git::CmdOut;
+
+fn fixture(name: &str) -> Value {
+    let path = format!(
+        "{}/src/ops/refs/testdata/{name}",
+        env!("CARGO_MANIFEST_DIR")
+    );
+    serde_json::from_str(&std::fs::read_to_string(&path).unwrap_or_else(|e| panic!("{path}: {e}")))
+        .unwrap()
+}
+
+fn gh_repo() -> Repo {
+    Repo {
+        forge: Forge::Github,
+        host: "github.com".into(),
+        path: "lab/app".into(),
+        remote: "origin".into(),
+    }
+}
+
+fn gl_repo() -> Repo {
+    Repo {
+        forge: Forge::Gitlab,
+        host: "code.example.org".into(),
+        path: "lab/sub/app".into(),
+        remote: "origin".into(),
+    }
+}
+
+fn params(
+    query: Option<&str>,
+    mine: bool,
+    label: Option<&str>,
+    kind: Option<ForgeItemKind>,
+) -> ForgeItemsParams {
+    ForgeItemsParams {
+        cwd: "/src/app".into(),
+        query: query.map(Into::into),
+        mine: Some(mine),
+        label: label.map(Into::into),
+        kind,
+        limit: None,
+    }
+}
+
+fn item(kind: ForgeItemKind, state: ForgeItemState, detailed: bool) -> ForgeItem {
+    ForgeItem {
+        id: "#1".into(),
+        kind,
+        number: 1,
+        title: "t".into(),
+        state,
+        draft: false,
+        state_reason: None,
+        url: "https://github.com/lab/app/issues/1".into(),
+        author: None,
+        labels: vec![],
+        assignees: vec![],
+        created_at: None,
+        updated_at: None,
+        closed_at: None,
+        comments: None,
+        excerpt: None,
+        head_ref: None,
+        base_ref: None,
+        cross_repo: false,
+        checks: None,
+        review: None,
+        detailed,
+    }
+}
+
+#[test]
+fn github_answers_an_item_per_number_and_none_for_a_number_that_names_nothing() {
+    let v = fixture("gh-refs.json");
+    assert_eq!(
+        github::errors_of(&v),
+        (vec!["r999".to_string()], None),
+        "NOT_FOUND names a number, it fails nothing"
+    );
+    let got = github::resolved(&v["data"], &[42, 43, 44, 45, 999]);
+    let at = |n: u32| {
+        got.iter()
+            .find(|(x, _)| *x == n)
+            .and_then(|(_, i)| i.as_ref())
+    };
+
+    let issue = at(42).unwrap();
+    assert_eq!(
+        (issue.id.as_str(), issue.kind, issue.state, issue.draft),
+        ("#42", ForgeItemKind::Issue, ForgeItemState::Open, false)
+    );
+    assert_eq!(
+        issue.excerpt.as_deref(),
+        Some(
+            "Steps: 1. Sign in 2. Wait an hour 3. Open the app It crashes with a NullPointerException."
+        )
+    );
+    assert_eq!(
+        (
+            issue.labels[0].name.as_str(),
+            issue.labels[0].color.as_deref()
+        ),
+        ("bug", Some("d73a4a"))
+    );
+    assert_eq!(
+        (issue.assignees.clone(), issue.comments),
+        (vec!["aron".to_string()], Some(3))
+    );
+    assert!(
+        issue.checks.is_none() && issue.review.is_none() && issue.head_ref.is_none(),
+        "an issue has no branch, checks or review"
+    );
+
+    let pull = at(43).unwrap();
+    assert_eq!(
+        (pull.kind, pull.state, pull.draft),
+        (ForgeItemKind::Pull, ForgeItemState::Open, true)
+    );
+    assert_eq!(
+        (pull.head_ref.as_deref(), pull.base_ref.as_deref()),
+        (Some("issue-42-login-crash"), Some("main"))
+    );
+    // Skipped pass, cancelled fails, queued, running and an expected status pend.
+    assert_eq!(
+        pull.checks,
+        Some(ChecksSummary {
+            passed: 13,
+            failed: 2,
+            pending: 4
+        })
+    );
+    assert_eq!(pull.review, Some(ForgeReview::ChangesRequested));
+
+    let closed = at(44).unwrap();
+    assert_eq!(
+        (
+            closed.state,
+            closed.state_reason.as_deref(),
+            closed.author.as_deref(),
+            closed.excerpt.as_deref()
+        ),
+        (ForgeItemState::Closed, Some("notPlanned"), None, None)
+    );
+
+    let merged = at(45).unwrap();
+    assert_eq!(
+        (
+            merged.state,
+            merged.cross_repo,
+            merged.checks.as_ref(),
+            merged.review
+        ),
+        (
+            ForgeItemState::Merged,
+            true,
+            None,
+            Some(ForgeReview::Approved)
+        )
+    );
+    assert_eq!(merged.closed_at, Some(1_796_169_600_000), "merged at");
+
+    assert!(at(999).is_none());
+}
+
+#[test]
+fn a_graphql_error_other_than_not_found_fails_the_read() {
+    let v = json!({"data": null, "errors": [{"type": "RATE_LIMITED", "message": "API rate limit exceeded for user ID 1."}]});
+    let (missing, other) = github::errors_of(&v);
+    assert!(missing.is_empty());
+    assert!(
+        is_rate_limited(other.as_deref().unwrap()),
+        "the backoff takes it for GitHub's rate limit"
+    );
+}
+
+#[test]
+fn the_pickers_search_on_github() {
+    let repo = gh_repo();
+    assert_eq!(
+        github::search_words(&repo, &params(None, false, None, None)),
+        "repo:lab/app is:open sort:updated-desc"
+    );
+    assert_eq!(
+        github::search_words(
+            &repo,
+            &params(
+                Some("  login crash "),
+                true,
+                Some("needs \"triage\""),
+                Some(ForgeItemKind::Issue)
+            )
+        ),
+        "repo:lab/app is:open sort:updated-desc is:issue assignee:@me label:\"needs triage\" login crash"
+    );
+    assert_eq!(
+        github::search_words(
+            &repo,
+            &params(None, false, Some("  "), Some(ForgeItemKind::Pull))
+        ),
+        "repo:lab/app is:open sort:updated-desc is:pr"
+    );
+}
+
+#[test]
+fn an_issue_with_its_comments_and_image_links() {
+    let issue = github::parse_issue(&gh_repo(), &fixture("gh-issue.json")["data"]).unwrap();
+    assert_eq!(issue.item.id, "#42");
+    let authors: Vec<Option<&str>> = issue.comments.iter().map(|c| c.author.as_deref()).collect();
+    assert_eq!(
+        authors,
+        vec![Some("bob"), None, Some("alice")],
+        "oldest first, a deleted account as none"
+    );
+    // Once each, the description's and the comments' together; a relative path is no address.
+    assert_eq!(
+        issue.images,
+        vec![
+            "https://github.com/user-attachments/assets/1f2e-crash.png",
+            "https://github.com/user-attachments/assets/77aa-log.png"
+        ]
+    );
+    assert_eq!((issue.more_comments, issue.cut), (0, false));
+}
+
+#[test]
+fn gitlab_issues_and_merge_requests() {
+    let issues = fixture("glab-issues.json");
+    let open = gitlab::parse_item(&issues[0], ForgeItemKind::Issue).unwrap();
+    assert_eq!(
+        (open.id.as_str(), open.state, open.comments),
+        ("#12", ForgeItemState::Open, Some(2))
+    );
+    assert_eq!(
+        (
+            open.labels[0].name.as_str(),
+            open.labels[0].color.as_deref()
+        ),
+        ("ci", Some("428bca"))
+    );
+    assert_eq!(
+        open.excerpt.as_deref(),
+        Some("Problem The cache key changes on every run."),
+        "Markdown as plain text"
+    );
+    let closed = gitlab::parse_item(&issues[1], ForgeItemKind::Issue).unwrap();
+    assert_eq!(
+        (
+            closed.state,
+            closed.labels[0].name.as_str(),
+            closed.labels[0].color.clone()
+        ),
+        (ForgeItemState::Closed, "wontfix", None)
+    );
+
+    let mrs = fixture("glab-mrs.json");
+    let draft = gitlab::parse_item(&mrs[0], ForgeItemKind::Pull).unwrap();
+    assert_eq!(
+        (
+            draft.id.as_str(),
+            draft.draft,
+            draft.cross_repo,
+            draft.detailed
+        ),
+        ("!7", true, false, false)
+    );
+    assert_eq!(
+        (draft.head_ref.as_deref(), draft.base_ref.as_deref()),
+        (Some("issue-12-pipeline-cache"), Some("main"))
+    );
+    let fork = gitlab::parse_item(&mrs[1], ForgeItemKind::Pull).unwrap();
+    assert_eq!(
+        (fork.state, fork.cross_repo, fork.closed_at.is_some()),
+        (ForgeItemState::Merged, true, true)
+    );
+}
+
+#[test]
+fn gitlab_approvals_as_a_review() {
+    assert_eq!(
+        gitlab::review_of(&fixture("glab-approvals.json")),
+        Some(ForgeReview::Required)
+    );
+    assert_eq!(
+        gitlab::review_of(
+            &json!({"approvals_left": 0, "approved_by": [{"user": {"username": "x"}}]})
+        ),
+        Some(ForgeReview::Approved)
+    );
+    assert_eq!(
+        gitlab::review_of(&json!({"approvals_left": 0, "approved_by": []})),
+        None,
+        "nothing asked, nothing given"
+    );
+}
+
+#[test]
+fn the_pickers_lists_on_gitlab() {
+    assert_eq!(
+        gitlab::list_path(
+            &gl_repo(),
+            "issues",
+            &params(Some("cache miss"), true, Some("ci/cd"), None),
+            30
+        ),
+        "projects/lab%2Fsub%2Fapp/issues?state=opened&order_by=updated_at&sort=desc&with_labels_details=true&per_page=30&search=cache%20miss&labels=ci%2Fcd&scope=assigned_to_me"
+    );
+}
+
+#[test]
+fn gitlab_notes_come_oldest_first_without_system_notes() {
+    let issue = gitlab::parse_issue(
+        &gl_repo(),
+        &fixture("glab-issues.json")[0],
+        &fixture("glab-notes.json"),
+    )
+    .unwrap();
+    let said: Vec<(&str, &str)> = issue
+        .comments
+        .iter()
+        .map(|c| (c.author.as_deref().unwrap_or(""), &c.body[..12]))
+        .collect();
+    assert_eq!(
+        said,
+        vec![("carol", "Seen on the "), ("labuser", "Still slow a")]
+    );
+    assert_eq!(
+        issue.images,
+        vec![
+            "https://code.example.org/lab/sub/app/uploads/abc123/cache.png",
+            "https://code.example.org/lab/sub/app/uploads/def456/log.png"
+        ]
+    );
+    assert_eq!(issue.more_comments, 0);
+}
+
+#[test]
+fn references_are_a_sigil_and_a_number() {
+    assert_eq!(parse_ref("#12"), Some(('#', 12)));
+    assert_eq!(parse_ref(" !7 "), Some(('!', 7)));
+    for bad in ["#0", "#012", "#1234567890", "12", "#12a", "#", "$5"] {
+        assert_eq!(parse_ref(bad), None, "{bad}");
+    }
+    assert_eq!(
+        (
+            number_in(Some("#142")),
+            number_in(Some(" 142 ")),
+            number_in(Some("!7"))
+        ),
+        (Some(142), Some(142), Some(7))
+    );
+    assert_eq!(
+        number_in(Some("fix 142")),
+        None,
+        "words are searched, not resolved"
+    );
+}
+
+/// Only images the forge keeps (attached to the issue or a comment) are offered to open: an address
+/// on another host (a cloud metadata service, the LAN) stays in the quoted text, never invited.
+#[test]
+fn only_the_forges_own_uploads_are_offered_as_images() {
+    let md = "![a](//cdn.example.com/x.png) ![b](/uploads/s/y.png) ![c](/assets/z.png) ![d](rel.png) ![e](javascript:alert(1)) \
+<IMG SRC='http://169.254.169.254/latest/meta-data/x.png'> ![f](https://code.example.org/-/project/42/uploads/t/w.png) \
+![g](https://code.example.org.evil.example/lab/sub/app/uploads/x.png) ![h](https://user@code.example.org/lab/sub/app/uploads/u.png) \
+![i](http://code.example.org/lab/sub/app/uploads/v.png) ![b2](/uploads/s/y.png)";
+    assert_eq!(
+        images_in(md, &gl_repo()),
+        vec![
+            "https://code.example.org/lab/sub/app/uploads/s/y.png",
+            "https://code.example.org/-/project/42/uploads/t/w.png"
+        ]
+    );
+    let md = "![a](https://github.com/user-attachments/assets/1.png) ![b](https://user-images.githubusercontent.com/9/2.png) \
+![c](https://github.com/lab/app/raw/main/3.png) ![d](http://192.168.1.10/user-attachments/4.png) \
+![e](https://github.com@169.254.169.254/user-attachments/5.png) ![f](https://github.com:8443/user-attachments/6.png) \
+![g](http://github.com/user-attachments/7.png) ![h](/user-attachments/assets/8.png)";
+    assert_eq!(
+        images_in(md, &gh_repo()),
+        vec![
+            "https://github.com/user-attachments/assets/1.png",
+            "https://user-images.githubusercontent.com/9/2.png",
+            "https://github.com/user-attachments/assets/8.png"
+        ]
+    );
+}
+
+#[test]
+fn long_text_is_cut_on_a_character_boundary() {
+    let (s, cut) = clip_text(&"é".repeat(10), 4);
+    assert!(cut && s.starts_with("éééé\n[…cut"), "{s}");
+    assert_eq!(clip_text("short  \n", 10), ("short".to_string(), false));
+}
+
+#[test]
+fn failures_in_typed_words() {
+    let gh = gh_repo();
+    assert_eq!(typed(crate::forge::cli::no_gh(), &gh).code, "cli_missing");
+    let out = |s: &str| CmdOut {
+        code: 4,
+        stdout: vec![],
+        stderr: s.into(),
+    };
+    let signed_out = typed(
+        crate::forge::cli::gh_failure(&out(
+            "To get started with GitHub CLI, please run:  gh auth login",
+        )),
+        &gh,
+    );
+    assert_eq!(
+        (signed_out.code.as_str(), signed_out.message.as_str()),
+        ("not_signed_in", "gh has no working sign-in for github.com")
+    );
+    assert_eq!(
+        typed(ApiError::new("gh_error", "HTTP 502: Bad Gateway"), &gh).code,
+        "gh_error"
+    );
+    assert_eq!(
+        typed(
+            ApiError::new("timeout", "gh api timed out").retryable(),
+            &gh
+        )
+        .code,
+        "timeout"
+    );
+
+    let gl = gl_repo();
+    assert_eq!(typed(crate::forge::cli::no_glab(), &gl).code, "cli_missing");
+    let glab_out = typed(
+        crate::forge::cli::glab_failure(
+            &out("glab: 401 Unauthorized (HTTP 401)"),
+            "code.example.org",
+        ),
+        &gl,
+    );
+    assert_eq!(
+        (glab_out.code.as_str(), glab_out.hint.is_some()),
+        ("not_signed_in", true)
+    );
+}
+
+#[test]
+fn a_cached_answer_serves_while_young_and_as_detailed_as_asked() {
+    let ago = |s: u64| Instant::now().checked_sub(Duration::from_secs(s)).unwrap();
+    let open_pull = Slot {
+        at: Instant::now(),
+        item: Some(item(ForgeItemKind::Pull, ForgeItemState::Open, false)),
+    };
+    assert!(open_pull.serves(false, false));
+    assert!(
+        !open_pull.serves(false, true),
+        "a GitLab merge request read without its pipeline is read again for a hover card"
+    );
+    let issue = Slot {
+        at: ago(30),
+        item: Some(item(ForgeItemKind::Issue, ForgeItemState::Open, false)),
+    };
+    assert!(
+        issue.serves(false, true),
+        "an issue has nothing more to read"
+    );
+    assert!(!issue.serves(true, false), "refresh reads again past 10 s");
+    assert!(
+        !Slot {
+            at: ago(90),
+            item: Some(item(ForgeItemKind::Issue, ForgeItemState::Open, true))
+        }
+        .serves(false, false)
+    );
+    assert!(
+        Slot {
+            at: ago(90),
+            item: Some(item(ForgeItemKind::Pull, ForgeItemState::Merged, true))
+        }
+        .serves(false, false),
+        "merged: little changes"
+    );
+    assert!(
+        Slot {
+            at: ago(90),
+            item: None
+        }
+        .serves(false, false),
+        "a number that names nothing"
+    );
+}

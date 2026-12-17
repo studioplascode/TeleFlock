@@ -24,7 +24,7 @@ The underlying commands (what the scripts run):
 
 ```bash
 . /root/.teleflock-android-env                       # JAVA_HOME, ANDROID_HOME, NDK_HOME, PATH
-export CARGO_TARGET_DIR=/root/TeleFlock/target/<YourAgentName>   # repo rule: private target dir per agent
+export CARGO_TARGET_DIR=/root/TeleFlock/target                   # shared by every agent (AGENTS.md); Cargo's lock runs one build at a time
 
 # Windows NSIS installer (cross-compiled):
 bun tauri build --runner cargo-xwin --target x86_64-pc-windows-msvc --bundles nsis
@@ -132,7 +132,7 @@ export PATH="$JAVA_HOME/bin:$ANDROID_HOME/cmdline-tools/latest/bin:$ANDROID_HOME
 It is sourced from `/root/.bashrc` and `/root/.profile`, so new interactive and login shells pick it up. Non-interactive tool shells must source it explicitly: `. /root/.teleflock-android-env`.
 
 Other variables:
-- `CARGO_TARGET_DIR=/root/TeleFlock/target/<AgentName>`: repo rule. Tauri honours it for both bundling and the Android jniLibs symlinks (`jniLibs/<abi>/lib*.so → $CARGO_TARGET_DIR/<triple>/release/…`). `[observed]`
+- `CARGO_TARGET_DIR` (optional, default `/root/TeleFlock/target`): one dir shared by every agent (AGENTS.md). Tauri honours it for both bundling and the Android jniLibs symlinks (`jniLibs/<abi>/lib*.so → $CARGO_TARGET_DIR/<triple>/release/…`). `[observed]`
 - `XWIN_CACHE_DIR` (optional, default `~/.cache/cargo-xwin`): cargo-xwin's MSVC CRT and Windows SDK cache. `[source]` https://v2.tauri.app/distribute/windows-installer/#install-cargo-xwin
 - `TELEFLOCK_KEYSTORE_PROPERTIES=/root/.teleflock-keys/keystore.properties`: release signing (§6).
 
@@ -143,8 +143,7 @@ This follows Tauri's documented route: https://v2.tauri.app/distribute/windows-i
 ```bash
 cd <app root>              # contains package.json; src-tauri/ below
 bun install
-CARGO_TARGET_DIR=/root/TeleFlock/target/<Agent> \
-  bun tauri build --runner cargo-xwin --target x86_64-pc-windows-msvc --bundles nsis
+bun tauri build --runner cargo-xwin --target x86_64-pc-windows-msvc --bundles nsis
 ```
 
 Output paths:
@@ -237,7 +236,6 @@ If the properties file is missing, the release build still succeeds but produces
 
 ```bash
 . /root/.teleflock-android-env
-export CARGO_TARGET_DIR=/root/TeleFlock/target/<Agent>
 export TELEFLOCK_KEYSTORE_PROPERTIES=/root/.teleflock-keys/keystore.properties
 bun tauri android build --apk --target aarch64      # arm64-v8a only: what releases ship
 # without --target: all 4 ABIs (arm64-v8a, armeabi-v7a, x86, x86_64), as releases up to 0.8.1
@@ -273,15 +271,41 @@ Gotchas:
 - A nested crate under a directory with a parent Cargo workspace (e.g. `.research/*` under `/root/TeleFlock/Cargo.toml`) must declare an empty `[workspace]` table, or cargo errors with "believes it's in a workspace". The hello app does this. `[observed]`
 - Running `tauri android dev` against a device needs the device reachable over adb and the dev server reachable from the device (`TAURI_DEV_HOST`). Not exercised here.
 
+### 6.4 Tailscale in TeleFlock: `libtf_tailnet.so` (Go, 0.10.0)
+
+The Android app's own Tailscale node (architecture §5.1) is a Go `tsnet` build behind a small C
+API (`crates/tf-transport/tailnet/`), loaded by the core with `dlopen` once the user signs in.
+Build it **before** the APK; Gradle packages it from `target/android-tailnet/jniLibs/`
+(`gen/android/app/build.gradle.kts` adds that `jniLibs` source dir):
+
+```bash
+. /root/.teleflock-android-env           # NDK_HOME
+scripts/build-tailnet.sh android         # → target/android-tailnet/jniLibs/arm64-v8a/libtf_tailnet.so
+scripts/build-tailnet.sh linux           # → target/android-tailnet/linux-amd64/ (tf-transport's tests)
+```
+
+- Go 1.27.5 (pinned in the script, checksum-verified download to `target/android-tailnet/go` when
+  not on `PATH`), `GOTOOLCHAIN=local`; module and build caches under `target/android-tailnet/`
+  (`gomodcache` ≈ 0.7 GB, `gocache` up to ≈ 3 GB: `rm -rf` it when disk is short).
+- NDK clang for API 24, `-buildmode=c-shared -trimpath`, stripped, `-z max-page-size=16384`; the
+  script fails when a LOAD segment is not 16 KB aligned. Unused tsnet features are compiled out
+  with `ts_omit_*` tags (logtail among them: nothing is uploaded to log.tailscale.com).
+- Skipped when its inputs (sources, `go.sum`, Go, compiler, flags, script) did not change
+  (`TF_TAILNET_FORCE=1` rebuilds).
+- `scripts/build-android.sh` runs it and refuses an APK without `lib/arm64-v8a/libtf_tailnet.so`;
+  `android.yml` builds it with a cached Go module dir.
+- Size `[observed 2026-12-16]`: `libtf_tailnet.so` 17,742,512 B (arm64, stored uncompressed in the
+  APK like `libteleflock_lib.so`).
+
 ## 7. Linux host checks
 
 ```bash
-cd src-tauri && CARGO_TARGET_DIR=/root/TeleFlock/target/<Agent> cargo check
+cd src-tauri && cargo check
 ```
 
 On the hello app this finished in 34 s `[observed]`. The Linux deps from §3 are enough for `cargo check`/`cargo build` of the desktop crate on Linux, which other agents use for fast iteration. Linux release packages are built in a container instead (§12).
 
-For the real app: `CARGO_TARGET_DIR=target/<Agent> cargo check -p teleflock` and `cargo test -p teleflock` (unit tests + the core bridge against the real engine). Windows-only code: `cargo xwin check -p teleflock --target x86_64-pc-windows-msvc`. macOS code (type-checked only; the link happens in CI, §13): `CC_aarch64_apple_darwin=clang CFLAGS_aarch64_apple_darwin="-nostdlibinc -isystem /opt/zig/zig-x86_64-linux-0.15.2/lib/libc/include/any-macos-any" cargo check -p teleflock --target aarch64-apple-darwin` (zig's macOS libc headers for the C dependencies). Android code: `cargo check -p teleflock --target aarch64-linux-android` with the NDK's clang named in `CC_aarch64_linux_android`, `AR_aarch64_linux_android` (`llvm-ar`) and `CARGO_TARGET_AARCH64_LINUX_ANDROID_LINKER` (`$NDK_HOME/toolchains/llvm/prebuilt/linux-x86_64/bin/aarch64-linux-android24-clang`; `tauri android build` sets them itself). `[observed]`
+For the real app: `cargo check -p teleflock` and `cargo test -p teleflock` (unit tests + the core bridge against the real engine). Windows-only code: `cargo xwin check -p teleflock --target x86_64-pc-windows-msvc`. macOS code (type-checked only; the link happens in CI, §13): `CC_aarch64_apple_darwin=clang CFLAGS_aarch64_apple_darwin="-nostdlibinc -isystem /opt/zig/zig-x86_64-linux-0.15.2/lib/libc/include/any-macos-any" cargo check -p teleflock --target aarch64-apple-darwin` (zig's macOS libc headers for the C dependencies). Android code: `cargo check -p teleflock --target aarch64-linux-android` with the NDK's clang named in `CC_aarch64_linux_android`, `AR_aarch64_linux_android` (`llvm-ar`) and `CARGO_TARGET_AARCH64_LINUX_ANDROID_LINKER` (`$NDK_HOME/toolchains/llvm/prebuilt/linux-x86_64/bin/aarch64-linux-android24-clang`; `tauri android build` sets them itself). `[observed]`
 
 `Cargo.lock` pins `rust-ini` to **0.21.1**: 0.21.3 added fields to `ParseOption` that `tauri-plugin-deep-link` 2.6.2 does not set, which breaks its Linux build (`E0063`). Do not `cargo update` it past 0.21.1 until deep-link is fixed upstream. `[observed]`
 
@@ -377,7 +401,7 @@ It is safe to delete. Its build outputs live under `/root/TeleFlock/target/Toolc
 |---|---|---|
 | `scripts/build-hostd.sh [triple…]` | installs zig 0.15.2 (`/opt/zig`, sha256-checked), `cargo-zigbuild`, `cargo-xwin` and rustup targets if missing; builds `tf-hostd` (`--locked`) for `x86_64-unknown-linux-musl` + `aarch64-unknown-linux-musl` in one `cargo zigbuild` (build dir `target/hostd-build`, checked static) and, side by side, `x86_64-pc-windows-msvc` with `cargo xwin` (build dir `target/hostd-build-xwin`): cargo locks a build dir for a whole invocation, so one dir per tool. `*-linux-gnu` / `*-apple-darwin` on request with plain cargo (`target/hostd-build-cargo`; `macos.yml`). A binary is copied only when it changed (tf-client's `build.rs` watches the dist dir by mtime, so an unchanged daemon doesn't rebuild the app) and compressed once, `zstd -19`, unless the `.zst` already holds it. Output lines are prefixed `[zigbuild]` / `[xwin]` / `[cargo]`. | `target/hostd-dist/<triple>/tf-hostd[.exe]` + `.zst` |
 | `scripts/build-windows.sh` | checks the updater signing key (§11.1) → `bun run build` → `build-hostd.sh` → `tauri build --runner cargo-xwin --target x86_64-pc-windows-msvc --bundles nsis` with `createUpdaterArtifacts: false` (frontend not rebuilt by tauri) → `tf_updater_sign` signs the installer | `dist-release/TeleFlock_<ver>_x64-setup.exe` + `.sig` + `.sha256` |
-| `scripts/build-android.sh [tauri args]` | `bun run build` → `build-hostd.sh` → `tauri android build --apk --target aarch64` → `apksigner verify` + `zipalign -c -P 16` + arm64-v8a is the only ABI (§6.3) | `dist-release/TeleFlock_<ver>_universal.apk` + `.sha256` |
+| `scripts/build-android.sh [tauri args]` | `bun run build` → `build-hostd.sh` → `build-tailnet.sh android` (§6.4) → `tauri android build --apk --target aarch64` → `apksigner verify` + `zipalign -c -P 16` + arm64-v8a is the only ABI (§6.3) | `dist-release/TeleFlock_<ver>_universal.apk` + `.sha256` |
 | `scripts/build-linux.sh` | checks docker + the updater key → `bun run build` → `build-hostd.sh` → `tauri build --bundles deb,appimage` with `createUpdaterArtifacts: false` inside the Ubuntu 22.04 builder container (`packaging/linux/Dockerfile`; no key inside) → `tf_updater_sign` on the host for both packages → Arch package from `packaging/arch/PKGBUILD` via `makepkg` in `archlinux:base-devel`, installed with `pacman -U` in a fresh container + `ldd` + `namcap` (§12) | `dist-release/TeleFlock_<ver>_amd64.{deb,AppImage}` + `.sig` + `.sha256`, `teleflock-bin-<pkgver>-1-x86_64.pkg.tar.zst` + `.sha256`, `dist-release/aur/{PKGBUILD,.SRCINFO}` |
 
 Common env: `CARGO_TARGET_DIR` (defaults `target/release-windows`, `target/release-android`, `target/release-linux`), `SKIP_FRONTEND=1`, `SKIP_HOSTD=1`, `TF_HOSTD_DIST`. tf-client's `build.rs` embeds whatever is in `TF_HOSTD_DIST` (default `target/hostd-dist`), so build hostd **before** the app. `dist-release/` is a build output (not committed); each platform script first removes that platform's `dist-release/.built-<platform>` (§11.2), so packages it replaces never pass for ones `release.sh` built. Updater signing goes through `scripts/updater-key.sh` (sourced by the Windows and Linux scripts; the key only reaches `tauri signer sign`, §11.1).

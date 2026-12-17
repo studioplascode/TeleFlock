@@ -2,7 +2,8 @@
 //!
 //! * Tray icon: app icon with a comet while agents run (orbiting in Lively motion; still in Calm
 //!   and Reduced, and always on Linux) and a pink count badge when agents need you. Tooltip
-//!   "3 running · 2 need you". Menu: Answer next (n), Quick capture (its shortcut), Open, Quit.
+//!   "3 running · 2 need you". Menu: Answer next (n), Quick capture (its shortcut), Before you go…,
+//!   Open, Quit.
 //! * Windows taskbar: overlay badge (count / running dot), progress bar (while running: the
 //!   indeterminate marquee in Lively, a still full bar otherwise; paused-yellow while something
 //!   needs you) and a flash when a new agent needs you while the window is in the background.
@@ -28,6 +29,7 @@ use crate::{badge, core::CoreState, present};
 const TRAY_ID: &str = "main";
 const MENU_ANSWER: &str = "answer-next";
 const MENU_CAPTURE: &str = "quick-capture";
+const MENU_BEFORE: &str = "before-you-go";
 const MENU_OPEN: &str = "open";
 const MENU_QUIT: &str = "quit";
 const FRAME_MS: u64 = 110;
@@ -85,10 +87,11 @@ impl<R: Runtime> Tray<R> {
 
         let answer_item = MenuItem::with_id(app, MENU_ANSWER, "Answer next", false, None::<&str>)?;
         let capture_item = MenuItem::with_id(app, MENU_CAPTURE, "Quick capture…", true, None::<&str>)?;
+        let before = MenuItem::with_id(app, MENU_BEFORE, "Before you go…", true, None::<&str>)?;
         let open = MenuItem::with_id(app, MENU_OPEN, "Open TeleFlock", true, None::<&str>)?;
         let quit = MenuItem::with_id(app, MENU_QUIT, "Quit TeleFlock", true, None::<&str>)?;
         let sep = PredefinedMenuItem::separator(app)?;
-        let menu = Menu::with_items(app, &[&answer_item, &capture_item, &open, &sep, &quit])?;
+        let menu = Menu::with_items(app, &[&answer_item, &capture_item, &before, &open, &sep, &quit])?;
 
         TrayIconBuilder::with_id(TRAY_ID)
             .icon(Image::new_owned(base.clone(), badge::SIZE, badge::SIZE))
@@ -103,6 +106,12 @@ impl<R: Runtime> Tray<R> {
                     }
                 }
                 MENU_CAPTURE => crate::capture::show(app),
+                MENU_BEFORE => {
+                    show_main(app);
+                    if let Some(core) = app.try_state::<CoreState>() {
+                        core.ui_intent(AppEvent::BeforeYouGo);
+                    }
+                }
                 MENU_OPEN => show_main(app),
                 // The pages save their unsent drafts first (the AppImage installs a waiting update then).
                 MENU_QUIT => crate::drafts::quit(app),

@@ -169,6 +169,11 @@ const NATIVE: Record<string, Native> = {
     // `/plan <prompt>` enters plan mode and submits the prompt: omp.
     handles: (a) => !a,
     run: async (c) => {
+      // omp ≥ 19.6's precise mode excludes plan mode.
+      if (c.meta?.precise) {
+        toast({ title: "Precise mode is on", description: "Leave it first (/precise): plan and precise modes exclude each other.", status: "error" });
+        return false;
+      }
       const on = (c.meta?.mode ?? "normal") === "normal";
       return ok(await hostCall(c.hostId, "agent.setPlan", { agentId: c.agentId, on }, { success: on ? "Plan mode on" : "Plan mode off" }));
     },
@@ -193,7 +198,8 @@ const NATIVE: Record<string, Native> = {
   },
   compact: {
     cap: "compact",
-    handles: (a) => !["soft", "remote", "snapcompact"].includes(first(a)),
+    // A compaction method (`/compact spotlight`) goes to omp; TeleFlock's compact takes focus text only.
+    handles: (a) => !OMP_COMMANDS.find((c) => c.name === "compact")?.subs?.some((s) => s.name === first(a)),
     run: async (c, a) => ok(await hostCall(c.hostId, "agent.compact", { agentId: c.agentId, instructions: a || undefined }, { success: "Compacting…" })),
   },
   handoff: {

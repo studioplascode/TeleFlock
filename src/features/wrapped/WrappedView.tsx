@@ -17,7 +17,7 @@ const DEFINITIONS: readonly (readonly [string, string])[] = [
   ["Unattended work", "Time agents worked on their own: their requests and the tool runs between them. A pause over 10 minutes or a prompt of yours ends a stretch; agents add up."],
   ["Agents run", "omp sessions that worked in the week, with their subagent runs and the automation runs that started agents."],
   ["Lines changed", "Added and removed lines of your non-merge commits in the week, in the repositories the agents worked in. Lock files and GitHub's merge commits are left out; a commit two hosts have counts once."],
-  ["PRs merged", "Your pull requests merged in the week in those repositories, asked with gh on each host."],
+  ["PRs merged", "Your pull requests merged in the week in those repositories, and your merge requests in the GitLab ones, asked with gh or glab on each host."],
   ["Longest overnight streak", "The longest stretch with an agent working (pauses up to 10 minutes) that ran through part of a night, midnight to 6 am."],
   ["Fastest model", "The highest average output speed (omp's tokens per second) among models with at least 5 timed requests."],
   ["Busiest subagent", "The subagent with the most model requests, its steps, in the week."],
@@ -183,7 +183,7 @@ export function WrappedView() {
     ),
     ...(facts.unindexed > 0 ? [`omp has not indexed ${facts.unindexed === 1 ? "one host" : `${facts.unindexed} hosts`} yet: agents and work appear after its first sync.`] : []),
     ...(facts.indexing ? ["omp is indexing sessions: figures may still grow."] : []),
-    ...(facts.pending ? ["Counting commits and pull requests…"] : []),
+    ...(facts.pending ? [facts.forges.includes("gitlab") ? "Counting commits, pull requests and merge requests…" : "Counting commits and pull requests…"] : []),
     ...facts.notes,
   ];
   const refresh = (

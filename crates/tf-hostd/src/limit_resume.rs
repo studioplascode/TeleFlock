@@ -921,8 +921,10 @@ fn push_guard(bridge: &BridgeHandle, session_id: String, on: bool) {
     });
 }
 
-/// `agent.retry`: omp's F5. A subagent needs bridge 2.1.0 (`resumeTree`); the agent with a ticket
-/// resumes its whole tree (= `agent.autoResumeNow`); else [`f5`].
+/// `agent.retry`: omp's F5. A provider request in flight (the agent's, or the subagent's) fails as
+/// a stalled stream and omp sends it again (bridge 2.10.0 `restartRequest`, `via: request`); else a
+/// subagent needs bridge 2.1.0 (`resumeTree`); the agent with a ticket resumes its whole tree
+/// (= `agent.autoResumeNow`); else [`f5`].
 pub async fn retry(ctx: &Ctx, agent_id: &str, subagent_id: Option<&str>) -> Result<RetryResult, ApiError> {
     let a = ctx.state.agent(agent_id).ok_or_else(|| ApiError::new("not_found", format!("no agent `{agent_id}`")))?;
     if a.kind != "omp" {
@@ -930,6 +932,12 @@ pub async fn retry(ctx: &Ctx, agent_id: &str, subagent_id: Option<&str>) -> Resu
     }
     let sid = ctx.state.omp_session_of(agent_id).or_else(|| a.omp.as_ref().and_then(|o| o.session_id.clone()));
     let bridge = sid.as_deref().and_then(|s| ctx.bridge.by_session(s)).or_else(|| a.omp.as_ref().and_then(|o| o.pid).and_then(|p| ctx.bridge.by_pid(p)));
+    if let Some(b) = bridge.as_ref().filter(|b| b.caps.restart_request) {
+        let r = ctx.bridge.restart_request(&b.session_id, subagent_id).await.map_err(ApiError::from)?;
+        if r.in_flight {
+            return Ok(RetryResult { started: r.started, via: RetryVia::Request });
+        }
+    }
     if let Some(sub) = subagent_id {
         let b = bridge.filter(|b| b.caps.resume_tree).ok_or_else(|| {
             ApiError::new("unsupported", "retrying a subagent needs TeleFlock's bridge 2.1.0 in this omp")

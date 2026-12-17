@@ -5,6 +5,7 @@ import { morphTo, toast } from "@/design";
 import { blockedAction } from "@/features/browser/actions";
 import { haptic } from "@/features/shell/haptics";
 import { confirmResumeMoved } from "@/features/move/resumeGuard";
+import { keepAsDrafts } from "@/features/replies/actions";
 import { useSessionUi } from "@/features/session/state";
 import { removeWorktreeTarget, type WorktreeTarget, worktreeTargetOf } from "@/features/workspace/workspaceActions";
 
@@ -85,10 +86,13 @@ export async function archiveWithUndo(keys: readonly string[]): Promise<string[]
   const done = keys.filter((_, i) => results[i]?.status === "fulfilled");
   if (done.length === 0) return done;
   const label = done.length === 1 ? agentLabel(done[0] ?? "") : `${done.length} agents`;
+  // What they left for later (§6.31) can become Dispatch drafts right here.
+  const keep = keepAsDrafts(done);
   toast({
     title: `Marked ${label} done`,
     status: "done",
     action: { label: "Undo", onClick: () => done.forEach((k) => void setArchived(k, false).catch(() => {})) },
+    ...(keep ? { secondary: keep, duration: 8000 } : {}),
   });
   return done;
 }

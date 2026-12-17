@@ -24,18 +24,20 @@ export function decisionKey(d: Pick<HostDecision, "hostId" | "id">): string {
 
 /**
  * Every host's unreviewed decisions, oldest first (`at`; at the same time, host order, then the
- * host's own order). `hidden` (`decisionKey`s) are left out: marked reviewed here, before the
- * host's state drops them.
+ * host's own order): the answers decide for me sent (`HostInfo.decisions`) and the requests it
+ * declined while nobody was connected (`HostInfo.declines`, hosts ≥ 0.10.0). `hidden`
+ * (`decisionKey`s) are left out: marked reviewed here, before the host's state drops them.
  */
 export function collectDecisions(
-  hosts: Readonly<Record<string, { state: { info: { decisions?: readonly AutoDecision[] } } } | undefined>>,
+  hosts: Readonly<Record<string, { state: { info: { decisions?: readonly AutoDecision[]; declines?: readonly AutoDecision[] } } } | undefined>>,
   order: readonly string[],
   hidden: Readonly<Record<string, true>> = {},
 ): HostDecision[] {
   const ids = [...order.filter((id) => hosts[id]), ...Object.keys(hosts).filter((id) => !order.includes(id))];
   const out: HostDecision[] = [];
   for (const hostId of ids) {
-    for (const d of hosts[hostId]?.state.info.decisions ?? []) {
+    const info = hosts[hostId]?.state.info;
+    for (const d of [...(info?.decisions ?? []), ...(info?.declines ?? [])]) {
       if (!hidden[`${hostId}/${d.id}`]) out.push({ ...d, hostId });
     }
   }
@@ -97,9 +99,15 @@ export function decisionQuestion(d: Pick<AutoDecision, "title" | "question">): {
   return body === null ? { question: headline } : { title: headline, question: body };
 }
 
-/** How long it waited for a person, and whose setting answered: "waited 20 min · host default", "waited 30 min · its own setting" (the agent's). */
-export function decisionMeta(d: Pick<AutoDecision, "waitedMs" | "source">): string {
-  return `waited ${formatWait(d.waitedMs / 1000)} · ${d.source === "host" ? "host default" : "its own setting"}`;
+/**
+ * How long it waited for a person, and whose setting answered: "waited 20 min · host default", "waited
+ * 30 min · its own setting" (the agent's); a decline: "no app connected for 20 min · host default";
+ * either in an Away window: "you were away · waited 20 min · host default".
+ */
+export function decisionMeta(d: Pick<AutoDecision, "waitedMs" | "source" | "declined" | "away">): string {
+  const wait = formatWait(d.waitedMs / 1000);
+  const why = d.away ? `you were away · waited ${wait}` : d.declined ? `no app connected for ${wait}` : `waited ${wait}`;
+  return `${why} · ${d.source === "host" ? "host default" : "its own setting"}`;
 }
 
 /**

@@ -125,11 +125,15 @@ Everything is also re-exported from `src/features/terminal/index.ts`.
 - Pane names come from `PaneInfo.process` (hostd: herdr `pane.process_info` once per pane terminal, then `/proc` on Linux,
   see `crates/tf-hostd/src/state/procs.rs`): a program in the foreground (`vim`, `top`) names the pane unless its title
   already does; an idle shell goes by its title, else the shell name. The same naming is used by the sidebar shell rows
-  (under each workspace, three then "N more"; right-click: Open terminal / Open beside / Close shell…), the workspace menus
-  ("Open shell …" / "Open <agent>'s terminal" per tab), the palette ("Shell · <name> · <workspace>") and the phone chooser
-  (workspace › tab · process · folder).
+  (under each workspace, three then "N more"; a ✕ on hover; right-click: Open terminal / Open beside / Close), the workspace
+  menus ("Open shell …" / "Open <agent>'s terminal" per tab), the palette ("Shell · <name> · <workspace>") and the phone
+  chooser (workspace › tab · process · folder; a ✕ per shell).
 - Search: Ctrl+F (or context menu / palette "Terminal: Find on screen" / `handle.openSearch()`) opens a find bar (`@xterm/addon-search`): Enter / Shift+Enter next/prev, match count, case toggle, Esc closes. It searches the visible screen (scrollback is 0); scroll to bring older output into view.
-- Tab strip: right-click / long-press a tab → Rename tab… (`tab.rename`), Close tab… (`tab.close`), Close pane… (`pane.close`, shell panes only), each destructive action confirmed.
+- Tab strip: right-click / long-press a tab → Rename tab… (`tab.rename`), Close tab, Close shell <name> (shell panes only).
+- Close (sidebar shell rows, tab strip, phone chooser) is the one Close of `features/workspace/workspaceActions.tsx`
+  (architecture §3.5 "Closing"): it closes at once when nothing runs there, else asks once naming what runs ("npm run dev
+  is running here" / "Stop it and close?"), and never shows herdr's worktree groups: a repository's main checkout closes
+  alone, its worktrees stay open. An agent's own pane is closed from its card (Stop, Mark done), never here.
 - herdr's server is not there (`features/hosts/herdrHealth.ts`): when the host's `herdrHealth` is not up, or the attach error
   matches `failed to connect to server` / `Is herdr server running` / `server_not_running` / `no herdr server is reachable`,
   `PaneOverlay` says "herdr isn't running on forge" with the status text ("Starting it again in 12s"), **Restart herdr** and

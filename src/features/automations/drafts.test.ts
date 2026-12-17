@@ -122,10 +122,10 @@ describe("automation drafts: triggers", () => {
     expect("triggers" in old).toBe(false);
   });
 
-  test("the form reads the triggers, else (hosts before 0.9.11) the schedule; a new one starts on weekdays at 09:00", () => {
+  test("the form reads the triggers, else (hosts before 0.10.0) the schedule; a new one starts on weekdays at 09:00", () => {
     expect(initialForm(triggered).triggers.map((t) => t.kind)).toEqual(["schedule", "github", "api"]);
     expect(initialForm(saved).triggers).toMatchObject([{ kind: "schedule", schedule: { kind: "weekdays", hour: 9, minute: 0 } }]);
-    // A host ≥ 0.9.11 leaves `triggers` out when there are none: `schedule` is "".
+    // A host ≥ 0.10.0 leaves `triggers` out when there are none: `schedule` is "".
     expect(initialForm({ ...saved, schedule: "" }).triggers).toEqual([]);
     expect(initialForm(undefined).triggers).toMatchObject([{ kind: "schedule", schedule: { kind: "weekdays" } }]);
     const fresh = { ...initialForm(undefined), name: "Notes", cwd: "/home/ada/notes", prompt: "Tidy the notes" };
@@ -142,5 +142,17 @@ describe("automation drafts: triggers", () => {
   test("the card's switch keeps every trigger", () => {
     expect({ ...toDraft(triggered), enabled: false }).toMatchObject({ enabled: false, schedule: "0 9 * * 1-5", triggers: triggered.triggers });
     expect(toDraft(saved).triggers).toBeUndefined();
+  });
+
+  test("a GitLab trigger beside a GitHub one is saved as it was, its roles included", () => {
+    const gitlab: AutomationTriggerSpec = { kind: "gitlab", repo: "group/sub/app", event: "pullRequest", actions: ["opened"], filters: [], authors: ["owner", "maintainer", "developer"] };
+    const both: Automation = { ...saved, schedule: "", triggers: [github, gitlab] };
+    const form = initialForm(both);
+    expect(form.triggers.map((t) => t.kind)).toEqual(["github", "gitlab"]);
+    expect(automationDraft(form, "au1", true, true, true, true)).toMatchObject({ schedule: "", triggers: [github, gitlab] });
+    // Edited to take anyone's merge requests: no roles sent; the GitHub trigger stays as saved.
+    const anyone = form.triggers.map((t) => (t.kind === "gitlab" ? { ...t, authors: [] } : t));
+    expect(automationDraft({ ...form, triggers: anyone }, "au1", true, true, true, true).triggers).toEqual([github, { kind: "gitlab", repo: "group/sub/app", event: "pullRequest", actions: ["opened"], filters: [] }]);
+    expect({ ...toDraft(both), enabled: false }).toMatchObject({ enabled: false, triggers: [github, gitlab] });
   });
 });

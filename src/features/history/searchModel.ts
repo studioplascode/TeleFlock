@@ -1,5 +1,6 @@
 import type { HostClient } from "@/core";
-import type { PastSession, SearchPage, SearchSnippet, SearchStop, SessionSearchHit } from "@/core/gen";
+import type { PastSession, SearchPage, SearchResults, SearchSnippet, SearchStop, SessionIndexStatus, SessionSearchHit } from "@/core/gen";
+import { formatInt } from "@/design/lib/format";
 
 /** Fewest non-space characters a message search starts at. */
 export const MIN_QUERY = 2;
@@ -9,6 +10,10 @@ export const DEBOUNCE_MS = 300;
 export const POLL_WAIT_MS = 1500;
 /** The host's cap on matching sessions per search (its default). */
 export const HIT_LIMIT = 100;
+/** Sessions the session index answers with for Past sessions (merged with its list). */
+export const INDEX_LIMIT = 200;
+/** While the host's session index is building, its answer is asked for again this often. */
+export const INDEX_REFRESH_MS = 2000;
 
 /** What the dialog searches the messages for: the trimmed query, or null while it is too short. */
 export function searchQuery(q: string): string | null {
@@ -27,6 +32,13 @@ export interface SearchState {
   stopped?: SearchStop;
   elapsedMs: number;
   error?: string;
+  /** How the host answered: its session index (hosts ≥ 0.10.0), or reading the files (`search.start`). */
+  via?: "index" | "scan";
+  /** The host's session index, as its last answer described it (also when it was not ready and the files were read). */
+  index?: SessionIndexStatus;
+  /** Index answers: sessions that matched (`hits` holds the best of them), and whether only the newest matches were weighed. */
+  total?: number;
+  partial?: boolean;
 }
 
 export const IDLE: SearchState = { status: "idle", hits: [], files: 0, filesTotal: 0, elapsedMs: 0 };
@@ -41,7 +53,29 @@ export function applyPage(prev: SearchState, page: SearchPage): SearchState {
     filesTotal: page.filesTotal,
     stopped: page.stopped,
     elapsedMs: page.elapsedMs,
+    via: "scan",
+    ...(prev.index ? { index: prev.index } : {}),
   };
+}
+
+/** The state after the session index answered: its best hits, so far while it is still building. */
+export function applyResults(r: SearchResults): SearchState {
+  return {
+    status: r.index.building ? "searching" : "done",
+    hits: r.hits,
+    files: r.index.sessions,
+    filesTotal: r.index.sessionsTotal,
+    elapsedMs: r.elapsedMs,
+    via: "index",
+    index: r.index,
+    total: r.total,
+    partial: r.partial,
+  };
+}
+
+/** The index has read nothing yet (its first build has not started): the files are searched instead. */
+export function indexEmpty(i: SessionIndexStatus): boolean {
+  return i.files === 0;
 }
 
 function codeOf(e: unknown): string | undefined {
@@ -61,6 +95,10 @@ export function failed(prev: SearchState, e: unknown): SearchState {
 export interface SearchParams {
   query: string;
   cwd?: string;
+  /** Sessions the session index answers with (default `INDEX_LIMIT`). */
+  indexLimit?: number;
+  /** Matching sessions a file search stops at (default: the host's, `HIT_LIMIT`). */
+  scanLimit?: number;
 }
 
 export interface SearchRun {
@@ -70,31 +108,68 @@ export interface SearchRun {
   settled: Promise<void>;
 }
 
+export interface SearchCallbacks {
+  /** A page of a file search (`search.start` / `search.poll`). */
+  page(page: SearchPage): void;
+  /** An answer of the session index (`search.query`); again while it builds. */
+  results(r: SearchResults): void;
+  /** The index has read nothing yet: the files are searched instead (pages follow). */
+  indexNotReady?(index: SessionIndexStatus): void;
+  error(e: unknown): void;
+}
+
 /**
- * One search: `search.start`, then `search.poll` (long poll) until the host reports the end. One
- * request at a time (a cancel may overlap, to cut a pending poll short). After `cancel()` nothing
- * more is reported and a search the host still runs is cancelled. `after` delays the first
- * request until the previous run has settled.
+ * One search. The host's session index first (`search.query`, hosts ≥ 0.10.0): its answer at once,
+ * and again every `INDEX_REFRESH_MS` while it is still building. A host before it (`unknown_method`)
+ * or an index that has read nothing yet: the files are searched (`search.start`, then `search.poll`,
+ * a long poll, until the host reports the end). One request at a time (a cancel may overlap, to cut
+ * a pending poll or wait short). After `cancel()` nothing more is reported and a file search the
+ * host still runs is cancelled. `after` delays the first request until the previous run has settled.
  */
-export function startSearch(
-  host: Pick<HostClient, "call">,
-  params: SearchParams,
-  on: { page(page: SearchPage): void; error(e: unknown): void },
-  after: Promise<void> = Promise.resolve(),
-): SearchRun {
+export function startSearch(host: Pick<HostClient, "call">, params: SearchParams, on: SearchCallbacks, after: Promise<void> = Promise.resolve()): SearchRun {
   let live = true;
   let searchId: string | undefined;
   let ended = false;
+  let wake: (() => void) | undefined;
   const drop = () => {
     if (searchId && !ended) host.call("search.cancel", { searchId }).catch(() => {});
     ended = true;
   };
+  // `Promise.withResolvers` is newer than some webviews TeleFlock runs in (older WebKitGTK, Android).
+  const pause = (ms: number) =>
+    new Promise<void>((resolve) => {
+      const t = setTimeout(resolve, ms);
+      wake = () => {
+        clearTimeout(t);
+        resolve();
+      };
+    });
+  const cwd = params.cwd ? { cwd: params.cwd } : {};
   const settled = (async () => {
     await after;
     if (!live) return;
     try {
+      for (;;) {
+        let r: SearchResults;
+        try {
+          r = await host.call("search.query", { query: params.query, ...cwd, limit: params.indexLimit ?? INDEX_LIMIT });
+        } catch (e) {
+          if (codeOf(e) === "unknown_method") break;
+          throw e;
+        }
+        if (!live) return;
+        if (indexEmpty(r.index)) {
+          on.indexNotReady?.(r.index);
+          break;
+        }
+        on.results(r);
+        if (!r.index.building) return;
+        await pause(INDEX_REFRESH_MS);
+        if (!live) return;
+      }
+      if (!live) return;
       let held = 0;
-      let page = await host.call("search.start", { query: params.query, ...(params.cwd ? { cwd: params.cwd } : {}), waitMs: POLL_WAIT_MS });
+      let page = await host.call("search.start", { query: params.query, ...cwd, ...(params.scanLimit ? { limit: params.scanLimit } : {}), waitMs: POLL_WAIT_MS });
       for (;;) {
         searchId = page.searchId;
         ended = page.done;
@@ -113,6 +188,7 @@ export function startSearch(
     cancel() {
       if (!live) return;
       live = false;
+      wake?.();
       drop();
     },
   };
@@ -150,6 +226,17 @@ export function mergeEntries(list: readonly PastSession[], hits: readonly Sessio
   return out;
 }
 
+/**
+ * What Find looks for when a snippet is opened: the text the host marked in it, which is in that
+ * row as written. Not the query: the session index matches words as prefixes, in any order and
+ * apart ("cache invalid" finds "invalidate the cache"), which Find's literal match would not find
+ * there. None when the snippet marks nothing: the session opens at the row without Find.
+ */
+export function snippetNeedle(sn: SearchSnippet | undefined): string | undefined {
+  const hit = sn?.hit.trim();
+  return hit || undefined;
+}
+
 /** The label of a snippet: who said it, or which tool call/output it is in. */
 export function snippetLabel(sn: SearchSnippet): string {
   switch (sn.kind) {
@@ -170,10 +257,41 @@ export function snippetLabel(sn: SearchSnippet): string {
   }
 }
 
+/** When the index's first build starts, as a few words ("in 2 min"), or undefined once it has. */
+function startsIn(index: SessionIndexStatus, now: number): string | undefined {
+  if (index.startsAt === undefined || index.startsAt <= now) return undefined;
+  const min = Math.ceil((index.startsAt - now) / 60_000);
+  return min <= 1 ? "in a minute" : `in ${min} min`;
+}
+
+/**
+ * What the host's session index says about itself, for a line under results: building (how far),
+ * not started yet, sessions left out for its size budget, or its own note; undefined when it is
+ * complete and has nothing to say.
+ */
+export function indexNote(index: SessionIndexStatus | undefined, now: number): string | undefined {
+  if (!index) return undefined;
+  const later = startsIn(index, now);
+  if (later && index.files === 0) return `The session index starts ${later}`;
+  if (index.building) return `Indexing ${formatInt(index.sessions)} of ${formatInt(index.sessionsTotal)} sessions`;
+  if (index.note) return index.leftOut > 0 ? `${index.note} (${formatInt(index.leftOut)} not searched)` : index.note;
+  if (index.leftOut > 0) return `${formatInt(index.leftOut)} older sessions are not indexed`;
+  return undefined;
+}
+
 /** One line under the list: what is being searched, and why a search stopped. */
-export function searchNote(s: SearchState): string | undefined {
+export function searchNote(s: SearchState, now = Date.now()): string | undefined {
+  if (s.via === "index" && (s.status === "searching" || s.status === "done")) {
+    const index = indexNote(s.index, now);
+    if (s.status === "searching") return `${index ?? "Indexing sessions"}: showing matches so far`;
+    if (index) return index;
+    if (s.partial) return "Showing the best matches of the newest sessions";
+    if (s.total !== undefined && s.total > s.hits.length) return `Showing the best ${formatInt(s.hits.length)} of ${formatInt(s.total)} matching sessions`;
+    return undefined;
+  }
   switch (s.status) {
     case "searching":
+      if (s.index) return `Searching messages… ${s.files} of ${s.filesTotal} sessions · ${indexNote(s.index, now) ?? "The session index is not ready yet"}`;
       return s.filesTotal > 0 ? `Searching messages… ${s.files} of ${s.filesTotal} sessions` : "Searching messages…";
     case "unsupported":
       return "This host's TeleFlock is too old to search messages";

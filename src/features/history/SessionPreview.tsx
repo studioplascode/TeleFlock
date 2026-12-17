@@ -21,6 +21,9 @@ export interface PreviewTarget {
   query: string;
   rowId?: string;
   at?: number;
+  /** A subagent's transcript to read instead of the session's own (`SearchSnippet.file`), and its name. */
+  file?: string;
+  transcript?: string;
 }
 
 interface Props {
@@ -39,8 +42,8 @@ interface Props {
  * footer. Mount with a `key` of the target: it loads once.
  */
 export function SessionPreview({ hostId, target, home, mobile, now, onBack }: Props) {
-  const { session, query, rowId, at } = target;
-  const file = session.file;
+  const { session, query, rowId, at, transcript } = target;
+  const file = target.file ?? session.file;
   const scope = previewScope(hostId, file);
   const [win, setWin] = useState<PreviewWindow | null>(null);
   const [error, setError] = useState<{ message: string; hint?: string } | null>(null);
@@ -78,10 +81,13 @@ export function SessionPreview({ hostId, target, home, mobile, now, onBack }: Pr
     };
   }, [hostId, file, rowId, at, attempt]);
 
-  // Find opens on the match once the rows are there (a bar mounted over no rows would find none).
+  // Find opens on the match once the rows are there (a bar mounted over no rows would find none);
+  // without a query (the snippet marked nothing) the list jumps to the row itself.
   const loaded = win != null;
+  const [jump, setJump] = useState<{ itemId: string; nonce: number }>();
   useEffect(() => {
     if (loaded && query) openFind(scope, { query, target: { rowId, at } });
+    else if (loaded && rowId) setJump({ itemId: rowId, nonce: 1 });
   }, [loaded, scope, query, rowId, at]);
   useEffect(() => () => dropFind(scope), [scope]);
 
@@ -141,7 +147,10 @@ export function SessionPreview({ hostId, target, home, mobile, now, onBack }: Pr
           Back
         </Button>
         <div className="min-w-0 flex-1">
-          <p className="truncate text-sm font-bold">{session.title || <span className="font-semibold text-mute italic">Untitled session</span>}</p>
+          <p className="truncate text-sm font-bold">
+            {session.title || <span className="font-semibold text-mute italic">Untitled session</span>}
+            {transcript && <span className="ml-1.5 rounded-xs bg-ink/6 px-1.5 py-px text-2xs font-semibold text-ink-2">{transcript}</span>}
+          </p>
           <p className="truncate font-mono text-2xs text-mute-2">
             {session.cwd ? tildify(session.cwd, home) : session.file}
             <span className="font-sans tabular"> · {formatAge(now - session.updatedAt)}</span>
@@ -182,6 +191,7 @@ export function SessionPreview({ hostId, target, home, mobile, now, onBack }: Pr
                 hasMore={hasOlder(win)}
                 onLoadOlder={loadOlder}
                 find={find}
+                focus={jump}
                 renderRow={(id, prevId, nextId, rail) => {
                   const item = win.items[id];
                   if (!item) return null;

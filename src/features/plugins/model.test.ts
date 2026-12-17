@@ -1,18 +1,26 @@
 import { describe, expect, test } from "bun:test";
-import type { Agent, CatalogPlugin, MarketplacePlugin, PackagePlugin, PluginList, RegistrySkill, SkillInfo, SkillList } from "@/core/gen";
+import type { Agent, ArchiveSkill, CatalogPlugin, MarketplacePlugin, PackagePlugin, PluginList, RegistrySkill, SkillArchive, SkillInfo, SkillList } from "@/core/gen";
 import {
+  archiveFileProblem,
+  archivePlan,
+  archiveSummary,
   changesLine,
+  defaultPicks,
   errorLine,
   filterCatalog,
   firstAdded,
   groupSkills,
   hitInstalled,
   installedScopes,
+  installLabel,
   isoMs,
   latestOutsideRange,
+  MAX_SKILL_ARCHIVE,
   mergeReload,
+  nameTwins,
   parseScriptListing,
   pendingUpdates,
+  pickArchive,
   pluginKey,
   pluginRef,
   pluginUpdate,
@@ -29,6 +37,7 @@ import {
   specError,
   specKind,
   updatesText,
+  uploadedKey,
   urlHost,
 } from "./model";
 
@@ -107,6 +116,7 @@ describe("skills", () => {
 
   test("source chips name the tool or plugin, not omp's own folders", () => {
     expect(skillSource(skill("a", "native"))).toBeNull();
+    expect(skillSource(skill("a", "native", { uploaded: { archive: "a.skill", installedAt: 1 } }))).toBe("Uploaded");
     expect(skillSource(skill("a", "skillshare"))).toBeNull();
     expect(skillSource(skill("a", "omp-managed"))).toBe("Auto-learned");
     expect(skillSource(skill("a", "claude", { providerName: "Claude Code" }))).toBe("Claude Code");
@@ -186,6 +196,11 @@ describe("install inputs", () => {
     expect(specKind("github:user/repo")).toBe("git");
     expect(specKind("https://github.com/user/repo#v1")).toBe("git");
     expect(specKind("git@github.com:user/repo.git")).toBe("git");
+    // GitLab, as omp's plugin install takes it: the `gitlab:` shorthand (nested groups too), a
+    // gitlab.com or self-managed URL, scp-like ssh.
+    expect(specKind("gitlab:group/sub/plugin#v2")).toBe("git");
+    expect(specKind("https://gitlab.com/group/sub/plugin.git")).toBe("git");
+    expect(specKind("git@gitlab.example.com:team/plugin.git")).toBe("git");
     expect(specKind("~/code/my-plugin")).toBe("folder");
     expect(specKind("/srv/plugins/x")).toBe("folder");
     expect(specKind("./local")).toBe("folder");
@@ -200,6 +215,8 @@ describe("install inputs", () => {
   test("marketplace sources", () => {
     expect(sourceKind("anthropics/claude-plugins-official")).toBe("github");
     expect(sourceKind("https://git.acme.dev/omp/marketplace.git")).toBe("git");
+    expect(sourceKind("gitlab:group/marketplace")).toBe("git");
+    expect(sourceKind("https://gitlab.com/group/sub/marketplace")).toBe("git");
     expect(sourceKind("https://example.com/marketplace.json")).toBe("url");
     expect(sourceKind("~/code/marketplace")).toBe("local");
     expect(sourceKind("just-a-word")).toBeNull();
@@ -294,5 +311,73 @@ describe("sharing for memoized rows", () => {
     const shared = sharePluginList(pp, pn);
     expect(shared.packages).toBe(pp.packages);
     expect(shared.marketplace).not.toBe(pp.marketplace);
+  });
+});
+
+describe("skills from an archive", () => {
+  function archived(name: string, extra: Partial<ArchiveSkill> = {}): ArchiveSkill {
+    return { root: name, name, description: `${name} skill`, files: 3, bytes: 3000, scripts: [], conflicts: [], ...extra };
+  }
+  const pack: SkillArchive = {
+    archive: "team-skills.zip",
+    size: 48_000,
+    unpacked: 9000,
+    leftOut: ["README.md"],
+    skills: [
+      archived("pdf", { scripts: [{ path: "scripts/fill.py", executable: true }], conflicts: [{ scope: "user", path: "/h/.omp/agent/skills/pdf", name: "pdf", uploaded: true }] }),
+      archived("notes", { conflicts: [{ scope: "project", path: "/r/.omp/skills/notes", uploaded: false }] }),
+      archived("Draft Emails", { problem: "its name has spaces" }),
+    ],
+  };
+
+  test("which files can be uploaded: a .zip or .skill up to the host's limit", () => {
+    expect(archiveFileProblem({ name: "pdf.skill", size: 10 })).toBeNull();
+    expect(archiveFileProblem({ name: "Skills.ZIP", size: 10 })).toBeNull();
+    expect(archiveFileProblem({ name: "pdf.tar.gz", size: 10 })).toBe("pdf.tar.gz isn't a .zip or .skill file");
+    expect(archiveFileProblem({ name: "pdf.zip", size: 0 })).toBe("pdf.zip is empty");
+    expect(archiveFileProblem({ name: "big.zip", size: MAX_SKILL_ARCHIVE })).toBeNull();
+    expect(archiveFileProblem({ name: "big.zip", size: 80 * 1024 * 1024 })).toBe("big.zip is 80 MB; a skill archive can be up to 64 MB");
+    // Several files dropped at once: the archive among them, else the first (which says why not).
+    expect(pickArchive([{ name: "notes.txt" }, { name: "pdf.skill" }])?.name).toBe("pdf.skill");
+    expect(pickArchive([{ name: "notes.txt" }])?.name).toBe("notes.txt");
+    expect(pickArchive([])).toBeUndefined();
+  });
+
+  test("the review picks what can be installed; the plan follows the scope", () => {
+    const picks = defaultPicks(pack);
+    expect([...picks]).toEqual(["pdf", "notes"]);
+    const user = archivePlan(pack, picks, "user");
+    expect(user.names).toEqual(["pdf", "notes"]);
+    expect(user.replaces.map((c) => c.path)).toEqual(["/h/.omp/agent/skills/pdf"]);
+    expect(user.replacing).toEqual({ pdf: ["/h/.omp/agent/skills/pdf"], notes: [] });
+    expect(user.scripts).toEqual([{ skill: "pdf", path: "scripts/fill.py", executable: true }]);
+    expect([user.files, user.bytes]).toEqual([6, 6000]);
+    expect(installLabel(user)).toBe("Replace and install 2 skills with scripts");
+    const project = archivePlan(pack, new Set(["notes", "Draft Emails"]), "project");
+    expect(project.names).toEqual(["notes"]);
+    expect(project.replacing).toEqual({ notes: ["/r/.omp/skills/notes"] });
+    expect(installLabel(project)).toBe("Replace and install");
+    expect(installLabel(archivePlan(pack, new Set(["notes"]), "user"))).toBe("Install");
+    expect(archiveSummary(pack)).toBe("team-skills.zip · 46.9 KB · 3 skills");
+  });
+
+  test("skills of the same name elsewhere are named, the replaced folders aren't", () => {
+    const page = list([
+      skill("pdf", "native", { path: "/h/.omp/agent/skills/pdf/SKILL.md" }),
+      skill("pdf", "claude", { path: "/h/.claude/skills/pdf/SKILL.md" }),
+      skill("tools/PDF", "claude-plugins", { path: "/h/.claude/plugins/tools/skills/pdf/SKILL.md" }),
+      skill("pdfs", "native"),
+    ]);
+    const twins = nameTwins("pdf", page, [{ path: "/h/.omp/agent/skills/pdf/" }]);
+    expect(twins.map((s) => s.path)).toEqual(["/h/.claude/skills/pdf/SKILL.md", "/h/.claude/plugins/tools/skills/pdf/SKILL.md"]);
+    expect(nameTwins("pdf", undefined, [])).toEqual([]);
+  });
+
+  test("the row an install put in place is the uploaded skill of that name at that level", () => {
+    const at = (path: string, level: string) => skill("pdf", "native", { path, level, uploaded: { archive: "pdf.zip", installedAt: 1 } });
+    const page = list([skill("pdf", "claude"), at("/r/.omp/skills/pdf/SKILL.md", "project"), at("/h/.omp/agent/skills/pdf/SKILL.md", "user")]);
+    expect(uploadedKey(page, "pdf", "user")).toBe("skill:/h/.omp/agent/skills/pdf/SKILL.md");
+    expect(uploadedKey(page, "pdf", "project")).toBe("skill:/r/.omp/skills/pdf/SKILL.md");
+    expect(uploadedKey(page, "docx", "user")).toBeUndefined();
   });
 });

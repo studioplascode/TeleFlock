@@ -227,6 +227,42 @@ fn assert_error(out: &[Out], id: i64, code: i64, text: &str) {
     assert!(browser_msgs(out).is_empty(), "nothing reaches the browser: {out:?}");
 }
 
+/// What opened by itself after a point (an extension's `chrome.tabs.create`): the user's pages
+/// first reported with an address, that no page opened. Not an extension's popup (first reported
+/// as "other" without an address), not a page a link opened, not an agent's page, not a page an
+/// agent's `Target.createTarget` on its way may have opened, nothing before the point or while
+/// the monitor is not synced.
+#[test]
+fn pages_the_browser_or_an_extension_opened() {
+    let mut r = world();
+    let (since, before) = r.count();
+    assert!(before.contains(USER_PAGE) && before.contains(A_PAGE));
+    let tab = |r: &mut Registry, tab: &str, page: Value| {
+        r.target_seen(&info(tab, "tab", ""), true);
+        r.target_seen(&page, true);
+        r.tab_shows(tab, &page);
+    };
+    let welcome = "https://account.example/welcome?from=install";
+    tab(&mut r, "T1", info("P1", "page", welcome));
+    tab(&mut r, "T2", info("P2", "other", ""));
+    r.target_seen(&info("P2", "page", "chrome-extension://abcdefghijklmnopabcdefghijklmnop/popup.html"), false);
+    tab(&mut r, "T3", info("P3", "page", "about:blank"));
+    let mut linked = info("P4", "page", "https://mail.example/next");
+    linked["openerId"] = json!(USER_PAGE);
+    tab(&mut r, "T4", linked);
+    tab(&mut r, "T5", info("P5", "page", "https://docs.example/agent"));
+    r.opened(&who("a"), "P5");
+    r.creating(7);
+    tab(&mut r, "T6", info("P6", "page", "https://maybe.example/"));
+    let pages = |r: &Registry| r.opened_since(since).into_iter().map(|(p, u)| format!("{p} {u}")).collect::<Vec<_>>();
+    assert_eq!(pages(&r), [format!("P1 {welcome}"), "P3 about:blank".to_string()]);
+    r.created(7);
+    assert_eq!(pages(&r).last().map(String::as_str), Some("P6 https://maybe.example/"), "the create answered: it was not that page");
+    assert!(r.opened_since(r.count().0).is_empty(), "nothing after the point");
+    r.synced = false;
+    assert!(r.opened_since(since).is_empty());
+}
+
 #[test]
 fn get_targets_lists_only_the_agents_own() {
     let mut c = Conn::a();

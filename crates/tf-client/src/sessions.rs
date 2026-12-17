@@ -1472,6 +1472,7 @@ pub(crate) mod tests {
             started_at: None,
             agent_chat: None,
             secrets: None,
+            precise: None,
         }
     }
 

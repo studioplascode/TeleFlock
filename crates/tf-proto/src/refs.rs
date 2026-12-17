@@ -1,0 +1,201 @@
+//! Issue and pull request references (architecture §3.45, app §6.34; hosts ≥ 0.10.0, older ones
+//! answer `unknown_method`).
+//!
+//! `#12` names an issue or a pull request on GitHub (they share their numbers) and an issue on
+//! GitLab, where `!7` names a merge request. tf-hostd resolves such references against the forge
+//! of a checkout's remote (`forge.refs`), lists the repository's open issues and pull or merge
+//! requests for the composers' `#` picker (`forge.items`) and reads an issue's text and comments
+//! for a task (`forge.issue`), through `gh` and `glab` on the host, each answer cached for a short
+//! while.
+//!
+//! Errors are typed by code: `no_remote` (the checkout has no remote on GitHub or GitLab),
+//! `cli_missing` (gh or glab is not installed), `not_signed_in` (it has no working sign-in for the
+//! forge's host), `rate_limited` (retryable: the forge limits how often it may be asked), else
+//! `gh_error` / `glab_error`; `forge.issue` answers `not_found` for a number that is no issue.
+
+use crate::Millis;
+use crate::forge::Forge;
+use crate::methods::ChecksSummary;
+
+/// The most references one `forge.refs` resolves.
+pub const REFS_PER_CALL: usize = 50;
+/// The most items one `forge.items` lists.
+pub const ITEMS_PER_CALL: u32 = 50;
+
+wire_enum! {
+    /// An issue, or a pull request (GitLab: a merge request).
+    pub enum ForgeItemKind { Issue, Pull }
+}
+
+wire_enum! {
+    /// `merged` only for pull and merge requests. A draft is `open` with `draft`.
+    pub enum ForgeItemState { Open, Closed, Merged }
+}
+
+wire_enum! {
+    /// Where a pull or merge request's reviews stand: GitHub's review decision; GitLab's approvals
+    /// (`approved` once none are left to give, `required` while some are).
+    pub enum ForgeReview { Approved, ChangesRequested, Required }
+}
+
+wire_struct! {
+    pub struct ForgeLabel {
+        pub name: String,
+        /// `rrggbb` (no `#`), when the forge gives one.
+        pub color: Option<String>,
+    }
+}
+
+wire_struct! {
+    /// The repository answers are about.
+    pub struct ForgeRepoRef {
+        pub forge: Forge,
+        /// `owner/name` (GitLab `group/sub/name`), with the host before it when that is not
+        /// github.com or gitlab.com.
+        pub name: String,
+        /// Its web page.
+        pub url: String,
+    }
+}
+
+wire_struct! {
+    /// An issue or a pull/merge request, as a reference's chip and hover card show it.
+    pub struct ForgeItem {
+        /// The reference that names it: `#12`; a GitLab merge request's `!7`.
+        pub id: String,
+        pub kind: ForgeItemKind,
+        pub number: u32,
+        pub title: String,
+        pub state: ForgeItemState,
+        #[serde(default)]
+        pub draft: bool,
+        /// Why a closed GitHub issue was closed: `completed`, `notPlanned`, `duplicate`.
+        pub state_reason: Option<String>,
+        pub url: String,
+        /// The author's login (GitLab: username).
+        pub author: Option<String>,
+        #[serde(default)]
+        pub labels: Vec<ForgeLabel>,
+        #[serde(default)]
+        pub assignees: Vec<String>,
+        pub created_at: Option<Millis>,
+        pub updated_at: Option<Millis>,
+        /// When it was closed, or merged.
+        pub closed_at: Option<Millis>,
+        /// How many comments it has (its description not counted).
+        pub comments: Option<u32>,
+        /// The start of its description as one line of plain text, at most 300 characters.
+        pub excerpt: Option<String>,
+        /// A pull or merge request's branch, and the branch it merges into.
+        pub head_ref: Option<String>,
+        pub base_ref: Option<String>,
+        /// Its branch is in another repository (a fork).
+        #[serde(default)]
+        pub cross_repo: bool,
+        /// Its head's checks (GitLab: its head pipeline's jobs). Absent: none, or not read
+        /// (a GitLab merge request without `detail`).
+        pub checks: Option<ChecksSummary>,
+        /// Absent: no review asked for or given yet, or not read (GitLab without `detail`).
+        pub review: Option<ForgeReview>,
+        /// Checks and review were read (always on GitHub; on GitLab with `detail`).
+        #[serde(default)]
+        pub detailed: bool,
+    }
+}
+
+wire_struct! {
+    pub struct ForgeRefsParams {
+        /// A folder of the checkout (an agent's worktree): its remote names the forge and the
+        /// repository.
+        pub cwd: String,
+        /// `#12` and `!7`, at most [`REFS_PER_CALL`]. `!7` names nothing on GitHub.
+        pub refs: Vec<String>,
+        /// Read again what was read more than 10 s ago (a hover card opening).
+        pub refresh: Option<bool>,
+        /// Pull and merge requests with their checks and review (GitLab reads each one's head
+        /// pipeline and approvals; GitHub always sends them).
+        pub detail: Option<bool>,
+    }
+}
+
+wire_struct! {
+    pub struct ForgeRefsResult {
+        pub repo: ForgeRepoRef,
+        /// What the references name, one item each (`id` is the reference as asked).
+        #[serde(default)]
+        pub items: Vec<ForgeItem>,
+        /// The references that name nothing: no such issue, pull or merge request.
+        #[serde(default)]
+        pub missing: Vec<String>,
+        /// A read failed (a rate limit, gh or glab down for a moment): `items` are the last
+        /// answers read, older than they should be.
+        #[serde(default)]
+        pub stale: bool,
+    }
+}
+
+wire_struct! {
+    pub struct ForgeItemsParams {
+        pub cwd: String,
+        /// Words looked for in titles and descriptions. A number also finds that issue, pull or
+        /// merge request, open or not.
+        pub query: Option<String>,
+        /// Only those assigned to the account gh or glab is signed in with.
+        pub mine: Option<bool>,
+        /// Only those with this label.
+        pub label: Option<String>,
+        /// Only issues, or only pull or merge requests (absent: both).
+        pub kind: Option<ForgeItemKind>,
+        /// At most this many (default 30, at most [`ITEMS_PER_CALL`]).
+        pub limit: Option<u32>,
+    }
+}
+
+wire_struct! {
+    pub struct ForgeItemsResult {
+        pub repo: ForgeRepoRef,
+        /// Open ones, the latest updated first; a number asked for comes first, whatever its state.
+        #[serde(default)]
+        pub items: Vec<ForgeItem>,
+    }
+}
+
+wire_struct! {
+    pub struct ForgeIssueParams {
+        pub cwd: String,
+        pub number: u32,
+    }
+}
+
+wire_struct! {
+    pub struct ForgeComment {
+        pub author: Option<String>,
+        pub at: Option<Millis>,
+        /// As written (Markdown).
+        pub body: String,
+    }
+}
+
+wire_struct! {
+    /// An issue's text, read for a task that works on it.
+    pub struct ForgeIssue {
+        pub repo: ForgeRepoRef,
+        pub item: ForgeItem,
+        /// Its description as written (Markdown), at most 20 000 characters.
+        pub body: String,
+        /// Its comments, oldest first: the newest 50 (GitLab's system notes left out), each at
+        /// most 4 000 characters.
+        #[serde(default)]
+        pub comments: Vec<ForgeComment>,
+        /// Older comments left out.
+        #[serde(default)]
+        pub more_comments: u32,
+        /// The images its description and comments show, as absolute addresses: links, never
+        /// fetched.
+        #[serde(default)]
+        pub images: Vec<String>,
+        /// The description or a comment was cut at its limit.
+        #[serde(default)]
+        pub cut: bool,
+    }
+}

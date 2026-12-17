@@ -1,26 +1,25 @@
 //! `<home>/automations.json`: automation definitions, run history, per-automation schedule
-//! cursors, the worktrees automations made, the GitHub watch's repositories and the hourly cap of
-//! event runs. Owner-only (0600), written atomically after every change.
+//! cursors, the worktrees automations made and the hourly cap of event runs. Owner-only (0600),
+//! written atomically after every change. The GitHub watch keeps its own file (`super::watch`).
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashSet};
 use std::path::{Path, PathBuf};
 
 use jiff::tz::TimeZone;
 use serde::{Deserialize, Serialize};
 use tracing::warn;
 
-use tf_proto::{
-    Automation, AutomationDraft, AutomationRun, AutomationTrigger, AutomationTriggerSpec, AutomationWorktreeKind, AutomationWorktreeMode,
-    GithubWatch, Millis,
-};
+use tf_proto::{Automation, AutomationDraft, AutomationRun, AutomationTrigger, AutomationTriggerSpec, AutomationWorktreeKind, AutomationWorktreeMode, Forge, Millis};
 
 use super::cron::Cron;
-use super::github::{self, Kinds, RepoWatch};
+use super::github::{self, Kinds};
+use super::gitlab;
 
-/// Runs kept per host (every herdr session together), newest first.
+/// Runs kept per host (every herdr session together), newest first; beyond it each automation's
+/// newest run stays too.
 pub const RUN_CAP: usize = 100;
-/// Event runs (GitHub events, `tf-hostd fire`) one automation starts per rolling hour; more are
-/// recorded as skipped.
+/// Event runs (GitHub and GitLab events, `tf-hostd fire`) one automation starts per rolling hour;
+/// more are recorded as skipped.
 pub const EVENT_CAP: usize = 20;
 const HOUR: Millis = 3_600_000;
 
@@ -29,7 +28,7 @@ const HOUR: Millis = 3_600_000;
 pub struct StoreData {
     #[serde(default)]
     pub automations: Vec<Automation>,
-    /// Newest first, ≤ [`RUN_CAP`].
+    /// Newest first: ≤ [`RUN_CAP`], and each automation's newest run ([`StoreData::push_run`]).
     #[serde(default)]
     pub runs: Vec<AutomationRun>,
     /// Automation id → the latest schedule time already handled (fired, skipped or deliberately
@@ -50,10 +49,10 @@ pub struct StoreData {
     /// gone and git no longer lists it (`super::worktrees::gone`).
     #[serde(default)]
     pub worktrees: Vec<MadeWorktree>,
-    /// Repository (as its GitHub triggers name it) → what the GitHub watch remembers of it between
-    /// checks (hosts ≥ 0.9.11). Only repositories an enabled automation's trigger names are kept.
-    #[serde(default)]
-    pub github: BTreeMap<String, RepoWatch>,
+    /// What the GitHub watch remembered here before it had its own file (`github-watch.json`):
+    /// read once, moved there, never written again.
+    #[serde(default, skip_serializing)]
+    pub github: BTreeMap<String, serde_json::Value>,
     /// Automation id → when its event runs of the last hour were let through ([`EVENT_CAP`]); here,
     /// not in memory, so a restart does not reset the cap.
     #[serde(default)]
@@ -128,7 +127,7 @@ impl StoreData {
                         // Definitions from before 0.9.7: `worktree` says a fresh worktree per run or in place.
                         let m = mode(a);
                         (a.worktree_mode, a.worktree) = (Some(m), m != AutomationWorktreeMode::InPlace);
-                        // Definitions from before 0.9.11: `schedule` is their one trigger.
+                        // Definitions from before 0.10.0: `schedule` is their one trigger.
                         if a.triggers.is_empty() && !a.schedule.trim().is_empty() {
                             a.triggers.push(AutomationTriggerSpec::Schedule { cron: a.schedule.clone() });
                         }
@@ -166,10 +165,10 @@ impl StoreData {
         self.automations.iter().find(|a| a.id == id)
     }
 
-    /// Records a run (newest first, capped) and returns it as stored. A skip for the same reason
-    /// as the automation's newest run (itself such a skip) is folded into that entry: it moves to
-    /// the top with the latest time and says how many ticks were skipped in a row, so a
-    /// long-blocked agent does not flood the shared history.
+    /// Records a run (newest first, capped: [`Self::trim_runs`]) and returns it as stored. A skip
+    /// for the same reason as the automation's newest run (itself such a skip) is folded into that
+    /// entry: it moves to the top with the latest time and says how many ticks were skipped in a
+    /// row, so a long-blocked agent does not flood the shared history.
     pub fn push_run(&mut self, mut run: AutomationRun) -> AutomationRun {
         use tf_proto::AutomationRunStatus as S;
         let auto = run.automation_id.clone();
@@ -197,8 +196,36 @@ impl StoreData {
             }
         }
         self.runs.insert(0, run.clone());
-        self.runs.truncate(RUN_CAP);
+        self.trim_runs();
         run
+    }
+
+    /// Caps the shared history at [`RUN_CAP`], the oldest runs going first, but never an
+    /// automation's newest one (`lastRun`, the card's last run): an automation whose events start
+    /// many runs never pushes a daily one's last run out. A deleted automation's runs age out.
+    fn trim_runs(&mut self) {
+        if self.runs.len() <= RUN_CAP {
+            return;
+        }
+        let live: HashSet<&str> = self.automations.iter().map(|a| a.id.as_str()).collect();
+        let mut newest = HashSet::new();
+        let keep: Vec<bool> = self.runs.iter().map(|r| live.contains(r.automation_id.as_str()) && newest.insert(r.automation_id.as_str())).collect();
+        let mut over = self.runs.len() - RUN_CAP;
+        let mut gone = vec![false; self.runs.len()];
+        for i in (0..self.runs.len()).rev() {
+            if over == 0 {
+                break;
+            }
+            if !keep[i] {
+                gone[i] = true;
+                over -= 1;
+            }
+        }
+        let mut i = 0;
+        self.runs.retain(|_| {
+            i += 1;
+            !gone[i - 1]
+        });
     }
 
     pub fn last_run(&self, automation_id: &str) -> Option<&AutomationRun> {
@@ -288,12 +315,18 @@ impl StoreData {
         true
     }
 
-    /// The repositories enabled automations' GitHub triggers watch, and what each watch fetches.
-    pub fn watched_repos(&self) -> BTreeMap<String, Kinds> {
+    /// The repositories (GitLab projects) enabled automations' triggers of `forge` watch, and what
+    /// each watch fetches.
+    pub fn watched_repos(&self, forge: Forge) -> BTreeMap<String, Kinds> {
         let mut out: BTreeMap<String, Kinds> = BTreeMap::new();
         for a in self.automations.iter().filter(|a| a.enabled) {
             for t in &a.triggers {
-                if let AutomationTriggerSpec::Github { repo: Some(repo), event, .. } = t {
+                let watched = match (t, forge) {
+                    (AutomationTriggerSpec::Github { repo: Some(repo), event, .. }, Forge::Github)
+                    | (AutomationTriggerSpec::Gitlab { repo: Some(repo), event, .. }, Forge::Gitlab) => Some((repo, event)),
+                    _ => None,
+                };
+                if let Some((repo, event)) = watched {
                     let kinds = out.entry(repo.clone()).or_default();
                     *kinds = kinds.union(Kinds::of(*event));
                 }
@@ -302,31 +335,6 @@ impl StoreData {
         out
     }
 
-    /// Whether a GitHub trigger of an enabled automation on `repo` has a filter on `@me` (the
-    /// login gh is signed in with), which a check's changes need before they can be matched.
-    pub fn wants_me(&self, repo: &str) -> bool {
-        self.automations.iter().filter(|a| a.enabled).flat_map(|a| &a.triggers).any(|t| match t {
-            AutomationTriggerSpec::Github { repo: Some(r), filters, .. } if r == repo => {
-                filters.iter().any(|f| f.values.iter().any(|v| v.trim().eq_ignore_ascii_case("@me")))
-            }
-            _ => false,
-        })
-    }
-
-    /// `Automation.watches`: the repositories its GitHub triggers name, and how the last check of
-    /// each went.
-    pub fn watches_of(&self, a: &Automation) -> Vec<GithubWatch> {
-        let mut out: Vec<GithubWatch> = Vec::new();
-        for t in &a.triggers {
-            if let AutomationTriggerSpec::Github { repo: Some(repo), .. } = t
-                && !out.iter().any(|w| &w.repo == repo)
-            {
-                let watch = self.github.get(repo);
-                out.push(GithubWatch { repo: repo.clone(), checked_at: watch.and_then(|w| w.checked_at), error: watch.and_then(|w| w.error.clone()) });
-            }
-        }
-        out
-    }
 }
 
 /// `Mon 09:15` in the host's time zone.
@@ -353,7 +361,7 @@ pub fn mode_of(d: &AutomationDraft, current: Option<&Automation>) -> AutomationW
 }
 
 /// `Automation.schedule`: the cron of its first schedule trigger, `""` when it has none (what apps
-/// before 0.9.11 read).
+/// before 0.10.0 read).
 pub fn schedule_of(triggers: &[AutomationTriggerSpec]) -> String {
     let cron = triggers.iter().find_map(|t| match t {
         AutomationTriggerSpec::Schedule { cron } => Some(cron.as_str()),
@@ -362,29 +370,31 @@ pub fn schedule_of(triggers: &[AutomationTriggerSpec]) -> String {
     cron.unwrap_or_default().to_string()
 }
 
-/// Whether a trigger can still start an automation after `after`: a GitHub or an API trigger, a
-/// schedule that fires again, a one-time run ahead.
+/// Whether a trigger can still start an automation after `after`: a GitHub, GitLab or API
+/// trigger, a schedule that fires again, a one-time run ahead.
 pub fn still_fires(triggers: &[AutomationTriggerSpec], after: Millis, tz: &TimeZone) -> bool {
     triggers.iter().any(|t| match t {
         AutomationTriggerSpec::Schedule { cron } => Cron::parse(cron).is_ok_and(|c| c.next_after(after, tz).is_some()),
         AutomationTriggerSpec::Once { at } => *at > after,
-        AutomationTriggerSpec::Github { .. } | AutomationTriggerSpec::Api {} => true,
+        AutomationTriggerSpec::Github { .. } | AutomationTriggerSpec::Gitlab { .. } | AutomationTriggerSpec::Api {} => true,
     })
 }
 
-/// The triggers of a draft from an app before 0.9.11, which knows `schedule` alone: that one
-/// (`""`: none) in place of the saved automation's schedule triggers, its other triggers as saved.
+/// The triggers of a draft from an app before 0.10.0, which knows `schedule` alone: the saved
+/// automation's first schedule trigger (what it showed as `schedule`) becomes that one (`""`:
+/// none), so the same schedule (the card's switch) leaves the triggers as saved; every other
+/// trigger stays as saved, other schedules included, where it was.
 fn legacy_triggers(schedule: &str, current: Option<&Automation>) -> Vec<AutomationTriggerSpec> {
     let cron = schedule.split_whitespace().collect::<Vec<_>>().join(" ");
-    let mut new = (!cron.is_empty()).then_some(AutomationTriggerSpec::Schedule { cron });
+    let mut new = Some((!cron.is_empty()).then_some(AutomationTriggerSpec::Schedule { cron }));
     let mut out = Vec::new();
     for t in current.map(|a| a.triggers.as_slice()).unwrap_or_default() {
         match t {
-            AutomationTriggerSpec::Schedule { .. } => out.extend(new.take()),
+            AutomationTriggerSpec::Schedule { .. } if new.is_some() => out.extend(new.take().flatten()),
             other => out.push(other.clone()),
         }
     }
-    if let Some(s) = new {
+    if let Some(Some(s)) = new {
         out.insert(0, s);
     }
     out
@@ -409,9 +419,13 @@ fn check_trigger(t: &mut AutomationTriggerSpec, now: Millis, tz: &TimeZone) -> R
                 return Err("Pick a date and time for the one-time run.".into());
             }
         }
-        AutomationTriggerSpec::Github { repo, event, actions, filters } => {
+        AutomationTriggerSpec::Github { repo, event, actions, filters, authors } => {
             *repo = repo.as_deref().map(str::trim).filter(|r| !r.is_empty()).map(str::to_string);
-            github::validate(*event, actions, filters).map_err(|e| format!("GitHub trigger: {e}"))?;
+            github::validate(*event, actions, filters, authors).map_err(|e| format!("GitHub trigger: {e}"))?;
+        }
+        AutomationTriggerSpec::Gitlab { repo, event, actions, filters, authors } => {
+            *repo = repo.as_deref().map(str::trim).filter(|r| !r.is_empty()).map(str::to_string);
+            gitlab::validate(*event, actions, filters, authors).map_err(|e| format!("GitLab trigger: {e}"))?;
         }
         AutomationTriggerSpec::Api {} => {}
     }
@@ -420,10 +434,11 @@ fn check_trigger(t: &mut AutomationTriggerSpec, now: Millis, tz: &TimeZone) -> R
 
 /// Checks a draft at `now`; returns the normalized draft, `triggers` always set. `cwd` must be an
 /// existing folder; it is stored with `~` expanded. A `worktreeMode` decides over `worktree`, and
-/// `triggers` over `schedule`, which without them (apps before 0.9.11) is its schedule trigger beside
+/// `triggers` over `schedule`, which without them (apps before 0.10.0) is its schedule trigger beside
 /// `current`'s other triggers ([`legacy_triggers`]); `schedule` becomes its first schedule
 /// trigger's cron. Every cron must fire; one left on with triggers needs one that can still start
-/// it. GitHub triggers' repositories are resolved at save (`github::resolve_repo`).
+/// it. GitHub and GitLab triggers' repositories are resolved at save (`github::resolve_repo`,
+/// `gitlab::resolve_repo`).
 pub fn validate(mut d: AutomationDraft, current: Option<&Automation>, now: Millis, tz: &TimeZone) -> Result<AutomationDraft, String> {
     if let Some(m) = d.worktree_mode {
         d.worktree = m != AutomationWorktreeMode::InPlace;
@@ -500,7 +515,7 @@ pub fn slug(name: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use tf_proto::{AutomationRunStatus, AutomationTrigger, GithubAction, GithubEvent, GithubField, GithubFilter, GithubOp};
+    use tf_proto::{AutomationRunStatus, AutomationTrigger, GithubAction, GithubAuthor, GithubEvent, GithubField, GithubFilter, GithubOp};
 
     fn draft(dir: &Path) -> AutomationDraft {
         AutomationDraft {
@@ -625,9 +640,6 @@ mod tests {
         });
         data.scheduled_through.insert("au1".into(), 1234);
         data.made(made("/wt/automation-nightly-audit", "au1", AutomationWorktreeKind::Dedicated, None));
-        let mut watch = RepoWatch::default();
-        (watch.checked_at, watch.error) = (Some(1_000), Some("gh is not signed in on this host.".into()));
-        data.github.insert("acme/app".into(), watch);
         assert!(data.admit_event("au1", 900));
         for i in 0..(RUN_CAP + 5) {
             data.push_run(run(&format!("r{i}"), "au1"));
@@ -753,7 +765,7 @@ mod tests {
         }
     }
 
-    /// A file from before 0.9.11: an automation's `schedule` becomes its schedule trigger, one
+    /// A file from before 0.10.0: an automation's `schedule` becomes its schedule trigger, one
     /// without a schedule has none. `schedule` follows the first schedule trigger, and watches
     /// never come back from the file.
     #[test]
@@ -782,19 +794,25 @@ mod tests {
         assert!(back.github.is_empty() && back.event_runs.is_empty());
     }
 
-    /// An app before 0.9.11 sends `schedule` alone: it takes the place of the schedule triggers
+    /// An app before 0.10.0 sends `schedule` alone: it takes the place of the schedule triggers
     /// (`""`: none), and the automation's other triggers stay as saved, where they were.
     #[test]
     fn older_apps_drafts_keep_the_other_triggers() {
         use AutomationTriggerSpec as T;
-        let gh = T::Github { repo: Some("acme/app".into()), event: GithubEvent::PullRequest, actions: vec![GithubAction::ReadyForReview], filters: vec![] };
+        let gh = T::Github { repo: Some("acme/app".into()), event: GithubEvent::PullRequest, actions: vec![GithubAction::ReadyForReview], filters: vec![], authors: vec![] };
         let saved = automation(
             "au1",
             true,
             vec![gh.clone(), T::Schedule { cron: "0 3 * * *".into() }, T::Api {}, T::Schedule { cron: "0 4 * * *".into() }, T::Once { at: 9 }],
         );
-        assert_eq!(legacy_triggers(" 0  9 * * * ", Some(&saved)), [gh.clone(), T::Schedule { cron: "0 9 * * *".into() }, T::Api {}, T::Once { at: 9 }]);
-        assert_eq!(legacy_triggers("", Some(&saved)), [gh, T::Api {}, T::Once { at: 9 }], "no schedule: none, the rest kept");
+        let four = T::Schedule { cron: "0 4 * * *".into() };
+        assert_eq!(
+            legacy_triggers(" 0  9 * * * ", Some(&saved)),
+            [gh.clone(), T::Schedule { cron: "0 9 * * *".into() }, T::Api {}, four.clone(), T::Once { at: 9 }],
+            "the first schedule (the one it showed) changes; the second stays"
+        );
+        assert_eq!(legacy_triggers(" 0 3  * * *", Some(&saved)), saved.triggers, "its own schedule back (the card's switch): nothing changes");
+        assert_eq!(legacy_triggers("", Some(&saved)), [gh, T::Api {}, four, T::Once { at: 9 }], "no schedule: the first one goes, the rest is kept");
         let unscheduled = automation("au2", true, vec![T::Api {}]);
         assert_eq!(legacy_triggers("@daily", Some(&unscheduled)), [T::Schedule { cron: "@daily".into() }, T::Api {}]);
         assert_eq!(legacy_triggers("@daily", None), [T::Schedule { cron: "@daily".into() }], "a new automation");
@@ -803,6 +821,39 @@ mod tests {
         let both = automation("au3", true, vec![T::Schedule { cron: "0 3 * * *".into() }, T::Api {}]);
         let d = validate(AutomationDraft { id: Some("au3".into()), schedule: String::new(), ..draft(dir.path()) }, Some(&both), 1_000, &TimeZone::UTC).unwrap();
         assert_eq!((d.schedule.as_str(), d.triggers), ("", Some(vec![T::Api {}])));
+    }
+
+    /// A 0.9.10 app pauses an automation with two schedules and an API trigger: its draft has the
+    /// first schedule alone, and every trigger stays as saved.
+    #[test]
+    fn an_older_apps_switch_never_drops_a_schedule() {
+        use AutomationTriggerSpec as T;
+        let dir = tempfile::tempdir().unwrap();
+        let triggers = vec![T::Schedule { cron: "0 3 * * *".into() }, T::Schedule { cron: "0 15 * * *".into() }, T::Api {}];
+        let saved = automation("au1", true, triggers.clone());
+        assert_eq!(saved.schedule, "0 3 * * *", "what the older app reads");
+        let paused = AutomationDraft { id: Some("au1".into()), enabled: false, schedule: saved.schedule.clone(), ..draft(dir.path()) };
+        let d = validate(paused, Some(&saved), 1_000, &TimeZone::UTC).unwrap();
+        assert_eq!((d.schedule.as_str(), d.triggers), ("0 3 * * *", Some(triggers)));
+    }
+
+    /// The shared history keeps 100 runs, but never pushes out an automation's newest one: an
+    /// automation whose events start many runs leaves a daily one's last run on its card. A deleted
+    /// automation's runs age out.
+    #[test]
+    fn the_history_keeps_each_automations_newest_run() {
+        let mut data = StoreData { automations: vec![automation("daily", true, vec![]), automation("busy", true, vec![])], ..Default::default() };
+        data.push_run(AutomationRun { at: 1, ..run("d1", "daily") });
+        data.push_run(AutomationRun { at: 2, ..run("x1", "gone") });
+        for i in 0..(RUN_CAP + 30) {
+            data.push_run(AutomationRun { at: 10 + i as Millis, ..run(&format!("b{i}"), "busy") });
+        }
+        assert_eq!(data.runs.len(), RUN_CAP);
+        assert_eq!(data.last_run("daily").map(|r| r.id.as_str()), Some("d1"), "the daily automation's last run stays");
+        assert_eq!(data.runs.last().map(|r| r.id.as_str()), Some("d1"), "where it was: the oldest");
+        assert!(data.last_run("gone").is_none(), "a deleted automation's runs age out");
+        assert_eq!(data.runs[0].id, format!("b{}", RUN_CAP + 29));
+        assert_eq!(data.runs.iter().filter(|r| r.automation_id == "busy").count(), RUN_CAP - 1);
     }
 
     /// A newer app's triggers decide over `schedule`; every cron must fire, and an automation left
@@ -891,31 +942,33 @@ mod tests {
     #[test]
     fn watched_repositories_and_their_checks() {
         use AutomationTriggerSpec as T;
-        let gh = |repo: Option<&str>, event: GithubEvent| T::Github { repo: repo.map(str::to_string), event, actions: vec![], filters: vec![] };
+        let gh = |repo: Option<&str>, event: GithubEvent| T::Github { repo: repo.map(str::to_string), event, actions: vec![], filters: vec![], authors: vec![] };
         let automations = vec![
             automation("au1", true, vec![gh(Some("acme/app"), GithubEvent::PullRequest), gh(Some("acme/app"), GithubEvent::Release), T::Api {}]),
             automation("au2", true, vec![gh(Some("acme/app"), GithubEvent::Issue), gh(Some("acme/lib"), GithubEvent::PullRequest), gh(None, GithubEvent::Issue)]),
             automation("au3", false, vec![gh(Some("acme/off"), GithubEvent::Issue)]),
         ];
         let mut data = StoreData { automations, ..Default::default() };
-        let repos = data.watched_repos();
+        let repos = data.watched_repos(Forge::Github);
         assert_eq!(repos.keys().map(String::as_str).collect::<Vec<_>>(), ["acme/app", "acme/lib"], "a paused automation's repository needs no watch");
         assert_eq!(repos["acme/app"], Kinds { pulls: true, issues: true, releases: true });
         assert_eq!(repos["acme/lib"], Kinds::of(GithubEvent::PullRequest));
-        let mut watch = RepoWatch::default();
-        (watch.checked_at, watch.error) = (Some(5), Some("gh is not signed in on this host.".into()));
-        data.github.insert("acme/app".into(), watch);
-        let checked = GithubWatch { repo: "acme/app".into(), checked_at: Some(5), error: Some("gh is not signed in on this host.".into()) };
-        assert_eq!(data.watches_of(&data.automations[1]), [checked.clone(), GithubWatch { repo: "acme/lib".into(), checked_at: None, error: None }]);
-        assert_eq!(data.watches_of(&data.automations[0]), [checked], "one entry per repository");
-
-        // `@me` on a repository: its changes need gh's login before they match.
-        assert!(!data.wants_me("acme/app"));
-        let me = GithubFilter { field: GithubField::Reviewers, op: GithubOp::OneOf, values: vec!["octocat".into(), " @Me ".into()] };
-        data.automations[2].triggers = vec![T::Github { repo: Some("acme/lib".into()), event: GithubEvent::PullRequest, actions: vec![], filters: vec![me] }];
-        assert!(!data.wants_me("acme/lib"), "a paused automation's filter needs nothing");
         data.automations[2].enabled = true;
-        assert!(data.wants_me("acme/lib") && !data.wants_me("acme/app"));
+        assert!(data.watched_repos(Forge::Github).contains_key("acme/off"));
+    }
+
+    /// A GitHub trigger's author filter is checked with the rest: releases take none.
+    #[test]
+    fn a_release_trigger_takes_no_author_filter() {
+        use AutomationTriggerSpec as T;
+        let dir = tempfile::tempdir().unwrap();
+        let release = T::Github { repo: Some("acme/app".into()), event: GithubEvent::Release, actions: vec![], filters: vec![], authors: vec![GithubAuthor::WriteAccess] };
+        let err = validate(AutomationDraft { triggers: Some(vec![release]), ..draft(dir.path()) }, None, 1_000, &TimeZone::UTC).unwrap_err();
+        assert_eq!(err, "GitHub trigger: Releases take no author filter: only people with write access publish them.");
+        let me = GithubFilter { field: GithubField::Reviewers, op: GithubOp::OneOf, values: vec!["octocat".into(), " @Me ".into()] };
+        assert!(github::uses_me(&[me]), "a login filter on @me needs gh's login");
+        let text = GithubFilter { field: GithubField::Title, op: GithubOp::Contains, values: vec!["@me".into()] };
+        assert!(!github::uses_me(&[text]), "a title's @me is just text");
     }
 
     /// Every worktree an automation made stays recorded past the capped history and past the

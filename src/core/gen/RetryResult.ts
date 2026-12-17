@@ -6,7 +6,8 @@ import type { RetryVia } from "./RetryVia";
  */
 export type RetryResult = { 
 /**
- * A retry started (`via: command`: `/retry` was submitted). False: the agent is busy, or
- * its last turn neither failed nor was stopped.
+ * A retry started (`via: command`: `/retry` was submitted; `via: request`: the request in
+ * flight is sent again). False: the agent is busy, or its last turn neither failed nor
+ * was stopped.
  */
 started: boolean, via: RetryVia, };

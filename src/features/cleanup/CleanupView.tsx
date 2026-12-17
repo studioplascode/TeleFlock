@@ -1,6 +1,7 @@
 import { FolderGit2, HardDrive, RotateCw, Server, Sparkles, Trash2, WifiOff } from "lucide-react";
 import { type ReactNode, useEffect, useState } from "react";
 import { navigate, useCore, useHostIds, useHostState, useHosts } from "@/core";
+import { forgeWords } from "@/core/forge";
 import type { CleanupOwner, CleanupRepo, CleanupWorktree } from "@/core/gen";
 import { formatBytes } from "@/core/upload";
 import { Button, EmptyState, IconButton, PageHeader, SegmentedControl, Select, Skeleton, Spinner, Tile, Tooltip, cn, formatAge, useIsMobile, useNow } from "@/design";
@@ -9,18 +10,20 @@ import { ChatCleanup } from "@/features/chats/ChatCleanup";
 import { HostPicker } from "@/features/dispatch/RepoBar";
 import { MobileHeader } from "@/features/shell/MobileHeader";
 import { tildify } from "@/features/workspace/shared/paths";
-import { removeMany, removeOne } from "./actions";
+import { deleteAll, removeMany, removeOne } from "./actions";
 import { AgentSection } from "./AgentSection";
 import { AutomationSection } from "./AutomationSection";
 import { backgroundNote, followsScan } from "./background";
-import { type BulkKind, STALE_DAYS, bulkSet, classify, sortForPage, staleCutoff, totals } from "./classify";
+import { type BulkKind, STALE_DAYS, bulkSet, classify, repoForge, sortForPage, staleCutoff, totals } from "./classify";
+import { type DeleteAllOutcome, deletesAll } from "./deleteAll";
+import { DeleteAllButton, DeleteAllResults } from "./DeleteAllDialogs";
 import { type AgentGroup, type AutomationGroup, groupByAutomation, groupByOwner, ownerLabel } from "./groups";
 import { diskLevel } from "./disk";
 import { IdleShellsSection } from "./IdleShellsSection";
 import { StorageSection } from "./StorageSection";
 import { type CleanupGrouping, useCleanupPrefs } from "./store";
 import { useCleanupReport, useCleanupStorage } from "./useCleanup";
-import { WorktreeRow } from "./WorktreeRow";
+import { WorktreeRow, useRepoForge } from "./WorktreeRow";
 
 /** Free space of the host's home file system, with the low-disk level's tone. */
 function DiskTile({ hostId }: { hostId: string }) {
@@ -86,6 +89,10 @@ function RepoSection({
   staleDays,
   removing,
   onDelete,
+  onDeleteAll,
+  allProgress,
+  allOff,
+  disabled,
   wait,
   forgetOff,
 }: {
@@ -98,6 +105,14 @@ function RepoSection({
   staleDays: number;
   removing: ReadonlySet<string>;
   onDelete(w: CleanupWorktree): void;
+  /** "Delete all": every linked worktree of the repository, whatever its state. */
+  onDeleteAll(): void;
+  /** Its progress ("Checking…", "Removing 2/5…"). */
+  allProgress: string | null;
+  /** Why "Delete all" is off: the host's tf-hostd predates it. */
+  allOff?: string;
+  /** Another bulk removal runs, or the report is not the host's current one yet. */
+  disabled: boolean;
   /** Why its rows' Delete waits. */
   wait?: string;
   /** Why its rows' Forget is off: the host's tf-hostd predates `forget`. */
@@ -106,6 +121,8 @@ function RepoSection({
   const agentIds = useCore((s) => (s.hosts[hostId]?.state.agents ?? []).map((a) => a.id).join("\n"));
   const live = new Set(agentIds.split("\n"));
   const bytes = repo.worktrees.reduce((n, w) => n + (w.size ?? 0), 0);
+  // a GitLab repository's merge requests ("merge requests unknown (glab … is missing on this host)")
+  const words = forgeWords(repoForge(repo, useRepoForge(hostId, repo.root)));
   return (
     <section aria-label={repo.name} className="flex flex-col gap-2">
       <div className="flex min-w-0 flex-wrap items-baseline gap-x-2 gap-y-0.5 px-1">
@@ -116,8 +133,11 @@ function RepoSection({
         <span className="ml-auto text-2xs text-mute">
           {repo.worktrees.length} worktree{repo.worktrees.length === 1 ? "" : "s"}
           {bytes > 0 && ` · ${formatBytes(bytes)}`}
-          {repo.prError && ` · pull requests unknown (${repo.prError})`}
+          {repo.prError && ` · ${words.noun}s unknown (${repo.prError})`}
         </span>
+        {repo.worktrees.length > 0 && (
+          <DeleteAllButton count={repo.worktrees.length} progress={allProgress} disabled={disabled} off={allOff} onRun={onDeleteAll} />
+        )}
       </div>
       {repo.error ? (
         <Tile className="px-4 py-3 text-xs text-error/90">{repo.error}</Tile>
@@ -181,9 +201,17 @@ export function CleanupView({ hostId: routeHost }: { hostId?: string }) {
   const q = useCleanupReport(hostId);
   const storage = useCleanupStorage(hostId);
   const now = useNow(60_000);
-  const [removing, setRemoving] = useState<{ hostId?: string; paths: Set<string>; bulk?: { which: BulkKind; group?: string | null; done: number; of: number } }>({
+  // A bulk removal: a tile's, a group's ("cleanable", "automation"), or a group's Delete all ("all", `checking` while
+  // the host says what each worktree is now).
+  const [removing, setRemoving] = useState<{
+    hostId?: string;
+    paths: Set<string>;
+    bulk?: { which: BulkKind | "all"; group?: string | null; done: number; of: number; checking?: boolean };
+  }>({
     paths: new Set(),
   });
+  // The results of the last Delete all, shown until dismissed.
+  const [allDone, setAllDone] = useState<{ hostId: string; about: string; outcome: DeleteAllOutcome } | null>(null);
   const busyPaths = removing.hostId === hostId ? removing.paths : new Set<string>();
   const bulkRun = removing.hostId === hostId ? removing.bulk : undefined;
   // Groups the user opened or closed; the rest follow the page's size (open while it is small).
@@ -206,6 +234,8 @@ export function CleanupView({ hostId: routeHost }: { hostId?: string }) {
   const bulkDisabled = (!q.revalidates && scanning) || !!bulkRun || !!wait;
   // An older tf-hostd knows no `forget`: it would delete a folder that came back instead of forgetting it.
   const forgetOff = q.revalidates ? undefined : `Update TeleFlock on ${hostName} to forget worktrees here: its tf-hostd could delete a folder that came back instead of forgetting it.`;
+  // A group's Delete all needs `cleanup.plan` and `cleanup.remove {discard}` (tf-hostd ≥ 0.10.0).
+  const allOff = q.fresh && !deletesAll(report) ? `Update TeleFlock on ${hostName} to delete a whole group whatever its state.` : undefined;
   // Hosts ≥ 0.9.0 say who each worktree belongs to; older ones are listed by repository only. The worktrees an
   // automation made are listed by automation instead, its own worktree among them.
   const byAgent = groupBy === "agent" && report?.owners !== undefined;
@@ -268,10 +298,31 @@ export function CleanupView({ hostId: routeHost }: { hostId?: string }) {
     if (out) q.reload();
   };
 
+  /**
+   * A group's Delete all (`id`: the group's, `of`: whose worktrees they are, for the confirm). The page refreshes after,
+   * and shows each worktree's result.
+   */
+  const deleteAllOf = async (id: string, of: string, worktrees: CleanupWorktree[]) => {
+    if (!hostId) return;
+    setRemoving({ hostId, paths: new Set(), bulk: { which: "all", group: id, done: 0, of: 0, checking: true } });
+    const out = await deleteAll(hostId, worktrees, {
+      of,
+      home,
+      onChecked: () => setRemoving({ hostId, paths: new Set() }),
+      onProgress: (done, total, paths) => setRemoving({ hostId, paths: new Set(paths), bulk: { which: "all", group: id, done, of: total } }),
+    });
+    setRemoving({ hostId, paths: new Set() });
+    if (out) {
+      setAllDone({ hostId, about: `The worktrees ${of} on ${hostName}.`, outcome: out });
+      q.reload();
+    }
+  };
+
   const hostPicker = hostId && hostIds.length > 1 ? <HostPicker target={hostId} hostIds={hostIds} groups={[]} onChange={pickHost} /> : null;
   const counter = (run: NonNullable<typeof bulkRun>) => `Removing ${Math.min(run.done + 1, run.of)}/${run.of}…`;
   const progress = (which: BulkKind) => (bulkRun?.which === which ? counter(bulkRun) : null);
   const groupProgress = (which: BulkKind, key: string | null) => (bulkRun?.which === which && bulkRun.group === key ? counter(bulkRun) : null);
+  const allProgress = (id: string) => (bulkRun?.which === "all" && bulkRun.group === id ? (bulkRun.checking ? "Checking…" : counter(bulkRun)) : null);
 
   // Nothing to show yet: no report, or the host's first scan has nothing yet.
   const empty = !report || (report.scannedAt === undefined && report.repos.length === 0);
@@ -457,6 +508,9 @@ export function CleanupView({ hostId: routeHost }: { hostId?: string }) {
                   onDelete={(w) => void deleteOne(w)}
                   onClean={() => void cleanAutomation(g)}
                   progress={groupProgress("automation", g.key)}
+                  onDeleteAll={() => void deleteAllOf(key, `of the automation “${g.name}”`, g.items.map((p) => p.worktree))}
+                  allProgress={allProgress(key)}
+                  allOff={allOff}
                   disabled={bulkDisabled}
                   wait={wait}
                   forgetOff={forgetOff}
@@ -466,6 +520,7 @@ export function CleanupView({ hostId: routeHost }: { hostId?: string }) {
             {autoGroups.length > 0 && groups.length > 0 && <h2 className="kicker px-1 pt-1">Agents</h2>}
             {groups.map((g) => {
               const key = g.key ?? "";
+              const all = `agent:${key}`;
               return (
                 <AgentSection
                   key={key}
@@ -481,6 +536,9 @@ export function CleanupView({ hostId: routeHost }: { hostId?: string }) {
                   onDelete={(w) => void deleteOne(w)}
                   onClean={() => void cleanGroup(g)}
                   progress={groupProgress("cleanable", g.key)}
+                  onDeleteAll={() => void deleteAllOf(all, g.key === null ? "no agent worked in" : `of ${ownerLabel(g.owner)}`, g.items.map((p) => p.worktree))}
+                  allProgress={allProgress(all)}
+                  allOff={allOff}
                   disabled={bulkDisabled}
                   wait={wait}
                   forgetOff={forgetOff}
@@ -500,6 +558,10 @@ export function CleanupView({ hostId: routeHost }: { hostId?: string }) {
               staleDays={staleDays}
               removing={busyPaths}
               onDelete={(w) => void deleteOne(w)}
+              onDeleteAll={() => void deleteAllOf(`repo:${r.root}`, `of ${r.name}`, r.worktrees)}
+              allProgress={allProgress(`repo:${r.root}`)}
+              allOff={allOff}
+              disabled={bulkDisabled}
               wait={wait}
               forgetOff={forgetOff}
             />
@@ -516,6 +578,10 @@ export function CleanupView({ hostId: routeHost }: { hostId?: string }) {
     <Button variant="secondary" icon={following ? <Spinner /> : <RotateCw />} disabled={following || q.waiting} onClick={q.rescan}>
       {following ? "Scanning…" : "Rescan"}
     </Button>
+  );
+
+  const results = allDone && allDone.hostId === hostId && (
+    <DeleteAllResults outcome={allDone.outcome} about={allDone.about} home={home} onClose={() => setAllDone(null)} />
   );
 
   if (mobile) {
@@ -535,6 +601,7 @@ export function CleanupView({ hostId: routeHost }: { hostId?: string }) {
         />
         {hostPicker && <div className="px-3 pt-1 pb-1">{hostPicker}</div>}
         <div className="flex flex-col gap-3 px-3 pt-1 pb-6">{body}</div>
+        {results}
       </div>
     );
   }
@@ -550,6 +617,7 @@ export function CleanupView({ hostId: routeHost }: { hostId?: string }) {
         className="mb-1"
       />
       {body}
+      {results}
     </div>
   );
 }

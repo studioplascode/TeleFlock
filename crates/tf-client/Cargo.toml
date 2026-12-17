@@ -12,6 +12,10 @@ build = "build.rs"
 # Without it a recording's voice and transcript are `unavailable`. The desktop app and lab
 # devservers turn it on.
 voice = ["dep:tf-dictation"]
+# Tailscale in TeleFlock (tailnet.rs): opens the app's own Tailscale node (tf-transport
+# `tailnet::EmbeddedNode`). The Android app turns it on; without it `tailnet.*` reports the node
+# unavailable.
+tailnet = ["tf-transport/tailnet"]
 
 [dependencies]
 tf-proto = { path = "../tf-proto" }
@@ -43,6 +47,9 @@ rustls = { version = "0.23", default-features = false, features = ["ring", "std"
 webpki-roots = "1"
 zip = { version = "9", default-features = false, features = ["deflate-flate2-zlib-rs"] }
 dirs = "7"
+# Extensions from the Chrome Web Store (browser/extensions.rs): the publisher's RSA signature of a
+# package (already in the build through rustls).
+ring = "0.17"
 
 [target.'cfg(unix)'.dependencies]
 # The browser process: SIGTERM, its process group, and the parent-death signal (Linux).
@@ -59,6 +66,8 @@ zstd = "0.14"
 
 [dev-dependencies]
 tempfile = "3"
+# A fake Tailscale node (tailnet.rs tests) implements tf-transport's async traits.
+async-trait = "0.1.89"
 # Paused clock (`start_paused`) for the link's ping-rule test.
 tokio = { version = "1", features = ["test-util"] }
 # tests/host_key.rs reuses tf-transport's in-process SSH server (tests/support).

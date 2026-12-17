@@ -8,6 +8,8 @@ import { browserCall, cancelInstall, chooseOwnBrowser, ownBrowserLabel, startBro
 import { AgentBar } from "./AgentBar";
 import { browserController, type Surface, useBrowserUi } from "./controller";
 import { Downloads } from "./Downloads";
+import { AddExtensionDialog, ExtensionPopupOverlay } from "./Extensions";
+import { openAddDialog } from "./extensionState";
 import { type ChromeAction, nextZoom } from "./input";
 import { groupTabs, ownerOf, userDrives } from "./owners";
 import { ChooserBar, CrashedNotice, DialogOverlay, WatchOnly } from "./PageOverlays";
@@ -82,6 +84,14 @@ function Running({ status, mode, agentKey, fullscreen, onFullscreen }: { status:
   const dialog = active ? dialogs[active.id] : undefined;
   const zoom = useBrowserUi((s) => (active ? (s.zoom[active.id] ?? 1) : 1));
   const stale = useBrowserUi((s) => !!active && s.staleFrame === active.id);
+  const storeInstall = useBrowserUi((s) => s.storeInstall);
+
+  // The Chrome Web Store's own "Add to Chrome": the same Add dialog, on that extension.
+  useEffect(() => {
+    if (!storeInstall) return;
+    ctl.takeStoreInstall();
+    openAddDialog(storeInstall.id, "store");
+  }, [storeInstall, ctl]);
 
   const onChrome = (action: ChromeAction) => {
     const id = active?.id;
@@ -155,10 +165,12 @@ function Running({ status, mode, agentKey, fullscreen, onFullscreen }: { status:
             {dialog && <DialogOverlay dialog={dialog} drives={drives} agentName={owner.kind === "agent" ? owner.agentName : undefined} />}
             {chooser?.tabId === active.id && drives && <ChooserBar chooser={chooser} />}
             {owner.kind === "agent" && !drives && <WatchOnly tabId={active.id} owner={owner} />}
+            <ExtensionPopupOverlay onChrome={onChrome} />
           </>
         )}
       </div>
       <Downloads compact={compact} />
+      <AddExtensionDialog />
     </>
   );
 }

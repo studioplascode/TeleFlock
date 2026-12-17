@@ -1,0 +1,7 @@
+- Signing into localhost:8443
+Failed opening a browser at https://localhost:8443/oauth/authorize?client_id=0123456789abcdef&code_challenge=_pOSepum5VZnBNuOPJBzmyztdJYUDIlraR8WXPAlRx8&code_challenge_method=S256&redirect_uri=http%3A%2F%2Flocalhost%3A7171%2Fauth%2Fredirect&response_type=code&scope=openid+profile+read_user+write_repository+api&state=P_RUBF5C0LQe8dER0wq76g7tVPDWBJCCtxN-RusZgLc
+Encountered error: exit status 1
+Try entering the URL in your browser manually.
+✓ Logged in as lab-user
+✓ Configuration saved to /home/u/.config/glab-cli/config.yml
+  - Host: localhost:8443

@@ -16,21 +16,22 @@ export interface AskCountdownProps {
 
 /**
  * Decide for me on the sunset ask card (desktop and phone): one line saying what it picks and when
- * ("auto-picks ★ Use SQLite in 12:40", "… when no app is connected · 25:00 left") with Cancel, +10 min
- * and +1 h; once cancelled "Won't auto-pick this question" with Restart (the policy's whole wait); no
- * buttons while it picks. The buttons are off while a call is on its way and handle no keys: 1–9 and
- * Enter stay the card's. Static; the second clock only while it counts down (`useCountdown`).
+ * ("auto-picks ★ Use SQLite in 12:40", "… when no app is connected · 25:00 left"), or for a request it
+ * declines once nobody could be reached ("declines it when no app is connected · 20:00 left"), with
+ * Cancel, +10 min and +1 h; once cancelled "Won't auto-pick this question" with Restart (the policy's
+ * whole wait); no buttons while it picks. The buttons are off while a call is on its way and handle no
+ * keys: 1–9 and Enter stay the card's. Static; the second clock only while it counts down (`useCountdown`).
  */
 export function AskCountdown({ agentKey, requestId, compact = false }: AskCountdownProps) {
   const cd = useCountdown(agentKey);
   if (!cd || cd.countdown.requestId !== requestId) return null;
-  return <Strip agentKey={agentKey} requestId={requestId} view={cd.view} compact={compact} />;
+  return <Strip agentKey={agentKey} requestId={requestId} view={cd.view} decline={cd.countdown.decline === true} compact={compact} />;
 }
 
-function Strip({ agentKey, requestId, view, compact }: { agentKey: string; requestId: string; view: CountdownView; compact: boolean }) {
+function Strip({ agentKey, requestId, view, decline, compact }: { agentKey: string; requestId: string; view: CountdownView; decline: boolean; compact: boolean }) {
   const afterSecs = useCore((s) => s.agents[agentKey]?.autoAnswer?.policy.afterSecs);
   const pending = useAutoAnswerPending(agentKey);
-  const actions = countdownActions(view.phase, afterSecs);
+  const actions = countdownActions(view.phase, afterSecs, decline);
   const Icon = view.phase === "cancelled" ? TimerOff : Timer;
   return (
     <div

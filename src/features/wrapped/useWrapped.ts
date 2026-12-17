@@ -4,7 +4,7 @@ import type { WrappedReport } from "@/core/gen";
 import { isWindowActive, onWindowActive } from "@/design";
 import { hourOffset, type Week } from "./model";
 
-/** While a host still asks git or GitHub, ask it again this often … */
+/** While a host still asks git, GitHub or GitLab, ask it again this often … */
 const PENDING_EVERY_MS = 3_000;
 /** … and while omp's index syncs (a first sync on a busy host takes minutes). */
 const INDEXING_EVERY_MS = 20_000;
@@ -20,7 +20,7 @@ export interface HostAnswer {
 /**
  * `host.wrapped` from every online host in view for `week`: asked once per (hosts, week, `nonce`),
  * then again while a host is still gathering (only while the window is active). `nonce > 0` asks
- * the hosts to look at git and GitHub again.
+ * the hosts to look at git, GitHub and GitLab again.
  */
 export function useWrapped(hostIds: readonly string[], week: Week, nonce: number): { answers: HostAnswer[]; loading: boolean } {
   const online = useHosts((s) => hostIds.filter((id) => s.status[id]?.phase === "online").join("|"));

@@ -43,6 +43,7 @@ export const TRIGGER_LABEL: Record<AutomationTrigger, string> = {
   catchUp: "Catch-up",
   once: "One time",
   github: "GitHub",
+  gitlab: "GitLab",
   api: "API",
 };
 

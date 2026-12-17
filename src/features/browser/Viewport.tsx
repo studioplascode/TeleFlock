@@ -26,35 +26,43 @@ function keyLike(e: KeyboardEvent): KeyLike {
 }
 
 interface ViewportProps {
+  /** The tab shown, or an extension's popup (its page target). */
   tabId: string;
   /** The user may drive this tab (their own, or an agent's they took over). */
   drives: boolean;
   /** The browser chrome's own shortcuts (address bar, tabs, reload, zoom). */
   onChrome(action: ChromeAction): void;
-  /** Size of the drawing area, CSS px (the controller lays the user's pages out for it). */
-  onSize(size: { width: number; height: number; dpr: number }): void;
+  /** Size of the drawing area, CSS px (the controller lays the user's pages out for it; a popup lays itself out). */
+  onSize?(size: { width: number; height: number; dpr: number }): void;
+  /** Esc closes what this shows (an extension's popup) instead of reaching its page. */
+  onEscape?(): void;
+  /** Keys go here from the start (an extension's popup, as Chrome focuses it). */
+  autoFocus?: boolean;
   /** The picture is from before the page changed: the loading state until a new frame comes. */
   stale?: boolean;
+  /** What shows until the first frame. */
+  loading?: string;
   className?: string;
 }
 
 /**
- * The shown tab: its screencast drawn into a canvas, and the user's mouse, wheel, keys, text,
- * composition and paste forwarded to the page. A hidden textarea holds keyboard focus (so IME
- * and paste work as in any text field) at the last click, where an IME draws its candidates.
+ * The shown tab (or an extension's popup): its screencast drawn into a canvas, and the user's
+ * mouse, wheel, keys, text, composition and paste forwarded to the page. A hidden textarea holds
+ * keyboard focus (so IME and paste work as in any text field) at the last click, where an IME
+ * draws its candidates.
  */
-export function Viewport({ tabId, drives, onChrome, onSize, stale, className }: ViewportProps) {
+export function Viewport({ tabId, drives, onChrome, onSize, onEscape, autoFocus, stale, loading = "Loading the page…", className }: ViewportProps) {
   const boxRef = useRef<HTMLDivElement>(null);
   const canvasRef = useRef<HTMLCanvasElement>(null);
   const keysRef = useRef<HTMLTextAreaElement>(null);
-  const cursor = useBrowserUi((s) => s.cursor);
+  const cursor = useBrowserUi((s) => (s.cursorTab === tabId ? s.cursor : "default"));
   const [hasFrame, setHasFrame] = useState(false);
   const [focused, setFocused] = useState(false);
-  const live = useRef({ tabId, drives, onChrome, onSize });
+  const live = useRef({ tabId, drives, onChrome, onSize, onEscape });
   /** Client point → page mapping of the frame on screen (null before the first frame). */
   const mapRef = useRef<() => PageMap | null>(() => null);
   useEffect(() => {
-    live.current = { tabId, drives, onChrome, onSize };
+    live.current = { tabId, drives, onChrome, onSize, onEscape };
   });
 
   // Frames: decode the newest, draw it when the display paints, then let the browser send the next.
@@ -98,6 +106,8 @@ export function Viewport({ tabId, drives, onChrome, onSize, stale, className }: 
       const frame = pending;
       pending = null;
       if (!frame || drawing) return;
+      // Another tab is shown since this frame came.
+      if (frame.tabId !== live.current.tabId) return frame.ack();
       drawing = true;
       decodeFrame(frame.data)
         .then((img) => {
@@ -124,20 +134,19 @@ export function Viewport({ tabId, drives, onChrome, onSize, stale, className }: 
         });
     };
 
-    const unsubscribe = browserController().onFrame((f) => {
-      if (f.tabId !== live.current.tabId) {
-        f.ack();
-        return;
-      }
-      // A newer frame replaces one not drawn yet: that one is done with.
-      pending?.ack();
-      pending = f;
-      if (!raf && !drawing) raf = requestAnimationFrame(draw);
-    });
+    const unsubscribe = browserController().onFrame(
+      () => live.current.tabId,
+      (f) => {
+        // A newer frame replaces one not drawn yet: that one is done with.
+        pending?.ack();
+        pending = f;
+        if (!raf && !drawing) raf = requestAnimationFrame(draw);
+      },
+    );
 
     const ro = new ResizeObserver(() => {
       const { rect, dpr } = layout();
-      live.current.onSize({ width: Math.round(rect.width), height: Math.round(rect.height), dpr });
+      live.current.onSize?.({ width: Math.round(rect.width), height: Math.round(rect.height), dpr });
       if (last && map) {
         const r = box.getBoundingClientRect();
         map = { ...map, image: containRect({ left: r.left, top: r.top, width: r.width, height: r.height }, map.page.width, map.page.height) };
@@ -166,6 +175,10 @@ export function Viewport({ tabId, drives, onChrome, onSize, stale, className }: 
   useEffect(() => {
     setHasFrame(false);
   }, [tabId]);
+
+  useEffect(() => {
+    if (autoFocus) keysRef.current?.focus({ preventScroll: true });
+  }, [autoFocus, tabId]);
 
   // Mouse and wheel.
   useEffect(() => {
@@ -274,8 +287,14 @@ export function Viewport({ tabId, drives, onChrome, onSize, stale, className }: 
       keys.value = "";
     };
     const onKeyDown = (e: KeyboardEvent) => {
-      const { tabId: id, drives } = live.current;
+      const { tabId: id, drives, onEscape } = live.current;
       const k = keyLike(e);
+      if (onEscape && k.key === "Escape" && !k.isComposing) {
+        e.preventDefault();
+        e.stopPropagation();
+        onEscape();
+        return;
+      }
       const route = routeKey(k, isMac);
       if (route.kind === "ime") return;
       if (route.kind === "app") return;
@@ -387,7 +406,7 @@ export function Viewport({ tabId, drives, onChrome, onSize, stale, className }: 
         className="pointer-events-none absolute size-px resize-none overflow-hidden border-0 bg-transparent p-0 text-transparent caret-transparent opacity-0 outline-none"
         style={{ left: 0, top: 0 }}
       />
-      {(!hasFrame || stale) && <div className="absolute inset-0 grid place-items-center bg-tile-1 text-sm text-mute">Loading the page…</div>}
+      {(!hasFrame || stale) && <div className="absolute inset-0 grid place-items-center bg-tile-1 text-sm text-mute">{loading}</div>}
     </div>
   );
 }

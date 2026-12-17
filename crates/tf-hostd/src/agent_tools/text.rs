@@ -50,6 +50,17 @@ pub fn tokens(n: u64) -> String {
     }
 }
 
+/// An agent's context use for the board's text. omp's window for a model can be smaller than what the
+/// provider really takes, so `tokens` may exceed `window` (omp's own share is then above 100 %): no
+/// percentage then, only the token count, as the app's meters show it.
+fn context_text(c: &tf_proto::model::ContextUsage) -> String {
+    match c.window {
+        0 => format!("context {} tokens (omp does not know the model's window)", tokens(c.tokens)),
+        w if c.tokens > w => format!("context {} tokens (more than the {} omp lists for the model, so its window is too small there)", tokens(c.tokens), tokens(w)),
+        w => format!("context {:.0}% of {}", c.pct, tokens(w)),
+    }
+}
+
 /// Where an agent stands on the board, in the board's words.
 pub fn column_word(a: &Agent) -> &'static str {
     if a.parked.as_ref().is_some_and(|p| p.ended.is_some()) {
@@ -157,7 +168,7 @@ pub fn agent_detail(a: &Agent, ws: Option<&Workspace>, me: &str, now: Millis, tz
             line.push_str(&format!(" · thinking {}", serde_json::to_value(t).ok().and_then(|v| v.as_str().map(str::to_owned)).unwrap_or_default()));
         }
         if let Some(c) = &o.context {
-            line.push_str(&format!(" · context {:.0}% of {}", c.pct, tokens(c.window)));
+            line.push_str(&format!(" · {}", context_text(c)));
         }
         if let Some(c) = &o.cost {
             line.push_str(&format!(" · spent {}", usd(c.usd)));
@@ -237,7 +248,9 @@ fn mode_words(a: &Automation) -> String {
     }
 }
 
-/// What starts an automation: its triggers joined by `; `, "only Run now" without one.
+/// What starts an automation: its triggers joined by `; `, which no trigger's own words hold but
+/// in the quoted values of a GitHub trigger's filters (`github::trigger_words`); "only Run now"
+/// without one.
 pub fn triggers_words(triggers: &[AutomationTriggerSpec], now: Millis, tz: &TimeZone) -> String {
     if triggers.is_empty() {
         return "only Run now".into();
@@ -250,7 +263,12 @@ pub fn triggers_words(triggers: &[AutomationTriggerSpec], now: Millis, tz: &Time
                 None => format!("`{cron}`"),
             },
             AutomationTriggerSpec::Once { at } => format!("once {}", clock(*at, now, tz)),
-            AutomationTriggerSpec::Github { repo, event, actions, filters } => format!("GitHub: {}", crate::automations::github::trigger_words(repo.as_deref(), *event, actions, filters)),
+            AutomationTriggerSpec::Github { repo, event, actions, filters, authors } => {
+                format!("GitHub: {}", crate::automations::github::trigger_words(repo.as_deref(), *event, actions, filters, authors))
+            }
+            AutomationTriggerSpec::Gitlab { repo, event, actions, filters, authors } => {
+                format!("GitLab: {}", crate::automations::gitlab::trigger_words(repo.as_deref(), *event, actions, filters, authors))
+            }
             AutomationTriggerSpec::Api {} => "tf-hostd fire".into(),
         })
         .collect();
@@ -420,6 +438,16 @@ mod tests {
     }
 
     #[test]
+    fn context_over_omps_window_is_tokens_not_a_share() {
+        use tf_proto::model::ContextUsage;
+        let c = |tokens, window, pct| ContextUsage { tokens, window, pct };
+        assert_eq!(context_text(&c(68_000, 272_000, 25.0)), "context 25% of 272k");
+        assert_eq!(context_text(&c(272_000, 272_000, 100.0)), "context 100% of 272k");
+        assert_eq!(context_text(&c(376_242, 272_000, 138.3)), "context 376k tokens (more than the 272k omp lists for the model, so its window is too small there)");
+        assert_eq!(context_text(&c(12_400, 0, 0.0)), "context 12k tokens (omp does not know the model's window)");
+    }
+
+    #[test]
     fn clock_is_short_today_and_dated_further_away() {
         let tz = TimeZone::UTC;
         let now = 1_765_116_000_000; // 2025-12-07 14:00 UTC (a Sunday)
@@ -432,7 +460,7 @@ mod tests {
 
     #[test]
     fn an_automation_lists_every_trigger_it_has() {
-        use tf_proto::{GithubAction, GithubEvent, GithubField, GithubFilter, GithubOp};
+        use tf_proto::{GithubAction, GithubEvent, GithubField, GithubFilter, GithubOp, GitlabAccess};
         let tz = TimeZone::UTC;
         let now = 1_765_116_000_000; // 2025-12-07 14:00 UTC (a Sunday)
         let filter = |field, values: &[&str]| GithubFilter { field, op: GithubOp::Equals, values: values.iter().map(|v| v.to_string()).collect() };
@@ -444,18 +472,27 @@ mod tests {
                 event: GithubEvent::PullRequest,
                 actions: vec![GithubAction::ReadyForReview],
                 filters: vec![filter(GithubField::Author, &["mara-lind"]), filter(GithubField::Reviewers, &["@me"])],
+                authors: vec![],
             },
-            AutomationTriggerSpec::Github { repo: None, event: GithubEvent::Issue, actions: vec![], filters: vec![] },
+            AutomationTriggerSpec::Github { repo: None, event: GithubEvent::Issue, actions: vec![], filters: vec![], authors: vec![] },
             AutomationTriggerSpec::Api {},
+            AutomationTriggerSpec::Gitlab {
+                repo: Some("demo/tools/omp-plugins".into()),
+                event: GithubEvent::PullRequest,
+                actions: vec![GithubAction::Opened],
+                filters: vec![],
+                authors: vec![GitlabAccess::Maintainer, GitlabAccess::Developer],
+            },
         ];
         let words = triggers_words(&triggers, now, &tz);
         let parts: Vec<&str> = words.split("; ").collect();
+        assert_eq!(parts.len(), 6, "one part per trigger: {words}");
         assert!(parts[0].starts_with("`0 9 * * 1-5` ("), "{words}");
         assert_eq!(parts[1], "once Mon 14:00");
-        assert_eq!(parts[2], "GitHub: Pull requests of demo/teleflock: ready for review");
-        assert_eq!(parts[3], "Author equals mara-lind, Reviewers equals @me");
-        assert_eq!(parts[4], "GitHub: Issues of the folder's GitHub repository: any action");
-        assert_eq!(parts[5], "tf-hostd fire");
+        assert_eq!(parts[2], r#"GitHub: Pull requests of demo/teleflock when ready for review, from anyone, where Author equals "mara-lind" and Reviewers equals "@me""#);
+        assert_eq!(parts[3], "GitHub: Issues of the folder's GitHub repository on any action, from anyone");
+        assert_eq!(parts[4], "tf-hostd fire");
+        assert_eq!(parts[5], "GitLab: Merge requests of demo/tools/omp-plugins when opened, from maintainers or developers");
         assert_eq!(triggers_words(&[], now, &tz), "only Run now");
     }
 }

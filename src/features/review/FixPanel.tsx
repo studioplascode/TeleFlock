@@ -1,6 +1,7 @@
 import { Check, GitPullRequestArrow, TriangleAlert, Wand2, X } from "lucide-react";
 import { type ReactNode, useEffect } from "react";
 import { agentKey, navigate, useAgent, useHostState, useSuccessor } from "@/core";
+import { forgeWords, prForge } from "@/core/forge";
 import type { Agent, PrInfo, Workspace } from "@/core/gen";
 import { Button, Elapsed, IconButton, Shimmer, Spinner, Tooltip, cn, useNow } from "@/design";
 import {
@@ -33,11 +34,13 @@ function describePhase(run: FixRun, phase: FixPhase, pr: PrInfo, onto: string): 
   const name = run.agentName;
   const green = run.kind === "green";
   const failed = pr.checks?.failed ?? 0;
+  const words = forgeWords(prForge(pr));
+  const forge = words.name;
   switch (phase) {
     case "resuming":
       return { text: `Resuming ${name}…`, tone: "work" };
     case "sending":
-      return { text: green ? `Sending /green to ${name}…` : `Asking ${name} to rebase onto ${onto}…`, tone: "work" };
+      return { text: green ? (words.forge === "gitlab" ? `Asking ${name} to make the pipeline pass…` : `Sending /green to ${name}…`) : `Asking ${name} to rebase onto ${onto}…`, tone: "work" };
     case "starting":
       return { text: `${name} is starting…`, tone: "work" };
     case "working":
@@ -45,14 +48,14 @@ function describePhase(run: FixRun, phase: FixPhase, pr: PrInfo, onto: string): 
     case "needsYou":
       return { text: `${name} is asking you something`, tone: "warn" };
     case "checksRunning":
-      return { text: `${name} pushed a fix · checks running`, tone: "work" };
+      return { text: `${name} pushed a fix · ${words.forge === "gitlab" ? "pipeline" : "checks"} running`, tone: "work" };
     case "recheck":
-      return { text: "Rebased · GitHub is checking the merge again", tone: "work" };
+      return { text: `Rebased · ${forge} is checking the merge again`, tone: "work" };
     case "done":
       return { text: green ? "All checks pass" : `Up to date with ${onto} · no conflicts`, tone: "ok" };
     case "stopped":
       return {
-        text: green ? `${name} stopped with ${failed} check${failed === 1 ? "" : "s"} still failing` : `${name} stopped, and GitHub still can't merge it`,
+        text: green ? `${name} stopped with ${failed} check${failed === 1 ? "" : "s"} still failing` : `${name} stopped, and ${forge} still can't merge it`,
         tone: "warn",
       };
     case "failed":
@@ -102,8 +105,8 @@ function Offer({ tip, disabled, children }: { tip: ReactNode; disabled: boolean;
 
 /**
  * Pull request stage: "Make it green" while checks fail, "Rebase onto origin/<base> and resolve"
- * while GitHub reports conflicts or the branch behind its base, then the request's progress. The
- * worktree's agent does the work (`fix.ts`); a parked one is resumed first.
+ * while GitHub (or GitLab, for a merge request) reports conflicts or the branch behind its base, then
+ * the request's progress. The worktree's agent does the work (`fix.ts`); a parked one is resumed first.
  */
 export function FixActions({ hostId, cwd, workspace, pr, defaultBranch }: { hostId: string; cwd: string; workspace: Workspace; pr: PrInfo; defaultBranch?: string }) {
   const key = fixKey(hostId, cwd);
@@ -120,14 +123,15 @@ export function FixActions({ hostId, cwd, workspace, pr, defaultBranch }: { host
   if (!run && !offer.green && !offer.rebase) return null;
 
   const onto = rebaseOnto(pr, defaultBranch);
+  const forge = prForge(pr);
   const agent: Agent | undefined = worktreeAgent(host?.agents ?? [], workspace);
   const ask = (kind: "green" | "rebase") => {
     if (!agent) return;
-    void startFix(hostId, cwd, kind, { ...agent, hostId, key: agentKey(hostId, agent.id) }, offer.rebase ? { onto, why: offer.rebase } : undefined);
+    void startFix(hostId, cwd, kind, { ...agent, hostId, key: agentKey(hostId, agent.id) }, forge, offer.rebase ? { onto, why: offer.rebase } : undefined);
   };
   const resumes = agent?.parked ? ` ${agent.name} is resumed first.` : "";
-  const greenBlock = fixBlocker(agent, "green");
-  const rebaseBlock = fixBlocker(agent, "rebase");
+  const greenBlock = fixBlocker(agent, "green", forge);
+  const rebaseBlock = fixBlocker(agent, "rebase", forge);
   return (
     <div className="flex flex-col gap-2">
       {run && phase && <FixProgress hostId={hostId} run={{ ...run, agentKey: moved ?? run.agentKey }} phase={phase} pr={pr} onto={run.onto ?? onto} onDismiss={() => dismissFix(key)} />}
@@ -136,7 +140,12 @@ export function FixActions({ hostId, cwd, workspace, pr, defaultBranch }: { host
           {offer.green && (
             <Offer
               disabled={!!greenBlock}
-              tip={greenBlock ?? `${agent?.name} runs omp's /green: it watches the CI runs of HEAD, reads the failing logs, fixes, pushes and repeats until every check passes.${resumes}`}
+              tip={
+                greenBlock ??
+                (forge === "gitlab"
+                  ? `${agent?.name} is asked to watch the merge request's pipeline with glab, read the failing jobs' logs, fix, push and repeat until it passes (omp's /green watches GitHub's workflow runs only).${resumes}`
+                  : `${agent?.name} runs omp's /green: it watches the CI runs of HEAD, reads the failing logs, fixes, pushes and repeats until every check passes.${resumes}`)
+              }
             >
               <Button size="sm" variant="primary" icon={<Wand2 />} disabled={!!greenBlock} onClick={() => ask("green")}>
                 Make it green
@@ -148,7 +157,7 @@ export function FixActions({ hostId, cwd, workspace, pr, defaultBranch }: { host
               disabled={!!rebaseBlock}
               tip={
                 rebaseBlock ??
-                `${offer.rebase === "conflicts" ? "GitHub reports conflicts" : `The branch is behind ${onto}`}: ${agent?.name} rebases onto ${onto}, resolves the conflicts, runs the tests and force-pushes (with lease).${resumes}`
+                `${offer.rebase === "conflicts" ? `${forgeWords(forge).name} reports conflicts` : `The branch is behind ${onto}`}: ${agent?.name} rebases onto ${onto}, resolves the conflicts, runs the tests and force-pushes (with lease).${resumes}`
               }
             >
               <Button size="sm" variant={offer.green ? "secondary" : "primary"} icon={<GitPullRequestArrow />} disabled={!!rebaseBlock} onClick={() => ask("rebase")}>

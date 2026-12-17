@@ -17,6 +17,7 @@ import { RetryStrip } from "../resume/RetryStrip";
 import { ResumeButton } from "../resume/ResumeButton";
 import { CostTooltip } from "../spend";
 import { ActionsMenu, FastToggle, GoalChip, ModelPicker, PlanToggle, ThinkingPicker } from "./Controls";
+import { RadarChip } from "@/features/radar/RadarChip";
 import { LimitsChip } from "./LimitsChip";
 import { ProgressLine } from "./ProgressLine";
 
@@ -104,6 +105,7 @@ export function SessionHeader({ agentKey, compact = false, inspector = false }: 
                 {agent.branch}
               </span>
             )}
+            <RadarChip agentKey={agentKey} className="shrink-0" />
             {agent.paneId && (
               <Term id="pane" className="hidden shrink-0 text-mute-2 @min-[17rem]/id:block">
                 pane {agent.paneId}

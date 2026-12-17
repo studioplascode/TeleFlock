@@ -2,6 +2,7 @@ import { ArrowDownUp, FolderGit2 } from "lucide-react";
 import type { Ref } from "react";
 import { type BoardSort, useCore, useHosts } from "@/core";
 import { Input, Kbd, SegmentedControl, Select, cn } from "@/design";
+import { AwayChip } from "@/features/beforeYouGo/AwayChip";
 import { type GroupBy, SORTS, useBoard } from "./boardStore";
 import { FilterChip } from "./FilterChip";
 import { repoAccent } from "./RepoTag";
@@ -81,6 +82,7 @@ export function BoardToolbar({ searchRef, className }: { searchRef: Ref<HTMLInpu
         options={SORTS.map((o) => ({ value: o.value, label: o.label, icon: <ArrowDownUp className="text-mute" aria-hidden /> }))}
       />
       <FilterChip />
+      <AwayChip />
       <span className="ml-auto hidden items-center gap-1.5 text-2xs font-semibold text-mute-2 min-[1700px]:flex">
         <Kbd>J</Kbd>
         <Kbd>K</Kbd> move · <Kbd>↵</Kbd> open · <Kbd>A</Kbd> answer · <Kbd>T</Kbd> terminal

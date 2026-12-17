@@ -165,6 +165,17 @@ export function cycleTab(s: TabsState, step: 1 | -1): string | null {
   return s.order[(((at + step) % n) + n) % n] ?? null;
 }
 
+/** Which of the tabs at its address `id` is, in the panel's order (0: the first): how the shown tab is found again after the browser relaunched. */
+export function nthOfUrl(s: TabsState, id: string): number {
+  const url = s.byId[id]?.url;
+  return url == null ? -1 : s.order.filter((x) => s.byId[x]?.url === url).indexOf(id);
+}
+
+/** The tab a relaunched browser shows again: the `nth` of the tabs at the remembered address, in the panel's order; null until it is there. */
+export function shownAgain(s: TabsState, want: { url: string; nth: number }): string | null {
+  return s.order.filter((id) => s.byId[id]?.url === want.url)[want.nth] ?? null;
+}
+
 /** The last closed tab's URL and the state without it (Reopen closed tab). */
 export function popClosed(s: TabsState): { url: string | null; state: TabsState } {
   const url = s.closed[s.closed.length - 1] ?? null;

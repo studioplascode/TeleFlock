@@ -1,0 +1,31 @@
+gitlab.com
+  x gitlab.com: api call failed: GET https://localhost:8443/api/v4/user: 401 {message: 401 Unauthorized}
+  ✓ Git operations for gitlab.com configured to use ssh protocol.
+  ✓ API calls for gitlab.com are made over https protocol
+  ✓ REST API Endpoint: https://gitlab.com/api/v4/
+  ✓ GraphQL Endpoint: https://gitlab.com/api/graphql/
+  ✓ Token: **************************
+  ! Invalid token provided
+gitlab.lab.test
+  ✓ Logged in to gitlab.lab.test as lab-user (/home/u/.config/glab-cli/config.yml)
+  ✓ Git operations for gitlab.lab.test configured to use https protocol.
+  ✓ API calls for gitlab.lab.test are made over https protocol
+  ✓ REST API Endpoint: https://gitlab.lab.test/api/v4/
+  ✓ GraphQL Endpoint: https://gitlab.lab.test/api/graphql/
+  ✓ Token: **************************
+  ! Invalid token provided
+code.lab.test
+  x code.lab.test: api call failed: Get "https://127.0.0.1:9/api/v4/user": dial tcp 127.0.0.1:9: connect: connection refused
+  ✓ Git operations for code.lab.test configured to use ssh protocol.
+  ✓ API calls for code.lab.test are made over https protocol
+  ✓ REST API Endpoint: https://code.lab.test/api/v4/
+  ✓ GraphQL Endpoint: https://code.lab.test/api/graphql/
+  ✓ Token: **************************
+  ! Invalid token provided
+empty.lab.test
+  x empty.lab.test: api call failed: GET https://localhost:8443/api/v4/user: 401 {message: 401 Unauthorized}
+  ✓ Git operations for empty.lab.test configured to use ssh protocol.
+  ✓ API calls for empty.lab.test are made over https protocol
+  ✓ REST API Endpoint: https://empty.lab.test/api/v4/
+  ✓ GraphQL Endpoint: https://empty.lab.test/api/graphql/
+  x No token provided

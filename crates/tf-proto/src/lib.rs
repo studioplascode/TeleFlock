@@ -49,8 +49,10 @@ pub mod browser;
 pub mod app;
 pub mod chats;
 pub mod cleanup;
+pub mod close;
 pub mod dictation;
 pub mod find;
+pub mod forge;
 pub mod forward;
 pub mod github;
 pub mod host;
@@ -64,9 +66,17 @@ pub mod model;
 pub mod moves;
 pub mod notify;
 pub mod plugins;
+pub mod prfeedback;
+pub mod pulls;
+pub mod radar;
+pub mod recommend;
 pub mod recording;
+pub mod refs;
+pub mod replies;
+pub mod rules;
 pub mod secrets;
 pub mod session;
+pub mod tailnet;
 pub mod term;
 pub mod upload;
 pub mod usage;
@@ -83,8 +93,10 @@ pub use browser::*;
 pub use app::*;
 pub use chats::*;
 pub use cleanup::*;
+pub use close::*;
 pub use dictation::*;
 pub use find::*;
+pub use forge::*;
 pub use forward::*;
 pub use github::*;
 pub use herdr::*;
@@ -98,9 +110,17 @@ pub use moves::*;
 pub use model::*;
 pub use notify::*;
 pub use plugins::*;
+pub use prfeedback::*;
+pub use pulls::*;
+pub use radar::*;
+pub use recommend::*;
 pub use recording::*;
+pub use refs::*;
+pub use replies::*;
+pub use rules::*;
 pub use secrets::*;
 pub use session::*;
+pub use tailnet::*;
 pub use term::*;
 pub use upload::*;
 pub use usage::*;
@@ -127,13 +147,15 @@ wire_struct! {
     /// `code` is a stable machine string. Known codes:
     /// `invalid_params`, `unknown_method`, `not_found`, `not_connected`, `unsupported`,
     /// `busy` (agent is streaming / dialog open), `agent_blocked`, `timeout`,
-    /// `herdr_error`, `omp_error`, `git_error`, `gh_error`, `io_error`, `version_mismatch`,
+    /// `herdr_error`, `omp_error`, `git_error`, `gh_error`, `glab_error` (the GitLab CLI, §3.41), `io_error`, `version_mismatch`,
     /// `auth_required`, `permission_denied`, `ai_unavailable`, `ai_failed`, `install_failed`
     /// (a Host setup install), `deploy_failed` (the host can't run TeleFlock's setup: its shell
     /// rejects the script, or a program it needs is missing; not retried), `port_in_use` /
     /// `port_unavailable` (`tunnel.open { localPort }`),
     /// `auth_flow_gone` (an `auth.*` flow that finished long ago or never existed),
-    /// `budget_exceeded` (`recording.start`: the recordings use their space), `internal`.
+    /// `budget_exceeded` (`recording.start`: the recordings use their space), `no_remote` /
+    /// `cli_missing` / `not_signed_in` / `rate_limited` (the `forge.*` references, §3.45),
+    /// `internal`.
     pub struct ApiError {
         pub code: String,
         pub message: String,

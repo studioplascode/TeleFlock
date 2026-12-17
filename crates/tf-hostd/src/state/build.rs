@@ -182,6 +182,9 @@ pub fn build_agent(i: &AgentInputs<'_>) -> Agent {
         // Set by the state store for an agent in a chat folder (`crate::chats::mark_agents`).
         chat: false,
         browser: agent_browser(i),
+        // Filled by the state store from what the agent's turns left (`crate::replies`).
+        replies: None,
+        follow_ups: None,
     }
 }
 
@@ -303,6 +306,9 @@ fn omp_info(i: &AgentInputs<'_>, meta: Option<&BoardMeta>) -> OmpInfo {
         subagents: meta.and_then(|m| m.subagents.clone()),
         jobs: i.bridge.and_then(|b| b.jobs.clone()),
         retry: i.omp.and_then(|v| v.retry.clone()),
+        // omp's F5 (§3.22): a turn to run again, and a request in flight it can restart.
+        retryable: i.omp.map(|v| v.retryable),
+        request_restart: i.bridge.is_some_and(|b| b.caps.restart_request).then_some(true),
         // The session meta carries the bridge's queue merged with the prompts we queued.
         queue: match (ctl, meta) {
             (Some(c), Some(m)) => tf_collab::replica::merge_queue(&c.queue, &m.queue),
@@ -318,6 +324,8 @@ fn omp_info(i: &AgentInputs<'_>, meta: Option<&BoardMeta>) -> OmpInfo {
         // bridge failed to clear, nor one of a turn the board already ended (a background wait
         // nothing woke from, `JobsWait`).
         progress: ctl.and_then(|c| c.progress.clone()).filter(|_| i.turn_started_at.is_some() || i.omp.is_some_and(|v| v.turn_active)),
+        // Filled by the state store from the restart worker (`crate::restart::fresh`).
+        fresh: None,
     }
 }
 
@@ -1160,6 +1168,7 @@ mod tests {
             last_turn_row_at: None,
             retry: retrying.then_some(wait),
             tail_error: failed.then(|| "429 rate_limit_error".to_string()),
+            retryable: failed,
             cfg_write: None,
         }
     }

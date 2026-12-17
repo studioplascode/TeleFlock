@@ -171,6 +171,9 @@ wire_struct! {
         /// The device locale (`de-DE`): the language for a model that needs one while the choice
         /// is `auto`.
         pub locale: Option<String>,
+        /// Words the person is likely to say (the flock vocabulary of the box's target, best
+        /// first): a speech model that can be biased takes them as hotwords, others ignore them.
+        pub hotwords: Option<Vec<String>>,
     }
 }
 
@@ -197,4 +200,36 @@ pub enum DictationEvent {
     /// Why the session ends early (`no_device`, `permission`, `model`, …); `end` follows.
     Error { code: String, message: String },
     End,
+}
+
+wire_struct! {
+    /// `session.vocabulary` (hosts ≥ 0.10.0): the words a dictation to an agent is likely to hold,
+    /// for speech recognition (hotwords) and for Rambler. `agent_id`: the agent's transcript and
+    /// its worktree; `cwd` alone: a folder without an agent yet (Dispatch's repository).
+    pub struct VocabularyParams {
+        pub agent_id: Option<String>,
+        pub cwd: Option<String>,
+    }
+}
+
+wire_struct! {
+    /// A file of the worktree a dictation may name.
+    pub struct VocabularyFile {
+        /// Relative to the worktree's top (`src/auth/middleware.ts`).
+        pub path: String,
+        /// Another file of the worktree has the same name: the name alone doesn't say which.
+        pub ambiguous: bool,
+    }
+}
+
+wire_struct! {
+    pub struct Vocabulary {
+        /// Best first, at most 200: the files the agent wrote or read lately, the worktree's
+        /// changed files, files named in the transcript, the files of recent commits.
+        pub files: Vec<VocabularyFile>,
+        /// Best first, at most 300: identifiers (`fetchUserById`, `ai_pool`, `RAMBLE_MAX`,
+        /// `vocabulary.get`, `tf-hostd`) from the agent's recent transcript (the person's own
+        /// prompts weigh most) and from the worktree's changes against its base.
+        pub symbols: Vec<String>,
+    }
 }

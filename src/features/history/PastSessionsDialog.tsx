@@ -1,5 +1,5 @@
 import { motion } from "motion/react";
-import { ArrowUpRight, CalendarDays, FolderGit2, FolderOpen, History, MessagesSquare, RotateCcw, Search, TriangleAlert } from "lucide-react";
+import { Archive, ArrowUpRight, CalendarDays, FolderGit2, FolderOpen, History, MessagesSquare, RotateCcw, Search, TriangleAlert } from "lucide-react";
 import { type KeyboardEvent, type ReactNode, useEffect, useMemo, useRef, useState } from "react";
 import { agentKey, core, draftKey, navigate, useDraft, useHostIds, useHostState, useHosts, useUi } from "@/core";
 import type { PastSession, SearchSnippet, Started, StartTarget, Workspace } from "@/core/gen";
@@ -12,21 +12,27 @@ import { basename, tildify } from "../workspace/shared/paths";
 import { ResponsiveDialog } from "../workspace/shared/ResponsiveDialog";
 import { useDialogSession } from "../workspace/shared/useDialogSession";
 import { useHostQuery } from "../workspace/shared/useHostQuery";
-import { type Entry, mergeEntries, searchNote, searchQuery } from "./searchModel";
+import { type Entry, mergeEntries, searchNote, searchQuery, snippetNeedle } from "./searchModel";
 import { type GroupBy, type ListRow, SessionList, stopId } from "./SessionList";
 import { type PreviewTarget, SessionPreview } from "./SessionPreview";
 import { useSessionSearch } from "./useSessionSearch";
 
 /** Scope for the next open (the ui dialog payload only carries the host). */
-let pendingScope: { cwd?: string; workspaceId?: string; file?: string } | null = null;
+let pendingScope: { cwd?: string; workspaceId?: string; file?: string; preview?: PreviewTarget } | null = null;
 
 /**
  * Open Past sessions, optionally scoped to a workspace's folder (the sidebar's "Past sessions…"),
- * and with `file` on that session's preview once the list has it (a decision of an agent that ended).
+ * and with `file` on that session's preview once the list has it (a decision of an agent that ended),
+ * or straight on `preview` (a session the navbar search found, at its match).
  */
-export function openPastSessions(opts: { hostId?: string; cwd?: string; workspaceId?: string; file?: string } = {}) {
-  pendingScope = { cwd: opts.cwd, workspaceId: opts.workspaceId, file: opts.file };
+export function openPastSessions(opts: { hostId?: string; cwd?: string; workspaceId?: string; file?: string; preview?: PreviewTarget } = {}) {
+  pendingScope = { cwd: opts.cwd, workspaceId: opts.workspaceId, file: opts.file, preview: opts.preview };
   useUi.getState().openDialog({ kind: "pastSessions", hostId: opts.hostId });
+}
+
+/** omp archived the session (`omp gc`): it can be read, not resumed. */
+export function isArchived(s: PastSession): boolean {
+  return s.file.endsWith(".jsonl.gz");
 }
 
 const LIMIT = 200;
@@ -75,10 +81,10 @@ function PastSessionsBody({ open, initialHostId, onClose }: { open: boolean; ini
   // the search is kept: one for the global list, one per folder the dialog was opened scoped to
   const [q, setQ] = useDraft(scope?.cwd ? draftKey("history.search", initialHostId ?? "", scope.cwd) : draftKey("history.search"));
   const [groupBy, setGroupBy] = useState<GroupBy>("date");
-  const [selected, setSelected] = useState<string | null>(null);
+  const [selected, setSelected] = useState<string | null>(scope?.preview?.session.file ?? null);
   // keyboard position: a session row, then its snippets (see `stops`)
   const [active, setActive] = useState(0);
-  const [preview, setPreview] = useState<PreviewTarget | null>(null);
+  const [preview, setPreview] = useState<PreviewTarget | null>(scope?.preview ?? null);
   const [target, setTarget] = useState<string>(NEW_AT_CWD);
   const [submit, setSubmit] = useState<Submit>({ phase: "idle" });
   const now = useNow(30000);
@@ -152,7 +158,7 @@ function PastSessionsBody({ open, initialHostId, onClose }: { open: boolean; ini
   }, [sessions.data]);
 
   const resume = async (s: PastSession) => {
-    if (!hostId) return;
+    if (!hostId || isArchived(s)) return;
     const t: StartTarget = target === NEW_AT_CWD || s.file !== selected ? { kind: "cwd", cwd: s.cwd ?? home ?? "~", label: null } : { kind: "workspace", workspaceId: target, split: "right" };
     const title = s.title || basename(s.cwd ?? s.file);
     setSubmit({ phase: "working", since: Date.now(), title });
@@ -173,19 +179,22 @@ function PastSessionsBody({ open, initialHostId, onClose }: { open: boolean; ini
     navigate({ name: "agent", hostId, agentId: s.agentId });
   };
 
-  /** A snippet was picked: the session view with Find on the match, or the preview of its file. */
+  /**
+   * A snippet was picked: the session view with Find on the match, or the preview of its file (a
+   * subagent's match: the preview of that subagent's transcript).
+   */
   const openAtMatch = (s: PastSession, sn: SearchSnippet) => {
     if (!hostId) return;
-    const query = contentQuery ?? q.trim();
-    const agentId = agentOf(s);
+    const needle = snippetNeedle(sn);
+    const agentId = sn.file ? undefined : agentOf(s);
     if (agentId) {
-      openFind(agentKey(hostId, agentId), { query, target: { rowId: sn.rowId, at: sn.at } });
+      if (needle) openFind(agentKey(hostId, agentId), { query: needle, target: { rowId: sn.rowId, at: sn.at } });
       onClose();
       navigate({ name: "agent", hostId, agentId });
       return;
     }
     select(s);
-    setPreview({ session: s, query, rowId: sn.rowId, at: sn.at });
+    setPreview({ session: s, query: needle ?? "", rowId: sn.rowId, at: sn.at, file: sn.file, transcript: sn.transcript });
   };
 
   const onKeyDown = (e: KeyboardEvent<HTMLInputElement>) => {
@@ -218,7 +227,14 @@ function PastSessionsBody({ open, initialHostId, onClose }: { open: boolean; ini
   ];
 
   const footer =
-    submit.phase === "working" || submit.phase === "done" ? undefined : current ? (
+    submit.phase === "working" || submit.phase === "done" ? undefined : current && isArchived(current) ? (
+      <div className="flex w-full items-center gap-3">
+        <Archive className="size-4 shrink-0 text-mute-2" aria-hidden />
+        <p className="min-w-0 flex-1 text-xs text-mute">
+          omp archived this session (<span className="font-mono">omp gc</span>): it can be read here, and resumed once omp has restored it.
+        </p>
+      </div>
+    ) : current ? (
       <div className="flex w-full flex-col gap-2.5">
         {current.live && (
           <p className="text-xs text-mute">
@@ -321,7 +337,7 @@ function PastSessionsBody({ open, initialHostId, onClose }: { open: boolean; ini
       </div>
     );
   } else if (sessionCount === 0 && search.status === "searching") {
-    body = <EmptyState compact className="h-full" icon={<Spinner size={20} label="Searching messages" />} title={`Searching for “${q.trim()}”`} description={searchNote(search)} />;
+    body = <EmptyState compact className="h-full" icon={<Spinner size={20} label="Searching messages" />} title={`Searching for “${q.trim()}”`} description={searchNote(search, now)} />;
   } else if (sessionCount === 0) {
     body = (
       <EmptyState
@@ -329,7 +345,7 @@ function PastSessionsBody({ open, initialHostId, onClose }: { open: boolean; ini
         className="h-full"
         icon={q ? <Search /> : <MessagesSquare />}
         title={q ? `Nothing matches “${q}”` : scoped ? `No sessions in ${basename(scope?.cwd ?? "")}` : "No past sessions yet"}
-        description={q ? (search.status === "unsupported" ? "Titles, folders and session ids are searched. This host's TeleFlock is too old to search messages." : search.status === "error" ? `Titles, folders and session ids were searched. ${searchNote(search)}` : contentQuery ? "Titles, folders, session ids and messages were searched." : "Titles, folders and session ids are searched. Type two or more characters to search messages too.") : scoped ? "Sessions from other folders are one tap away." : "omp sessions you run on this host show up here, ready to resume."}
+        description={q ? (search.status === "unsupported" ? "Titles, folders and session ids are searched. This host's TeleFlock is too old to search messages." : search.status === "error" ? `Titles, folders and session ids were searched. ${searchNote(search, now)}` : contentQuery ? "Titles, folders, session ids and messages were searched." : "Titles, folders and session ids are searched. Type two or more characters to search messages too.") : scoped ? "Sessions from other folders are one tap away." : "omp sessions you run on this host show up here, ready to resume."}
         action={
           q ? (
             <Button
@@ -388,7 +404,7 @@ function PastSessionsBody({ open, initialHostId, onClose }: { open: boolean; ini
         <div className="flex h-full min-h-[320px] flex-col gap-3">
           {failure}
           <div className="min-h-0 flex-1">
-            <SessionPreview key={`${preview.session.file}:${preview.rowId ?? ""}`} hostId={hostId} target={preview} home={home} mobile={mobile} now={now} onBack={() => setPreview(null)} />
+            <SessionPreview key={`${preview.file ?? preview.session.file}:${preview.rowId ?? ""}`} hostId={hostId} target={preview} home={home} mobile={mobile} now={now} onBack={() => setPreview(null)} />
           </div>
         </div>
       ) : (
@@ -454,10 +470,10 @@ function PastSessionsBody({ open, initialHostId, onClose }: { open: boolean; ini
 
           {failure}
 
-          {searchNote(search) && (
+          {searchNote(search, now) && (
             <p role="status" className="flex items-center gap-2 text-2xs font-semibold text-mute-2">
-              {search.status === "searching" && <Spinner size={12} label="Searching messages" />}
-              {searchNote(search)}
+              {search.status === "searching" && <Spinner size={12} label={search.via === "index" ? "Indexing sessions" : "Searching messages"} />}
+              {searchNote(search, now)}
             </p>
           )}
 

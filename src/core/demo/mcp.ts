@@ -38,6 +38,7 @@ import type {
 import { apiError } from "../errors";
 import type { DemoAuthFlows } from "./auth";
 import type { DemoClock } from "./clock";
+import { DemoCatalog } from "./mcpCatalog";
 
 /** `tf_proto::mcp::SECRET_MASK`. */
 export const DEMO_SECRET_MASK = "••••••••";
@@ -56,6 +57,8 @@ export interface McpHostEnv {
   knob?: "empty" | "broken" | "error" | null;
   /** Whether a folder exists on the host (absent: every one does); hostd answers `not_found` for one that doesn't. */
   folderExists?(path: string): boolean;
+  /** Runners on the host's PATH for `mcp.catalog` (absent: npx, uvx and docker). */
+  runtimes?: string[];
 }
 
 const CHECK_MS = 1200;
@@ -292,6 +295,8 @@ export class DemoMcp {
   private readonly starts = new Map<string, number>();
   private readonly knob: McpHostEnv["knob"];
   private readonly fileErrors: McpFileError[] = [];
+  /** `mcp.catalog`: the MCP Registry from the host's copy (`./mcpCatalog`). */
+  private catalog?: DemoCatalog;
 
   constructor(private readonly env: McpHostEnv) {
     this.knob = env.knob === undefined ? readKnob() : env.knob;
@@ -318,6 +323,8 @@ export class DemoMcp {
         return this.authStart(p);
       case "mcp.signOut":
         return this.signOut(p);
+      case "mcp.catalog":
+        return (this.catalog ??= new DemoCatalog({ clock: this.env.clock, runtimes: this.env.runtimes ?? ["npx", "uvx", "docker"] })).call(p);
       default:
         throw apiError("unknown_method", `Unknown method ${method}`);
     }

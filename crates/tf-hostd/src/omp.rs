@@ -132,6 +132,8 @@ pub struct OmpView {
     pub retry: Option<tf_proto::RetryWait>,
     /// The last run ended in a provider-side failure and nothing runs since (`Replica::tail_error`).
     pub tail_error: Option<String>,
+    /// omp's F5 has a turn to run again (`Replica::tail_retryable`, `OmpInfo.retryable`).
+    pub retryable: bool,
     /// A `write` of a `cfg://` URL running in the session: omp's settings approval, unless a
     /// session grant answers it at once (`state::build::legacy_cfg_wait`).
     pub cfg_write: Option<crate::state::build::CfgWrite>,
@@ -155,6 +157,13 @@ pub struct BoardMeta {
     pub todos: Option<TodoSummary>,
     pub subagents: Option<SubagentSummary>,
     pub diff: Option<DiffStat>,
+}
+
+/// What a session tree was fetched for ([`OmpSession::claim_tree_refresh`]).
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct TreeKey {
+    leaf: Option<String>,
+    rev: Option<u64>,
 }
 
 pub(crate) struct SessionState {
@@ -198,7 +207,7 @@ pub(crate) struct SessionState {
     /// The session tree from the bridge (`getTree`), refreshed when the omp leaf moves.
     tree: Option<TreeInfo>,
     /// Raw omp leaf id the cached (or in-flight) session tree was fetched for.
-    tree_for: Option<Option<String>>,
+    tree_for: Option<TreeKey>,
     /// Bumped whenever `tree` changes; `tree_sent` is the value the last `meta` or reset carried.
     tree_rev: u64,
     tree_sent: u64,
@@ -209,6 +218,15 @@ pub(crate) struct SessionState {
 }
 
 impl SessionState {
+    fn claim_tree(&mut self, leaf: &Option<String>, rev: Option<u64>) -> bool {
+        let key = TreeKey { leaf: leaf.clone(), rev };
+        if self.tree_for.as_ref() == Some(&key) {
+            return false;
+        }
+        self.tree_for = Some(key);
+        true
+    }
+
     pub(crate) fn new(replica: Replica) -> SessionState {
         SessionState {
             replica,
@@ -462,24 +480,25 @@ impl OmpSession {
         (file, st.replica.main_agent_id().unwrap_or(crate::agent_chat::MAIN_AGENT).to_owned())
     }
 
-    /// Claims a tree refresh for the raw omp leaf `leaf`; `false` when the cached or in-flight
-    /// tree already covers it.
-    pub fn claim_tree_refresh(&self, leaf: &Option<String>) -> bool {
-        let mut st = self.lock();
-        if st.tree_for.as_ref() == Some(leaf) {
-            return false;
-        }
-        st.tree_for = Some(leaf.clone());
-        true
+    /// Claims a tree refresh for the raw omp leaf `leaf` and step-caption count `rev` (a caption
+    /// lands without moving the leaf); `false` when the cached or in-flight tree already covers
+    /// them.
+    pub fn claim_tree_refresh(&self, leaf: &Option<String>, rev: Option<u64>) -> bool {
+        self.lock().claim_tree(leaf, rev)
     }
 
     /// Stores a fetched tree (`None` = the fetch failed; the next state change retries).
-    pub fn set_tree(self: &Arc<Self>, tree: Option<TreeInfo>) {
+    /// `legacy_labels`: the bridge is older than 2.10.0, so its `[tool calls]` nodes are labelled
+    /// from the replica's tool rows ([`crate::tree_labels`]).
+    pub fn set_tree(self: &Arc<Self>, tree: Option<TreeInfo>, legacy_labels: bool) {
         let mut st = self.lock();
-        let Some(tree) = tree else {
+        let Some(mut tree) = tree else {
             st.tree_for = None;
             return;
         };
+        if legacy_labels {
+            crate::tree_labels::relabel(&mut tree, &st.replica);
+        }
         if st.tree.as_ref() == Some(&tree) {
             return;
         }
@@ -562,6 +581,29 @@ impl OmpSession {
         }
         let replies = self.lock().replica.answer(request_id, answer)?;
         self.send_replies(replies).await
+    }
+
+    /// Declines dialog `request_id` because nobody could be reached (decide for me, §3.23): `answer`
+    /// (a cancel, or the dialog's own no) goes out as [`Self::answer`] sends it, and a bridge with
+    /// `caps.unreachable` gets `why` along (what the agent reads). Returns whether the agent hears
+    /// `why` that way; else the caller tells it.
+    pub async fn decline(&self, request_id: &str, answer: &Answer, why: &str) -> Result<bool, ApiError> {
+        let route = self.route()?;
+        if let Route::Bridge(caps) = route
+            && !caps.dialogs
+        {
+            return Err(ApiError::new("unsupported", "this omp cannot take answers from TeleFlock (its bridge has no dialog support)"));
+        }
+        let replies = self.lock().replica.answer(request_id, answer)?;
+        match route {
+            Route::Bridge(caps) if caps.unreachable => {
+                for r in replies {
+                    self.bridge.ui_response_unreachable(&self.session_id, r.req_id, r.value.as_deref(), why).await.map_err(ApiError::from)?;
+                }
+                Ok(true)
+            }
+            _ => self.send_replies(replies).await.map(|()| false),
+        }
     }
 
     /// Sends ui-responses (an answer, or the replica's own follow-ups such as multi-select loops).
@@ -693,6 +735,7 @@ impl OmpSession {
             last_turn_row_at: st.replica.last_turn_row_at(),
             retry: st.replica.retry_wait(now).cloned(),
             tail_error: st.replica.tail_error().map(str::to_owned),
+            retryable: st.replica.tail_retryable(),
             cfg_write: crate::state::build::cfg_write(st.replica.running_tools()),
         }
     }
@@ -760,6 +803,8 @@ pub struct MetaOverlay {
     pub thinking: Option<ThinkingLevel>,
     pub fast: Option<bool>,
     pub mode: Option<OmpMode>,
+    /// omp's precise mode (bridge ≥ 2.10.0): authoritative while a bridge reports state.
+    pub precise: Option<bool>,
     pub title: Option<String>,
     pub context: Option<ContextUsage>,
     pub queue: Option<QueueInfo>,
@@ -791,6 +836,9 @@ impl MetaOverlay {
         }
         if let Some(v) = self.mode {
             meta.mode = v;
+        }
+        if let Some(v) = self.precise {
+            meta.precise = v.then_some(true);
         }
         if let Some(v) = &self.title {
             meta.title = Some(v.clone());
@@ -2358,6 +2406,19 @@ mod tests {
 
     fn tree(leaf: &str) -> TreeInfo {
         TreeInfo { nodes: Vec::new(), leaf_id: Some(leaf.into()) }
+    }
+
+    /// A step caption lands without moving the leaf: the bridge's caption count asks for a new
+    /// tree, the same leaf and count do not.
+    #[test]
+    fn a_new_caption_count_claims_a_tree_refresh_on_the_same_leaf() {
+        let mut s = state_with(&[]);
+        let leaf = Some("l1".to_string());
+        assert!(s.claim_tree(&leaf, None));
+        assert!(!s.claim_tree(&leaf, None));
+        assert!(s.claim_tree(&leaf, Some(1)), "a caption landed");
+        assert!(!s.claim_tree(&leaf, Some(1)));
+        assert!(s.claim_tree(&Some("l2".to_string()), Some(1)), "the leaf moved");
     }
 
     #[test]

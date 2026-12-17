@@ -12,14 +12,18 @@ strip (`OmpAreaNav`), host card, palette, More, Settings (UxPolish).
 | `ServerRow.tsx` | One server (memoized): transport glyph, name, scope / source tag, summary, status chip, inline Sign in (only when it asks for one), switch, ⋯ menu (Edit/View, Test, Sign in/out, Remove); expands to error, tools, definition, server info, file, checked age, Test outcome |
 | `ServerEditor.tsx` | Add / edit sheet (`ResponsiveDialog`): chooser (Popular / Custom), form, Test, Save (closes on the saved server's row), read-only view of imported servers |
 | `EditorForm.tsx` | Name, scope, Command / URL (a command line pasted or typed into Command splits into the program and its arguments: a paste that replaces the whole field replaces the arguments, otherwise its words go first; typed text splits once the field is left), arguments line, working folder, env / header rows (secret toggle, "Unchanged" stored secrets, "Add bearer token"), Advanced (timeout, legacy SSE, OAuth app); template inputs; the "same server" note under the URL / arguments |
-| `Chooser.tsx` | Popular grid (`templates.ts`); cards of servers the host already has carry "✓ Added · Open" |
+| `Chooser.tsx` | Recommended grid (`templates.ts`); cards of servers the host already has carry "✓ Added · Open" |
+| `Browse.tsx` | Browse section (the page's "Servers · Browse" switch, `tf.mcp` section): search as you type, sort, filter chips with counts (remote, runs on the host, no key, verified domain, works on this host), the recommended servers (filtered by the query), the MCP Registry's servers from the host's copy (`mcp.catalog`) as cards (publisher as the registry verified it, ways, key, Deprecated, Recommended, "✓ Added · Open" / Set up / Manual setup), "Show more", the copy's state (copying, updated, couldn't update, Update now), servers left out for omp's own tools; a server's details sheet (publisher note, links, every way with the host's runner, what it asks for, what runs) |
+| `registry.ts` | Registry entry → template (`model.test`-style tests in `registry.test.ts`): ways (remote, npm → `npx -y pkg@v`, PyPI → `uvx pkg@v`, OCI → `docker run -i --rm … image` with env passed by name, NuGet → `dnx pkg@v --yes`; manual otherwise, with why), the preferred way, inputs (env, headers, `{variables}`, arguments, switches, choices, repeated paths), "already added" / "recommended" marks, names and letter marks |
+| `RegistryParts.tsx` | Publisher line and note, way / key chips, `WhatRuns` (the exact command, secrets masked, and the warning that it runs with the user's rights; or the URL) |
+| `useCatalog.ts` | `mcp.catalog` per host: debounced query, filters, sort, pages, asking again while the host copies or updates the registry |
 | `SignIn.tsx` | OAuth sign-in through the shared `useRemoteAuth` / `RemoteAuthPanel` (`@/features/auth`), in a sheet |
 | `parts.tsx` | Status chip, transport glyph, banners, "same server" note, outdated-host state, tool list (folds after 8, filter past 12), definition summary, test outcome (full, or its verdict line under a row), error text with the start hint under it (`ErrorText`), letter marks |
 | `useMcp.ts` | `mcp.list` per host + folder with the `waitMs` long-poll while a check runs (stops on unmount / host or folder change; newest request wins), changes (`mutate(run, title, change)`) with one quiet toast, optimistic switch, `mcp.reload` |
 | `answers.ts` | `AnswerOrder`: the newest request's answer is shown; a long-poll step asks again after a dropped answer or while a check runs; a change's answer that lost to a later read is followed by a fresh read (never just dropped) |
 | `store.ts` | Device-local prefs: last host, project folder per host (a folder gone from the host — `not_found` — is forgotten: back to All projects, with a toast; the error state keeps the project picker and "Show all projects") |
 | `model.ts` | Pure helpers (`model.test.ts`): `SECRET_MASK`, secret-looking names, name rules, shell-like argument line (lossless round trip), template inputs, form ⇄ draft (masks kept; `splitCommandLine`: a whole line left in Command goes out split, a path stays whole unless quoted), `startHint` (what to do when omp can't start the program: not on PATH, a whole line in Command, a missing file or `#!` interpreter), hostd error → field, reload notes per change (add / change / remove), the last good check, a row's state after its test (`rowState`), the same server twice (`endpointKey`, `findSame`), list sharing for memo |
-| `templates.ts` | Curated servers, each URL / package checked when added (see its header) |
+| `templates.ts` | Recommended servers, each URL / package checked when added (see its header); a template's inputs fill `{id}` placeholders of its `fill` (argument groups, env, headers, URL) |
 | `store.ts` | `tf.mcp`: last host, picked folder per host |
 
 ## Behaviour
@@ -67,6 +71,20 @@ strip (`OmpAreaNav`), host card, palette, More, Settings (UxPolish).
   `oauth.clientSecret:` …); the editor shows them under that field.
 - An `unknown_method` answer means the host's tf-hostd predates MCP servers.
 
+- **Browse** (`mcp.catalog`, architecture §3.15 "Catalog"): Set up opens the add sheet filled in
+  for review (never a silent install): the registry header with the way (another can be picked),
+  the exact command that will run on the host (secrets masked) and the warning that local servers
+  run with the user's rights, the inputs as Settings, the definition below. Arguments edited by hand
+  stay as typed; the inputs keep filling env, headers and URL. Hosts before 0.10.0 answer
+  `unknown_method`: Browse shows "Needs TeleFlock 0.10.0 or newer" under the recommended servers.
+  `WhatRuns` lists the env variables the command starts with (values the registry fixed shown as
+  they are, secrets the user typed masked, invisible characters escaped), warns about variables
+  that point a package manager, runtime or Docker elsewhere (`NPM_CONFIG_REGISTRY`, `UV_INDEX_URL`,
+  `NODE_OPTIONS`, `DOCKER_HOST`, …) and about secret arguments visible in the process list.
+  Registry entries holding the secret mask, `${VAR}` or bidi / invisible characters get no template
+  (tf-hostd doesn't list them either). Test sends `previousName` only when editing: hostd fills
+  masked values from that saved server alone and refuses the mask in a new server's draft.
+
 ## Demo (`src/core/demo/mcp.ts`)
 
 forge: context7 (connected), github (OAuth app, sign-in needed), filesystem (14 tools), postgres
@@ -77,3 +95,6 @@ checks on the demo clock, reload counts from the live omp agents, scripted
 sign-in through `DemoHost.auth`. studio-pc answers `unknown_method`. Knobs: `?demo&mcp=empty`
 (no servers), `mcp=broken` (every check fails and keeps its error until one succeeds, the statuses
 of a good check two hours earlier stay; an unreadable import file), `mcp=error` (`mcp.list` fails).
+`mcp.catalog` (`src/core/demo/mcpCatalog.ts`, fixture `mcpCatalogFixture.ts`: 43 real registry
+entries): `?demo&catalog=copying` (the first copy grows A–Z, the registry's name search answers
+meanwhile), `catalog=offline` (updates fail, a 3-day-old copy), `catalog=old` (`unknown_method`).

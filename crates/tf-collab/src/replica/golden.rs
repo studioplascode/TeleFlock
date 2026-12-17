@@ -1064,6 +1064,16 @@ fn journal_goal_plan_and_todo_edits() {
     // Errors are ignored; the offset stays.
     rep.apply_journal(&crate::guest::TranscriptChunk { text: String::new(), new_size: 0, error: Some("x".into()) });
     assert_eq!(rep.journal_offset(), 20);
+
+    // omp ≥ 19.6's precise mode: on with its entry, off with the next change (it excludes plan mode).
+    let mut rep = Replica::new("p");
+    let chunk = |mode: &str, size: u64| crate::guest::TranscriptChunk { text: format!("{{\"type\":\"mode_change\",\"mode\":\"{mode}\"}}\n"), new_size: size, error: None };
+    rep.apply_journal(&chunk("precise", 10));
+    assert_eq!((rep.meta().precise, rep.meta().mode), (Some(true), OmpMode::Normal));
+    rep.apply_journal(&chunk("none", 20));
+    assert_eq!(rep.meta().precise, None);
+    rep.apply_journal(&chunk("plan", 30));
+    assert_eq!((rep.meta().precise, rep.meta().mode), (None, OmpMode::Plan));
 }
 
 /// Collab cuts a replicated entry over 1 MiB down to string prefixes, so a big pasted screenshot

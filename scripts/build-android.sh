@@ -2,9 +2,11 @@
 # Builds the signed TeleFlock Android APK for arm64 phones (arm64-v8a only):
 #   1. frontend (bun run build → dist/)
 #   2. tf-hostd for every deploy target (scripts/build-hostd.sh → embedded by tf-client)
-#   3. tauri android build --apk --target aarch64 (Rust + Gradle, incl. the Kotlin plugin)
-#   4. verify the signature, the 16 KB alignment and that arm64-v8a is the APK's only ABI, copy
-#      to dist-release/
+#   3. libtf_tailnet, the embedded Tailscale node (scripts/build-tailnet.sh android → Gradle
+#      packages target/android-tailnet/jniLibs)
+#   4. tauri android build --apk --target aarch64 (Rust + Gradle, incl. the Kotlin plugin)
+#   5. verify the signature, the 16 KB alignment and that arm64-v8a is the APK's only ABI with
+#      both native libraries, copy to dist-release/
 # Output: dist-release/TeleFlock_<version>_universal.apk (+ .sha256). The APK held four ABIs up
 # to 0.8.1; the name stays because installed apps look for exactly it (src-tauri/src/update).
 #
@@ -45,6 +47,8 @@ if [ "${SKIP_HOSTD:-0}" != 1 ]; then
   log "tf-hostd"
   scripts/build-hostd.sh
 fi
+log "libtf_tailnet (Go)"
+scripts/build-tailnet.sh android
 
 log "app (Rust for aarch64 + Gradle)"
 # Links 4-ABI builds (up to 0.8.1) left for the other ABIs: their libraries may be gone.
@@ -64,8 +68,9 @@ log "verifying signature, alignment, ABI"
 "$BT/apksigner" verify --print-certs "$APK" | grep -E "Signer.*certificate (DN|SHA-256)"
 "$BT/zipalign" -c -P 16 4 "$APK"
 LIBS="$(unzip -Z1 "$APK" | grep '^lib/' || true)"
-grep -qx 'lib/arm64-v8a/libteleflock_lib.so' <<<"$LIBS" && ! grep -qv '^lib/arm64-v8a/' <<<"$LIBS" ||
-  { echo "the APK must hold lib/arm64-v8a/libteleflock_lib.so and no other ABI, it has: $(echo $LIBS)" >&2; exit 1; }
+grep -qx 'lib/arm64-v8a/libteleflock_lib.so' <<<"$LIBS" && grep -qx 'lib/arm64-v8a/libtf_tailnet.so' <<<"$LIBS" &&
+  ! grep -qv '^lib/arm64-v8a/' <<<"$LIBS" ||
+  { echo "the APK must hold lib/arm64-v8a/libteleflock_lib.so and libtf_tailnet.so and no other ABI, it has: $(echo $LIBS)" >&2; exit 1; }
 
 VERSION="$(bun -e 'console.log(require("./src-tauri/tauri.conf.json").version)')"
 mkdir -p "$OUT"

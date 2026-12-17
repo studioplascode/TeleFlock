@@ -22,17 +22,18 @@ enabled: boolean,
 /**
  * 5-field cron expression (minute hour day-of-month month day-of-week) in the host's
  * local time, e.g. `0 9 * * 1-5`: the cron of its first `schedule` trigger, `""` when it
- * has none (hosts ≥ 0.9.11; apps before them know only this).
+ * has none (hosts ≥ 0.10.0; apps before them know only this).
  */
 schedule: string, 
 /**
- * What starts it by itself (hosts ≥ 0.9.11, which list `AutomationList.triggerKinds`;
+ * What starts it by itself (hosts ≥ 0.10.0, which list `AutomationList.triggerKinds`;
  * older hosts: `schedule` alone). Empty: only Run now.
  */
 triggers?: Array<AutomationTriggerSpec>, 
 /**
- * The GitHub repositories its GitHub triggers watch and how the host's last check of each
- * went (hosts ≥ 0.9.11; computed by `automation.list`, never stored).
+ * The repositories its GitHub triggers watch and how the host's last check of each went
+ * (hosts ≥ 0.10.0; computed by `automation.list`, never stored), then the GitLab projects
+ * its GitLab triggers watch (hosts ≥ 0.10.0; `forge: gitlab`).
  */
 watches?: Array<GithubWatch>, 
 /**

@@ -102,7 +102,9 @@ describe("collapsed summaries", () => {
   const file = (path: string, added: number, removed: number): ChangedFile => ({ path, added, removed, status: "modified" });
 
   test("Session: only what is known", () => {
-    expect(overviewSummary({ ctxPct: 41.6, limitLeft: 0.58, usd: 1.234, tps: 33.4 })).toBe("ctx 42% · limit 58% left · $1.23 · 33 tok/s");
+    expect(overviewSummary({ ctx: { tokens: 113_000, window: 272_000, pct: 41.6 }, limitLeft: 0.58, usd: 1.234, tps: 33.4 })).toBe("ctx 42% · limit 58% left · $1.23 · 33 tok/s");
+    // past omp's window for the model there is no percentage, only the tokens
+    expect(overviewSummary({ ctx: { tokens: 376_242, window: 272_000, pct: 138.3 } })).toBe("ctx 376K");
     expect(overviewSummary({ usd: 0, tps: 0 })).toBe("$0.00");
     expect(overviewSummary({})).toBe("");
   });
@@ -128,5 +130,20 @@ describe("collapsed summaries", () => {
     expect(treeSummary(1, 0)).toBe("1 node");
     expect(btwSummary(0, false)).toBe("no side questions");
     expect(btwSummary(3, true)).toBe("3 questions · answering");
+  });
+});
+
+describe("collapsed-by-default groups", () => {
+  test("closed until the user opens one; the choice is stored and toggles back", () => {
+    const st = () => useInspectorCards.getState();
+    expect(st().groupsOpen.logs).toBeUndefined();
+    st().toggleGroup("logs");
+    expect(st().groupsOpen).toEqual({ logs: true });
+    expect(JSON.parse(mem["tf.inspector"] ?? "{}").state?.groupsOpen).toEqual({ logs: true });
+    st().toggleGroup("outputs");
+    st().toggleGroup("logs");
+    expect(st().groupsOpen).toEqual({ outputs: true });
+    st().toggleGroup("outputs");
+    expect(st().groupsOpen).toEqual({});
   });
 });

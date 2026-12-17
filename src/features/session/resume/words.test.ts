@@ -2,7 +2,7 @@ import { describe, expect, test } from "bun:test";
 import type { AgentEnded, AutoResume } from "@/core/gen";
 import { ACTIONS } from "@/features/shell/vocab";
 import { findCommand } from "../composer/slash";
-import { badgeText, dontToast, endedWords, formatResumeAt, isResumeKey, nothingReason, retryToast, stripWords, ticketActions, ticketTickMs } from "./words";
+import { badgeText, dontToast, endedWords, f5Offer, formatResumeAt, isResumeKey, nothingReason, retryToast, STALL_AFTER_MS, stallText, stalledSince, stripWords, ticketActions, ticketTickMs } from "./words";
 
 const UTC = { locale: "en-GB", timeZone: "UTC" };
 /** Tue 3 Nov 2026, 01:00 UTC. */
@@ -139,6 +139,32 @@ describe("resume words", () => {
     // a turn that ended on a refusal has nothing omp can retry; being busy or asked still comes first
     expect(nothingReason({ column: "review" }, true)).toBe("It ended on a provider refusal, which omp can't retry. Switch to another model to continue it.");
     expect(nothingReason({ column: "running" }, true)).toBe("It's working right now.");
+    // F5 found no request in flight: a tool runs, or omp waits to try again itself.
+    expect(nothingReason({ column: "running", live: { tool: { name: "bash" } } })).toBe("It's running bash, not waiting on the provider.");
+    expect(nothingReason({ column: "running", omp: { link: "live", retry: {} } })).toBe("omp tries the provider again by itself.");
+    // omp's F5 mid-request says it took, or that a restart is already under way.
+    expect(retryToast({ started: true, via: "request" }, "")).toMatchObject({ title: "Restarted the request", status: "done" });
+    expect(retryToast({ started: false, via: "request" }, "")).toMatchObject({ title: "Already restarting", status: "idle" });
+  });
+
+  test("F5 from a menu and mid-request: a stopped turn the host knows of, a request that sent nothing", () => {
+    const now = 1_000_000;
+    const omp = { link: "live", requestRestart: true };
+    const working = { column: "running", live: { lastEventAt: now - STALL_AFTER_MS }, omp };
+    expect(stalledSince(working)).toBe(now - STALL_AFTER_MS);
+    expect(f5Offer(working, now)).toBe("restart");
+    expect(f5Offer(working, now - 1)).toBeNull();
+    // Not waiting on the provider, or a bridge that cannot restart a request: nothing to restart.
+    expect(stalledSince({ ...working, live: { lastEventAt: 0, tool: { name: "bash" } } })).toBeUndefined();
+    expect(stalledSince({ ...working, omp: { ...omp, retry: {} } })).toBeUndefined();
+    expect(stalledSince({ ...working, omp: { link: "live" } })).toBeUndefined();
+    // Idle: the host's flag decides; a ticket offers Resume now instead.
+    expect(f5Offer({ column: "review", omp: { link: "live", retryable: true } }, now)).toBe("resume");
+    expect(f5Offer({ column: "review", omp: { link: "live", retryable: false } }, now)).toBeNull();
+    expect(f5Offer({ column: "review", omp: { link: "live" } }, now)).toBeNull();
+    expect(f5Offer({ column: "review", autoResume: {}, omp: { link: "live", retryable: true } }, now)).toBeNull();
+    expect(f5Offer({ column: "review", omp: { link: "notShared", retryable: true } }, now)).toBeNull();
+    expect(stallText(45_000)).toBe("No data from the provider for 0:45");
     expect(isResumeKey({ ...keys, key: "F5", code: "F5" })).toBe(true);
     expect(isResumeKey({ ...keys, key: "F5", code: "F5", ctrlKey: true })).toBe(false);
     expect(isResumeKey({ ...keys, key: "r", code: "KeyR", altKey: true })).toBe(true);

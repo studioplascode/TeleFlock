@@ -47,6 +47,8 @@ import { AutoResumeBadge } from "./AutoResumeBadge";
 import { JobsMeter, WaitingForJobs } from "./JobsMeter";
 import { LoadChip } from "./LoadChip";
 import { useNotableLoad } from "@/features/hosts/agentLoad";
+import { RadarChip, useHasRadar } from "@/features/radar/RadarChip";
+import { KeepPostedToggle } from "@/features/settings/KeepPosted";
 import { RetryLine } from "./RetryLine";
 import { retryOf } from "./retry";
 import { AgentHeartbeat, AgentOrb, ConnectLinkButton, ContextMeter, LiveLine, QuietChip, SubagentsDone, TpsSparkline, useQuiet } from "./LiveBits";
@@ -57,6 +59,7 @@ import { PhoneNotices } from "./Notices";
 import { QuickAnswer } from "./QuickAnswer";
 import { RepoTag } from "./RepoTag";
 import { QueueAllButton } from "./QueueAllDialog";
+import { AwayChip, FlockMenuButton } from "@/features/beforeYouGo/AwayChip";
 import { type SwipeAction, SwipeRow } from "./SwipeRow";
 import { boardSetupGap } from "./setupGap";
 import { useBeat } from "./useBeat";
@@ -250,21 +253,23 @@ function NeedsCard({ agentKey }: { agentKey: string }) {
 function RowMeta({ agentKey, diff = true }: { agentKey: string; diff?: boolean }) {
   const agent = useAgent(agentKey);
   const heavy = useNotableLoad(agentKey);
+  const radar = useHasRadar(agentKey);
   const omp = agent?.omp;
   if (!agent) return null;
   const subs = omp?.subagents?.live ?? 0;
   const subPct = subs > 0 ? omp?.subagents?.completionPct : undefined;
   const model = omp?.model ? `${omp.model.label ?? omp.model.id}${omp.thinking && omp.thinking !== "off" ? ` · ${omp.thinking}` : ""}` : null;
   const stat = diff && !isChat(agent) ? agent.diff : undefined;
-  if (!omp?.progress && !omp?.context && subPct == null && !omp?.jobs?.running && !heavy && !stat && omp?.link !== "notShared" && !model) return null;
+  if (!omp?.progress && !omp?.context && subPct == null && !omp?.jobs?.running && !heavy && !stat && !radar && omp?.link !== "notShared" && !model) return null;
   return (
     <div className="mt-1.5 flex min-w-0 flex-wrap items-center gap-x-2.5 gap-y-1 @container">
       <ProgressChip agentKey={agentKey} />
-      {omp?.context && <ContextMeter pct={omp.context.pct} barClassName="@max-[300px]:hidden" />}
+      {omp?.context && <ContextMeter ctx={omp.context} model={omp.model?.id} barClassName="@max-[300px]:hidden" />}
       {subPct != null && <SubagentsDone pct={subPct} live={subs} />}
       {omp?.jobs && <JobsMeter jobs={omp.jobs} />}
       {heavy && <LoadChip agentKey={agentKey} />}
       {stat && <DiffStat {...stat} />}
+      {radar && <RadarChip agentKey={agentKey} />}
       <span className="contents" {...stopRow}>
         <ConnectLinkButton agentKey={agentKey} />
       </span>
@@ -509,10 +514,13 @@ export function FlockHome() {
           <RepoChip />
           <SortChip />
           <HostChip />
+          <KeepPostedToggle />
+          <FlockMenuButton />
         </div>
       </header>
       <PhoneNotices />
       <FilterChip className="self-start" />
+      <AwayChip className="self-start" />
       <Widgets />
       <FlightGroup id="flock" arrangement={[needs, running, review, done].map((keys) => keys.join(" ")).join("|")}>
         {empty && (q || repo) && (

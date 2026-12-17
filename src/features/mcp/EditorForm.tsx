@@ -1,6 +1,6 @@
 import { ChevronDown, Eye, EyeOff, FolderGit2, Globe, Globe2, Lock, LockOpen, Plus, TerminalSquare, X } from "lucide-react";
 import { type ReactNode, useState } from "react";
-import { Button, cn, Field, IconButton, Input, SegmentedControl, Switch } from "@/design";
+import { Button, cn, Field, IconButton, Input, SegmentedControl, Select, Switch } from "@/design";
 import { tildify } from "@/features/workspace/shared/paths";
 import { dropScheme, type FormErrors, hasAdvanced, type KvRow, kvRow, looksSecret, type McpForm, nameAdvice, NAME_MAX, splitCommandLine, typeValue } from "./model";
 import type { McpTemplateInput } from "./templates";
@@ -115,30 +115,57 @@ function KeyValueRows({ rows, kind, onChange, error, extraAction }: { rows: KvRo
   );
 }
 
-/** Values a popular server asks for (folder, token), written into its definition as they are typed. */
+/** Stands for "no value" among a choice's options (Radix items can't be empty). */
+const UNSET = "__unset__";
+
+/** Values a server asks for (folder, token, options), written into its definition as they are typed. */
 export function TemplateInputs({ inputs, values, errors, onChange }: { inputs: readonly McpTemplateInput[]; values: Readonly<Record<string, string>>; errors: Readonly<Record<string, string>>; onChange(input: McpTemplateInput, value: string): void }) {
   return (
     <div className="flex flex-col gap-3.5">
-      {inputs.map((input) => (
-        <Field key={input.id} label={input.label} hint={input.required ? "required" : undefined} description={input.description} error={errors[input.id]}>
-          {(id) =>
-            input.secret ? (
-              <SecretInput id={id} value={values[input.id] ?? ""} onChange={(v) => onChange(input, v)} label={input.label} placeholder={input.placeholder} invalid={!!errors[input.id]} />
-            ) : (
-              <Input
-                id={id}
-                value={values[input.id] ?? ""}
-                onChange={(e) => onChange(input, e.target.value)}
-                placeholder={input.placeholder}
-                invalid={!!errors[input.id]}
-                spellCheck={false}
-                autoCapitalize="off"
-                className={cn(input.path && "font-mono text-xs")}
-              />
-            )
-          }
-        </Field>
-      ))}
+      {inputs.map((input) => {
+        const value = values[input.id] ?? "";
+        if (input.toggle) {
+          return (
+            <label key={input.id} className="flex cursor-pointer items-center gap-3 rounded-md well px-3.5 py-2.5">
+              <span className="flex min-w-0 flex-1 flex-col">
+                <span className="font-mono text-xs font-bold">{input.label}</span>
+                {input.description && <span className="text-2xs text-mute-2">{input.description}</span>}
+              </span>
+              <Switch checked={value === "true"} onCheckedChange={(on) => onChange(input, on ? "true" : "")} label={input.label} />
+            </label>
+          );
+        }
+        const description = input.repeated ? [input.description, "Several: separate them with spaces; quote one that holds spaces."].filter(Boolean).join(" ") : input.description;
+        return (
+          <Field key={input.id} label={input.label} hint={input.required ? "required" : undefined} description={description} error={errors[input.id]}>
+            {(id) =>
+              input.choices ? (
+                <Select
+                  id={id}
+                  value={value === "" ? UNSET : value}
+                  onValueChange={(v) => onChange(input, v === UNSET ? "" : v)}
+                  options={[...(input.required ? [] : [{ value: UNSET, label: "Not set" }]), ...input.choices.map((c) => ({ value: c, label: c }))]}
+                  className="w-full font-mono text-xs"
+                />
+              ) : input.secret ? (
+                <SecretInput id={id} value={value} onChange={(v) => onChange(input, v)} label={input.label} placeholder={input.placeholder} invalid={!!errors[input.id]} />
+              ) : (
+                <Input
+                  id={id}
+                  value={value}
+                  onChange={(e) => onChange(input, e.target.value)}
+                  placeholder={input.placeholder}
+                  invalid={!!errors[input.id]}
+                  spellCheck={false}
+                  autoCapitalize="off"
+                  autoCorrect="off"
+                  className={cn((input.path || input.label.startsWith("-") || /^[A-Z0-9_]+$/.test(input.label)) && "font-mono text-xs")}
+                />
+              )
+            }
+          </Field>
+        );
+      })}
     </div>
   );
 }

@@ -28,6 +28,7 @@ import { canonicalRemote, findGroupRepo, groupHosts, groupRepos, localRepoIds, r
 import type { FirstCommand } from "./commands";
 import { DispatchComposer, type DispatchComposerHandle } from "./DispatchComposer";
 import { DispatchItem, type ThreadContext, ThreadCtx } from "./DispatchItem";
+import { DraftsStrip } from "./DraftsStrip";
 import { BasePicker, type BrowsePick, type ChatChoice, type GroupChoice, HostPicker, type LaunchChoice, RepoBrowser, type RepoChoice, RepoPicker } from "./RepoBar";
 import {
   type DispatchEntry,
@@ -40,7 +41,8 @@ import {
   threadKey,
   useDispatch,
 } from "./store";
-import { chatHostsOf, chatRefusal, dispatchBranches, dispatchDraftKey, dispatchOptions, dispatchTarget, dispatchedRepos, loadsOf, sendTask, threadLaunch } from "./send";
+import { chatHostsOf, chatRefusal, dispatchBranches, dispatchDraftKey, dispatchOptions, dispatchTarget, dispatchedRepos, loadsOf, planSpread, sendTask, threadLaunch } from "./send";
+import { type DispatchIssue, issueOfBranch } from "./issues";
 import { useAutoQuotas } from "./quota";
 import { CHAT_CHOICE, recentFolders, recentRepos, resolveAgent, threadBase } from "./thread";
 
@@ -202,15 +204,66 @@ export function DispatchView() {
   const repoName = chat ? CHAT_CHOICE : repo ? ((auto ? autoRepo?.name : recents.find((r) => r.root === repo)?.name) ?? basename(repo)) : null;
 
   const composer = useRef<DispatchComposerHandle>(null);
-  const send = (prompt: string, images: readonly DraftImage[], uploads: readonly string[], command?: FirstCommand): boolean => {
+  const send = (prompt: string, images: readonly DraftImage[], uploads: readonly string[], command?: FirstCommand, issues?: DispatchIssue[]): boolean => {
     if (!target || !repo || !key) return false;
     // The view's branch list is the single host's (Auto's is the preview host's, the stand-in base).
     const sent = sendTask(
       { profiles, status, states, dispatch: useDispatch.getState(), quotas },
-      { target, repo, prompt, images, uploads, command, options, branches: auto ? undefined : branches.data, baseHint: base },
+      { target, repo, prompt, images, uploads, command, options, branches: auto ? undefined : branches.data, baseHint: base, ...(issues?.length ? { issues } : {}) },
     );
     if (!sent.ok) toast({ title: sent.title, description: sent.description, status: "error" });
     return sent.ok;
+  };
+
+  // Issues checked in the `#` picker: one task each, after a confirm step that says where each goes (Auto spreads them).
+  const startIssues = async (issues: DispatchIssue[], note: string) => {
+    if (!target || !repo || !key) return;
+    const reqs = issues.map((i) => ({ target, repo, prompt: note ? `${i.id} ${note}` : i.id, images: [], uploads: [], options, issues: [i], branches: auto ? undefined : branches.data, baseHint: base }));
+    const world = () => ({ profiles, status, states, dispatch: useDispatch.getState(), quotas });
+    const plans = planSpread(world(), reqs);
+    const hosts = new Map<string, number>();
+    for (const p of plans) if (p.ok) hosts.set(p.hostId, (hosts.get(p.hostId) ?? 0) + 1);
+    // An agent already on a branch named after the issue (on any host).
+    const working = (n: number) => Object.values(states).some((st) => st.agents.some((a) => issueOfBranch(a.branch) === n));
+    const ok = await confirmAction({
+      title: issues.length === 1 ? `Start an agent on ${issues[0]?.id}?` : `Start ${issues.length} agents, one per issue?`,
+      body: (
+        <div className="flex flex-col gap-2 text-sm">
+          <ul className="flex flex-col gap-1">
+            {issues.map((i, n) => {
+              const p = plans[n];
+              return (
+                <li key={i.id} className="flex min-w-0 items-baseline gap-2">
+                  <span className="shrink-0 font-mono text-xs font-bold text-accent-hi">{i.id}</span>
+                  <span className="min-w-0 flex-1 truncate">{i.title}</span>
+                  <span className={cn("shrink-0 text-xs font-semibold", p?.ok ? "text-mute" : "text-error")}>{p?.ok ? `→ ${nameOf(p.hostId)}` : p?.title}</span>
+                  {working(i.number) && <span className="shrink-0 text-xs font-semibold text-warn">an agent works on it</span>}
+                </li>
+              );
+            })}
+          </ul>
+          {auto && hosts.size > 0 && (
+            <p className="text-xs text-mute">
+              Auto · {auto}: {[...hosts].map(([h, n]) => `${n} on ${nameOf(h)}`).join(" · ")}
+            </p>
+          )}
+          <p className="text-xs text-mute">
+            {issues.length === 1 ? "It gets its own" : "Each gets its own"} {inPlace ? "agent in the folder" : "worktree and agent"}, named after its issue; its text, comments and image links are read when it starts.
+            {note ? ` ${issues.length === 1 ? "The task" : "Every task"} also says: “${note}”.` : ""}
+          </p>
+        </div>
+      ),
+      confirmLabel: issues.length === 1 ? "Start" : `Start ${issues.length}`,
+    });
+    if (!ok) return;
+    let started = 0;
+    for (const req of reqs) {
+      const sent = sendTask(world(), req);
+      if (sent.ok) started++;
+      else toast({ title: sent.title, description: sent.description, status: "error" });
+    }
+    // The note went with them.
+    if (started && note && drafts.get(dispatchDraftKey(target, repo)).trim() === note) drafts.set(dispatchDraftKey(target, repo), "");
   };
 
   const retry = useCallback(
@@ -452,6 +505,7 @@ export function DispatchView() {
       options={options}
       onOptionsChange={useDispatch.getState().setOptions}
       onSend={send}
+      onIssues={chat || folder ? undefined : (issues, note) => void startIssues(issues, note)}
       disabledReason={disabledReason}
       onFanOut={mobile ? undefined : fanOut}
       placeholder={
@@ -536,6 +590,7 @@ export function DispatchView() {
         {thread}
         {/* toasts (a persistent needs-you one included) sit above the composer, never over it */}
         <div data-toast-anchor="" className="shrink-0 px-2 pt-1 pb-2">
+          <DraftsStrip threadKey={key} draftKey={draft} onSend={(t) => send(t, [], [])} onEdited={focusComposer} disabled={!!disabledReason} mobile />
           <PrefillBanner target={target} repo={repo} mobile />
           {composerEl}
           {((entries.length === 0 && alternatives) || fanOut) && (
@@ -595,6 +650,7 @@ export function DispatchView() {
       <div className="flex min-h-0 w-full max-w-[920px] flex-1 flex-col overflow-hidden rounded-tile glass">{thread}</div>
       <div data-toast-anchor="" className="w-full max-w-[920px] shrink-0">
         {hint && <p className="mb-1.5 truncate px-2 text-[11px] font-semibold text-mute-2 [@media(max-height:700px)]:hidden">{hint}</p>}
+        <DraftsStrip threadKey={key} draftKey={draft} onSend={(t) => send(t, [], [])} onEdited={focusComposer} disabled={!!disabledReason} mobile={false} />
         <PrefillBanner target={target} repo={repo} mobile={false} />
         {composerEl}
         {alternatives}

@@ -29,7 +29,7 @@ export function RamblerRows() {
         wide
         description={
           <>
-            Which of omp's <Term id="tinyModel">model roles</Term> rewrites it (set per host in omp): {note}. A role the host does not have falls back to smol, then to the raw words.
+            Which of omp's <Term id="tinyModel">model roles</Term> rewrites it, with the model and thinking level omp has for it on the host: {note}. Rambler waits as long as that model works, and you can take your words as dictated at any moment. A role the host does not have falls back to smol, then to the raw words.
           </>
         }
       >

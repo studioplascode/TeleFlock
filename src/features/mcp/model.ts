@@ -5,7 +5,7 @@
  */
 import type { McpKeyValue, McpList, McpOAuthSettings, McpReload, McpScope, McpServer, McpServerDraft, McpStatus, McpTestResult, McpTool, McpTransport, Workspace } from "@/core/gen";
 import { basename, expandTilde, tildify } from "@/features/workspace/shared/paths";
-import type { McpTemplateInput } from "./templates";
+import type { ArgGroup, FillRow, McpTemplate } from "./templates";
 
 /** Stands in for a stored secret (`tf_proto::mcp::SECRET_MASK`): sent back unchanged in a draft, it keeps the stored value. */
 export const SECRET_MASK = "••••••••";
@@ -367,10 +367,19 @@ function commandName(command: string): string {
   return (command.trim().split(/[\\/]/).pop() ?? "").toLowerCase().replace(/\.(cmd|exe|bat|ps1)$/, "");
 }
 
-type Ecosystem = "npm" | "pypi";
+type Ecosystem = "npm" | "pypi" | "oci" | "nuget";
+
+const DOCKER_VALUED = [
+  "-e", "--env", "--env-file", "-v", "--volume", "--mount", "-p", "--publish", "--name", "-w", "--workdir", "-u", "--user", "--network", "--net", "--entrypoint",
+  "-l", "--label", "--label-file", "--platform", "--pull", "--add-host", "--cpus", "-m", "--memory", "--device", "--dns", "-h", "--hostname", "--ipc", "--pid",
+  "--restart", "--runtime", "--security-opt", "--shm-size", "--stop-signal", "--tmpfs", "--ulimit", "--cap-add", "--cap-drop", "--group-add", "--log-driver",
+  "--log-opt", "--gpus", "--cidfile", "--expose", "--memory-swap", "--cpuset-cpus", "--userns", "--volumes-from",
+];
 
 /** Runner flags whose value is the package, and flags that take a value (skipped along with it). */
 const RUNNER_FLAGS: Record<Ecosystem, { pkg: Record<string, true>; valued: Record<string, true> }> = {
+  oci: { pkg: {}, valued: Object.fromEntries(DOCKER_VALUED.map((f) => [f, true])) as Record<string, true> },
+  nuget: { pkg: {}, valued: { "--source": true, "-s": true, "--configfile": true } },
   npm: { pkg: { "-p": true, "--package": true }, valued: { "--registry": true, "--cache": true, "--userconfig": true, "-w": true, "--workspace": true } },
   pypi: {
     pkg: { "--from": true, "--spec": true },
@@ -390,11 +399,17 @@ const RUNNER_FLAGS: Record<Ecosystem, { pkg: Record<string, true>; valued: Recor
   },
 };
 
-/** A package without its version: `@scope/pkg@1.2` → `@scope/pkg`; on PyPI `Foo_Bar[x]==1` → `foo-bar`. */
+/** A package without its version: `@scope/pkg@1.2` → `@scope/pkg`; on PyPI `Foo_Bar[x]==1` → `foo-bar`; an image without its tag or digest. */
 function packageName(eco: Ecosystem, spec: string): string {
-  if (eco === "npm") {
+  if (eco === "npm" || eco === "nuget") {
     const at = spec.indexOf("@", spec.startsWith("@") ? 1 : 0);
     return (at > 0 ? spec.slice(0, at) : spec).toLowerCase();
+  }
+  if (eco === "oci") {
+    const name = spec.split("@", 1)[0] ?? spec;
+    const slash = name.lastIndexOf("/");
+    const colon = name.lastIndexOf(":");
+    return (colon > slash ? name.slice(0, colon) : name).toLowerCase();
   }
   if (/:\/\/|^[./~]/.test(spec)) return spec;
   return (/^[A-Za-z0-9][A-Za-z0-9._-]*/.exec(spec)?.[0] ?? spec).toLowerCase().replace(/[-_.]+/g, "-");
@@ -402,7 +417,8 @@ function packageName(eco: Ecosystem, spec: string): string {
 
 /**
  * The package a runner starts and the arguments after it: `npx -y pkg@1 …`, `bunx`, `pnpm dlx`,
- * `yarn dlx`, `bun x`, `npm exec` (npm); `uvx pkg==1 …`, `uv tool run`, `pipx run` (PyPI).
+ * `yarn dlx`, `bun x`, `npm exec` (npm); `uvx pkg@1 …`, `uv tool run`, `pipx run` (PyPI);
+ * `docker run … image` / `podman run` (OCI); `dnx pkg@1` (NuGet).
  */
 export function runnerPackage(command: string, args: readonly string[]): { eco: Ecosystem; name: string; rest: string[] } | null {
   const cmd = commandName(command);
@@ -420,7 +436,11 @@ export function runnerPackage(command: string, args: readonly string[]): { eco: 
   } else if (cmd === "pipx" && sub("run")) {
     eco = "pypi";
     i = 1;
-  } else return null;
+  } else if ((cmd === "docker" || cmd === "podman") && (sub("run") || sub("container", "run"))) {
+    eco = "oci";
+    i = args[0] === "container" ? 2 : 1;
+  } else if (cmd === "dnx") eco = "nuget";
+  else return null;
   const flags = RUNNER_FLAGS[eco];
   let pkg: string | undefined;
   for (; i < args.length; i++) {
@@ -659,31 +679,96 @@ export function hasAdvanced(f: McpForm): boolean {
   return f.timeoutMs.trim() !== "" || !!(o.clientId.trim() || o.clientSecret || o.clientSecretStored || o.scope.trim() || o.callbackPort.trim() || o.redirectUri.trim()) || f.transport === "sse";
 }
 
-/**
- * The form with a template input written where it goes: argument `n` (left out while blank), or
- * the value of a header / env row (created when missing, with the template's prefix, e.g. `Bearer `).
- */
-export function applyTemplateInput(f: McpForm, input: McpTemplateInput, value: string, home?: string): McpForm {
-  const t = input.target;
-  if ("arg" in t) {
-    const v = input.path ? expandTilde(value.trim(), home) : value;
-    const { args, error } = splitArgs(f.argsText);
-    if (error) return f;
-    const next = [...args];
-    if (v === "") {
-      if (t.arg < next.length) next.splice(t.arg, 1);
-    } else if (t.arg < next.length) next[t.arg] = v;
-    else next.push(v);
-    return { ...f, argsText: joinArgs(next) };
+// ---------------------------------------------------------------- template inputs
+
+/** The values a template's inputs start with (`initial`, else blank). */
+export function initialValues(t: Pick<McpTemplate, "inputs">): Record<string, string> {
+  const out: Record<string, string> = {};
+  for (const i of t.inputs ?? []) out[i.id] = i.initial ?? "";
+  return out;
+}
+
+const PLACEHOLDER = /\{([^{}\s]+)\}/g;
+
+/** The inputs a text's `{id}` placeholders name (others are kept as written). */
+export function placeholders(text: string, ids: ReadonlySet<string>): string[] {
+  return [...text.matchAll(PLACEHOLDER)].map((m) => m[1] as string).filter((id) => ids.has(id));
+}
+
+/** Input `id`'s value as it goes in: trimmed, a path with `~` expanded, a switch as `true` or nothing. */
+function inputValue(t: Pick<McpTemplate, "inputs">, values: Readonly<Record<string, string>>, id: string, home?: string): string {
+  const input = t.inputs?.find((i) => i.id === id);
+  const raw = values[id] ?? "";
+  if (input?.toggle) return raw === "true" ? "true" : "";
+  if (input?.repeated) return raw;
+  return input?.path ? expandTilde(raw.trim(), home) : raw.trim();
+}
+
+/** `text` with its placeholders filled; `blank`: one of them has no value. */
+export function fillText(text: string, t: Pick<McpTemplate, "inputs">, values: Readonly<Record<string, string>>, home?: string): { text: string; blank: boolean } {
+  const ids = new Set((t.inputs ?? []).map((i) => i.id));
+  let blank = false;
+  const out = text.replace(PLACEHOLDER, (whole, id: string) => {
+    if (!ids.has(id)) return whole;
+    const v = inputValue(t, values, id, home);
+    if (v === "") blank = true;
+    return v;
+  });
+  return { text: out, blank };
+}
+
+/** The argument list of `groups`: each group's words filled, left out while an input it uses is blank or its switch is off; a repeated input alone in a word repeats the group per value. */
+export function fillArgs(groups: readonly ArgGroup[], t: Pick<McpTemplate, "inputs">, values: Readonly<Record<string, string>>, home?: string): string[] {
+  const out: string[] = [];
+  for (const g of groups) {
+    if (g.uses?.some((id) => inputValue(t, values, id, home) === "")) continue;
+    const repeated = g.words
+      .map((w) => /^\{([^{}\s]+)\}$/.exec(w)?.[1])
+      .find((id) => id !== undefined && t.inputs?.some((i) => i.id === id && i.repeated));
+    // One value: its words; a repeated input's values: the group once per value.
+    const runs: { t: Pick<McpTemplate, "inputs">; values: Readonly<Record<string, string>> }[] = repeated
+      ? splitArgs(values[repeated] ?? "")
+          .args.filter((v) => v.trim() !== "")
+          .map((item) => ({ t: { inputs: t.inputs?.map((i) => (i.id === repeated ? { ...i, repeated: false } : i)) }, values: { ...values, [repeated]: item } }))
+      : [{ t, values }];
+    for (const run of runs) {
+      const words = g.words.map((w) => fillText(w, run.t, run.values, home));
+      if (!words.some((w) => w.blank)) out.push(...words.map((w) => w.text));
+    }
   }
-  const field = "header" in t ? "headers" : "env";
-  const key = "header" in t ? t.header : t.env;
-  const rows = f[field];
-  const i = rows.findIndex((r) => r.key.toLowerCase() === key.toLowerCase());
-  const prefix = "header" in t ? t.prefix : undefined;
-  const typed = prefix ? typeValue({ prefix }, value) : { value };
-  const row: KvRow = { ...(rows[i] ?? kvRow({ key })), key, prefix, ...typed, secret: input.secret ?? looksSecret(key), stored: false };
-  return { ...f, [field]: i >= 0 ? rows.map((r, j) => (j === i ? row : r)) : [...rows, row] };
+  return out;
+}
+
+/** The rows of `field` with `rows` filled in: set (created when missing), or dropped while an optional one has a blank input. */
+function fillRows(current: readonly KvRow[], rows: readonly FillRow[], t: Pick<McpTemplate, "inputs">, values: Readonly<Record<string, string>>, home?: string): KvRow[] {
+  let next = [...current];
+  for (const r of rows) {
+    const { text, blank } = fillText(r.value, t, values, home);
+    const i = next.findIndex((x) => x.key.toLowerCase() === r.key.toLowerCase());
+    if (blank && r.optional) {
+      if (i >= 0) next = next.filter((_, j) => j !== i);
+      continue;
+    }
+    const typed = r.prefix ? typeValue({ prefix: r.prefix }, text) : { value: text };
+    const row: KvRow = { ...(next[i] ?? kvRow({ key: r.key })), key: r.key, prefix: r.prefix, ...typed, secret: r.secret ?? looksSecret(r.key), stored: false };
+    next = i >= 0 ? next.map((x, j) => (j === i ? row : x)) : [...next, row];
+  }
+  return next;
+}
+
+/**
+ * The form with a template's inputs written where they go (`fill`): the whole argument list
+ * (unless `keepArgs`: the user edited it), env variables and headers by name, the URL.
+ */
+export function applyFill(f: McpForm, t: Pick<McpTemplate, "inputs" | "fill">, values: Readonly<Record<string, string>>, home?: string, keepArgs = false): McpForm {
+  const fill = t.fill;
+  if (!fill) return f;
+  let next = f;
+  if (fill.args && !keepArgs) next = { ...next, argsText: joinArgs(fillArgs(fill.args, t, values, home)) };
+  if (fill.env) next = { ...next, env: fillRows(next.env, fill.env, t, values, home) };
+  if (fill.headers) next = { ...next, headers: fillRows(next.headers, fill.headers, t, values, home) };
+  if (fill.url !== undefined) next = { ...next, url: fillText(fill.url, t, values, home).text };
+  return next;
 }
 
 const HEADER_NAME = /^[!#$%&'*+.^_`|~0-9A-Za-z-]+$/;

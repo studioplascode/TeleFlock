@@ -6,10 +6,15 @@ import { SessionCtx } from "../context";
 import { lruMemo } from "../lib/lru";
 import { CodeBlock } from "./CodeBlock";
 import { DisplayMath, InlineImage, InlineMath, MermaidFigure, SvgFigure } from "./Figures";
-import { type Block, type Inline, localhostPort, parseBlocks, parseInline } from "./parse";
+import { type Block, definedTags, type Inline, localhostPort, type Panel, parseBlocks, parseInline, streamingShown, type TreeNode } from "./parse";
 import { RefChip, SecretChip } from "./RefChip";
+import { RefsText } from "@/features/refs/ForgeChip";
+import { Callout, Cards, Columns, FileTree, Fold, Section, Stats, StepMarkText, Steps, TabGroup, TagPill, type TreeItem } from "./Rich";
 
 const parseBlocksCached = lruMemo(300, parseBlocks);
+
+/** The inline tags the text defines as link references (`definedTags`): there `[INFERENCE]` stays text. */
+const DefinedTagsCtx = createContext("");
 
 /** `data:` image sources the renderer will show: nothing else is fetched on the author's say-so. */
 const SHOWN_IMAGE = /^data:image\/(?:png|jpe?g|gif|webp|avif|svg\+xml)[;,]/i;
@@ -86,8 +91,8 @@ function markFresh(nodes: Inline[], chunks: FreshChunk[]): Inline[] {
       } else if (n.t === "strong" || n.t === "em" || n.t === "del" || n.t === "mark" || n.t === "link") {
         out.unshift({ ...n, c: walk(n.c) });
       } else {
-        // Inline code, references (`$$IMG1$$`), secret placeholders and breaks are atomic: consume their width without splitting them.
-        let w = n.t === "code" ? n.v.length : n.t === "ref" ? String(n.n).length + 7 : n.t === "secret" ? n.token.length : 1;
+        // Inline code, references (`$$IMG1$$`), secret placeholders, tags and breaks are atomic: consume their width without splitting them.
+        let w = n.t === "code" ? n.v.length : n.t === "ref" ? String(n.n).length + 7 : n.t === "secret" ? n.token.length : n.t === "tag" ? n.raw.length : 1;
         while (w > 0 && queue.length > 0) {
           const c = queue[0]!;
           const take = Math.min(c.len, w);
@@ -109,34 +114,90 @@ function markFresh(nodes: Inline[], chunks: FreshChunk[]): Inline[] {
  * fade in from omp purple behind the caret.
  */
 export function Markdown({ text, streaming = false, className, imageSrc }: MarkdownProps) {
-  const blocks = parseBlocksCached(text);
-  const fresh = useFreshChunks(text, streaming);
+  // While the text streams, a last line that may still turn into a rich block's opener or closer waits for its end.
+  const shown = streaming ? streamingShown(text) : text;
+  const blocks = parseBlocksCached(shown);
+  const fresh = useFreshChunks(shown, streaming);
   return (
     <ImageSrcCtx value={imageSrc}>
-      <div className={cn("tf-md min-w-0 text-[13.5px] leading-[1.62] text-ink-2 max-md:leading-[1.55]", className)}>
-        {blocks.map((b, i) => {
-          const last = streaming && i === blocks.length - 1;
-          return <BlockView key={i} block={b} src={b.src} tail={last ? <Caret /> : null} fresh={last ? fresh : NO_FRESH} />;
-        })}
-        {streaming && blocks.length === 0 && <Caret />}
-      </div>
+      <DefinedTagsCtx value={definedTags(text)}>
+        <div className={cn("tf-md min-w-0 text-[13.5px] leading-[1.62] text-ink-2 max-md:leading-[1.55]", className)}>
+          {blocks.map((b, i) => {
+            const last = streaming && i === blocks.length - 1;
+            return <BlockView key={i} block={b} src={b.src} tail={last ? <Caret /> : null} fresh={last ? fresh : NO_FRESH} />;
+          })}
+          {streaming && blocks.length === 0 && <Caret />}
+        </div>
+      </DefinedTagsCtx>
     </ImageSrcCtx>
   );
 }
 
+/** `lead`: what a paragraph starts with (a step's mark as copied text); other blocks have no place for it. */
 const BlockView = memo(
-  function BlockView({ block, tail, fresh }: { block: Block; src: string; tail: ReactNode; fresh: FreshChunk[] }) {
-    return renderBlock(block, tail, fresh);
+  function BlockView({ block, tail, fresh, lead }: { block: Block; src: string; tail: ReactNode; fresh: FreshChunk[]; lead?: ReactNode }) {
+    return renderBlock(block, tail, fresh, lead);
   },
   (a, b) =>
-    a.src === b.src && a.tail === b.tail && a.fresh === b.fresh && a.block.t === b.block.t && (!("open" in a.block) || !("open" in b.block) || a.block.open === b.block.open),
+    a.src === b.src &&
+    a.tail === b.tail &&
+    a.fresh === b.fresh &&
+    a.lead === b.lead &&
+    a.block.t === b.block.t &&
+    (!("open" in a.block) || !("open" in b.block) || a.block.open === b.block.open),
 );
 
-function renderBlock(b: Block, tail: ReactNode, fresh: FreshChunk[] = NO_FRESH): ReactNode {
+/**
+ * Blocks inside a container, the caret and the newest chunks on the last one (the caret alone when it has
+ * none yet); `lead` starts the first one when it is a paragraph, else stands before them.
+ */
+function Blocks({ blocks, tail, fresh, lead }: { blocks: Block[]; tail: ReactNode; fresh: FreshChunk[]; lead?: ReactNode }) {
+  const own = blocks[0]?.t === "p" ? undefined : lead;
+  return (
+    <>
+      {own}
+      {blocks.length === 0
+        ? tail
+        : blocks.map((c, i) => {
+            const last = i === blocks.length - 1;
+            return <BlockView key={i} block={c} src={c.src} tail={last ? tail : null} fresh={last ? fresh : NO_FRESH} lead={i === 0 && !own ? lead : undefined} />;
+          })}
+    </>
+  );
+}
+
+/** What a folded body or a tab holds, as written: what Find's query is looked for in to open it. */
+const sourceOf = (blocks: Block[]): string => blocks.map((b) => b.src).join("\n");
+
+/** A rich block's title (inline Markdown), null for none. */
+const titleView = (title: string): ReactNode => (title ? <Inlines nodes={parseInline(title)} /> : null);
+
+/** Tree nodes as drawn, the caret after the last one written (the last node's last descendant). */
+function treeItems(nodes: TreeNode[], tail: ReactNode): TreeItem[] {
+  return nodes.map((n, i) => {
+    const end = i === nodes.length - 1 ? tail : null;
+    const childTail = n.children.length > 0 ? end : null;
+    const ownTail = n.children.length > 0 ? null : end;
+    return {
+      label: (
+        <>
+          <Inlines nodes={parseInline(n.label)} />
+          {n.blocks.length === 0 && ownTail}
+        </>
+      ),
+      dir: n.dir,
+      body: n.blocks.length > 0 ? <Blocks blocks={n.blocks} tail={ownTail} fresh={NO_FRESH} /> : null,
+      children: treeItems(n.children, childTail),
+    };
+  });
+}
+
+function renderBlock(b: Block, tail: ReactNode, fresh: FreshChunk[] = NO_FRESH, lead?: ReactNode): ReactNode {
   switch (b.t) {
     case "p":
       return (
         <p className="my-2 first:mt-0 last:mb-0 [overflow-wrap:anywhere] max-md:my-1.5">
+          {lead}
           <Inlines nodes={markFresh(parseInline(b.text), fresh)} />
           {tail}
         </p>
@@ -167,11 +228,71 @@ function renderBlock(b: Block, tail: ReactNode, fresh: FreshChunk[] = NO_FRESH):
     case "quote":
       return (
         <blockquote className="my-2 border-l-2 border-accent/50 pl-3 text-mute max-md:my-1.5 max-md:pl-2.5">
-          {b.blocks.map((c, i) => (
-            <BlockView key={i} block={c} src={c.src} tail={i === b.blocks.length - 1 ? tail : null} fresh={i === b.blocks.length - 1 ? fresh : NO_FRESH} />
-          ))}
+          <Blocks blocks={b.blocks} tail={tail} fresh={fresh} />
         </blockquote>
       );
+    case "callout":
+      return (
+        <Callout kind={b.kind} title={titleView(b.title)}>
+          {b.blocks.length > 0 || tail ? <Blocks blocks={b.blocks} tail={tail} fresh={fresh} /> : null}
+        </Callout>
+      );
+    case "fold":
+      return (
+        <Fold title={titleView(b.title) ?? "Details"} expanded={b.expanded} writing={!b.closed && tail != null} find={sourceOf(b.blocks)}>
+          {() => <Blocks blocks={b.blocks} tail={tail} fresh={fresh} />}
+        </Fold>
+      );
+    case "group": {
+      const title = titleView(b.title);
+      const last = b.panels.length - 1;
+      const body = (p: Panel, i: number) => <Blocks blocks={p.blocks} tail={i === last ? tail : null} fresh={i === last ? fresh : NO_FRESH} />;
+      if (b.kind === "tabs") {
+        return (
+          <TabGroup
+            title={title}
+            labels={b.panels.map((p, i) => titleView(p.title) ?? `Tab ${i + 1}`)}
+            finds={b.panels.map((p) => sourceOf(p.blocks))}
+            writing={!b.closed && tail != null}
+            panel={(i) => body(b.panels[i]!, i)}
+          />
+        );
+      }
+      const panels = b.panels.map((p, i) => ({ head: titleView(p.title), body: body(p, i) }));
+      return b.kind === "columns" ? <Columns title={title} panels={panels} /> : <Cards title={title} panels={panels} />;
+    }
+    case "div":
+      return (
+        <Section title={titleView(b.title)}>
+          <Blocks blocks={b.blocks} tail={tail} fresh={fresh} />
+        </Section>
+      );
+    case "steps": {
+      const last = b.items.length - 1;
+      return (
+        <Steps
+          start={b.start}
+          steps={b.items.map((s, i) => ({
+            status: s.status,
+            body: <Blocks blocks={s.blocks} tail={i === last ? tail : null} fresh={i === last ? fresh : NO_FRESH} lead={<StepMarkText status={s.status} />} />,
+          }))}
+        />
+      );
+    }
+    case "stats":
+      return (
+        <Stats
+          tiles={b.tiles.map((s) => ({
+            value: <Inlines nodes={parseInline(s.value)} />,
+            before: s.before !== undefined ? <Inlines nodes={parseInline(s.before)} /> : undefined,
+            label: titleView(s.label),
+            delta: s.delta,
+          }))}
+          tail={tail}
+        />
+      );
+    case "tree":
+      return <FileTree items={treeItems(b.nodes, tail)} />;
     case "list": {
       const Tag = b.ordered ? "ol" : "ul";
       return (
@@ -233,6 +354,7 @@ function renderBlock(b: Block, tail: ReactNode, fresh: FreshChunk[] = NO_FRESH):
 
 export function Inlines({ nodes }: { nodes: Inline[] }) {
   const session = useContext(SessionCtx);
+  const defined = useContext(DefinedTagsCtx);
   // A chunk split around inline code yields two fresh pieces in one parent: suffix repeats.
   const seen = new Set<number>();
   return (
@@ -240,7 +362,8 @@ export function Inlines({ nodes }: { nodes: Inline[] }) {
       {nodes.map((n, i) => {
         switch (n.t) {
           case "text":
-            return n.v;
+            // `#12` / `!7`: chips once they resolve in the session's repository (features/refs), same metrics as the text.
+            return /[#!][1-9]/.test(n.v) ? <RefsText key={i} text={n.v} /> : n.v;
           case "fresh": {
             const key = seen.has(n.key) ? `f${n.key}.${i}` : `f${n.key}`;
             seen.add(n.key);
@@ -304,6 +427,9 @@ export function Inlines({ nodes }: { nodes: Inline[] }) {
             return <RefChip key={i} kind={n.kind} n={n.n} />;
           case "secret":
             return <SecretChip key={i} token={n.token} name={n.name} />;
+          case "tag":
+            // A link reference of the tag's name makes it that reference (TeleFlock shows those as written).
+            return defined.split(" ").includes(n.name) ? n.raw : <TagPill key={i} raw={n.raw} />;
         }
       })}
     </>

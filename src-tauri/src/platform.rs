@@ -1,6 +1,7 @@
 //! `tf_client::Platform` for the Tauri shell: OS notifications on Windows (toasts), Linux
-//! (D-Bus), macOS (UserNotifications, bundled builds) and Android; tray badge and system
-//! presence (idle time, screen lock) on the desktop.
+//! (D-Bus), macOS (UserNotifications, bundled builds) and Android; tray badge, system presence
+//! (idle time, screen lock) and the power source (`power.rs`) on the desktop; Keep me posted and
+//! Tailscale in TeleFlock on Android.
 
 use std::sync::{
     Arc, Mutex, OnceLock,
@@ -8,8 +9,8 @@ use std::sync::{
 };
 
 use tauri::{AppHandle, Wry};
-use tf_client::{BadgeState, NotifyStyle, Platform, SystemPresence};
-use tf_proto::{ApiError, HostProfile, Notification};
+use tf_client::{BadgeState, NotifyStyle, Platform, PowerChanged, SystemPresence};
+use tf_proto::{ApiError, HostProfile, Notification, PowerState};
 
 use crate::present;
 
@@ -33,11 +34,8 @@ pub struct TauriPlatform {
     pub app: AppHandle<Wry>,
     pub shell: Arc<Shell>,
     badge: Mutex<BadgeState>,
-    /// What the engine asked for.
-    keep_alive_wanted: AtomicBool,
-    /// Whether the Android foreground service is actually running.
-    #[cfg_attr(not(target_os = "android"), allow(dead_code))]
-    keep_alive_running: AtomicBool,
+    /// Keep me posted is on (what the engine asked for).
+    keep_posted: AtomicBool,
 }
 
 fn is_web_url(url: &str) -> bool {
@@ -75,8 +73,7 @@ impl TauriPlatform {
             app,
             shell,
             badge: Mutex::new(BadgeState::default()),
-            keep_alive_wanted: AtomicBool::new(false),
-            keep_alive_running: AtomicBool::new(false),
+            keep_posted: AtomicBool::new(false),
         }
     }
 
@@ -84,45 +81,50 @@ impl TauriPlatform {
         *self.badge.lock().unwrap_or_else(|e| e.into_inner())
     }
 
-    /// Android: (re)starts the foreground service if wanted but not running (e.g. a start from
-    /// the background was refused; retried when the app comes to the foreground).
+    /// Android: has the Keep me posted service run exactly while it is wanted. Both calls are
+    /// no-ops when the service already is where it should be, so this runs again whenever the app
+    /// comes to the front (Android refuses a start from the background; the service may also have
+    /// stopped on its own).
     #[cfg(target_os = "android")]
-    pub fn sync_keep_alive(&self) {
-        use tauri_plugin_teleflock_android::TeleFlockAndroidExt;
-        let want = self.keep_alive_wanted.load(Ordering::Acquire);
-        let running = self.keep_alive_running.load(Ordering::Acquire);
-        let plugin = self.app.teleflock_android();
-        if want && !running {
-            let b = self.badge();
-            match plugin.start_keep_alive("TeleFlock is connected", &present::summary(b.running, b.needs)) {
-                Ok(()) => self.keep_alive_running.store(true, Ordering::Release),
-                Err(e) => log::warn!("keep-alive service not started: {e}"),
+    pub fn sync_keep_posted(&self) {
+        use tauri_plugin_teleflock_android::{start_keep_posted, stop_keep_posted};
+        if self.keep_posted.load(Ordering::Acquire) {
+            match start_keep_posted() {
+                Ok(true) => {}
+                Ok(false) => log::info!("Keep me posted: Android refused the service in the background; starting it when TeleFlock is in front"),
+                Err(e) => log::warn!("Keep me posted: service not started: {e}"),
             }
-            // The keep-alive notice needs the notification permission to be visible (13+).
-            let plugin_app = self.app.clone();
-            tauri::async_runtime::spawn(async move {
-                let p = plugin_app.teleflock_android();
-                if let Ok(state) = p.notification_permission()
-                    && matches!(
-                        state.post_notification,
-                        tauri::plugin::PermissionState::Prompt | tauri::plugin::PermissionState::PromptWithRationale
-                    )
-                    && let Err(e) = p.request_notification_permission().await
-                {
-                    log::warn!("notification permission request failed: {e}");
-                }
-            });
-        } else if !want && running {
-            match plugin.stop_keep_alive() {
-                Ok(()) => self.keep_alive_running.store(false, Ordering::Release),
-                // No activity (the service holds the process alone): retried on the next resume.
-                Err(e) => log::warn!("keep-alive service not stopped: {e}"),
-            }
+        } else if let Err(e) = stop_keep_posted() {
+            log::warn!("Keep me posted: service not stopped: {e}");
         }
     }
 
-    pub fn keep_alive_wanted(&self) -> bool {
-        self.keep_alive_wanted.load(Ordering::Acquire)
+    /// Android: what Keep me posted keeps the app connected for is agents' notifications, so
+    /// turning it on asks for that permission (once per turn-on; Android itself stops asking after
+    /// two refusals).
+    #[cfg(target_os = "android")]
+    fn ask_notification_permission(&self) {
+        use tauri_plugin_teleflock_android::TeleFlockAndroidExt;
+        if !tauri_plugin_teleflock_android::has_activity() {
+            return;
+        }
+        let app = self.app.clone();
+        tauri::async_runtime::spawn(async move {
+            let p = app.teleflock_android();
+            if let Ok(state) = p.notification_permission()
+                && matches!(
+                    state.post_notification,
+                    tauri::plugin::PermissionState::Prompt | tauri::plugin::PermissionState::PromptWithRationale
+                )
+                && let Err(e) = p.request_notification_permission().await
+            {
+                log::warn!("notification permission request failed: {e}");
+            }
+        });
+    }
+
+    pub fn keep_posted(&self) -> bool {
+        self.keep_posted.load(Ordering::Acquire)
     }
 }
 
@@ -135,7 +137,7 @@ impl Platform for TauriPlatform {
         }
         #[cfg(target_os = "android")]
         {
-            use tauri_plugin_teleflock_android::{NotifyButton, NotifyCategory, TeleFlockAndroidExt};
+            use tauri_plugin_teleflock_android::{NotifyButton, NotifyCategory};
             let reply = p.reply;
             let notify = tauri_plugin_teleflock_android::Notify {
                 id: ANDROID_NOTIFY_ID,
@@ -165,7 +167,9 @@ impl Platform for TauriPlatform {
                 sound: p.sound,
                 when: p.at,
             };
-            if let Err(e) = self.app.teleflock_android().notify(&notify) {
+            // Straight to Android with the application's context: no activity or page needed,
+            // so Keep me posted delivers with TeleFlock closed from recents.
+            if let Err(e) = tauri_plugin_teleflock_android::post_notification(&notify) {
                 log::warn!("notification failed: {e}");
             }
         }
@@ -188,11 +192,8 @@ impl Platform for TauriPlatform {
             t.retract(&tag, &n.id);
         }
         #[cfg(target_os = "android")]
-        {
-            use tauri_plugin_teleflock_android::TeleFlockAndroidExt;
-            if let Err(e) = self.app.teleflock_android().retract(ANDROID_NOTIFY_ID, &tag, &n.id) {
-                log::warn!("retracting notification failed: {e}");
-            }
+        if let Err(e) = tauri_plugin_teleflock_android::retract_notification(ANDROID_NOTIFY_ID, &tag, &n.id) {
+            log::warn!("retracting notification failed: {e}");
         }
         #[cfg(target_os = "linux")]
         if let Some(x) = self.shell.xdg.get() {
@@ -224,11 +225,28 @@ impl Platform for TauriPlatform {
         }
     }
 
-    fn set_keep_alive(&self, on: bool) {
-        self.keep_alive_wanted.store(on, Ordering::Release);
+    fn set_keep_posted(&self, on: bool) {
+        let was = self.keep_posted.swap(on, Ordering::AcqRel);
         // Desktop: the process lives in the tray anyway; only Android needs a foreground service.
         #[cfg(target_os = "android")]
-        self.sync_keep_alive();
+        {
+            self.sync_keep_posted();
+            if on && !was {
+                self.ask_notification_permission();
+            }
+            // Turned off (the notification's Stop, the tile) after TeleFlock was closed from
+            // recents: nothing is left to run, so the process ends instead of idling cached.
+            if was && !on && !tauri_plugin_teleflock_android::has_activity() {
+                log::info!("Keep me posted off with TeleFlock closed: exiting");
+                self.app.exit(0);
+            }
+        }
+        #[cfg(not(target_os = "android"))]
+        let _ = was;
+    }
+
+    fn tailnet_library(&self) -> Option<String> {
+        cfg!(target_os = "android").then(|| "libtf_tailnet.so".to_owned())
     }
 
     fn set_badge(&self, badge: BadgeState) {
@@ -236,14 +254,6 @@ impl Platform for TauriPlatform {
         #[cfg(desktop)]
         if let Some(tray) = self.shell.tray.get() {
             tray.update(badge);
-        }
-        #[cfg(target_os = "android")]
-        if self.keep_alive_running.load(Ordering::Acquire) {
-            use tauri_plugin_teleflock_android::TeleFlockAndroidExt;
-            let _ = self
-                .app
-                .teleflock_android()
-                .update_keep_alive("TeleFlock is connected", &present::summary(badge.running, badge.needs));
         }
     }
 
@@ -282,6 +292,14 @@ impl Platform for TauriPlatform {
         return crate::idle::system_presence();
         #[cfg(not(desktop))]
         SystemPresence::default()
+    }
+
+    fn power(&self) -> Option<PowerState> {
+        crate::power::read()
+    }
+
+    fn watch_power(&self, changed: PowerChanged) -> bool {
+        crate::power::watch(changed)
     }
 }
 

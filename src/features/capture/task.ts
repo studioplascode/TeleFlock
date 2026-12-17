@@ -1,10 +1,12 @@
 import type { DraftUploadSource } from "@/core/draftUploads";
+import { forgeWords } from "@/core/forge";
+import type { Forge } from "@/core/gen";
 
 /*
  * A task that comes in from outside the app's own composers: Android's share sheet (a screenshot,
- * a URL, a GitHub issue, text from any app), the desktop Quick capture box and a TeleFlock Browser
- * recording. `prefill.ts` is the one entry point that puts it in Dispatch (or, on request, in an
- * agent's composer).
+ * a URL, a GitHub issue or GitLab merge request, text from any app), the desktop Quick capture box and
+ * a TeleFlock Browser recording. `prefill.ts` is the one entry point that puts it in Dispatch (or, on
+ * request, in an agent's composer).
  */
 
 /** An image as prompts carry it: base64 without the `data:` prefix. */
@@ -32,26 +34,40 @@ export interface PrefilledTask {
   text: string;
   images: TaskImage[];
   source: TaskSource;
-  /** The repository it is about (`github.com/owner/repo`), from a shared issue or pull request link. */
+  /**
+   * The repository it is about (`github.com/owner/repo`, `gitlab.com/group/sub/name`), from a shared issue,
+   * pull request or merge request link.
+   */
   repo?: string;
   videos?: TaskVideo[];
 }
 
-export interface GithubRef {
-  /** Canonical remote id, as Dispatch matches clones (`github.com/owner/repo`, lowercase). */
+/** An issue, pull request or GitLab merge request a link points at. */
+export interface ForgeLink {
+  forge: Forge;
+  /** Canonical remote id, as Dispatch matches clones (`github.com/owner/repo`, `gitlab.com/group/sub/name`; lowercase). */
   repo: string;
+  /** `pull`: a pull request, or a GitLab merge request. */
   kind: "issue" | "pull";
   number: number;
 }
 
 const GITHUB_LINK = /\bhttps?:\/\/(?:www\.)?github\.com\/([\w.-]+)\/([\w.-]+)\/(issues|pull)\/(\d+)/i;
+/** GitLab's pages on any host: `/<group>[/<subgroup>…]/<name>/-/issues/12`, `/-/merge_requests/12`. */
+const GITLAB_LINK = /\bhttps?:\/\/([\w.-]+)(?::\d+)?\/((?:[\w.-]+\/)+[\w.-]+)\/-\/(issues|merge_requests)\/(\d+)/i;
 
-/** The first GitHub issue or pull request link in `text`. */
-export function githubRef(text: string): GithubRef | null {
-  const m = GITHUB_LINK.exec(text);
-  if (!m?.[1] || !m[2] || !m[3] || !m[4]) return null;
-  const name = m[2].replace(/\.git$/i, "");
-  return { repo: `github.com/${m[1]}/${name}`.toLowerCase(), kind: m[3].toLowerCase() === "pull" ? "pull" : "issue", number: Number(m[4]) };
+/** The first issue or pull request link in `text`: GitHub's, or GitLab's issue or merge request (nested groups too). */
+export function forgeLink(text: string): ForgeLink | null {
+  const gh = GITHUB_LINK.exec(text);
+  const gl = GITLAB_LINK.exec(text);
+  if (gl?.[1] && gl[2] && gl[3] && gl[4] && (!gh || gl.index < gh.index)) {
+    // the id Dispatch's canonical remote gives the clone (`git@gitlab.com:group/sub/name.git`): no port, no `.git`
+    const repo = `${gl[1]}/${gl[2].replace(/\.git$/i, "")}`.toLowerCase();
+    return { forge: "gitlab", repo, kind: gl[3].toLowerCase() === "merge_requests" ? "pull" : "issue", number: Number(gl[4]) };
+  }
+  if (!gh?.[1] || !gh[2] || !gh[3] || !gh[4]) return null;
+  const name = gh[2].replace(/\.git$/i, "");
+  return { forge: "github", repo: `github.com/${gh[1]}/${name}`.toLowerCase(), kind: gh[3].toLowerCase() === "pull" ? "pull" : "issue", number: Number(gh[4]) };
 }
 
 /** What Android's share sheet hands over (`EXTRA_TEXT`, `EXTRA_SUBJECT`). */
@@ -62,22 +78,24 @@ export interface SharedText {
 
 /**
  * The task text of a share: the subject (a page or issue title) above the text or link, without
- * repeating it, and the repository a GitHub issue or pull request link belongs to. A bare GitHub
- * link gets a line naming it ("GitHub issue owner/repo#12").
+ * repeating it, and the repository an issue, pull request or merge request link belongs to. A bare
+ * link gets a line naming it ("GitHub issue owner/repo#12", "GitLab merge request group/sub/name!7").
  */
 export function composeShared(s: SharedText): { text: string; repo?: string } {
   const text = (s.text ?? "").trim();
-  // Browsers share a page's title as the subject; GitHub's ends in " · GitHub".
-  const subject = (s.subject ?? "").trim().replace(/\s*[·|–-]\s*GitHub$/i, "");
-  const ref = githubRef(text) ?? githubRef(subject);
+  // Browsers share a page's title as the subject; GitHub's ends in " · GitHub", GitLab's in " · GitLab".
+  const subject = (s.subject ?? "").trim().replace(/\s*[·|–-]\s*Git(?:Hub|Lab)$/i, "");
+  const ref = forgeLink(text) ?? forgeLink(subject);
   const repo = ref ? { repo: ref.repo } : {};
   const bare = !/\s/.test(text) && /^https?:\/\//i.test(text);
   if (subject && !text.toLowerCase().includes(subject.toLowerCase())) {
     return { text: text ? `${subject}${bare ? "\n" : "\n\n"}${text}` : subject, ...repo };
   }
   if (ref && bare && !subject) {
-    const [, owner, name] = ref.repo.split("/");
-    return { text: `GitHub ${ref.kind === "pull" ? "pull request" : "issue"} ${owner}/${name}#${ref.number}\n${text}`, ...repo };
+    const w = forgeWords(ref.forge);
+    const path = ref.repo.slice(ref.repo.indexOf("/") + 1);
+    const what = ref.kind === "pull" ? `${w.noun} ${path}${w.ref(ref.number)}` : `issue ${path}#${ref.number}`;
+    return { text: `${w.name} ${what}\n${text}`, ...repo };
   }
   return { text, ...repo };
 }

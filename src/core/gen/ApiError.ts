@@ -6,13 +6,15 @@
  * `code` is a stable machine string. Known codes:
  * `invalid_params`, `unknown_method`, `not_found`, `not_connected`, `unsupported`,
  * `busy` (agent is streaming / dialog open), `agent_blocked`, `timeout`,
- * `herdr_error`, `omp_error`, `git_error`, `gh_error`, `io_error`, `version_mismatch`,
+ * `herdr_error`, `omp_error`, `git_error`, `gh_error`, `glab_error` (the GitLab CLI, §3.41), `io_error`, `version_mismatch`,
  * `auth_required`, `permission_denied`, `ai_unavailable`, `ai_failed`, `install_failed`
  * (a Host setup install), `deploy_failed` (the host can't run TeleFlock's setup: its shell
  * rejects the script, or a program it needs is missing; not retried), `port_in_use` /
  * `port_unavailable` (`tunnel.open { localPort }`),
  * `auth_flow_gone` (an `auth.*` flow that finished long ago or never existed),
- * `budget_exceeded` (`recording.start`: the recordings use their space), `internal`.
+ * `budget_exceeded` (`recording.start`: the recordings use their space), `no_remote` /
+ * `cli_missing` / `not_signed_in` / `rate_limited` (the `forge.*` references, §3.45),
+ * `internal`.
  */
 export type ApiError = { code: string, message: string, 
 /**

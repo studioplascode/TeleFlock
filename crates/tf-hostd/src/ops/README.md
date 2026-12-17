@@ -90,6 +90,12 @@ crate::herdr_health::down_error(session) -> Option<ApiError> // `herdr_down` whi
   `.git/config.lock`, then verified), so ahead/behind and review are right. Existing-branch
   mode is unchanged (a remote-only branch becomes a local branch tracking it). Untrusted repos
   (`trust`, git refuses to read them) skip all of this: an absent base is herdr's HEAD there.
+  One creation per repository at a time (`RepoGate`, keyed by the canonical git common dir, so the
+  main checkout and its linked worktrees share it): herdr's `worktree.create` run in parallel in one
+  repository failed one of them after making its branch (Dispatch's "Start one per issue", Fan out).
+  The gate covers herdr's create and the upstream drop, not the base's fetch nor the agent's start;
+  other repositories never wait. A creation that still fails takes back the branch it made (absent
+  before, checked out nowhere, still at its base), so a retry doesn't meet `branch_exists`.
 - **worktree.remove**: `workspaceId` → herdr `worktree.remove` (closes the workspace). `workspaceId: ""`
   plus `path` (hosts ≥ 0.5.2) is for a parked agent's worktree (`Parked.worktree`: Mark done closed its
   workspace): a workspace still holding that folder goes through herdr as above; otherwise
@@ -148,6 +154,18 @@ crate::herdr_health::down_error(session) -> Option<ApiError> // `herdr_down` whi
   and sets `error`.
 - **host.models**: `omp config get modelRoles --json` + headless `omp --mode rpc --no-ui
   --no-session` `get_available_models` (fallback `omp models --json`); cached 5 min.
+- **services.\*** (`services.rs`, architecture §3.18): `omp ps --all --json` (one run per 2 s,
+  shared by every caller), read in both of omp's shapes, told apart by shape: omp ≥ 19's board of
+  daemon units by scope (`PsBoard`: commands are `proc` units, omp's machine services and sessions'
+  registered processes go to `ompUnits`), omp 18's array of broker scopes. Ports from `/proc` for
+  every pid of a command; project folders named by repository and worktree from their `.git`
+  entries. `services.logs` → `omp ps logs <id> -n <lines>`; `services.stop|kill|restart` →
+  `omp ps <verb> <id> --json` only for a command a list read just before shows in the scope named
+  (`action_args`): omp's own units and sessions' processes are refused (`invalid_params`), an
+  adopted process is never restarted, and a generation the client names must be the listed one
+  (`service_changed` otherwise, also when omp lists none); omp 18: `<name> --dir|--global …`. A
+  list hostd can't read is `unsupported` ("TeleFlock can't read omp <version>'s services list
+  yet"), the details in hostd's log.
 - **host.sessions**: scans `<omp agent dir>/sessions/*/*.jsonl` (newest first), titles from
   `history.db` (read-only) or the title slot, skips never-prompted sessions, marks `live` from the
   board's omp agents (a parked agent's session carries its `agentId` with `live: false`).
@@ -170,6 +188,12 @@ crate::herdr_health::down_error(session) -> Option<ApiError> // `herdr_down` whi
   subagents in start order (the first 8 and the newest 32), with the totals. Read from the session's
   replica (every row, its todo list and roster) under one lock on the blocking pool; a session
   without one from its file (`crate::find::files`: the newest `todo` call, the `task` calls).
+- **session.subagentDigest** (`subagent_digest.rs`, hover cards, architecture §3.8/§6.30): where one
+  subagent stands, bounded for omp's tiny model: its assignment (its transcript's first prompt, ≤ 1 500
+  chars, start and end kept), the newest 3 prompts it got since (one line, ≤ 300), its newest 3 replies
+  (≤ 600; never thinking), its newest 8 tool calls (`tool: intent`, how it ended when not well, ≤ 160),
+  how many tool calls it made and when its newest row was written. Read only, through the session's
+  `transcript` (the subagent's file for a bridge session, omp's for a collab one).
 - **agent.archive / agent.resume** (`agent.rs`, done-agent lifecycle, architecture §3.5/§3.7):
   `close: true` parks the agent after a 10 s undo window (closes its exclusive workspace, else its
   pane); un-archiving, prompting or `agent.resume` on a parked card relaunch `omp --resume=<file>`
@@ -216,6 +240,12 @@ crate::herdr_health::down_error(session) -> Option<ApiError> // `herdr_down` whi
   `redacted` keys are absent). Real-omp test (temp `PI_CODING_AGENT_DIR`, or
   `TF_LAB_OMP_AGENT_DIR`; scans `/proc/*/cmdline` during the credential write):
   `cargo test -p tf-hostd omp_config -- --ignored --nocapture`.
+- **omp.recommendApply / omp.recommendDecline**, `HostInfo.ompRecommendations` (`omp_recommend.rs`,
+  architecture §3.10 "Recommendations"): TeleFlock's `REGISTRY` of recommended omp values compared with
+  omp's effective value from `omp_config`'s caches (one worker per daemon; looks again when omp's binary,
+  the extension or config.yml change, and after every write). Apply writes through `omp.settingsSet`'s
+  path; a decline is kept in `<home>/omp-recommendations.json` (0600, atomic, damaged → `.bad-<ms>`) until
+  TeleFlock's value or, for a host on omp's default, omp's default changes.
 - **ai.complete / ai.prewarm** (`ai.rs`, `ai_pool.rs`): a call runs on an `omp --mode rpc
   --no-session --no-tools --no-extensions --no-skills --no-rules --no-lsp --no-title --model @<role>
   --system-prompt <system>` worker, one per (role, system prompt, cwd): the prompt goes in as an
@@ -309,6 +339,29 @@ crate::herdr_health::down_error(session) -> Option<ApiError> // `herdr_down` whi
   rules, omp's error and script-consent texts → `scripts_need_consent`); skill switches edit
   `disabledExtensions`. Changes reload running sessions with `/reload-plugins` (`mcp/reload.rs`).
 
+- **rules.\*** (`rules/`, architecture §3.43): omp's rules. Reads run omp's rules loader in the same
+  helper (op `rules`: every provider, switched-off and hidden rules included, each in omp's bucket);
+  hostd adds the text and SHA-256 of the files in `<agent dir>/rules` and `<project>/.omp/rules`.
+  Changes write those files (`files.rs`): checked by omp's parser first (op `check`), compared with
+  the hash they were read with under one lock (`conflict`), replaced whole, never through a link.
+  Switches edit `disabledExtensions` (`rule:<name>`, the lock skill switches share) and `ttsr.*`;
+  file and `ttsr.*` changes reload running sessions with `/reload-plugins`.
+
+- **forge.\*** (`refs/`, architecture §3.45; hosts ≥ 0.10.0): `#12` / `!7` references of the repository
+  a folder's checkout is on (`crate::forge::detect`, origin first). `forge.refs` (≤ 50 a call): GitHub
+  one `gh api graphql` with an `issueOrPullRequest` alias per number (gh exits 1 for an alias that is
+  `NOT_FOUND` but prints the answer, which is read); GitLab one `glab api …/issues?iids[]=…` and one
+  `…/merge_requests?iids[]=…`, with `detail` an open merge request's pipeline jobs and approvals.
+  `forge.items` (the `#` picker): GitHub's search (`repo: is:open sort:updated-desc`, `is:issue|pr`,
+  `assignee:@me`, `label:`, words), GitLab's open issues and merge requests merged by update time; a
+  typed number comes first whatever its state. `forge.issue`: text (≤ 20 000 characters), the newest
+  50 comments oldest first (GitLab's system notes left out), image links only to the forge's own
+  uploads (GitHub user attachments, the GitLab instance's `/uploads/`; any other address stays in the
+  text, never offered). One cache per
+  daemon (open items 60 s, ended 10 min, nothing 2 min, lists 30 s, `refresh` 10 s), one read per
+  repository at a time; a rate limit pauses that forge host (60 s doubling to 15 min) and the last
+  answers serve with `stale`. Read-only: nothing here writes to a forge.
+
 - **hostSync.\*** (`hostsync/`, `mcp/sync.rs`, architecture §3.24): make this host like another.
   `export` (source): omp's global layer as written (`omp config list --scope global`, omp ≥ 18.13.3),
   user MCP servers masked, sign-ins of `omp auth export` by identity hash; nothing secret. `plan`
@@ -335,7 +388,11 @@ crate::herdr_health::down_error(session) -> Option<ApiError> // `herdr_down` whi
   `git_ms`, `sessions_ms`, `first_ms`, `size_walks`, `size_checks`, `pr_lookups`).
   `cleanup.remove` checks again (agent working
   → `busy`, locked → `worktree_locked`, detached HEAD with unsaved commits → `orphan_commits` unless
-  `force`), then removes exactly like `worktree.remove {path}`; the branch stays. `cleanup.storage` /
+  `force`), then removes exactly like `worktree.remove {path}`; the branch stays. A group's Delete all
+  (`discard.rs`, 0.10.0): `cleanup.plan` says what each worktree is now (its row, the agents in it, what
+  git ignores in it), and `cleanup.remove {discard, expect}` deletes one whatever its state as confirmed:
+  what changed since → `worktree_changed`, the confirmed agents stopped through `agent.stop` first, past
+  its lock, its changes discarded; never a main checkout or a folder that is no linked worktree. `cleanup.storage` /
   `cleanup.storageRun` run `omp gc --json` with named categories only (`--blobs`, `--wal`,
   `--compress`; never `--archive` or `--stale`, never without a category): a dry run, or an apply one
   category at a time.
@@ -351,7 +408,6 @@ crate::herdr_health::down_error(session) -> Option<ApiError> // `herdr_down` whi
 | `path_exists` | checkout folder exists | pick another path |
 | `dirty_worktree` | remove of a dirty worktree | retry with `force: true` |
 | `not_git_repo` | worktree op outside a repo | pick a repo folder |
-| `group_close_required` | closing a primary workspace with linked worktrees | `group: true` |
 | `worktree_locked` | `cleanup.remove` of a locked worktree (also with `force`) | `git worktree unlock <path>` first |
 | `orphan_commits` | `cleanup.remove` of a detached HEAD whose commit no branch, tag or remote branch contains | branch it (`git switch -c`), or `force` |
 | `busy` | `term.open` while another client controls it; resuming a live session | `takeover: true` / open the agent |
@@ -365,6 +421,10 @@ crate::herdr_health::down_error(session) -> Option<ApiError> // `herdr_down` whi
 | `busy` (retryable) | an agent launch whose new pane's shell never became ready (waited 45 s), or whose chosen pane's shell is not at an idle prompt | slow shell startup files; pick an idle pane |
 | `sealed_invalid` | `hostSync.apply` with a box that doesn't open with the transfer's key (changed on the way, other items than chosen) | start the copy again |
 | `expired` | `hostSync.apply` whose one-time key was used or is older than 10 min | start the copy again |
+| `no_remote` | `forge.*` in a checkout with no remote on GitHub or GitLab | references are looked up in origin's repository |
+| `cli_missing` | `forge.*` without gh (GitHub) or glab (GitLab) | install it from Host setup |
+| `not_signed_in` | `forge.*` while gh or glab has no working sign-in for the forge's host | sign in from Host setup (`gh auth login`, `glab auth login --hostname <host>`) |
+| `rate_limited` (retryable) | `forge.*` during a forge host's rate-limit pause, with nothing cached to serve | the seconds left |
 
 ## Tests
 `cargo test -p tf-hostd ops::` — parsers (porcelain v2, numstat/name-status `-z`, worktree
@@ -386,6 +446,10 @@ chunks refused; racing duplicates land once), checksum, size and count caps, nam
 per-day uniqueness (never overwriting), owner-only modes, cancel (partial and unsent finished
 file), idle sweep (busy uploads kept), start-up cleanup of an earlier run's partials, pruning by age
 and total.
+`cargo test -p tf-hostd ops::refs` — GraphQL answers with an alias GitHub can't resolve, checks counted by
+state, reviews, closed reasons, forks; GitHub's search words and GitLab's list paths; GitLab issues, merge
+requests, approvals and notes; image links; cuts on character boundaries; typed failures; the cache's
+freshness and detail rule. Lab: `scripts/lab/refs/setup.sh` (fake gh and glab, a mock model, the UI).
 `cargo test -p tf-hostd gh_auth` — gh 2.102's `gh auth login` output (no-TTY and interactive wording,
 gh before 2.40), `gh auth status` JSON and text (before 2.40, 2.40–2.80), identity validation and
 profile suggestions, the global config file, the setup items; a scripted `gh` (tempdir): device code

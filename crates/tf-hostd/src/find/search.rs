@@ -218,7 +218,7 @@ fn run(job: &Arc<Job>, spec: Spec) {
                 if result.messages.is_some() {
                     session.messages = result.messages;
                 }
-                st.hits.push(SessionSearchHit { session, matches: result.matches, snippets: result.snippets });
+                st.hits.push(SessionSearchHit { session, matches: result.matches, snippets: result.snippets, score: None, archived: None });
             }
         });
         if hit {

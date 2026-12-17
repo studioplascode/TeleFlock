@@ -28,4 +28,13 @@ rowId?: string,
 /**
  * When omp wrote the entry.
  */
-at?: number, };
+at?: number, 
+/**
+ * The subagent transcript the match is in (its name, `Advisor` for an advisor's; absent: the
+ * session's own transcript). `search.query` only.
+ */
+transcript?: string, 
+/**
+ * That transcript's file (`search.read` opens it), when it is not the session's own.
+ */
+file?: string, };

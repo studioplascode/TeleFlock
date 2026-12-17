@@ -138,19 +138,39 @@ wire_struct! {
 }
 
 wire_enum! {
-    /// A daemon broker scope: one per project folder, plus machine-global services.
-    pub enum ServiceScopeKind { Project, Global }
+    /// Where omp files a service: a project folder, the machine (global), or one omp session
+    /// (omp ≥ 19; older omp had a broker per project folder and per global service).
+    pub enum ServiceScopeKind { Project, Global, Session }
 }
 
 wire_struct! {
-    /// One process omp's daemon broker supervises (`omp ps`).
+    /// One unit omp's daemon supervises (`omp ps`; older omp: one process of a daemon broker).
     pub struct Service {
-        /// Unique within its scope (`web`, `omp.browser.headless`).
+        /// omp's name for it, unique within its scope and kind: a command's service name (`web`,
+        /// `omp.browser.headless`), else omp's key for the unit.
         pub name: String,
+        /// omp's id for it: the daemon's unit id (omp ≥ 19), which actions name; older omp: the
+        /// broker's process id.
         pub id: String,
+        /// What omp runs it as (omp ≥ 19): `proc`, a command agents started (dev servers and other
+        /// named `bash` services, the shared browser, processes adopted with `o2ctl services add`);
+        /// `external`, a process a session registered (eval kernels, interactive terminals); or one
+        /// of omp's own machine services (`mcp`, `agents`, `predict`, `lsp`, …). Absent on older
+        /// omp, whose brokers ran commands only.
+        pub kind: Option<String>,
+        /// omp's label when it says more than `name` (`mcp openship`, `python eval (python3)`).
+        pub label: Option<String>,
+        /// Changes on every (re)launch (omp ≥ 19): `services.stop` / `.kill` naming it leave a unit
+        /// restarted since alone.
+        pub generation: Option<String>,
         /// `starting`, `running`, `ready`, `restarting`, `stopping`, `exited` or `failed`.
         pub state: String,
+        /// Its main process, while it runs.
         pub pid: Option<u32>,
+        /// Every process of the unit while it runs, the main one first (omp ≥ 19).
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        #[ts(as = "Option<Vec<u32>>", optional)]
+        pub pids: Vec<u32>,
         pub created_at: Millis,
         pub started_at: Millis,
         pub ready_at: Option<Millis>,
@@ -166,14 +186,33 @@ wire_struct! {
         pub agent_id: Option<String>,
         /// The log line that made it ready (`Local: http://127.0.0.1:5173/`).
         pub ready_match: Option<String>,
+        /// Readiness conditions still unmet while `starting` (omp ≥ 19): `log`, `port`.
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        #[ts(as = "Option<Vec<String>>", optional)]
+        pub ready_pending: Vec<String>,
+        /// Survives its session (omp ≥ 19: held `persist` or `detached`).
         pub persist: bool,
+        /// Runs in a session of its own and survives its supervisor (omp ≥ 19: held `detached`).
         pub detached: bool,
+        /// What keeps it alive (omp ≥ 19): `leases` (clients using it, plus a grace), `persist`
+        /// (until stopped) or `detached` (until stopped, in its own session).
+        pub hold: Option<String>,
+        /// Clients holding it now (omp ≥ 19).
+        pub leases: Option<u32>,
+        /// When omp's idle policy stops it, while nothing holds it (omp ≥ 19).
+        pub idle_at: Option<Millis>,
+        /// A running process omp adopted rather than launched (`o2ctl services add`, omp ≥ 19): it
+        /// has no command to restart it with.
+        pub adopted: Option<bool>,
+        /// What it runs (a `bash` service: the command the agent gave, without omp's shell wrapper).
         pub command: Option<String>,
         pub cwd: Option<String>,
-        /// A live broker answers for it (false: read from its files after its broker died).
+        /// omp's supervisor answers for it (false: read from omp's store while no daemon runs, an
+        /// adopted or re-adopted process omp cannot wait on, a session's registered process).
         pub supervised: bool,
-        /// TCP ports its process tree listens on at a loopback or any address (Linux `/proc`;
-        /// elsewhere the port of a loopback URL in `ready_match`): what Preview tunnels to.
+        /// TCP ports its process tree listens on at a loopback or any address (Linux `/proc`, every
+        /// process of the unit; elsewhere the port of a loopback URL in `ready_match`): what Preview
+        /// tunnels to.
         pub ports: Vec<u16>,
     }
 }
@@ -181,24 +220,55 @@ wire_struct! {
 wire_struct! {
     pub struct ServiceScope {
         pub kind: ServiceScopeKind,
-        /// The broker's runtime folder: the scope's stable key.
+        /// The scope's stable key: omp's scope id (`global`, `project:<folder>`, `session:<id>`;
+        /// omp ≥ 19), older omp's broker runtime folder.
         pub runtime_dir: String,
-        /// Project folder of a project scope (absent when the broker never recorded it).
+        /// Project folder of a project scope (absent when an older broker never recorded it).
         pub project_dir: Option<String>,
-        /// Name of a global scope (`browser-relay`, `text-predict`).
+        /// The repository the project folder is in: its main checkout's folder name.
+        pub repo: Option<String>,
+        /// The linked git worktree the project folder is (git's name for it).
+        pub worktree: Option<String>,
+        /// Name of an older omp's global scope (`browser-relay`, `text-predict`).
         pub service: Option<String>,
-        /// The scope's broker, while one runs.
+        /// omp session id of a session scope.
+        pub session: Option<String>,
+        /// The board agent running that session, when it is on this herdr session's board.
+        pub agent_id: Option<String>,
+        /// The daemon answering for the scope (older omp: its broker), while one runs.
         pub broker_pid: Option<u32>,
-        /// Live ones first, then exited and failed ones (newest first).
+        /// The commands omp runs here (omp ≥ 19 `proc` units; older omp: every broker process):
+        /// live ones first, then exited and failed ones (newest first).
         pub services: Vec<Service>,
+        /// omp's own units here (omp ≥ 19), to look at rather than act on: its machine services
+        /// (`mcp`, `agents`, `predict`, `lsp`, …) and the processes sessions registered
+        /// (`external`: eval kernels, terminals). Live ones first, then ended ones (newest first).
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        #[ts(as = "Option<Vec<Service>>", optional)]
+        pub omp_units: Vec<Service>,
     }
 }
 
 wire_struct! {
-    /// `services.list`: every daemon broker scope on the host and its processes (`omp ps --all`).
+    /// The omp daemon that answered `omp ps` (omp ≥ 19).
+    pub struct ServiceDaemon {
+        pub pid: Option<u32>,
+        /// Its omp build (`19.7.0+…`): an older one than the CLI's until omp upgrades it in place.
+        pub build: Option<String>,
+        pub started_at: Option<Millis>,
+    }
+}
+
+wire_struct! {
+    /// `services.list`: what omp's daemon supervises on the host, by scope (`omp ps --all`).
     pub struct ServiceList {
         pub scopes: Vec<ServiceScope>,
         pub at: Millis,
+        /// The omp daemon that answered (omp ≥ 19).
+        pub daemon: Option<ServiceDaemon>,
+        /// omp ≥ 19 with no daemon running: the units as omp last stored them (what could not
+        /// outlive the daemon shows as exited).
+        pub offline: Option<bool>,
     }
 }
 
@@ -210,11 +280,17 @@ wire_struct! {
 }
 
 wire_struct! {
-    /// One service: its scope (`dir`, a project folder, or `global`, a global scope's name) and name.
+    /// One service: its `id` from the list (omp ≥ 19), else (older omp, older apps) its scope (`dir`,
+    /// a project folder, or `global`, an older omp's global scope name) and name.
     pub struct ServiceRef {
         pub dir: Option<String>,
         pub global: Option<String>,
         pub name: String,
+        /// The unit's id from the list (omp ≥ 19).
+        pub id: Option<String>,
+        /// The generation the list showed: `stop` and `kill` leave a unit restarted since running
+        /// and answer `service_changed` (omp ≥ 19).
+        pub generation: Option<String>,
     }
 }
 
@@ -223,6 +299,8 @@ wire_struct! {
         pub dir: Option<String>,
         pub global: Option<String>,
         pub name: String,
+        /// The unit's id from the list (omp ≥ 19).
+        pub id: Option<String>,
         /// Newest lines to read, 1–1000 (default 200).
         pub lines: Option<u32>,
     }

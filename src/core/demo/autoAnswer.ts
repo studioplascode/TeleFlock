@@ -1,4 +1,19 @@
-import type { ActivityKind, AgentAutoAnswer, Answer, AutoAnswer, AutoAnswerCountdown, AutoAnswerReviewed, AutoAnswerSource, AutoDecision, NotifyAction, NotifyKind, PastSession } from "@/core/gen";
+import type {
+  ActivityKind,
+  AgentAutoAnswer,
+  Answer,
+  AutoAnswer,
+  AutoAnswerCountdown,
+  AutoAnswerReviewed,
+  AutoAnswerSource,
+  AutoDecision,
+  AwayInfo,
+  AwayPlanItem,
+  AwayWindow,
+  NotifyAction,
+  NotifyKind,
+  PastSession,
+} from "@/core/gen";
 import { apiError } from "../errors";
 import type { AgentSim } from "./agent";
 import type { AgentDef } from "./data";
@@ -18,6 +33,18 @@ import { opt, read, say, type Step, think, todo } from "./scripts";
  * until someone marks it reviewed (`host.autoAnswerReview`), which also reads its "decided for you"
  * notification on every device. Seeded on forge: pool's ★ pick, hero's earlier answer (Back reopened
  * the question) and one of relay, which ended since (its past session is in `host.sessions`).
+ *
+ * Unreachable (§3.23): every other request (an approval, a confirmation, a secret or browser
+ * request, an input, an ask without ★) gets a countdown that declines it once no app was connected
+ * for the wait (`Agent.autoAnswer.decline`); an app is connected, so it stands (limits' bash
+ * approval: "declines it when no app is connected · 20:00 left"). The director answers such a
+ * request as it answers any, unless you cancelled or postponed its countdown. Seeded on forge's
+ * `HostInfo.declines`: push's request for the secret NTFY_TOKEN and limits' earlier bash approval,
+ * declined while nobody was connected.
+ *
+ * Away until (§3.23 "Away", hosts ≥ 0.10.0; forge only, studio-pc plays an older tf-hostd):
+ * `host.awaySet` opens a window in which no app counts, so both clocks run although the demo's app
+ * is always connected; it ends by itself at `until` (`HostInfo.away`, kept a day after it ended).
  */
 
 const MIN_SECS = 60;
@@ -31,7 +58,19 @@ const HOLD_MS = 10 * 60_000;
 export const AUTO_ANSWER_ON: AutoAnswer = { enabled: true, afterSecs: DEFAULT_SECS, onlyWhenNoApp: false };
 export const AUTO_ANSWER_OFF: AutoAnswer = { enabled: false, afterSecs: DEFAULT_SECS, onlyWhenNoApp: false };
 
-const METHODS: Record<string, true> = { "agent.setAutoAnswer": true, "agent.autoAnswerCancel": true, "agent.autoAnswerPostpone": true, "host.autoAnswerSet": true, "host.autoAnswerReview": true };
+const METHODS: Record<string, true> = {
+  "agent.setAutoAnswer": true,
+  "agent.autoAnswerCancel": true,
+  "agent.autoAnswerPostpone": true,
+  "host.autoAnswerSet": true,
+  "host.autoAnswerReview": true,
+  "host.awaySet": true,
+};
+/** tf-proto's `AWAY_MIN_SECS`, `AWAY_MAX_SECS`, `AWAY_PLAN_MAX`; an ended window stays a day (`AWAY_KEEP_MS`). */
+const AWAY_MIN_SECS = 60;
+const AWAY_MAX_SECS = 86_400;
+const AWAY_PLAN_MAX = 40;
+const AWAY_KEEP_MS = 24 * 3_600_000;
 /** tf-hostd's cap on the ids one `host.autoAnswerReview` takes. */
 const REVIEW_MAX = 500;
 /** Opening the notification (or its Review button) leads to the decision in the Inbox (tf_proto `HostPage::Decisions`). */
@@ -49,8 +88,14 @@ export interface AutoAnswerHost {
   seedSim(def: AgentDef, workspaceId: string): AgentSim;
   /** `HostInfo.autoAnswer` changed. */
   setDefault(policy: AutoAnswer): void;
-  /** `HostInfo.decisions` changed (empty: absent). */
-  setDecisions(decisions: AutoDecision[]): void;
+  /** `HostInfo.decisions` and `HostInfo.declines` changed (empty: absent). */
+  setDecisions(decisions: AutoDecision[], declines: AutoDecision[]): void;
+  /** The host has Away until (tf-hostd ≥ 0.10.0): forge does, studio-pc plays an older one. */
+  supportsAway(): boolean;
+  /** `HostInfo.away` changed. */
+  setAway(away: AwayInfo): void;
+  /** The device the app reports (a window's `by`). */
+  device(): string;
   /** Past sessions (`host.sessions`): the ended agent's seeded decision names one. */
   sessions(): PastSession[];
   changed(agentId: string): void;
@@ -82,6 +127,8 @@ interface Countdown {
   cancelled: boolean;
   /** Cancelled or postponed: the director leaves the question to you. */
   touched: boolean;
+  /** A request decide for me declines once nobody could be reached (its clock runs only with no app). */
+  decline: boolean;
 }
 
 interface Question {
@@ -91,6 +138,7 @@ interface Question {
   labels: string[];
   text?: string;
   earlier: boolean;
+  decline: boolean;
 }
 
 /**
@@ -100,17 +148,28 @@ interface Question {
 function qualifying(sim: AgentSim): Question | null {
   const a = sim.agent;
   const n = a.needs;
-  if (a.kind !== "omp" || a.parked || !n || n.kind !== "ask" || !n.answerable || !n.requestId) return null;
+  if (a.kind !== "omp" || a.parked || !n || n.kind !== "ask" || !n.answerable || !n.requestId || isReply(n.requestId)) return null;
   const rec = n.options.filter((o) => o.recommended).slice(0, n.multi ? undefined : 1);
   if (!rec.length) return null;
   const choices = n.step?.choices ?? [];
   const text = n.step?.text?.trim() ? n.step.text : undefined;
   if (choices.length > 0 || text !== undefined) {
     const labels = [...choices.map((id) => n.options.find((o) => o.id === id)?.label ?? id), ...(text !== undefined ? [text] : [])];
-    return { requestId: n.requestId, question: n.question, picks: choices, labels, text, earlier: true };
+    return { requestId: n.requestId, question: n.question, picks: choices, labels, text, earlier: true, decline: false };
   }
-  return { requestId: n.requestId, question: n.question, picks: rec.map((o) => o.id), labels: rec.map((o) => o.label), earlier: false };
+  return { requestId: n.requestId, question: n.question, picks: rec.map((o) => o.id), labels: rec.map((o) => o.label), earlier: false, decline: false };
 }
+
+/** Any other request an app can answer (tf-hostd's `declinable`): declined once nobody could be reached. Never a plan review or a terminal-only wait. */
+function declinable(sim: AgentSim): Question | null {
+  const a = sim.agent;
+  const n = a.needs;
+  if (a.kind !== "omp" || a.parked || !n || !n.answerable || !n.requestId || isReply(n.requestId) || n.kind === "planReview" || n.kind === "blocked" || n.kind === "error") return null;
+  return { requestId: n.requestId, question: n.question, picks: [], labels: [], earlier: false, decline: true };
+}
+
+/** A suggested reply (`reply:<turn>`, §3.42): the agent is not waiting on it, so decide for me neither answers nor declines it. */
+const isReply = (requestId: string) => requestId.startsWith("reply:");
 
 /** `20 min`, `1 h 30 min`, `45 s` (tf-hostd's `wait_text`). */
 function waitText(ms: number): string {
@@ -242,12 +301,31 @@ export class DemoAutoAnswer {
   /** Decisions nobody reviewed yet, oldest first (`HostInfo.decisions`); reviewed ones are gone. */
   private decisions: AutoDecision[] = [];
   private nextDecision = 1;
+  /** Away until: the window that holds, or the last one for a day after it ended (`HostInfo.away`). */
+  private away?: AwayWindow;
+  private nextAway = 1;
 
   constructor(private readonly host: AutoAnswerHost) {}
 
   /** `HostInfo.autoAnswer`. */
   hostDefault(): AutoAnswer {
     return { ...(this.hostPolicy ??= this.host.initial()) };
+  }
+
+  /** `HostInfo.away` (absent where the host plays a tf-hostd before 0.10.0). */
+  awayInfo(): AwayInfo | undefined {
+    if (!this.host.supportsAway()) return undefined;
+    return this.away ? { window: { ...this.away, plan: this.away.plan?.map((i) => ({ ...i })) } } : {};
+  }
+
+  /** The window holds at `now`: no app counts, both clocks run. */
+  private awayHolds(now: number): boolean {
+    return !!this.away && this.away.endedAt === undefined && now < this.away.until;
+  }
+
+  /** An app counts as connected (tf-hostd's `Core::apps`), unless the user is away. */
+  private apps(now: number): boolean {
+    return !this.awayHolds(now) && this.host.apps();
   }
 
   /** forge: push's question 12:40 from its pick (the host default), flags' waiting for no app connected; three decisions to review. */
@@ -319,8 +397,38 @@ export class DemoAutoAnswer {
         ...pool,
       });
     }
+    const push = session("push");
+    if (push) {
+      seeded.push({
+        ...this.decision("push", "The agent asks for the secret NTFY_TOKEN", [], [], []),
+        title: "Secret",
+        requestId: "push-secret",
+        declined: true,
+        at: now - 128 * 60_000,
+        ...push,
+      });
+    }
+    const limits = session("limits");
+    if (limits) {
+      seeded.push({
+        ...this.decision("limits", "Allow tool: bash", ["Allow once", "Allow for session", "Deny"], [0], []),
+        title: "Allow bash?",
+        requestId: "limits-approval",
+        declined: true,
+        at: now - 97 * 60_000,
+        ...limits,
+      });
+    }
     this.decisions = seeded.sort((a, b) => a.at - b.at);
-    this.host.setDecisions([...this.decisions]);
+    this.publish();
+  }
+
+  /** `HostInfo.decisions` and `HostInfo.declines` as they stand. */
+  private publish(): void {
+    this.host.setDecisions(
+      this.decisions.filter((d) => !d.declined),
+      this.decisions.filter((d) => d.declined),
+    );
   }
 
   /** A seeded decision's shape: options by label, `rec` the ★ ones, `sent` the picked ones; 20 min under the host default. */
@@ -345,7 +453,18 @@ export class DemoAutoAnswer {
 
   /** Starts, keeps or drops each omp agent's countdown, answers what fell due, refreshes `Agent.autoAnswer`. */
   tick(): void {
-    this.observeAll(this.host.now());
+    const now = this.host.now();
+    const w = this.away;
+    if (w && w.endedAt === undefined && now >= w.until) {
+      // It ends by itself: the clocks that ran only because of it stop at `until`.
+      w.endedAt = w.until;
+      this.observeAll(w.until);
+      this.host.setAway(this.awayInfo() ?? {});
+    } else if (w?.endedAt !== undefined && now - w.endedAt >= AWAY_KEEP_MS) {
+      this.away = undefined;
+      this.host.setAway(this.awayInfo() ?? {});
+    }
+    this.observeAll(now);
   }
 
   /**
@@ -357,6 +476,9 @@ export class DemoAutoAnswer {
     const p = this.effective(sim.agent.id)?.policy;
     if (!e || e.requestId !== sim.agent.needs?.requestId) return false;
     if (e.touched) return true;
+    // A decline stands while an app is connected (the director answers it as any request), unless
+    // the user is away: then it counts.
+    if (e.decline && !this.awayHolds(this.host.now())) return false;
     if (!p?.enabled || e.cancelled) return false;
     if (e.runningSince === undefined) return true;
     return e.runningSince + this.left(e, p) - this.host.now() <= HOLD_MS;
@@ -366,10 +488,16 @@ export class DemoAutoAnswer {
   needsNote(sim: AgentSim): string | null {
     const p = this.effective(sim.agent.id)?.policy;
     const q = qualifying(sim);
-    if (!p?.enabled || !q) return null;
+    if (!p?.enabled) return null;
     const wait = waitText(p.afterSecs * 1000);
+    const now = this.host.now();
+    if (!q) {
+      if (!declinable(sim)) return null;
+      if (this.awayHolds(now)) return `You are away: TeleFlock declines it in ${wait} unless you answer.`;
+      return this.apps(now) ? `TeleFlock declines it after ${wait} with no app connected.` : `Nobody is connected: TeleFlock declines it in ${wait} unless you answer.`;
+    }
     const verb = q.earlier ? "sends" : "picks";
-    return p.onlyWhenNoApp && this.host.apps() ? `Decide for me ${verb} ${answerText(q)} after ${wait} with no app connected.` : `Decide for me ${verb} ${answerText(q)} in ${wait} unless you answer.`;
+    return p.onlyWhenNoApp && this.apps(now) ? `Decide for me ${verb} ${answerText(q)} after ${wait} with no app connected.` : `Decide for me ${verb} ${answerText(q)} in ${wait} unless you answer.`;
   }
 
   /** A launch spec's `autoAnswer` (checked before the launch). */
@@ -412,6 +540,7 @@ export class DemoAutoAnswer {
       return { ...policy };
     }
     if (method === "host.autoAnswerReview") return this.review(p);
+    if (method === "host.awaySet") return this.setAway(p, now);
     const sim = this.ompAgent(p.agentId);
     const id = sim.agent.id;
     if (method === "agent.setAutoAnswer") {
@@ -448,6 +577,37 @@ export class DemoAutoAnswer {
     e.touched = true;
     this.observe(sim, now);
     return {};
+  }
+
+  /** `host.awaySet` (tf-hostd's `Core::set_away`): away for `secs` (a window that holds keeps its id and start), or back now. */
+  private setAway(p: Record<string, unknown>, now: number): AwayInfo {
+    if (!this.host.supportsAway()) throw apiError("unknown_method", "unknown method `host.awaySet`");
+    this.tick();
+    const holds = this.awayHolds(now);
+    const by = this.host.device();
+    if (p.secs == null) {
+      if (holds && this.away) {
+        this.away.endedAt = now;
+        this.away.endedBy = by;
+      }
+    } else {
+      const secs = p.secs;
+      if (typeof secs !== "number" || !Number.isInteger(secs) || secs < AWAY_MIN_SECS || secs > AWAY_MAX_SECS) {
+        throw apiError("invalid_params", `away for ${AWAY_MIN_SECS}–${AWAY_MAX_SECS} seconds (1 minute to 24 hours), not ${String(secs)}`);
+      }
+      const plan = Array.isArray(p.plan) ? (p.plan as AwayPlanItem[]).slice(0, AWAY_PLAN_MAX).map((i) => ({ ...i, label: clip(String(i.label ?? ""), 200) })) : undefined;
+      if (holds && this.away) {
+        this.away.until = now + secs * 1000;
+        this.away.by = by;
+        if (plan) this.away.plan = plan;
+      } else {
+        this.away = { id: `away-${this.nextAway++}`, since: now, until: now + secs * 1000, by, ...(plan?.length ? { plan } : {}) };
+      }
+    }
+    this.observeAll(now);
+    const info = this.awayInfo() ?? {};
+    this.host.setAway(info);
+    return info;
   }
 
   private ompAgent(agentId: unknown): AgentSim {
@@ -490,25 +650,30 @@ export class DemoAutoAnswer {
     const id = sim.agent.id;
     if (sim.agent.kind !== "omp") return;
     const eff = this.effective(id);
-    const q = qualifying(sim);
+    const q = qualifying(sim) ?? declinable(sim);
     let e = this.pending.get(id);
     if (eff?.policy.enabled && q) {
-      if (!e || e.requestId !== q.requestId) {
+      if (!e || e.requestId !== q.requestId || e.decline !== q.decline) {
         e = { ...q, extraMs: 0, elapsedMs: 0, cancelled: false, touched: false };
         this.pending.set(id, e);
       }
-      const run = !e.cancelled && !(eff.policy.onlyWhenNoApp && this.host.apps());
+      // A decline counts only while no app is connected, whatever the policy says (no app counts while the user is away).
+      const run = !e.cancelled && !((eff.policy.onlyWhenNoApp || e.decline) && this.apps(now));
       if (run && e.runningSince === undefined) e.runningSince = now;
       if (!run) this.stop(e, now);
       if (e.runningSince !== undefined && e.runningSince + this.left(e, eff.policy) <= now) {
-        this.fire(sim, e, eff);
+        if (e.decline) this.decline(sim, e, eff);
+        else this.fire(sim, e, eff);
         e = undefined;
       }
     } else if (e) {
       this.pending.delete(id);
       e = undefined;
     }
-    const view: AgentAutoAnswer | undefined = eff ? { policy: { ...eff.policy }, source: eff.source, ...(e ? { countdown: this.view(e, eff.policy) } : {}) } : undefined;
+    // A decline goes apart (`decline`): apps before 0.10.0 would show it as a pick. `away`: it counts only because the user is away.
+    const away = !!e && !!eff && this.awayHolds(now) && this.host.apps() && (eff.policy.onlyWhenNoApp || e.decline);
+    const shown = e && eff ? (e.decline ? { decline: this.view(e, eff.policy, away) } : { countdown: this.view(e, eff.policy, away) }) : {};
+    const view: AgentAutoAnswer | undefined = eff ? { policy: { ...eff.policy }, source: eff.source, ...shown } : undefined;
     const json = view ? JSON.stringify(view) : "";
     if ((this.shown.get(id) ?? "") === json) return;
     this.shown.set(id, json);
@@ -517,11 +682,11 @@ export class DemoAutoAnswer {
   }
 
   /** Stable while nothing changes: a running clock shows its deadline, a standing one what is left. */
-  private view(e: Countdown, p: AutoAnswer): AutoAnswerCountdown {
+  private view(e: Countdown, p: AutoAnswer, away: boolean): AutoAnswerCountdown {
     const left = this.left(e, p);
-    const base = { requestId: e.requestId, picks: [...e.labels], ...(e.earlier ? { earlier: true } : {}) };
+    const base = { requestId: e.requestId, picks: [...e.labels], ...(e.earlier ? { earlier: true } : {}), ...(e.decline ? { decline: true } : {}) };
     if (e.cancelled) return { ...base, status: "cancelled", remainingMs: Math.max(0, left) };
-    if (e.runningSince !== undefined) return { ...base, status: "counting", deadline: e.runningSince + left };
+    if (e.runningSince !== undefined) return { ...base, status: "counting", deadline: e.runningSince + left, ...(away ? { away: true } : {}) };
     return { ...base, status: "waitingForNoApp", remainingMs: Math.max(0, left) };
   }
 
@@ -538,7 +703,8 @@ export class DemoAutoAnswer {
     const now = this.host.now();
     const picks = answerText(e);
     const waitedMs = eff.policy.afterSecs * 1000 + e.extraMs;
-    this.host.activity(id, "answered", `${e.earlier ? "Auto-sent" : "Auto-answered"} ${picks}`, `${clip(e.question, 200)} · nobody answered within ${waitText(waitedMs)}`);
+    const away = this.awayHolds(now);
+    this.host.activity(id, "answered", `${e.earlier ? "Auto-sent" : "Auto-answered"} ${picks}`, `${clip(e.question, 200)} · nobody answered within ${waitText(waitedMs)}${away ? " while you were away" : ""}`);
     const noteId = this.host.noteId();
     const a = sim.agent;
     this.decisions.push({
@@ -552,6 +718,7 @@ export class DemoAutoAnswer {
       multi: needs?.multi ?? false,
       ...(e.text !== undefined ? { text: e.text } : {}),
       earlier: e.earlier,
+      ...(away ? { away: true } : {}),
       at: now,
       waitedMs,
       source: eff.source,
@@ -560,8 +727,50 @@ export class DemoAutoAnswer {
       cwd: a.cwd,
       notificationId: noteId,
     });
-    this.host.setDecisions([...this.decisions]);
+    this.publish();
     this.host.notify(id, "info", `${a.name} · decided for you`, clip(`${picks} — ${e.question}`, 240), { id: noteId, actions: [REVIEW_ACTION] });
+  }
+
+  /**
+   * Nobody was connected for the whole wait: decline the request (a confirmation's own no, else a
+   * dismissal), like tf-hostd; a declined decision to review, and its notification.
+   */
+  private decline(sim: AgentSim, e: Countdown, eff: { policy: AutoAnswer; source: AutoAnswerSource }): void {
+    const id = sim.agent.id;
+    this.pending.delete(id);
+    const needs = sim.agent.needs;
+    const no = needs?.kind === "confirm" ? needs.options.find((o) => o.id === "No") : undefined;
+    if (!sim.answer(e.requestId, { choices: no ? [no.id] : [], cancel: !no, chat: false }, "Decide for me", false)) return;
+    const now = this.host.now();
+    const waitedMs = eff.policy.afterSecs * 1000 + e.extraMs;
+    const away = this.awayHolds(now);
+    const when = away ? "while you were away" : "while nobody was connected";
+    const why = away ? `you were away and nobody answered within ${waitText(waitedMs)}` : `no app was connected for ${waitText(waitedMs)}`;
+    this.host.activity(id, "denied", `Declined ${when}: ${clip(e.question, 120)}`, `${why}; the agent was told and hears again when you are back`);
+    const noteId = this.host.noteId();
+    const a = sim.agent;
+    this.decisions.push({
+      id: `d-${this.nextDecision++}`,
+      agentId: id,
+      agentName: a.name,
+      requestId: e.requestId,
+      title: needs?.title ?? "",
+      question: e.question,
+      options: (needs?.options ?? []).map((o) => ({ label: o.label, recommended: o.recommended, picked: false })),
+      multi: needs?.multi ?? false,
+      earlier: false,
+      declined: true,
+      ...(away ? { away: true } : {}),
+      at: now,
+      waitedMs,
+      source: eff.source,
+      sessionId: a.omp?.sessionId,
+      sessionFile: a.omp?.sessionFile,
+      cwd: a.cwd,
+      notificationId: noteId,
+    });
+    this.publish();
+    this.host.notify(id, "info", `${a.name} · declined ${when}`, clip(`${e.question} — ${why}`, 240), { id: noteId, actions: [REVIEW_ACTION] });
   }
 
   /**
@@ -577,7 +786,7 @@ export class DemoAutoAnswer {
     const done = this.decisions.filter((d) => p.all === true || wanted.has(d.id));
     if (done.length === 0) return { reviewed: [] };
     this.decisions = this.decisions.filter((d) => !done.includes(d));
-    this.host.setDecisions([...this.decisions]);
+    this.publish();
     const notes = done.flatMap((d) => (d.notificationId ? [d.notificationId] : []));
     if (notes.length > 0) this.host.notificationsRead(notes);
     return { reviewed: done.map((d) => d.id) };

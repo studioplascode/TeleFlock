@@ -232,7 +232,7 @@ static NEXT_CLIENT: AtomicU64 = AtomicU64::new(1);
 
 /// Internal control line (`tf-hostd stop` / `attach --replace` / `tf-hostd fire`). `version` is the
 /// sender's `--version` line (older builds send none); `force` stops regardless of the stop policy;
-/// `automation` and `text` are what `fire` runs (hosts ≥ 0.9.11).
+/// `automation` and `text` are what `fire` runs (hosts ≥ 0.10.0).
 #[derive(serde::Deserialize)]
 struct CtlLine {
     ctl: String,

@@ -6,9 +6,15 @@ import { Button, Tooltip } from "@/design";
 import { ACTIONS } from "@/features/shell/vocab";
 import { retryTurn, useResumePending } from "./actions";
 
-/** The session's last loaded turn failed or was stopped; re-renders only when that flips. */
+/**
+ * omp's F5 has a turn to run again: the host says so (`OmpInfo.retryable`, hosts ≥ 0.10.0, which also counts a turn
+ * stopped before it wrote anything, a turn no row shows), else the session's last loaded turn failed or was stopped.
+ * Re-renders only when that flips.
+ */
 export function useLastTurnRetryable(key: string): boolean {
   return useCore((s) => {
+    const told = s.agents[key]?.omp?.retryable;
+    if (told != null) return told;
     const e = s.sessions[key];
     return e != null && lastTurnRetryable(e.itemIds.length, (i) => e.items[e.itemIds[i] ?? ""]);
   });

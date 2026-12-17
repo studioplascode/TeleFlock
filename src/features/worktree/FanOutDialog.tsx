@@ -2,7 +2,7 @@ import { AnimatePresence, motion } from "motion/react";
 import { ArrowLeft, ArrowRight, Check, GitBranch, LayoutDashboard, Plus, RotateCcw, ShieldAlert, Sparkles, Split, Trash2, Trophy, X } from "lucide-react";
 import { useEffect, useRef, useState } from "react";
 import { core, draftKey, drafts, navigate, suggestBranch, useAiNaming, useAiSuggestion, useDraft, useDraftState, useHostIds, useHostState, useHosts, useSettings } from "@/core";
-import type { AgentSpec, AgentTemplate, AutoAnswer, Started, ThinkingLevel, WorktreeCreateParams } from "@/core/gen";
+import type { AgentSpec, AgentTemplate, AutoAnswer, BestOf, Started, ThinkingLevel, WorktreeCreateParams } from "@/core/gen";
 import { THINKING_LEVELS } from "@/features/ompSettings/model";
 import { Button, Chip, Field, IconButton, Input, Select, type SelectOption, SegmentedControl, Shimmer, Switch, Textarea, cn, spring, toast, useIsMobile } from "@/design";
 import { useBoard } from "@/features/board/boardStore";
@@ -25,6 +25,8 @@ import { slugFromPrompt, slugify } from "../workspace/shared/slug";
 import { useDialogSession } from "../workspace/shared/useDialogSession";
 import { useHostQuery } from "../workspace/shared/useHostQuery";
 import { baseOptions, baseParam, fetchPreview, shownBase } from "./base";
+import { BEST, bestOfLine, joining, judgeName, runningVariants, unjudged } from "./bestOf";
+import { cancelBestOf } from "./BestOfChip";
 import { FolderBrowser, type FolderPick } from "./FolderBrowser";
 import { StepRail } from "./StepRail";
 
@@ -44,8 +46,6 @@ const MAX_VARIANTS = 5;
 const MAX_KEY = 16;
 const CUSTOM = "__custom";
 const DEFAULT = "default";
-/** The best of's branch (`fanout/<slug>/best`) and its judge's name (`<slug>-best`) end so. */
-const BEST = "best";
 
 /** "Use the best of these" and its judge's model, remembered per host. */
 interface BestChoice {
@@ -65,6 +65,10 @@ interface BestPlan {
 interface BestState {
   phase: "waiting" | "registering" | "registered" | "failed";
   error?: string;
+  /** tf-hostd's answer: the best of as it recorded it (waiting, or one recorded earlier as it is now). */
+  best?: BestOf;
+  /** Variants sent that it does not compare (its judge started before they ran). */
+  left?: string[];
 }
 
 interface Variant {
@@ -167,8 +171,10 @@ function FanOut({
   const bestOn = best.on && bestOfHost;
   const [bestPlan, setBestPlan] = useState<BestPlan | null>(null);
   const [bestState, setBestState] = useState<BestState>({ phase: "waiting" });
-  /** The `fanout.bestOf` call in flight or done (null: none, or it was refused). */
+  /** The `fanout.bestOf` call in flight (null: none). */
   const bestCall = useRef<Promise<string | null> | null>(null);
+  /** The variant keys the last `fanout.bestOf` sent: a variant retried after Compare is sent once more, to join. */
+  const [bestSent, setBestSent] = useState<string[]>([]);
 
   // A task handed over by the caller (New worktree's "Try N approaches", Dispatch) replaces the stored
   // one, and follows the user (with their edits) to whichever repository they pick.
@@ -213,8 +219,10 @@ function FanOut({
   const takenNames = host?.agents.map((a) => a.name) ?? [];
   const existingBranches = new Set(branches.data?.branches.map((b) => b.name));
   const branchOf = (v: Variant) => `${FANOUT_PREFIX}${effSlug}/${v.key}`;
-  // herdr agent names stay ≤ 32: the slug gives way (at a word boundary), the variant key never does
-  const nameOf = (v: Variant) => `${clipName(effSlug, AGENT_NAME_MAX - 1 - v.key.length)}-${v.key}`;
+  // herdr agent names stay ≤ 32: the slug gives way (at a word boundary), the variant key never does; they start with a
+  // letter, so a slug that does not gets `a-` (as tf-hostd names the judge)
+  const nameSlug = /^[a-z]/.test(effSlug) ? effSlug : `a-${effSlug}`;
+  const nameOf = (v: Variant) => `${clipName(nameSlug, AGENT_NAME_MAX - 1 - v.key.length)}-${v.key}`;
 
   const variantErrors = variants.map((v) => {
     if (!/^[a-z0-9][a-z0-9-]*$/.test(v.key)) return "Lowercase letters, digits and - only";
@@ -258,7 +266,7 @@ function FanOut({
       ...specAutoAnswer(v.autoAnswer, decides),
     };
   };
-  const judgeName = `${clipName(effSlug, AGENT_NAME_MAX - 1 - BEST.length)}-${BEST}`;
+  const judgeAgent = judgeName(effSlug);
   /** The judge: model and thinking from the option; roles and decide for me are the host's, name and prompt hostd's. */
   const judgeSpec = (): AgentSpec => ({
     kind: "omp",
@@ -325,31 +333,35 @@ function FanOut({
   const ok = rows?.filter((r) => r.phase === "running").length ?? 0;
   const failed = rows?.filter((r) => r.phase === "failed") ?? [];
 
-  /** Registers the best of over the variants running now (`fanout.bestOf`), once; the error, or null once registered. */
+  /**
+   * Registers the best of over the variants running now (`fanout.bestOf`): first over all of them (or the ones running,
+   * on Compare), then again whenever variants retried after Compare run too, which tf-hostd adds to the best of while it
+   * waits. The error, or null once registered; the row shows what tf-hostd answered.
+   */
   const registerBest = (): Promise<string | null> => {
     if (bestCall.current) return bestCall.current;
     if (!bestPlan || !hostId || !repo || !rows) return Promise.resolve(null);
-    const running = rows.flatMap((r) =>
-      r.phase === "running" && r.path
-        ? [{ key: r.key, branch: `${FANOUT_PREFIX}${launchedSlug}/${r.key}`, path: r.path, agentId: r.started?.agentId, model: r.model }]
-        : [],
-    );
-    setBestState({ phase: "registering" });
+    const running = runningVariants(rows, launchedSlug);
+    setBestSent(running.map((v) => v.key));
+    setBestState((s) => ({ ...s, phase: "registering", error: undefined }));
     const call = core
       .host(hostId)
       .call("fanout.bestOf", { cwd: repo.path, slug: launchedSlug, task: bestPlan.task, base: bestPlan.base, variants: running, trust, judge: bestPlan.judge })
       .then(
-        () => {
-          setBestState({ phase: "registered" });
+        (best) => {
+          setBestState({ phase: "registered", best, left: unjudged(running, best) });
           return null;
         },
         (e: unknown) => {
           const error = describeError(e).title;
-          setBestState({ phase: "failed", error });
-          bestCall.current = null;
+          // A join refused (its judge is starting now) leaves the recorded best of without the retried variants.
+          setBestState((s) => (s.best ? { ...s, phase: "registered", error, left: unjudged(running, s.best) } : { phase: "failed", error }));
           return error;
         },
-      );
+      )
+      .finally(() => {
+        bestCall.current = null;
+      });
     bestCall.current = call;
     return call;
   };
@@ -357,13 +369,25 @@ function FanOut({
   useEffect(() => {
     if (bestPlan && done && failed.length === 0 && ok >= MIN_VARIANTS && bestState.phase === "waiting") void registerBest();
   }, [done, failed.length, ok]); // eslint-disable-line react-hooks/exhaustive-deps
+  // After Compare, variants retried meanwhile that run now join the waiting best of (each one sent once).
+  const joins = bestPlan && rows ? joining(runningVariants(rows, launchedSlug), bestState.best).filter((v) => !bestSent.includes(v.key)) : [];
+  useEffect(() => {
+    if (joins.length > 0 && bestState.phase === "registered") void registerBest();
+  }, [joins.length, bestState.phase]); // eslint-disable-line react-hooks/exhaustive-deps
+  const cancelBest = () => {
+    const best = bestState.best;
+    if (!hostId || !best) return;
+    void cancelBestOf(hostId, best).then((b) => b && setBestState((s) => ({ ...s, best: b })));
+  };
 
   /**
    * Every way out (the board button, Esc, ✕, the backdrop): a best of still waiting on failed variants registers over
-   * the ones running, as its row says, and one being registered finishes; a refusal then shows as a toast.
+   * the ones running, as its row says, variants retried after Compare join it, and one being registered finishes; a
+   * refusal then shows as a toast.
    */
   const leave = () => {
-    const pending = bestPlan && done && ok >= MIN_VARIANTS && bestState.phase === "waiting" ? registerBest() : bestState.phase === "registering" ? bestCall.current : null;
+    const pending =
+      bestPlan && done && ok >= MIN_VARIANTS && (bestState.phase === "waiting" || joins.length > 0) ? registerBest() : bestState.phase === "registering" ? bestCall.current : null;
     const slug = launchedSlug;
     void pending?.then((error) => error && toast({ title: `Best of ${slug} not started`, description: error, status: "error" }));
     onClose();
@@ -382,7 +406,8 @@ function FanOut({
   // siblings, the judge's branch included once it starts. Keyed on the outcome only, so host-state patches arriving
   // meanwhile don't restart the timer.
   const allRunning = done && failed.length === 0 && ok > 0;
-  const bestSettled = !bestPlan || bestState.phase === "registered";
+  // Settled once tf-hostd answered that it waits; any other answer (its judge started already, cancelled) stays to be read.
+  const bestSettled = !bestPlan || (bestState.phase === "registered" && bestState.best?.status === "waiting" && joins.length === 0);
   useEffect(() => {
     if (!allRunning) return;
     clearPrompt();
@@ -432,12 +457,12 @@ function FanOut({
                   "--base",
                   shellQuote(baseRef),
                   "--label",
-                  shellQuote(judgeName),
+                  shellQuote(`${effSlug}-${BEST}`),
                   "--no-focus",
                   trust && "--trust-repository",
                 ),
                 note: [
-                  `best of: once every variant is done, tf-hostd starts ${judgeName} here (-2… when taken)`,
+                  `best of: once every variant is done, tf-hostd starts ${judgeAgent} here (-2… when taken), from the commit ${baseRef} is at when the variants start`,
                   best.model === DEFAULT ? "default model" : best.model,
                   best.thinking !== DEFAULT && best.thinking,
                   "it compares the variants and brings the best one in",
@@ -733,7 +758,9 @@ function FanOut({
                     done={done}
                     running={ok}
                     failed={failed.length}
+                    retrying={rows.filter((r) => r.phase !== "running" && r.phase !== "failed").length}
                     onRegister={() => void registerBest()}
+                    onCancel={cancelBest}
                   />
                 )}
                 {failed.some((r) => r.error?.untrusted) && (
@@ -750,7 +777,7 @@ function FanOut({
                 <AnimatePresence>
                   {allRunning && bestSettled && (
                     <motion.p initial={{ opacity: 0, y: 6 }} animate={{ opacity: 1, y: 0 }} transition={spring.bouncy} className="flex items-center justify-center gap-2 pt-2 text-sm font-bold text-done">
-                      <Check className="size-4" /> All {ok} agents are running{bestPlan ? ", the best of waits for them" : ""}. Opening the board…
+                      <Check className="size-4" /> All {ok} agents are running{bestState.best?.status === "waiting" ? ", the best of waits for them" : ""}. Opening the board…
                     </motion.p>
                   )}
                 </AnimatePresence>
@@ -765,14 +792,40 @@ function FanOut({
 
 /**
  * The best of on the launch step: waits for the variants to launch, then registers (`fanout.bestOf`); with some
- * variants failed it waits for a retry, or compares the ones running when asked.
+ * variants failed it waits for a retry, or compares the ones running when asked (retried ones join it once they run).
+ * Registered, it says what tf-hostd answered, with Cancel while the best of waits.
  */
-function BestOfRow({ state, index, branch, done, running, failed, onRegister }: { state: BestState; index: number; branch: string; done: boolean; running: number; failed: number; onRegister(): void }) {
-  const registered = state.phase === "registered";
-  const refused = state.phase === "failed";
+function BestOfRow({
+  state,
+  index,
+  branch,
+  done,
+  running,
+  failed,
+  retrying,
+  onRegister,
+  onCancel,
+}: {
+  state: BestState;
+  index: number;
+  branch: string;
+  done: boolean;
+  running: number;
+  failed: number;
+  /** Variants being launched (retried after Compare). */
+  retrying: number;
+  onRegister(): void;
+  onCancel(): void;
+}) {
+  const best = state.best;
+  const waiting = best?.status === "waiting";
+  const registered = state.phase === "registered" && waiting;
+  const refused = state.phase === "failed" || best?.status === "failed";
   const busy = state.phase === "registering";
   const held = state.phase === "waiting" && done && failed > 0;
   const tooFew = held && running < MIN_VARIANTS;
+  const joinNote = retrying === 1 ? "; the variant being retried joins it once it runs" : `; the ${retrying} variants being retried join it once they run`;
+  const line = best ? `${bestOfLine(best, state.left ?? [])}${waiting && retrying > 0 ? joinNote : ""}` : null;
   return (
     <motion.div
       initial={{ opacity: 0, x: -12 }}
@@ -790,25 +843,32 @@ function BestOfRow({ state, index, branch, done, running, failed, onRegister }: 
         <span className="truncate text-sm font-bold">
           Best of <span className="font-mono font-semibold text-mute">· {branch}</span>
         </span>
-        {refused ? (
+        {busy ? (
+          <Shimmer className="text-2xs font-semibold">Registering…</Shimmer>
+        ) : line ? (
+          <span className={cn("truncate text-2xs", refused ? "text-error" : "text-mute")} title={state.error ? `${line} (${state.error})` : line}>
+            {line}
+          </span>
+        ) : refused ? (
           <span className="truncate text-2xs text-error" title={state.error}>
             Not started: {state.error}
           </span>
-        ) : busy ? (
-          <Shimmer className="text-2xs font-semibold">Registering…</Shimmer>
         ) : (
           <span className="truncate text-2xs text-mute">
-            {registered
-              ? "Waits for the variants, then a judge agent compares them and brings the best in"
-              : tooFew
-                ? `Needs ${MIN_VARIANTS} running variants: retry the failed ones`
-                : held
-                  ? `${failed} failed: retry them, or compare the ${running} running (closing compares them too)`
-                  : "Waits for the variants"}
+            {tooFew
+              ? `Needs ${MIN_VARIANTS} running variants: retry the failed ones`
+              : held
+                ? `${failed} failed: retry them, or compare the ${running} running (closing compares them; retried ones join)`
+                : "Waits for the variants"}
           </span>
         )}
       </span>
-      {(refused || (held && !tooFew)) && (
+      {waiting && !busy && (
+        <Button size="sm" variant="ghost" icon={<X />} onClick={onCancel}>
+          Cancel
+        </Button>
+      )}
+      {((refused && !best) || (held && !tooFew)) && (
         <Button size="sm" icon={refused ? <RotateCcw /> : <Trophy />} onClick={onRegister}>
           {refused ? "Retry" : `Compare ${running}`}
         </Button>

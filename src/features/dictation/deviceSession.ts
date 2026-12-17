@@ -13,12 +13,14 @@ export interface DeviceSessionHandlers {
 }
 
 export interface DeviceSessionDeps {
-  call(method: "dictation.start" | "dictation.stop" | "dictation.cancel", params: { session: string; locale?: string }): Promise<unknown>;
+  call(method: "dictation.start" | "dictation.stop" | "dictation.cancel", params: { session: string; locale?: string; hotwords?: string[] }): Promise<unknown>;
   /** Routes the events of `session` to `cb` until the returned function is called. */
   listen(session: string, cb: (e: DictationEvent) => void): () => void;
   id: string;
   /** The device locale (`de-DE`): the language for a model that needs one while the choice is `auto`. */
   locale?: string;
+  /** The flock vocabulary of the box's target (`hotwordsOf`): a model that can be biased takes them. */
+  hotwords?: string[];
 }
 
 /**
@@ -45,7 +47,11 @@ export class DeviceSession {
 
   async start(): Promise<void> {
     this.stopListening = this.deps.listen(this.deps.id, (e) => this.event(e));
-    this.started = this.deps.call("dictation.start", { session: this.deps.id, ...(this.deps.locale ? { locale: this.deps.locale } : {}) });
+    this.started = this.deps.call("dictation.start", {
+      session: this.deps.id,
+      ...(this.deps.locale ? { locale: this.deps.locale } : {}),
+      ...(this.deps.hotwords?.length ? { hotwords: this.deps.hotwords } : {}),
+    });
     try {
       await this.started;
     } catch (e) {

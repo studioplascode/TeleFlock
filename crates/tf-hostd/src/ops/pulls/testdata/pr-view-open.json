@@ -1,0 +1,119 @@
+{
+  "additions": 182,
+  "author": { "id": "MDQ6VXNlcjQ4MTUxNjIz", "is_bot": false, "login": "flock-dev", "name": "Flock Dev" },
+  "autoMergeRequest": {
+    "authorEmail": null,
+    "commitBody": null,
+    "commitHeadline": null,
+    "enabledAt": "2026-12-16T09:31:05Z",
+    "enabledBy": { "login": "flock-dev" },
+    "mergeMethod": "SQUASH"
+  },
+  "baseRefName": "main",
+  "baseRefOid": "9a1f0c3d2e4b5a6978c0d1e2f3a4b5c6d7e8f901",
+  "body": "## Summary\n\nRetries SSH with exponential backoff.\n\n- [x] unit tests\n- [ ] lab run",
+  "changedFiles": 3,
+  "closedAt": null,
+  "createdAt": "2026-12-16T08:55:12Z",
+  "deletions": 41,
+  "files": [
+    { "path": "crates/tf-transport/src/ssh.rs", "additions": 150, "deletions": 38 },
+    { "path": "crates/tf-transport/src/backoff.rs", "additions": 30, "deletions": 0 },
+    { "path": "README.md", "additions": 2, "deletions": 3 }
+  ],
+  "headRefName": "feat/ssh-backoff",
+  "headRefOid": "3f2a1c9b8e7d6c5b4a39281706f5e4d3c2b1a098",
+  "headRepositoryOwner": { "id": "MDEyOk9yZ2FuaXphdGlvbjE=", "login": "demo" },
+  "isCrossRepository": false,
+  "isDraft": false,
+  "labels": [{ "id": "LA_kwDOA", "name": "agent", "description": "", "color": "ededed" }],
+  "latestReviews": [
+    {
+      "id": "PRR_kwDOA",
+      "author": { "login": "octocat" },
+      "authorAssociation": "MEMBER",
+      "body": "",
+      "submittedAt": "2026-12-16T09:20:00Z",
+      "includesCreatedEdit": false,
+      "reactionGroups": [],
+      "state": "APPROVED",
+      "commit": { "oid": "3f2a1c9b8e7d6c5b4a39281706f5e4d3c2b1a098" }
+    }
+  ],
+  "mergeStateStatus": "BLOCKED",
+  "mergeable": "MERGEABLE",
+  "mergedAt": null,
+  "mergedBy": null,
+  "number": 161,
+  "reviewDecision": "APPROVED",
+  "state": "OPEN",
+  "statusCheckRollup": [
+    {
+      "__typename": "CheckRun",
+      "completedAt": "2026-12-16T09:12:40Z",
+      "conclusion": "SUCCESS",
+      "detailsUrl": "https://github.com/demo/teleflock/actions/runs/7001/job/1",
+      "name": "lint",
+      "startedAt": "2026-12-16T09:10:02Z",
+      "status": "COMPLETED",
+      "workflowName": "CI"
+    },
+    {
+      "__typename": "CheckRun",
+      "completedAt": "2026-12-16T09:14:00Z",
+      "conclusion": "FAILURE",
+      "detailsUrl": "https://github.com/demo/teleflock/actions/runs/7001/job/2",
+      "name": "test (ubuntu)",
+      "startedAt": "2026-12-16T09:10:02Z",
+      "status": "COMPLETED",
+      "workflowName": "CI"
+    },
+    {
+      "__typename": "CheckRun",
+      "completedAt": "0001-01-01T00:00:00Z",
+      "conclusion": "",
+      "detailsUrl": "https://github.com/demo/teleflock/actions/runs/7002/job/3",
+      "name": "test (ubuntu)",
+      "startedAt": "2026-12-16T09:25:00Z",
+      "status": "IN_PROGRESS",
+      "workflowName": "CI"
+    },
+    {
+      "__typename": "CheckRun",
+      "completedAt": "2026-12-16T09:11:00Z",
+      "conclusion": "SKIPPED",
+      "detailsUrl": "https://github.com/demo/teleflock/actions/runs/7001/job/4",
+      "name": "deploy preview",
+      "startedAt": "2026-12-16T09:11:00Z",
+      "status": "COMPLETED",
+      "workflowName": "Preview"
+    },
+    {
+      "__typename": "CheckRun",
+      "completedAt": "2026-12-16T09:13:00Z",
+      "conclusion": "CANCELLED",
+      "detailsUrl": "https://github.com/demo/teleflock/actions/runs/7001/job/5",
+      "name": "bench",
+      "startedAt": "2026-12-16T09:10:30Z",
+      "status": "COMPLETED",
+      "workflowName": "CI"
+    },
+    {
+      "__typename": "StatusContext",
+      "context": "ci/circleci: build",
+      "startedAt": "2026-12-16T09:10:00Z",
+      "state": "PENDING",
+      "targetUrl": "https://circleci.com/gh/demo/teleflock/123"
+    },
+    {
+      "__typename": "StatusContext",
+      "context": "license/cla",
+      "startedAt": "2026-12-16T09:00:00Z",
+      "state": "SUCCESS",
+      "targetUrl": ""
+    }
+  ],
+  "title": "Transport: exponential backoff for SSH reconnects",
+  "updatedAt": "2026-12-16T09:31:05Z",
+  "url": "https://github.com/demo/teleflock/pull/161"
+}

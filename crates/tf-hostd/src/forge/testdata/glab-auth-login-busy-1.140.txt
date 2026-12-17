@@ -1,0 +1,7 @@
+- Signing into gitlab.com
+          
+   ERROR  
+          
+  Could not sign in!                                                                                                  
+  server failed: listen tcp :7171: bind: address already in use.                                                      
+

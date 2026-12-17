@@ -31,6 +31,8 @@ import type {
   ModelShare,
 } from "@/core/gen";
 import { apiError } from "../errors";
+import { lastRefusalRowId } from "../refusal";
+import { lastTurnRetryable } from "../retryable";
 import { chatTurn } from "./chats";
 import { fileDiff } from "./codegen";
 import { MODELS, type AgentDef } from "./data";
@@ -112,6 +114,8 @@ export class AgentSim {
   private seq = 0;
   private queue: Step[] = [];
   private cur: Active | null = null;
+  /** Tool calls running alongside the turn (`ToolSpec.background`). */
+  private bg: Extract<Active, { k: "tool" }>[] = [];
   pending: PendingUi | null = null;
   private tokenLog: { at: number; n: number; src: Spender; model?: string }[] = [];
   private ctxTokens: number;
@@ -129,6 +133,8 @@ export class AgentSim {
   thinking?: ThinkingLevel;
   fast = false;
   mode: OmpMode = "normal";
+  /** omp ≥ 19.6's precise mode (`/precise`); it excludes plan and goal modes. */
+  precise = false;
   goal?: GoalInfo;
   caps: Capabilities;
   /** USD billed by the main agent's own calls and by its advisor; subagents bill through their rows. */
@@ -237,13 +243,17 @@ export class AgentSim {
       fast: this.fast,
       mode: this.mode,
       goal: this.goal,
-      context: { tokens: this.ctxTokens, window: this.window, pct: Math.min(100, Math.round((this.ctxTokens / this.window) * 100)) },
+      // Unclamped like omp's own: a model's real window can exceed the one omp lists (`ctxPct` > 100), the meters show tokens then.
+      context: { tokens: this.ctxTokens, window: this.window, pct: Math.round((this.ctxTokens / this.window) * 100) },
       cost: this.costInfo(),
       todos: tasks.length
         ? { done: tasks.filter((t) => t.status === "completed").length, total: tasks.length, current: tasks.find((t) => t.status === "inProgress")?.content }
         : undefined,
       subagents: this.subagents.length ? { live, total: this.subagents.length, completionPct: meanCompletion(this.subagents) } : undefined,
       queue: { steering: [...this.queueSteer], followUp: [...this.queueFollow] },
+      // omp's F5 (tf-hostd ≥ 0.10.0): a stopped or failed turn to run again (not a refusal), a request in flight to restart
+      retryable: this.retryable,
+      requestRestart: this.caps.retry || undefined,
     };
   }
 
@@ -296,6 +306,7 @@ export class AgentSim {
       thinking: this.thinking,
       fast: this.fast,
       mode: this.mode,
+      ...(this.precise ? { precise: true } : {}),
       goal: this.goal,
       context: a.omp?.context,
       cost: a.omp?.cost,
@@ -464,10 +475,18 @@ export class AgentSim {
       const at = Math.round(from + ((to - from) * i++) / Math.max(1, flat));
       if (step.t === "ui") {
         this.openUi(step.ui, step.then, at, false);
-        return;
+        break;
       }
       this.instant(step, at);
     }
+    // the seeded history decides whether F5 has a turn to run again; nothing else of the derived state changes here
+    if (this.agent.omp) this.agent.omp = { ...this.agent.omp, retryable: this.retryable };
+  }
+
+  /** omp's F5 has a turn to run again (`OmpInfo.retryable`, tf-hostd ≥ 0.10.0): stopped or failed, not refused, nothing runs. */
+  get retryable(): boolean {
+    const row = (i: number) => this.items[i];
+    return !this.busy && (this.stopped || lastTurnRetryable(this.items.length, row)) && lastRefusalRowId(this.items.length, row) === undefined;
   }
 
   private instant(step: Exclude<Step, { t: "ui" }>, at: number): void {
@@ -538,6 +557,9 @@ export class AgentSim {
 
   private noInject = false;
 
+  /** The last turn was stopped (Esc, Stop), with or without text: omp's F5 runs it again (`OmpInfo.retryable`). */
+  stopped = false;
+
   /** Starts a new turn: user row + scripted work. */
   startTurn(text: string, opts: { author?: string; steps?: Step[] } = {}): void {
     const now = this.host.now();
@@ -571,10 +593,11 @@ export class AgentSim {
   }
 
   /** Resume the scripted work of an agent seeded mid-turn; the first step starts `backdateMs` in the past. */
-  resume(steps: Step[], backdateMs = 0): void {
+  resume(steps: Step[], backdateMs = 0, noInject = false): void {
     this.queue = steps;
     this.cur = null;
     this.backdate = backdateMs;
+    this.noInject = noInject;
     this.resumeProgress(backdateMs);
   }
 
@@ -593,6 +616,17 @@ export class AgentSim {
     this.turnOut = 0;
     this.inputTokens(4000 + this.host.rng.int(0, 9000));
     this.host.metaChanged(this.agent.id);
+  }
+
+  /** omp's F5 mid-request (`restartRequest`): a request in flight (thinking, writing, or silent) goes out again and the turn goes on. */
+  restartRequest(): { inFlight: boolean; started: boolean } {
+    const c = this.cur;
+    if (!this.busy || !c || (c.k !== "wait" && c.k !== "think" && c.k !== "say")) return { inFlight: false, started: false };
+    // a silent request answers at once when sent again
+    if (c.k === "wait") this.cur = null;
+    this.termLine("\r\n\x1b[33m↻ request restarted\x1b[0m\r\n");
+    this.touch("event", 1);
+    return { inFlight: true, started: true };
   }
 
   // ---------------------------------------------------------------- progress (`OmpInfo.progress`)
@@ -696,6 +730,7 @@ export class AgentSim {
     a.stateSince = now;
     a.column = state === "blocked" ? "needs" : state === "working" ? "running" : a.archived ? "done" : "review";
     if (state !== "blocked") a.needs = undefined;
+    if (state === "working") this.stopped = false;
     if (state !== "working") {
       a.live = { ...a.live, streaming: false, thinking: false, tool: undefined, tps: undefined, tpsSplit: undefined };
     }
@@ -1038,6 +1073,7 @@ export class AgentSim {
     this.steerAuthors = [];
     this.put({ kind: "notice", id: this.id(), at: now, level: "warn", text: reason, source: "omp" });
     this.host.activity(this.agent.id, "stopped", `${this.agent.name} stopped`, reason);
+    this.stopped = true;
     this.termLine(`\r\n\x1b[33m■ ${reason}\x1b[0m\r\n`);
     this.endTurn(false);
   }
@@ -1072,6 +1108,7 @@ export class AgentSim {
     const subBefore = this.subagentUsd();
     const costBefore = this.mainUsd + subBefore + this.advisorUsd;
     if (now < this.advisorUntil) this.tokens(Math.max(1, Math.round((this.advisorRate * dt) / 1000)), "advisor");
+    if (this.bg.length) this.bg = this.bg.filter((c) => !this.advanceTool(c, now, dt));
     let budget = 4; // steps that may complete within one tick
     while (budget-- > 0) {
       if (!this.cur) {
@@ -1170,6 +1207,12 @@ export class AgentSim {
           for (const t of subs) if (t.at === 0) this.subagents.push(subagentRow(t, now, now));
           this.refreshDerived();
           this.host.metaChanged(this.agent.id);
+        }
+        // omp's async task: the turn goes on, the call advances beside it (`tick`).
+        if (spec.background && this.cur.k === "tool") {
+          this.bg.push(this.cur);
+          this.cur = null;
+          return false;
         }
         return true;
       }
@@ -1347,7 +1390,8 @@ export class AgentSim {
     }
     if (spec.subagents) {
       this.emitIrc(spec, c.start, Number.POSITIVE_INFINITY, c.irc, true);
-      this.endSubagents("done");
+      // Only its own: a background task's end leaves the others running.
+      this.endSubagents("done", c.subs);
     }
     for (const f of spec.files ?? []) this.addFile(f);
     const status: ToolStatus = spec.error ? "error" : "ok";
@@ -1366,11 +1410,11 @@ export class AgentSim {
     return true;
   }
 
-  private endSubagents(status: "done" | "aborted"): void {
+  private endSubagents(status: "done" | "aborted", only?: readonly TaskSub[]): void {
     const now = this.host.now();
     let changed = false;
     this.subagents = this.subagents.map((s) => {
-      if (s.status !== "running") return s;
+      if (s.status !== "running" || (only && !only.some((t) => t.id === s.id))) return s;
       changed = true;
       // omp only reports the completion estimate while a subagent runs.
       return { ...s, status, endedAt: now, completionPct: undefined, completionAt: undefined };

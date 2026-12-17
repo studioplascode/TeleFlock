@@ -1,0 +1,500 @@
+{
+  "daemon": {
+    "pid": 6100,
+    "build": "19.6.1+1797246912895944",
+    "startedAt": 1797253827914
+  },
+  "reports": [
+    {
+      "scope": {
+        "kind": "global"
+      },
+      "units": [
+        {
+          "id": "1f0e0000-0000-4000-8000-000000000101",
+          "kind": "agents",
+          "scope": {
+            "kind": "global"
+          },
+          "key": "room",
+          "label": "agent mesh",
+          "generation": "2f0e0000-0000-4000-8000-000000000101",
+          "state": "ready",
+          "pids": [],
+          "createdAt": 1797253827977,
+          "startedAt": 1797253827977,
+          "restartCount": 0,
+          "outputBytes": 0,
+          "leases": 8,
+          "policy": {
+            "hold": "leases",
+            "idleMs": 300000,
+            "onIdle": "stop",
+            "restart": "no",
+            "survive": "none"
+          },
+          "supervised": true,
+          "readyAt": 1797253827977
+        },
+        {
+          "id": "1f0e0000-0000-4000-8000-000000000102",
+          "kind": "mcp",
+          "scope": {
+            "kind": "global"
+          },
+          "key": "sha256:0f3c1e5a7b9d2c4e6f8a0b1c3d5e7f9a1b3c5d7e9f0a2b4c6d8e0f1a3b5c7d9e#0198a1b2-0000-7000-8000-00000000000a",
+          "label": "mcp github",
+          "generation": "2f0e0000-0000-4000-8000-000000000102",
+          "state": "ready",
+          "pids": [],
+          "createdAt": 1797253828965,
+          "startedAt": 1797253828965,
+          "restartCount": 0,
+          "outputBytes": 0,
+          "leases": 1,
+          "policy": {
+            "hold": "leases",
+            "idleMs": 900000,
+            "onIdle": "flush-stop",
+            "restart": "no",
+            "survive": "none"
+          },
+          "supervised": true,
+          "readyAt": 1797253828965
+        },
+        {
+          "id": "1f0e0000-0000-4000-8000-000000000103",
+          "kind": "mcp",
+          "scope": {
+            "kind": "global"
+          },
+          "key": "sha256:9a8b7c6d5e4f3a2b1c0d9e8f7a6b5c4d3e2f1a0b9c8d7e6f5a4b3c2d1e0f9a8b",
+          "label": "mcp linear",
+          "generation": "2f0e0000-0000-4000-8000-000000000103",
+          "state": "ready",
+          "pids": [],
+          "createdAt": 1797253827999,
+          "startedAt": 1797253827999,
+          "restartCount": 0,
+          "outputBytes": 0,
+          "leases": 3,
+          "policy": {
+            "hold": "leases",
+            "idleMs": 900000,
+            "onIdle": "flush-stop",
+            "restart": "no",
+            "survive": "none"
+          },
+          "supervised": true,
+          "readyAt": 1797253827999
+        },
+        {
+          "id": "1f0e0000-0000-4000-8000-000000000104",
+          "kind": "predict",
+          "scope": {
+            "kind": "global"
+          },
+          "key": "6a39033de2e7",
+          "label": "text prediction (/home/lab/.omp/agent)",
+          "generation": "2f0e0000-0000-4000-8000-000000000104",
+          "state": "ready",
+          "pids": [],
+          "createdAt": 1797450190359,
+          "startedAt": 1797450190381,
+          "restartCount": 0,
+          "outputBytes": 0,
+          "leases": 1,
+          "policy": {
+            "hold": "leases",
+            "idleMs": 300000,
+            "onIdle": "stop",
+            "restart": "no",
+            "survive": "none"
+          },
+          "supervised": true,
+          "readyAt": 1797450190382
+        },
+        {
+          "id": "1f0e0000-0000-4000-8000-000000000105",
+          "kind": "session-leases",
+          "scope": {
+            "kind": "global"
+          },
+          "key": "room",
+          "label": "session leases",
+          "generation": "2f0e0000-0000-4000-8000-000000000105",
+          "state": "ready",
+          "pids": [],
+          "createdAt": 1797277916742,
+          "startedAt": 1797277916742,
+          "restartCount": 0,
+          "outputBytes": 0,
+          "leases": 5,
+          "policy": {
+            "hold": "leases",
+            "idleMs": 0,
+            "onIdle": "stop",
+            "restart": "no",
+            "survive": "exec"
+          },
+          "supervised": true,
+          "readyAt": 1797277916743
+        }
+      ]
+    },
+    {
+      "scope": {
+        "kind": "project",
+        "dir": "/home/lab/src/shop"
+      },
+      "units": [
+        {
+          "id": "1f0e0000-0000-4000-8000-000000000201",
+          "kind": "lsp",
+          "scope": {
+            "kind": "project",
+            "dir": "/home/lab/src/shop"
+          },
+          "key": "rust-analyzer",
+          "label": "lsp rust-analyzer",
+          "generation": "2f0e0000-0000-4000-8000-000000000201",
+          "state": "ready",
+          "pids": [4800],
+          "createdAt": 1797455800000,
+          "startedAt": 1797455800010,
+          "restartCount": 0,
+          "outputBytes": 0,
+          "leases": 2,
+          "policy": {
+            "hold": "leases",
+            "idleMs": 300000,
+            "onIdle": "stop",
+            "restart": "no",
+            "survive": "none"
+          },
+          "supervised": true,
+          "readyAt": 1797455801000
+        },
+        {
+          "id": "1f0e0000-0000-4000-8000-000000000202",
+          "kind": "proc",
+          "scope": {
+            "kind": "project",
+            "dir": "/home/lab/src/shop"
+          },
+          "key": "api",
+          "label": "api",
+          "generation": "2f0e0000-0000-4000-8000-000000000202",
+          "state": "starting",
+          "pids": [4300],
+          "createdAt": 1797455890000,
+          "startedAt": 1797455890004,
+          "restartCount": 0,
+          "outputBytes": 120,
+          "owner": "0198a1b2-0000-7000-8000-00000000000a",
+          "readyPending": ["port"],
+          "leases": 1,
+          "policy": {
+            "hold": "leases",
+            "idleMs": 0,
+            "onIdle": "stop",
+            "restart": "no",
+            "survive": "exec"
+          },
+          "command": "/home/lab/.local/bin/omp __omp_worker_shell_process --source /home/lab/.omp/run/daemon/services/593e6c385c3d956d/api/shell.sh -- bun run --watch src/api.ts",
+          "cwd": "/home/lab/src/shop",
+          "supervised": true
+        },
+        {
+          "id": "1f0e0000-0000-4000-8000-000000000203",
+          "kind": "proc",
+          "scope": {
+            "kind": "project",
+            "dir": "/home/lab/src/shop"
+          },
+          "key": "migrate",
+          "label": "migrate",
+          "generation": "2f0e0000-0000-4000-8000-000000000203",
+          "state": "failed",
+          "pids": [4500],
+          "createdAt": 1797455700000,
+          "startedAt": 1797455700003,
+          "exitedAt": 1797455760000,
+          "exitCode": 1,
+          "exitReason": "exit 1",
+          "restartCount": 0,
+          "outputBytes": 3829,
+          "owner": "0198a1b2-0000-7000-8000-00000000000a",
+          "leases": 0,
+          "policy": {
+            "hold": "leases",
+            "idleMs": 0,
+            "onIdle": "stop",
+            "restart": "no",
+            "survive": "exec"
+          },
+          "command": "/home/lab/.local/bin/omp __omp_worker_shell_process --source /home/lab/.omp/run/daemon/services/593e6c385c3d956d/migrate/shell.sh -- bun run db:migrate",
+          "cwd": "/home/lab/src/shop",
+          "supervised": true
+        },
+        {
+          "id": "1f0e0000-0000-4000-8000-000000000204",
+          "kind": "proc",
+          "scope": {
+            "kind": "project",
+            "dir": "/home/lab/src/shop"
+          },
+          "key": "omp.browser.headless",
+          "label": "omp.browser.headless",
+          "generation": "2f0e0000-0000-4000-8000-000000000204",
+          "state": "ready",
+          "pids": [4400],
+          "createdAt": 1797455600000,
+          "startedAt": 1797455600002,
+          "readyAt": 1797455600140,
+          "restartCount": 0,
+          "outputBytes": 18333,
+          "readyMatch": "DevTools listening on ws://127.0.0.1:42881/devtools/browser/1126d2ab-0000-4000-8000-000000000000",
+          "leases": 2,
+          "policy": {
+            "hold": "leases",
+            "idleMs": 3000,
+            "onIdle": "stop",
+            "restart": "no",
+            "survive": "detached"
+          },
+          "command": "/home/lab/.omp/puppeteer/chrome --headless=new --remote-debugging-port=0 --user-data-dir=/home/lab/.omp/browser/shop",
+          "cwd": "/home/lab/src/shop",
+          "supervised": true
+        },
+        {
+          "id": "1f0e0000-0000-4000-8000-000000000205",
+          "kind": "proc",
+          "scope": {
+            "kind": "project",
+            "dir": "/home/lab/src/shop"
+          },
+          "key": "preview",
+          "label": "preview",
+          "generation": "2f0e0000-0000-4000-8000-000000000205",
+          "state": "exited",
+          "pids": [],
+          "createdAt": 1797455500000,
+          "startedAt": 1797455500004,
+          "readyAt": 1797455501000,
+          "exitedAt": 1797455550000,
+          "exitCode": 143,
+          "exitReason": "stopped",
+          "restartCount": 0,
+          "outputBytes": 640,
+          "owner": "0198a1b2-0000-7000-8000-00000000000b",
+          "readyMatch": "Serving HTTP on 127.0.0.1 port 8739 (http://127.0.0.1:8739/) ...",
+          "leases": 0,
+          "policy": {
+            "hold": "leases",
+            "idleMs": 0,
+            "onIdle": "stop",
+            "restart": "no",
+            "survive": "exec"
+          },
+          "command": "/home/lab/.local/bin/omp __omp_worker_shell_process --source /home/lab/.omp/run/daemon/services/593e6c385c3d956d/preview/shell.sh -- exec python3 -m http.server 8739 --bind 127.0.0.1",
+          "cwd": "/home/lab/src/shop/dist",
+          "supervised": true
+        },
+        {
+          "id": "1f0e0000-0000-4000-8000-000000000206",
+          "kind": "proc",
+          "scope": {
+            "kind": "project",
+            "dir": "/home/lab/src/shop"
+          },
+          "key": "tunnel",
+          "label": "tunnel",
+          "generation": "2f0e0000-0000-4000-8000-000000000206",
+          "state": "running",
+          "pids": [4600],
+          "createdAt": 1797455886819,
+          "startedAt": 1797455881880,
+          "restartCount": 0,
+          "outputBytes": 414,
+          "owner": "0198a1b2-0000-7000-8000-00000000000b",
+          "leases": 1,
+          "policy": {
+            "hold": "detached",
+            "idleMs": 0,
+            "onIdle": "stop",
+            "restart": "no",
+            "survive": "detached"
+          },
+          "command": "/usr/bin/ssh -N -L 8443:127.0.0.1:443 lab@example.invalid",
+          "supervised": false,
+          "adopted": true
+        },
+        {
+          "id": "5d0c1a7e-0000-4000-8000-000000000001",
+          "kind": "proc",
+          "scope": {
+            "kind": "project",
+            "dir": "/home/lab/src/shop"
+          },
+          "key": "web",
+          "label": "web",
+          "generation": "9b1e0000-0000-4000-8000-000000000001",
+          "state": "ready",
+          "pids": [4242, 4251],
+          "createdAt": 1797455400000,
+          "startedAt": 1797455880000,
+          "readyAt": 1797455880412,
+          "restartCount": 1,
+          "outputBytes": 4096,
+          "owner": "0198a1b2-0000-7000-8000-00000000000a",
+          "readyMatch": "  ➜  Local:   http://127.0.0.1:5173/",
+          "leases": 1,
+          "policy": {
+            "hold": "leases",
+            "idleMs": 0,
+            "onIdle": "stop",
+            "restart": "no",
+            "survive": "exec"
+          },
+          "command": "/home/lab/.local/bin/omp __omp_worker_shell_process --source /home/lab/.omp/run/daemon/services/593e6c385c3d956d/web/shell.sh -- bunx vite --host 127.0.0.1 --port 5173 --strictPort",
+          "cwd": "/home/lab/src/shop/web",
+          "supervised": true
+        }
+      ]
+    },
+    {
+      "scope": {
+        "kind": "project",
+        "dir": "/home/lab/src/shop/.wt/fix-cart"
+      },
+      "units": [
+        {
+          "id": "1f0e0000-0000-4000-8000-000000000301",
+          "kind": "proc",
+          "scope": {
+            "kind": "project",
+            "dir": "/home/lab/src/shop/.wt/fix-cart"
+          },
+          "key": "web",
+          "label": "web",
+          "generation": "2f0e0000-0000-4000-8000-000000000301",
+          "state": "exited",
+          "pids": [],
+          "createdAt": 1797455000000,
+          "startedAt": 1797455000003,
+          "exitedAt": 1797455300000,
+          "exitReason": "idle",
+          "restartCount": 0,
+          "outputBytes": 2048,
+          "owner": "0198a1b2-0000-7000-8000-00000000000c",
+          "leases": 0,
+          "policy": {
+            "hold": "leases",
+            "idleMs": 0,
+            "onIdle": "stop",
+            "restart": "no",
+            "survive": "exec"
+          },
+          "command": "/home/lab/.local/bin/omp __omp_worker_shell_process --source /home/lab/.omp/run/daemon/services/7a41c0d3e2f1b4a6/web/shell.sh -- bunx vite --port 5174",
+          "cwd": "/home/lab/src/shop/.wt/fix-cart/web",
+          "supervised": true
+        }
+      ]
+    },
+    {
+      "scope": {
+        "kind": "session",
+        "id": "0198a1b2-0000-7000-8000-00000000000a"
+      },
+      "units": [
+        {
+          "id": "1f0e0000-0000-4000-8000-000000000401",
+          "kind": "external",
+          "scope": {
+            "kind": "session",
+            "id": "0198a1b2-0000-7000-8000-00000000000a"
+          },
+          "key": "js-eval:7001",
+          "label": "js eval",
+          "generation": "2f0e0000-0000-4000-8000-000000000401",
+          "state": "running",
+          "pids": [7001],
+          "createdAt": 1797253828001,
+          "startedAt": 1797253828001,
+          "restartCount": 0,
+          "outputBytes": 0,
+          "leases": 0,
+          "policy": {
+            "hold": "persist",
+            "idleMs": 0,
+            "onIdle": "stop",
+            "restart": "no",
+            "survive": "none"
+          },
+          "supervised": false
+        },
+        {
+          "id": "1f0e0000-0000-4000-8000-000000000402",
+          "kind": "external",
+          "scope": {
+            "kind": "session",
+            "id": "0198a1b2-0000-7000-8000-00000000000a"
+          },
+          "key": "python-eval:7002",
+          "label": "python eval (python3)",
+          "generation": "2f0e0000-0000-4000-8000-000000000402",
+          "state": "running",
+          "pids": [7002],
+          "createdAt": 1797253827978,
+          "startedAt": 1797253827978,
+          "restartCount": 0,
+          "outputBytes": 0,
+          "leases": 0,
+          "policy": {
+            "hold": "persist",
+            "idleMs": 0,
+            "onIdle": "stop",
+            "restart": "no",
+            "survive": "none"
+          },
+          "supervised": false
+        }
+      ]
+    },
+    {
+      "scope": {
+        "kind": "session",
+        "id": "0198a1b2-0000-7000-8000-00000000000b"
+      },
+      "units": [
+        {
+          "id": "1f0e0000-0000-4000-8000-000000000501",
+          "kind": "external",
+          "scope": {
+            "kind": "session",
+            "id": "0198a1b2-0000-7000-8000-00000000000b"
+          },
+          "key": "pty:7100",
+          "label": "pty: npm test",
+          "generation": "2f0e0000-0000-4000-8000-000000000501",
+          "state": "running",
+          "pids": [7100],
+          "createdAt": 1797455890100,
+          "startedAt": 1797455890100,
+          "restartCount": 0,
+          "outputBytes": 0,
+          "leases": 0,
+          "policy": {
+            "hold": "persist",
+            "idleMs": 0,
+            "onIdle": "stop",
+            "restart": "no",
+            "survive": "none"
+          },
+          "supervised": false
+        }
+      ]
+    }
+  ]
+}

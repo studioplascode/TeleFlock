@@ -7,7 +7,7 @@ import { type BtwEntry, type BtwTurnView, core, draftKey, drafts, navigate, pars
 import { isChat } from "@/core/chats";
 import { SessionCtx } from "../context";
 import type { BtwThread, BtwTurn, TreeInfo, TreeNode } from "@/core/gen";
-import { Button, cn, EmptyState, formatCompact, IconButton, Input, Shimmer, Skeleton, Sparkline, Spinner, useIdleReady, useIsMobile, useMediaQuery, useNow } from "@/design";
+import { Button, cn, contextHint, contextLabel, contextPct, EmptyState, formatCompact, IconButton, Input, Shimmer, Skeleton, Sparkline, Spinner, useIdleReady, useIsMobile, useMediaQuery, useNow } from "@/design";
 import { Term } from "@/features/shell/Term";
 import { ACTIONS } from "@/features/shell/vocab";
 import { errorText, hostCall, usePending } from "../api";
@@ -28,6 +28,7 @@ import { LimitsMeter, Meter, useSessionLimits } from "./LimitsTile";
 import { ProgressSummary, ProgressTile } from "./ProgressTile";
 import { ResourcesTile } from "./ResourcesTile";
 import { btwSummary, filesSummary, overviewSummary, subagentsSummary, todosSummary, treeSummary } from "./summaries";
+import { sameTree } from "./tree";
 
 function Pane({ id, ...rest }: { id: CardId; title: ReactNode; label?: string; aside?: ReactNode; summary?: ReactNode; children: ReactNode; className?: string }) {
   return <InspectorCard id={id} {...rest} />;
@@ -56,19 +57,20 @@ export function OverviewPanel({ agentKey }: { agentKey: string }) {
   const split = agent?.live.tpsSplit;
   const hist = useTpsHistory(tps);
   const ctx = meta?.context ?? agent?.omp?.context;
+  const pct = ctx && contextPct(ctx);
   const cost = meta?.cost ?? agent?.omp?.cost;
   const producing = tps != null && tps > 0;
   const peak = Math.max(0, ...hist);
   const limitLeft = useSessionLimits(agentKey).tight?.pace.remaining;
   return (
-    <Pane id="overview" title="Session" summary={<ProgressSummary agentKey={agentKey} rest={overviewSummary({ ctxPct: ctx?.pct, limitLeft, usd: cost?.usd, tps })} />}>
+    <Pane id="overview" title="Session" summary={<ProgressSummary agentKey={agentKey} rest={overviewSummary({ ctx, limitLeft, usd: cost?.usd, tps })} />}>
       <div className="flex flex-col gap-2">
         <ProgressTile agentKey={agentKey} className={TILE} />
         {/* Can it keep going: context used and subscription left, as bars that say which way they count. */}
         <div className={cn(TILE, "flex flex-wrap gap-x-4 gap-y-2.5")} aria-label="Can it keep going">
           <button
             type="button"
-            title="Context X-ray: what fills the context window"
+            title={ctx && pct == null ? `${contextHint(ctx, { model: agent?.omp?.model?.id })} Click for the context X-ray.` : "Context X-ray: what fills the context window"}
             onClick={() => {
               const ui = useSessionUi.getState();
               ui.setSheet(agentKey, false);
@@ -78,13 +80,13 @@ export function OverviewPanel({ agentKey }: { agentKey: string }) {
           >
             <Meter
               term={<Term id="context">ctx</Term>}
-              reading={ctx ? `${Math.round(ctx.pct)}% used` : "—"}
-              fill={ctx?.pct ?? 0}
-              status={ctx && ctx.pct >= 85 ? "error" : ctx && ctx.pct >= 65 ? "needs-you" : undefined}
-              label={ctx ? `Context ${Math.round(ctx.pct)}% used` : "Context unknown"}
+              reading={ctx ? (pct != null ? `${contextLabel(ctx)} used` : `${contextLabel(ctx)} tokens`) : "—"}
+              fill={pct ?? 0}
+              status={pct != null && pct >= 85 ? "error" : pct != null && pct >= 65 ? "needs-you" : undefined}
+              label={ctx ? contextHint(ctx, { model: agent?.omp?.model?.id }) : "Context unknown"}
               detail={
                 <>
-                  {ctx ? `${formatCompact(ctx.tokens)} / ${formatCompact(ctx.window)} · ` : ""}
+                  {ctx ? (pct != null ? `${formatCompact(ctx.tokens)} / ${formatCompact(ctx.window)} · ` : ctx.window > 0 ? `omp's window for this model: ${formatCompact(ctx.window)} · ` : "") : ""}
                   <span className="text-accent-hi">X-ray</span>
                 </>
               }
@@ -284,11 +286,6 @@ function layoutTree(tree: TreeInfo): TreeLayout {
     if (r.leaf) leafIndex = i;
   });
   return { rows, forks, leafIndex };
-}
-
-/** hostd re-sends the whole tree with every session meta: it only counts as new once the leaf or the node count moves. */
-function sameTree(a: TreeInfo | undefined, b: TreeInfo | undefined): boolean {
-  return a === b || (a !== undefined && b !== undefined && a.leafId === b.leafId && a.nodes.length === b.nodes.length);
 }
 
 /** Rows have a fixed height so only those in view (plus TREE_OVERSCAN) render: long sessions have thousands of entries. */

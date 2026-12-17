@@ -347,6 +347,7 @@ export function AskCard({ agentKey, request, compact = false, hotkeys = false, o
             ) : (
               <OtherField
                 hostId={hostId}
+                agentId={agentId}
                 about={agent?.title ? `Agent task: ${agent.title}` : undefined}
                 value={other}
                 onChange={setOther}
@@ -406,6 +407,8 @@ export function AskCard({ agentKey, request, compact = false, hotkeys = false, o
 
 interface OtherFieldProps {
   hostId: string;
+  /** The asking agent: its flock vocabulary biases the speech recognizer and goes to Rambler. */
+  agentId: string;
   about: string | undefined;
   value: string;
   onChange(v: string | null): void;
@@ -418,8 +421,8 @@ interface OtherFieldProps {
 }
 
 /** The "Other…" free-text answer, with a mic: dictation (tidied by Rambler when it is on) lands in this field. */
-function OtherField({ hostId, about, value, onChange, setDraft, onSubmit, inputRef, multi, compact }: OtherFieldProps) {
-  const ramble = useRamblerDictation({ hostId, ...(about ? { about } : {}), text: value, setText: setDraft, field: inputRef, mobile: compact, tone: "sun" });
+function OtherField({ hostId, agentId, about, value, onChange, setDraft, onSubmit, inputRef, multi, compact }: OtherFieldProps) {
+  const ramble = useRamblerDictation({ hostId, target: { hostId, agentId }, ...(about ? { about } : {}), text: value, setText: setDraft, field: inputRef, mobile: compact, tone: "sun" });
   const dictation = ramble.dictation;
   return (
     <div className={cn("flex min-w-0 flex-col", ramble.panel && "col-span-full")}>

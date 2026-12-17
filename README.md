@@ -65,7 +65,7 @@ Leave a flock working and come back to finished work, not to a wall of stopped a
 
 ### Easy to start, nothing hidden
 
-New to omp and herdr? The board's **First steps** checklist walks you through the demo flock (answer a question, approve a command, steer an agent, review, dispatch, the palette) and retires itself. Dotted terms such as *pane*, *steer*, *follow-up*, *worktree* or *compact* explain themselves on hover or tap, and every launcher and palette action says what it does. Motion is calm by default: only changes and what needs you move, briefly, then the screen holds still; nothing animates while the window is in the background, and Settings → Appearance → Animation → Lively brings back the full show.
+New to omp and herdr? The board's **First steps** checklist walks you through the demo flock (answer a question, approve a command, steer an agent, review, dispatch, the palette) and retires itself. Dotted terms such as *pane*, *steer*, *follow-up*, *worktree* or *compact* explain themselves on hover or tap, and every launcher and palette action says what it does. Motion is calm by default: only changes and what needs you move, briefly, then the screen holds still; nothing animates while the window is in the background, and Settings → Appearance → Animation → Lively brings back the full show. On a laptop or phone, **Depends on power** gives it a second level for when the charger is out (say Lively plugged in, Calm on battery), which the battery saver can take too; the switch happens live.
 
 ### AI naming with omp's tiny model
 
@@ -86,7 +86,7 @@ Everything you can configure in omp is on the **omp settings** page (`Ctrl+8`, a
 
 The **MCP servers** page, next to omp settings on every host, lists each MCP server omp loads there, user-wide and per project, with its live status and tool count. Add a server from popular templates or by hand (stdio, HTTP or SSE), edit it with its secrets masked, test it, switch it off and on, or remove it; running sessions pick the change up through omp's own `/mcp reload`. A server that needs an OAuth login signs in from the app even when omp runs on a remote host: TeleFlock opens the sign-in page on your device and carries the redirect back to the host.
 
-The **Skills and plugins** page next to it lists the omp skills and plugins installed on the host with their versions, updates them, switches them on and off, and installs new ones from the Skillshare registry and plugin marketplaces. It also reloads running sessions, so a change takes effect without restarting them (a plugin's own code loads when a session starts).
+The **Skills and plugins** page next to it lists the omp skills and plugins installed on the host with their versions, updates them, switches them on and off, and installs new ones from the Skillshare registry and plugin marketplaces. A skill that comes as a `.zip` (or Claude's `.skill`) with its reference files and scripts can be uploaded from the device or dropped on the page: you see the skills it holds, what they replace and which scripts they bring before they are installed, for every project or one. It also reloads running sessions, so a change takes effect without restarting them (a plugin's own code loads when a session starts).
 
 <img src="docs/assets/readme/mcp.webp" alt="MCP servers page with connected servers, tool counts, a sign-in and a failed server" width="100%">
 
@@ -199,13 +199,13 @@ Settings → Appearance has seven themes: TeleFlock (the default), **Daylight** 
 
 ### In your pocket
 
-The phone layout is built for one thumb: **Flock · Inbox · Dispatch · Terminal · More**. Flock home puts what needs you first, with each option's trade-off on the card. Sessions swipe between agents, and a Next chip jumps to the next one waiting. The composer's mic dictates through Android's speech recognizer (with **Rambler** on in Settings → Dictation, your ramble becomes a clean prompt first), and anything shared to TeleFlock becomes a task.
+The phone layout is built for one thumb: **Flock · Inbox · Dispatch · Terminal · More**. Flock home puts what needs you first, with each option's trade-off on the card. Sessions swipe between agents, and a Next chip jumps to the next one waiting. The composer's mic dictates through Android's speech recognizer (with **Rambler** on in Settings → Dictation, your ramble becomes a clean prompt first), and anything shared to TeleFlock becomes a task. **Keep me posted** (the bell on Flock home, or the Quick Settings tile) keeps TeleFlock connected in the background so agents can tell you they're done or have a question, with only a silent, minimized notification while it's on; off, TeleFlock disconnects 30 seconds after you leave it and nothing runs in the background. **Tailscale in TeleFlock** (Settings → Tailscale) signs the app itself into your tailnet, with the browser or an auth key: no Tailscale app, no VPN, connected only while TeleFlock is open.
 
 <img src="docs/assets/readme/phones.webp" alt="Four phone screens: Flock home, a question, a multi-select question with the Next chip, the inbox" width="100%">
 
 ### Notifications that find you
 
-When an agent needs you, you get a notification you can act on: a Windows toast with buttons and inline reply, an Android notification with actions and inline reply, and native notifications on Linux and macOS. The host notices which of your devices you are using and notifies that one first, then the others if nobody answers. Once a question is handled anywhere (a card, a notification, another device or the omp TUI itself), its notification disappears everywhere. With no app connected at all, the host can push to [ntfy](https://ntfy.sh), Pushover or a webhook of your own, which also reaches an iPhone. The **Inbox** holds what needs you first, then unread updates (finished agents, documents an agent presented, …); desktop also has a tray icon with a live badge, per-agent mute and quiet hours.
+When an agent needs you, you get a notification you can act on: a Windows toast with buttons and inline reply, an Android notification with actions and inline reply (while TeleFlock is open, or closed with **Keep me posted** on), and native notifications on Linux and macOS. The host notices which of your devices you are using and notifies that one first, then the others if nobody answers. Once a question is handled anywhere (a card, a notification, another device or the omp TUI itself), its notification disappears everywhere. With no app connected at all, the host can push to [ntfy](https://ntfy.sh), Pushover or a webhook of your own, which also reaches an iPhone. The **Inbox** holds what needs you first, then unread updates (finished agents, documents an agent presented, …); desktop also has a tray icon with a live badge, per-agent mute and quiet hours.
 
 ### Updates
 
@@ -221,6 +221,29 @@ The app finds new versions on GitHub releases by itself: shortly after launch, a
 
 Desktop packages are verified against the release signing key and the release version before anything is installed. Turn automatic updates off in Settings → Updates.
 
+### GitHub and GitLab
+
+GitHub, through the GitHub CLI (`gh`), is the primary and complete target. Repositories on GitLab (gitlab.com or a self-managed instance) work through the GitLab CLI (`glab`), reduced where GitLab differs. TeleFlock picks the forge per repository from its remote, so one host can hold both.
+
+| | GitHub (`gh`) | GitLab (`glab`) |
+|---|---|---|
+| Which repositories | github.com, GitHub Enterprise hosts gh knows | gitlab.com, self-managed hosts glab knows (or named `gitlab…`) |
+| Cards: merged or closed, offer to delete the worktree | ✓ | ✓ merge requests (`!12`) |
+| Review → Ship: open | pull request (draft, base) | merge request (draft, target branch) |
+| Ship: checks | check runs and statuses | the head pipeline's jobs |
+| Ship: merge | merge, squash or rebase, pinned to the head you saw | merge or squash, pinned (`--sha`); the project's merge method decides the rest, no rebase merge |
+| Make it green / Rebase and resolve | ✓ (omp's `/green`) | ✓ (a prompt that watches `glab ci`; omp's `/green` knows only GitHub Actions) |
+| Cleanup: delete merged and closed worktrees | ✓ | ✓ |
+| Pull request review (present, changes, checks, merge order, merge) | ✓ reviews and review decision, auto-merge | ✓ approvals (n of m), merge when the pipeline succeeds; stacks by target branch only |
+| Automation triggers | pull requests, issues, releases; who may start a run by author association; ETag polling | merge requests, issues, releases (no drafts or pre-releases); by role in the project; polled by time window |
+| Flock Wrapped: merged | your merged pull requests | your merged merge requests |
+| Quick capture and Share | issue and pull request links | issue and merge request links |
+| Plugins from a git source | `github:user/repo`, URLs | `gitlab:group/project`, URLs |
+| Host setup: install the CLI | ✓ | ✓ (Linux, macOS) |
+| Host setup: sign in from the app | ✓ | ✓ browser sign-in (glab 1.90 or later); a self-managed host without an OAuth app for glab needs a token in a terminal |
+| git over HTTPS through the CLI's sign-in | ✓ | ✓ |
+| git name and email suggested from the account | ✓ | GitHub only |
+
 ### And more
 
 Command palette (`Ctrl+K`) with a one-line description for every action, an activity feed with a "while you were away" digest, agent templates, fan-out (N approaches in parallel, optionally judged into one best branch), worktree and agent wizards with a remote folder browser, past sessions and resume, offline-first cached state, and the built-in demo host.
@@ -232,7 +255,7 @@ Grab the files from the [latest release](https://github.com/studioplascode/TeleF
 | Platform | File | Notes |
 |---|---|---|
 | **Windows 10/11** (x64) | `TeleFlock_<version>_x64-setup.exe` | Per-user install, no admin. Needs WebView2, which Windows 11 includes. |
-| **Android 7+** (arm64) | `TeleFlock_<version>_universal.apk` | 64-bit ARM phones and tablets (arm64-v8a). Allow installs from this source. Grant notifications on first launch; for background alerts, allow the battery-optimisation exemption in Settings. Updates need the "install unknown apps" permission once. |
+| **Android 7+** (arm64) | `TeleFlock_<version>_universal.apk` | 64-bit ARM phones and tablets (arm64-v8a). Allow installs from this source. Grant notifications on first launch; for alerts while the app is closed, turn on **Keep me posted** (the bell on Flock home, or its Quick Settings tile) and allow the battery-optimisation exemption it offers in Settings. Updates need the "install unknown apps" permission once. |
 | **Debian / Ubuntu** (x64) | `TeleFlock_<version>_amd64.deb` | `sudo apt install ./TeleFlock_<version>_amd64.deb`. Debian 12+, Ubuntu 22.04+. |
 | **Other Linux** (x64) | `TeleFlock_<version>_amd64.AppImage` | `chmod +x` and run. Needs glibc 2.35 or newer (distros from 2022 on). Registers `teleflock://` links on first launch. |
 | **Arch Linux** (x64) | `teleflock-bin-<version>-1-x86_64.pkg.tar.zst` | `sudo pacman -U teleflock-bin-…pkg.tar.zst`. The PKGBUILD is in [`packaging/arch/`](packaging/arch/PKGBUILD). |
@@ -256,11 +279,11 @@ Or, in Terminal: `xattr -dr com.apple.quarantine /Applications/TeleFlock.app`.
 On the machine that runs herdr and omp:
 
 1. **Make it reachable.**
-   - **Tailscale SSH** (recommended for remote hosts): run `sudo tailscale set --ssh` and make sure your tailnet policy lets your devices SSH to this host as your user. If the policy uses `check` mode, TeleFlock shows an **Open browser** card to finish the login.
+   - **Tailscale SSH** (recommended for remote hosts): run `sudo tailscale set --ssh` and make sure your tailnet policy lets your devices SSH to this host as your user. If the policy uses `check` mode, TeleFlock shows an **Open browser** card to finish the login. On Android the Tailscale app is optional: sign TeleFlock itself in under Settings → Tailscale (an untagged auth key or the browser sign-in makes it your device, so the same policy applies; a tagged key acts as its tags and needs its own SSH rule).
    - **Any OpenSSH server** works too: open **Advanced: authentication** in the host dialog and pick **Private key** or **Password**. The secret stays on that device, readable by your user only, and is sent only to that host. The host's key is shown for you to confirm on the first connect.
    - On the desktop, **Local** uses herdr on the same machine, and on Windows **WSL** uses a WSL distro.
 2. **herdr and omp** (omp ≥ 18.12). You don't have to install them first: **Host setup** installs whatever is missing, and from then on the host keeps both current.
-3. **In TeleFlock:** **Add host** (first launch, or the **+** next to HOSTS in the sidebar), pick the kind, **Test**, then **Add host**. The test looks for herdr and omp the way the host daemon will and says what Host setup can install. TeleFlock deploys its host daemon, `tf-hostd`, to `~/.teleflock/` and connects.
+3. **In TeleFlock:** **Add host** (first launch, or **Add host…** in the host pill of the title bar), pick the kind, **Test**, then **Add host**. The test looks for herdr and omp the way the host daemon will and says what Host setup can install. TeleFlock deploys its host daemon, `tf-hostd`, to `~/.teleflock/` and connects.
 4. **Host setup** (on the Hosts page, which opens it by itself while items are open) offers one-tap fixes, each explained by what goes wrong without it, and each runs only with your consent: installing omp, bun, herdr, gh, git and ffmpeg; herdr's omp integration (accurate working/blocked/idle states, with an update when it is outdated); the **TeleFlock bridge for every session** (recommended: TeleFlock follows and controls every omp session, including ones you start by hand); signing the GitHub CLI in; setting the git name and email; and, on Linux with systemd, moving herdr out of a login session that would take every agent down when it ends.
 
 **WSL:** Windows stops a WSL distro about 15 s after the last Windows program using it exits, and every agent inside stops with it. TeleFlock keeps the distro running while the app runs. For agents that keep working after you quit TeleFlock, add this to `%UserProfile%\.wslconfig` and run `wsl --shutdown` once:

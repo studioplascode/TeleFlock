@@ -231,6 +231,27 @@ export function estimateRowHeight(item: TranscriptItem | undefined, dense: boole
 }
 
 /**
+ * The virtualiser's estimate of each row (`ids[i]`): the first one `estimate` gave for it, kept in
+ * `held`. The virtualiser keeps a row's measured size only when it differs from the row's estimate,
+ * and goes on reading the estimate for a row measured at exactly that. An estimate that changed with
+ * the row's content then moved the rows below it while the row itself kept its size on screen (a
+ * message streaming in: its estimate wraps a line at 96 characters, the row at its real width), a
+ * move no scroll correction sees, since nothing on screen changed size.
+ */
+export function heldEstimates(held: Map<string, number>, ids: readonly string[], estimate: (i: number) => number): (i: number) => number {
+  return (i) => {
+    const id = ids[i];
+    if (id === undefined) return estimate(i);
+    let h = held.get(id);
+    if (h === undefined) {
+      h = estimate(i);
+      held.set(id, h);
+    }
+    return h;
+  };
+}
+
+/**
  * Where a transcript that opens at the bottom starts scrolling: its estimated height less one
  * viewport. The scroll box can't go past that, so a transcript shorter than the viewport starts at 0
  * and its first rows render (an offset of the whole estimated height, which no scroll event ever

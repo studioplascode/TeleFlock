@@ -34,9 +34,12 @@
 //!   before anything is sent).
 //! * [`start`]: a daemon starting after a reboot opens the contexts of the herdr sessions the
 //!   ledger has agents for: herdr starts again and the agents come back with no app connected.
+//! * [`fresh`]: an idle agent on an older omp or TeleFlock bridge than the host's restarts in place
+//!   onto them before the next message sent to it; that restart is no end (§3.9).
 
 pub mod decide;
 pub mod detect;
+pub mod fresh;
 pub mod herdr;
 pub mod images;
 pub mod launch;
@@ -134,12 +137,17 @@ fn pane_died(session: &str, pane_id: &str) -> bool {
     lock(&EXITED).get(&(session.to_string(), pane_id.to_string())).is_some_and(|at| now_ms() - at < EXITED_MS)
 }
 
-/// TeleFlock stops the omp of `file` to start it again (`launch::restart_in_place`).
+/// TeleFlock stops the omp of `file` to start it again (`launch::restart_in_place`, `fresh`).
 pub(crate) fn relaunching(file: &str) {
     let now = now_ms();
     let mut m = lock(&RELAUNCHING);
     m.retain(|_, at| now - *at < RELAUNCH_MS);
     m.insert(file.to_string(), now);
+}
+
+/// The relaunch of `file` is over (its omp runs again, or it never stopped): its end counts again.
+pub(crate) fn relaunched(file: &str) {
+    lock(&RELAUNCHING).remove(file);
 }
 
 fn being_relaunched(file: &str) -> bool {
@@ -1216,6 +1224,7 @@ impl Worker {
         let down = health.as_ref().is_some_and(HerdrHealth::panes_lost);
         if ids.is_some() && !down {
             self.observe(&snap, health.as_ref(), now, published_at, before).await;
+            fresh::publish(&ctx, &snap);
         }
         self.ends(&snap, health.as_ref(), ids.is_some(), down, now).await;
         if ids.is_some() && !down {
@@ -1242,7 +1251,10 @@ impl Worker {
     /// Changes to other agents' entries never discard it.
     async fn observe(&mut self, snap: &HostState, health: Option<&HerdrHealth>, now: Millis, published_at: Millis, mut before: std::collections::BTreeMap<String, Entry>) {
         let ctx = self.ctx.clone();
-        let live: Vec<&Agent> = snap.agents.iter().filter(|a| a.parked.is_none() && a.kind == "omp" && session_file(a).is_some()).collect();
+        // An agent TeleFlock restarts onto a newer omp right now (`fresh`) keeps its entry as it was:
+        // the board shows its card as it was until its new omp is up.
+        let live: Vec<&Agent> =
+            snap.agents.iter().filter(|a| a.parked.is_none() && a.kind == "omp" && session_file(a).is_some() && !ctx.state.restarting(&a.id)).collect();
         self.unlinked.retain(|id, _| live.iter().any(|a| &a.id == id));
         for a in live {
             let Some(o) = &a.omp else { continue };
@@ -2019,6 +2031,45 @@ pub fn herdr_down(ctx: &Ctx, h: &HerdrHealth) {
     info!(session = %ctx.herdr_session, %reason, "herdr went down: its agents' cards stay as ended cards");
 }
 
+/// A restart onto a newer omp ([`fresh`]) stopped the agent's omp, which was idle, and could not
+/// start it again (`onto`: what it was to run, `why`: what failed): its card ends as it was and
+/// waits for Continue, which brings it back with `--resume` like any ended card (a held ticket:
+/// what failed once would fail again by itself).
+pub(crate) fn fresh_failed(ctx: &Ctx, card: &Agent, onto: &str, why: &str) {
+    let book = ledger::book(&ctx.paths.home, &ctx.herdr_session);
+    let now = now_ms();
+    let snap = ctx.state.snapshot();
+    let mut b = ledger::open(&book);
+    let e = b.entries.entry(card.id.clone()).or_default();
+    if !has_identity(e) {
+        // Not observed yet (a restart right after it showed up): the card as the board showed it.
+        let Some(rec) = snapshot(card, &snap, now) else { return };
+        e.record = rec;
+        e.pane_id = card.pane_id.clone();
+        e.tab_id = card.tab_id.clone();
+    }
+    // A restart needs its session file on disk: it resumes, never starts fresh.
+    e.file_seen = true;
+    let mut rec = e.record.clone();
+    rec.agent_id = card.id.clone();
+    rec.parked_at = now;
+    let reason = format!("restarting it onto {onto} failed: {why}");
+    rec.ended = Some(AgentEnded { at: now, cause: EndCause::OmpKilled, reason: reason.clone(), turn: EndedTurn::Idle, last_action: None });
+    ctx.state.park(rec.clone());
+    e.end = Some(ledger::End { at: now, reason: reason.clone(), busy: false, jobs: Vec::new() });
+    e.record = rec;
+    e.plan = Some(Plan::idle());
+    e.hold = Some(format!("TeleFlock stopped it to restart it onto {onto}, and it did not start again; continue it when you are ready"));
+    e.note_end(now, now);
+    b.touch();
+    // The ended card is in state.json before the ledger says it ended (as the worker's tick does).
+    ctx.state.persist_now();
+    b.save(now, false, 0);
+    drop(b);
+    warn!(agent = %card.id, name = %card.name, %reason, "the agent's restart onto a newer omp left it ended");
+    ctx.state.record_activity_as(&card.id, &card.name, ActivityKind::Stopped, format!("{} ended ({reason})", card.name), Some("The message sent to it was not sent; Continue brings it back".into()));
+}
+
 /// The plan of an agent whose first turn ended before omp wrote its session: a new session with
 /// its prompts (see [`Plan::fresh`]).
 fn fresh_plan(e: &Entry) -> Plan {
@@ -2456,7 +2507,11 @@ async fn full_launch(ctx: &Ctx, book: &Arc<Mutex<Book>>, a: &Agent) -> Result<Ag
     info!(agent = %a.id, "its omp runs without TeleFlock's launch; starting it again with it");
     let started = launch::restart_in_place(ctx, a, &file, spec, &args).await?;
     let new_id = started.agent_id.unwrap_or_default();
-    if let Err(err) = Store::new(&ctx.paths).forget(&ctx.herdr_session, &a.id) {
+    // herdr gives a new agent in the same pane the same id, and the launch bound the agent's own
+    // settings to it: only a record left under another id goes.
+    if new_id != a.id
+        && let Err(err) = Store::new(&ctx.paths).forget(&ctx.herdr_session, &a.id)
+    {
         warn!(agent = %a.id, "dropping the old agent's omp settings: {err}");
     }
     {
@@ -2476,7 +2531,11 @@ async fn full_launch(ctx: &Ctx, book: &Arc<Mutex<Book>>, a: &Agent) -> Result<Ag
 /// Waits until `agent_id` (or, after a relaunch under another id, the agent of session
 /// `session_id`) is idle and live on its bridge.
 async fn wait_live(ctx: &Ctx, agent_id: &str, session_id: Option<&str>) -> Option<Agent> {
-    let deadline = tokio::time::Instant::now() + LIVE_WAIT;
+    wait_live_until(ctx, agent_id, session_id, tokio::time::Instant::now() + LIVE_WAIT).await
+}
+
+/// [`wait_live`] until `deadline`.
+pub(crate) async fn wait_live_until(ctx: &Ctx, agent_id: &str, session_id: Option<&str>, deadline: tokio::time::Instant) -> Option<Agent> {
     let mut tick = 0u32;
     loop {
         let snap = ctx.state.snapshot();
@@ -2634,7 +2693,7 @@ async fn bridge_call(ctx: &Ctx, sid: &str, op: &str, args: Value, sent: &mut boo
 }
 
 /// The error says omp did not act on the request: no bridge to send it over, or omp refused it.
-fn never_reached(e: &crate::bridge::BridgeError) -> bool {
+pub(super) fn never_reached(e: &crate::bridge::BridgeError) -> bool {
     use crate::bridge::BridgeError;
     match e {
         BridgeError::NotConnected { .. } => true,

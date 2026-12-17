@@ -208,8 +208,45 @@ pub(crate) async fn run(eng: &Arc<Inner>, profile: HostProfile, secrets: HostSec
         return finish(steps, "demo host is simulated in the app");
     }
 
+    // Tailscale in TeleFlock carries this host: the node resolves and dials, not this device.
+    let tailnet = if remote && eng.tailnet.routes(&profile) {
+        let start = Instant::now();
+        let ready = crate::tailnet::ready(eng, |_| {}).await;
+        match ready {
+            Ok(dialer) => {
+                steps.push("tailnet", "Tailscale (in TeleFlock)", DiagStatus::Ok, None, Some(start.elapsed()));
+                Some(dialer)
+            }
+            Err(e) => {
+                let detail = Some(match &e.hint {
+                    Some(h) => format!("{} — {h}", e.message),
+                    None => e.message.clone(),
+                });
+                steps.push("tailnet", "Tailscale (in TeleFlock)", DiagStatus::Fail, detail, Some(start.elapsed()));
+                return finish(steps, "Tailscale in TeleFlock is not ready");
+            }
+        }
+    } else {
+        None
+    };
+
     // resolve
-    if remote {
+    if let Some(dialer) = &tailnet {
+        let addr = profile.address.clone().unwrap_or_default();
+        let start = Instant::now();
+        match dialer.resolve(&addr).await {
+            Ok(ip) => steps.push("resolve", format!("Resolve {addr} on the tailnet"), DiagStatus::Ok, Some(ip.to_string()), Some(start.elapsed())),
+            Err(e) => {
+                let e = ApiError::from(e);
+                let detail = Some(match &e.hint {
+                    Some(h) => format!("{} — {h}", e.message),
+                    None => e.message.clone(),
+                });
+                steps.push("resolve", format!("Resolve {addr} on the tailnet"), DiagStatus::Fail, detail, Some(start.elapsed()));
+                return finish(steps, "resolve failed");
+            }
+        }
+    } else if remote {
         let addr = profile.address.clone().unwrap_or_default();
         let start = Instant::now();
         match tokio::net::lookup_host((addr.as_str(), profile.port.unwrap_or(22))).await {
@@ -252,6 +289,7 @@ pub(crate) async fn run(eng: &Arc<Inner>, profile: HostProfile, secrets: HostSec
     let mut opts = ConnectOptions::new(eng.data_dir().join("known_hosts"));
     opts.auth_timeout = Duration::from_secs(120);
     opts.secrets = secrets;
+    opts.tailnet = tailnet;
     let start = Instant::now();
     let transport = tf_transport::connect(&profile, &opts, tx).await;
     let done = Instant::now();

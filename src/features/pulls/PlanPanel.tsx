@@ -1,0 +1,307 @@
+import { DndContext, type DragEndEvent, KeyboardSensor, PointerSensor, closestCenter, useSensor, useSensors } from "@dnd-kit/core";
+import { restrictToParentElement, restrictToVerticalAxis } from "@dnd-kit/modifiers";
+import { SortableContext, sortableKeyboardCoordinates, useSortable, verticalListSortingStrategy } from "@dnd-kit/sortable";
+import { CSS } from "@dnd-kit/utilities";
+import { ArrowDown, ArrowUp, Check, Eye, GitMerge, GitPullRequest, GripVertical, MessageSquareWarning, Send, TriangleAlert, Undo2 } from "lucide-react";
+import { useMemo, useState } from "react";
+import { core, toApiError } from "@/core";
+import type { Forge, MergeMethod, PullInstructions, PullRequest, PullSetView } from "@/core/gen";
+import { Button, Dialog, DialogContent, Select, StatusOrb, Switch, Textarea, Tooltip, cn, toast } from "@/design";
+import { CI_STATUS, ciOf, conflictsInOrder, defaultInstructions, forgeWords, mergeKind, mergeMethods, MERGE_STATUS, mergeWords, methodWords, moveInOrder, orderProblems, reviewMoved, verdictCounts } from "./model";
+import type { SetReview } from "./useSetReview";
+
+function VerdictChip({ verdict, moved }: { verdict?: "approved" | "changes"; moved: boolean }) {
+  if (!verdict) return <span className="text-2xs text-mute-2">not reviewed</span>;
+  return (
+    <span className={cn("flex items-center gap-1 text-2xs font-bold", verdict === "approved" ? "text-done" : "text-warn")} title={moved ? "It changed since you reviewed it" : undefined}>
+      {verdict === "approved" ? <Check className="size-3" strokeWidth={3} /> : <MessageSquareWarning className="size-3" />}
+      {verdict === "approved" ? "approved" : "changes"}
+      {moved && <span className="font-semibold text-sun-1">· changed since</span>}
+    </span>
+  );
+}
+
+/** One pull request in the merge order: its place, title, CI and mergeability, the user's verdict and what may conflict. */
+function OrderRow({
+  n,
+  index,
+  count,
+  pr,
+  review,
+  selected,
+  conflict,
+  edge,
+  forge,
+  mobile,
+  onSelect,
+  onMove,
+}: {
+  n: number;
+  index: number;
+  count: number;
+  pr?: PullRequest;
+  review: SetReview;
+  selected: boolean;
+  conflict?: { first: number; files: string[]; more: number };
+  edge?: string;
+  forge?: Forge;
+  mobile: boolean;
+  onSelect: (n: number) => void;
+  onMove: (from: number, to: number) => void;
+}) {
+  const { attributes, listeners, setNodeRef, setActivatorNodeRef, transform, transition, isDragging } = useSortable({ id: n });
+  const entry = review.entry(n);
+  const kind = pr ? mergeKind(pr) : undefined;
+  const done = kind === "merged" || kind === "closed";
+  const { sigil } = forgeWords(forge);
+  return (
+    <li
+      ref={setNodeRef}
+      style={{ transform: CSS.Transform.toString(transform), transition }}
+      className={cn(
+        "group relative flex min-w-0 items-stretch gap-1.5 rounded-md bg-tile-2 shadow-[inset_0_0_0_1px_var(--color-line)] transition-shadow",
+        selected && "shadow-[inset_0_0_0_1.5px_color-mix(in_srgb,var(--color-accent)_65%,transparent)]",
+        isDragging && "z-10 shadow-[var(--shadow-d2),inset_0_0_0_1.5px_color-mix(in_srgb,var(--color-accent)_65%,transparent)]",
+        done && "opacity-70",
+      )}
+    >
+      <button
+        type="button"
+        ref={setActivatorNodeRef}
+        {...attributes}
+        {...listeners}
+        aria-label={`Move ${sigil}${n} (place ${index + 1} of ${count})`}
+        className="focus-ring flex w-6 shrink-0 cursor-grab touch-none items-center justify-center rounded-l-md text-mute-2 hover:text-ink active:cursor-grabbing"
+      >
+        <GripVertical className="size-3.5" />
+      </button>
+      <button type="button" onClick={() => onSelect(n)} className="focus-ring flex min-w-0 flex-1 flex-col gap-1 py-2 pr-2 text-left">
+        <span className="flex min-w-0 items-center gap-2">
+          <span className="grid size-5 shrink-0 place-items-center rounded-full bg-ink/8 text-[10px] font-bold text-ink-2 tabular">{index + 1}</span>
+          <span className="shrink-0 font-mono text-2xs font-bold text-accent-ink">
+            {sigil}
+            {n}
+          </span>
+          <span className="min-w-0 truncate text-xs font-semibold text-ink">{pr?.title ?? entry?.title ?? "…"}</span>
+        </span>
+        <span className="flex min-w-0 flex-wrap items-center gap-x-2.5 gap-y-0.5 pl-7">
+          {pr && (
+            <span className="flex items-center gap-1 text-2xs text-mute" title={`CI: ${ciOf(pr)}`}>
+              <StatusOrb status={CI_STATUS[ciOf(pr)]} size={6} label={null} />
+              CI
+            </span>
+          )}
+          {pr && kind && (
+            <span className="flex min-w-0 items-center gap-1 text-2xs text-mute">
+              <StatusOrb status={MERGE_STATUS[kind]} size={6} label={null} />
+              <span className="truncate">{mergeWords(kind, forge)}</span>
+            </span>
+          )}
+          <VerdictChip verdict={entry?.verdict} moved={!!entry && reviewMoved(entry, pr)} />
+        </span>
+        {edge && <span className="pl-7 text-2xs text-mute-2">{edge}</span>}
+        {conflict && !done && (
+          <span className="flex min-w-0 items-start gap-1 pl-7 text-2xs text-warn" title={conflict.files.join("\n")}>
+            <TriangleAlert className="mt-px size-3 shrink-0" />
+            <span className="min-w-0">
+              may conflict after {sigil}
+              {conflict.first}: <span className="font-mono">{conflict.files.slice(0, 2).join(", ")}</span>
+              {conflict.files.length + conflict.more > 2 ? ` +${conflict.files.length + conflict.more - 2}` : ""}
+            </span>
+          </span>
+        )}
+      </button>
+      {mobile && (
+        <span className="flex shrink-0 flex-col justify-center pr-1">
+          <button type="button" aria-label={`Move ${sigil}${n} up`} disabled={index === 0} onClick={() => onMove(index, index - 1)} className="focus-ring grid size-7 place-items-center rounded-xs text-mute disabled:opacity-30">
+            <ArrowUp className="size-3.5" />
+          </button>
+          <button type="button" aria-label={`Move ${sigil}${n} down`} disabled={index === count - 1} onClick={() => onMove(index, index + 1)} className="focus-ring grid size-7 place-items-center rounded-xs text-mute disabled:opacity-30">
+            <ArrowDown className="size-3.5" />
+          </button>
+        </span>
+      )}
+    </li>
+  );
+}
+
+/**
+ * The merge order (drag a row, or arrows on phones): each pull request's CI, mergeability and the
+ * user's verdict, what may conflict given the order (two pull requests that change the same
+ * files), and the edges the order breaks (stacks, the agent's dependencies), with the fix.
+ */
+export function MergeOrder({ view, review, selected, mobile, onSelect }: { view: PullSetView; review: SetReview; selected?: number; mobile: boolean; onSelect: (n: number) => void }) {
+  const sensors = useSensors(useSensor(PointerSensor, { activationConstraint: { distance: 4 } }), useSensor(KeyboardSensor, { coordinateGetter: sortableKeyboardCoordinates }));
+  const byNumber = useMemo(() => new Map(view.pulls.map((p) => [p.number, p])), [view.pulls]);
+  const order = review.order;
+  const forge = view.set.forge;
+  const { sigil } = forgeWords(forge);
+  const problems = orderProblems(order, view.plan.edges);
+  const conflicts = new Map(conflictsInOrder(order, view.plan.overlaps).map((c) => [c.number, c]));
+  const edgeWords = (n: number) =>
+    view.plan.edges
+      .filter((e) => e.after === n)
+      .map((e) => (e.kind === "stack" ? `stacked on ${sigil}${e.before}` : `after ${sigil}${e.before} (the agent says)`))
+      .join(" · ");
+  const onDragEnd = (e: DragEndEvent) => {
+    const from = order.indexOf(Number(e.active.id));
+    const to = e.over ? order.indexOf(Number(e.over.id)) : -1;
+    if (from >= 0 && to >= 0 && from !== to) review.reorder(moveInOrder(order, from, to));
+  };
+  const suggested = view.set.suggested.join(",") === order.join(",");
+  return (
+    <div className="flex flex-col gap-2">
+      <DndContext sensors={sensors} collisionDetection={closestCenter} modifiers={[restrictToVerticalAxis, restrictToParentElement]} onDragEnd={onDragEnd}>
+        <SortableContext items={order} strategy={verticalListSortingStrategy}>
+          <ol className="flex flex-col gap-1.5" aria-label="Merge order">
+            {order.map((n, i) => (
+              <OrderRow
+                key={n}
+                n={n}
+                index={i}
+                count={order.length}
+                pr={byNumber.get(n)}
+                review={review}
+                selected={selected === n}
+                conflict={conflicts.get(n)}
+                edge={edgeWords(n) || undefined}
+                forge={forge}
+                mobile={mobile}
+                onSelect={onSelect}
+                onMove={(from, to) => review.reorder(moveInOrder(order, from, to))}
+              />
+            ))}
+          </ol>
+        </SortableContext>
+      </DndContext>
+      {problems.length > 0 && (
+        <div className="flex items-start gap-2 rounded-md bg-warn/10 px-2.5 py-2 text-2xs text-warn shadow-[inset_0_0_0_1px_color-mix(in_srgb,var(--color-warn)_30%,transparent)]">
+          <TriangleAlert className="mt-px size-3.5 shrink-0" />
+          <span className="min-w-0 flex-1">
+            {problems.map((p) => `${sigil}${p.after} ${p.kind === "stack" ? "is stacked on" : "waits for"} ${sigil}${p.before}`).join("; ")}: this order merges it first.
+          </span>
+          {!view.plan.cycle && (
+            <button type="button" className="focus-ring shrink-0 rounded-xs font-bold underline" onClick={() => review.reorder(view.plan.order)}>
+              Fix the order
+            </button>
+          )}
+        </div>
+      )}
+      {!suggested && (
+        <button type="button" onClick={() => review.reorder(view.set.suggested.filter((n) => order.includes(n)).concat(order.filter((n) => !view.set.suggested.includes(n))))} className="focus-ring flex items-center gap-1 self-start rounded-xs text-2xs font-semibold text-mute hover:text-ink">
+          <Undo2 className="size-3" /> Back to the agent's order
+        </button>
+      )}
+    </div>
+  );
+}
+
+function Toggle({ checked, onChange, label, hint }: { checked: boolean; onChange: (v: boolean) => void; label: string; hint?: string }) {
+  return (
+    <label className="flex cursor-pointer items-start gap-2.5 py-1">
+      <Switch checked={checked} onCheckedChange={onChange} label={label} className="mt-0.5" />
+      <span className="flex min-w-0 flex-col">
+        <span className="text-xs font-semibold text-ink">{label}</span>
+        {hint && <span className="text-2xs text-mute">{hint}</span>}
+      </span>
+    </label>
+  );
+}
+
+/**
+ * "Tell the agent": one message to the agent that presented the set, with the approved pull
+ * requests in the order above, the changes asked for, and how to go about it (merge in order,
+ * resolve conflicts as they come, wait for CI). Preview shows the message as the agent gets it.
+ */
+export function TellAgent({ hostId, view, review, agentName, agentGone, onSent }: { hostId: string; view: PullSetView; review: SetReview; agentName: string; agentGone: boolean; onSent: () => void }) {
+  const forge = view.set.forge;
+  const { sigil } = forgeWords(forge);
+  const [ins, setIns] = useState<PullInstructions>(() => defaultInstructions(view.repo, forge));
+  const [message, setMessage] = useState("");
+  const [preview, setPreview] = useState<string | null>(null);
+  const [busy, setBusy] = useState<"preview" | "send" | null>(null);
+  const counts = verdictCounts(view.set);
+  const methods: MergeMethod[] = mergeMethods(view.repo, forge);
+  const set = (patch: Partial<PullInstructions>) => setIns((i) => ({ ...i, ...patch }));
+  const call = async (dryRun: boolean) => {
+    setBusy(dryRun ? "preview" : "send");
+    try {
+      await review.flush();
+      const r = await core.host(hostId).call("pulls.send", { id: view.set.id, instructions: ins, message: message.trim() || undefined, dryRun });
+      if (dryRun) setPreview(r.text);
+      else {
+        setPreview(null);
+        toast({ title: `Sent your review to ${agentName}`, description: r.set?.sent?.order.length ? `Merge order: ${r.set.sent.order.map((n) => `${sigil}${n}`).join(" → ")}` : undefined, status: "done" });
+        onSent();
+      }
+    } catch (e) {
+      const err = toApiError(e);
+      toast({ title: dryRun ? "Couldn't write the message" : `Couldn't tell ${agentName}`, description: err.hint ? `${err.message}. ${err.hint}` : err.message, status: "error", duration: 10_000 });
+    } finally {
+      setBusy(null);
+    }
+  };
+  const nothing = counts.approved === 0 && counts.changes === 0;
+  return (
+    <div className="flex flex-col gap-3">
+      <p className="text-xs text-mute">
+        <span className="font-semibold text-done">{counts.approved} approved</span> · <span className="font-semibold text-warn">{counts.changes} with changes</span> · {counts.open} not reviewed
+      </p>
+      <div className="flex flex-col">
+        <Toggle checked={ins.merge} onChange={(v) => set({ merge: v })} label="Merge the approved ones in this order" hint="One at a time, from the top" />
+        <Toggle checked={ins.waitCi} onChange={(v) => set({ waitCi: v })} label="Wait for CI before each merge" hint="And fix what fails" />
+        <Toggle checked={ins.fixConflicts} onChange={(v) => set({ fixConflicts: v })} label="Resolve conflicts as they arise" hint="Rebase onto the updated base, keep both sides' intent" />
+        <Toggle checked={ins.deleteBranch} onChange={(v) => set({ deleteBranch: v })} label="Delete branches after merging" hint={view.repo?.deleteBranchOnMerge ? "GitHub deletes them already" : undefined} />
+      </div>
+      {ins.merge && (
+        <Select
+          value={ins.method ?? methods[0]}
+          onValueChange={(v) => set({ method: v as MergeMethod })}
+          options={methods.map((m) => ({ value: m, label: methodWords(m, forge), icon: <GitMerge className="size-3.5" /> }))}
+          aria-label="Merge method"
+        />
+      )}
+      <Textarea value={message} onChange={(e) => setMessage(e.target.value)} placeholder={`Anything else for ${agentName}…`} maxHeight={160} aria-label={`Message to ${agentName}`} />
+      <div className="flex flex-wrap items-center gap-2">
+        <Button size="sm" variant="ghost" icon={<Eye />} loading={busy === "preview"} onClick={() => void call(true)}>
+          Preview
+        </Button>
+        <span className="flex-1" />
+        <Tooltip content={agentGone ? `${agentName} is no longer on the board` : nothing ? "Approve or request changes first" : `One message to ${agentName}, after its current turn`}>
+          <span>
+            <Button size="sm" variant="primary" icon={<Send />} loading={busy === "send"} disabled={agentGone || nothing} onClick={() => void call(false)}>
+              Tell {agentName}
+            </Button>
+          </span>
+        </Tooltip>
+      </div>
+      {view.set.sent && (
+        <p className="flex items-center gap-1.5 text-2xs text-mute">
+          <GitPullRequest className="size-3 shrink-0" />
+          Sent from {view.set.sent.device}
+          {view.set.sent.order.length ? `: merge ${view.set.sent.order.map((n) => `${sigil}${n}`).join(" → ")}` : ""}
+        </p>
+      )}
+      <Dialog open={preview !== null} onOpenChange={(o) => !o && setPreview(null)}>
+        {preview !== null && (
+          <DialogContent
+            title={`The message to ${agentName}`}
+            width={640}
+            footer={
+              <>
+                <Button variant="ghost" onClick={() => setPreview(null)}>
+                  Close
+                </Button>
+                <Button variant="primary" icon={<Send />} disabled={agentGone || nothing} loading={busy === "send"} onClick={() => void call(false)}>
+                  Tell {agentName}
+                </Button>
+              </>
+            }
+          >
+            <pre className="max-h-[60vh] overflow-auto rounded-md bg-bg-deep p-3 font-mono text-[11.5px] leading-relaxed whitespace-pre-wrap text-ink-2 shadow-[inset_0_0_0_1px_var(--color-line)]">{preview}</pre>
+          </DialogContent>
+        )}
+      </Dialog>
+    </div>
+  );
+}

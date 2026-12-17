@@ -29,7 +29,12 @@ kotlin {
 dependencies {
     implementation("androidx.core:core-ktx:1.19.1")
     implementation("androidx.appcompat:appcompat:1.6.0")
+    // ProcessLifecycleOwner: the app as a whole entering and leaving the front (RustBridge). The
+    // app's version.
+    implementation("androidx.lifecycle:lifecycle-process:2.10.0")
     implementation(project(":tauri-android"))
-    // PreviewLinks, FileChooser (JVM unit tests: `./gradlew :tauri-plugin-teleflock-android:testDebugUnitTest`).
+    // PreviewLinks, FileChooser, NotifyArgs … (JVM unit tests: `./gradlew :tauri-plugin-teleflock-android:testDebugUnitTest`).
     testImplementation("junit:junit:4.13.2")
+    // Android's org.json is a stub in JVM unit tests (NotifyArgs parses with it).
+    testImplementation("org.json:json:20260814")
 }

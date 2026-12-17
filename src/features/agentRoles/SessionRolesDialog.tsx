@@ -158,6 +158,11 @@ export function SessionRolesDialog({ agentKey, open, onOpenChange }: { agentKey:
             )}
           </div>
           <p className="text-xs text-mute">New subagents start with these roles; subagents already running keep theirs.</p>
+          {data.preset && (
+            <p className="text-xs text-mute">
+              This session is on omp's model preset <span className="font-semibold text-ink">{data.preset}</span>: the host defaults below are its roles where it sets them, and this session's own roles go over them.
+            </p>
+          )}
           {warning && (
             <p className="flex items-start gap-1.5 text-xs font-semibold text-warn">
               <TriangleAlert className="mt-px size-3.5 shrink-0" />

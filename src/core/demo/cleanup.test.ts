@@ -1,11 +1,12 @@
 import { describe, expect, test } from "bun:test";
 import { expectOf } from "@/features/cleanup/background";
 import { bulkSet, classify } from "@/features/cleanup/classify";
-import { groupByAutomation } from "@/features/cleanup/groups";
+import { discardOf, expectForAll, planDeleteAll } from "@/features/cleanup/deleteAll";
+import { groupByAutomation, groupByOwner } from "@/features/cleanup/groups";
 import { DemoCleanup } from "./cleanup";
 import { ManualClock } from "./clock";
-import type { CleanupReport, CleanupStorage, CleanupWorktree } from "../gen";
-import { WORKTREES } from "./data";
+import type { CleanupPlan, CleanupReport, CleanupStorage, CleanupWorktree, HostState } from "../gen";
+import { REPOS, WORKTREES } from "./data";
 import { DemoEngine } from "./engine";
 
 const MIN = 60_000;
@@ -142,6 +143,18 @@ describe("demo cleanup", () => {
     expect(shipped.held.map((h) => h.hold)).toContain("dirty");
   });
 
+  test("omp-plugins is on GitLab: its worktrees' merge requests, merged or open, say so", async () => {
+    const r = rig();
+    const report = await r.scanned();
+    const plugins = report.repos.find((x) => x.name === "omp-plugins");
+    const rows = Object.fromEntries((plugins?.worktrees ?? []).map((w) => [w.path.split("/").pop(), w.pr]));
+    expect(rows["jira-sync"]).toMatchObject({ number: 19, state: "MERGED", forge: "gitlab", url: "https://gitlab.com/demo/tools/omp-plugins/-/merge_requests/19" });
+    expect(rows["feat-linear"]).toMatchObject({ number: 23, state: "OPEN", forge: "gitlab" });
+    expect(classify(at(report, `${WORKTREES}/omp-plugins/jira-sync`) as CleanupWorktree, r.clock.now(), 14).kind).toBe("merged");
+    // GitHub's rows stay as they were
+    expect(all(report).find((w) => w.lastAgent?.name === "gobump")?.pr?.forge).toBeUndefined();
+  });
+
   test("cleanup.remove keeps hostd's checks: locked never, unsaved commits and changes need force", async () => {
     const r = rig();
     await r.scanned();
@@ -200,6 +213,39 @@ describe("demo cleanup", () => {
     expect(sweep.flatMap((w) => w.owner?.subagents ?? [])).toContain("SweepSecrets.Verify");
     expect(ownerOf(`${WORKTREES}/api-gateway/invoices-pdf`)?.agentId).toBe("invoices");
     expect(ownerOf(`${WORKTREES}/teleflock/try-yjs`)).toBeUndefined();
+  });
+
+  test("a group's Delete all: the plan says what each worktree is now; each goes whatever its state, its agent stopped first; one that changed since stays", async () => {
+    const r = rig();
+    const report = await r.call<CleanupReport>("forge", "cleanup.worktrees", { refresh: false, waitMs: 0, latest: true });
+    expect(report.deleteAll).toBe(true);
+    const kanban = groupByOwner(report, r.clock.now(), 14).find((g) => g.owner?.agentId === "kanban");
+    const paths = kanban?.items.map((p) => p.worktree.path) ?? [];
+    const main = REPOS.find((x) => x.name === "teleflock")?.root as string;
+    const plan = planDeleteAll(await r.call<CleanupPlan>("forge", "cleanup.plan", { worktrees: [...paths, main].map((path) => ({ path })) }));
+    expect(plan.items.map((d) => d.worktree.path).sort()).toEqual([...paths].sort());
+    expect(plan.left.map((l) => l.path)).toEqual([main]);
+    expect(plan.totals).toMatchObject({ agents: 1, orphans: 1, locked: 1, missing: 1, unpushed: 2 });
+    expect(plan.totals.dirty).toBeGreaterThanOrEqual(4);
+    expect(plan.grave).toBe(true);
+    const busy = plan.items.find((d) => d.agents.length > 0);
+    expect(busy?.agents.map((a) => a.name)).toEqual(["kanban"]);
+    const dnd = plan.items.find((d) => d.worktree.branch === "kanban/drag-and-drop");
+    expect(dnd?.losses.map((l) => l.kind)).toEqual(["dirty", "ignored", "unpushed"]);
+
+    // Confirmed on fewer changes, or without the agent in it: refused, nobody stopped.
+    const send = (d: NonNullable<typeof busy>, discard = discardOf(d)) =>
+      r.call("forge", "cleanup.remove", { path: d.worktree.path, force: true, trust: false, forget: d.worktree.missing, expect: expectForAll(d.worktree), discard });
+    if (!busy || !dnd) throw new Error("the kanban group lacks its seeded worktrees");
+    await expect(send(dnd, { ...discardOf(dnd), dirty: 1 })).rejects.toMatchObject({ code: "worktree_changed", message: expect.stringContaining("uncommitted changes now") });
+    await expect(send(busy, { ...discardOf(busy), agents: [] })).rejects.toMatchObject({ code: "worktree_changed", message: expect.stringContaining("agent kanban is in it now") });
+    expect((await r.call<HostState>("forge", "state.get")).agents.some((a) => a.id === "kanban")).toBe(true);
+
+    // As confirmed: every one goes, the agent stopped first; the main checkout was never asked to go.
+    for (const d of plan.items) await send(d);
+    const after = await r.call<CleanupReport>("forge", "cleanup.worktrees", { refresh: false, waitMs: 0, latest: true });
+    expect(paths.filter((p) => at(after, p) !== undefined)).toEqual([]);
+    expect((await r.call<HostState>("forge", "state.get")).agents.some((a) => a.id === "kanban")).toBe(false);
   });
 
   test("studio-pc's tf-hostd predates the page; its disk is nearly full", () => {

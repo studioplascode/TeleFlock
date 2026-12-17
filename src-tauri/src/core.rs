@@ -38,7 +38,7 @@ pub struct Core {
 }
 
 fn is_ui_intent(ev: &AppEvent) -> bool {
-    matches!(ev, AppEvent::OpenAgent { .. } | AppEvent::OpenPage { .. } | AppEvent::OpenPresented { .. } | AppEvent::AnswerNext)
+    matches!(ev, AppEvent::OpenAgent { .. } | AppEvent::OpenPage { .. } | AppEvent::OpenPresented { .. } | AppEvent::AnswerNext | AppEvent::BeforeYouGo)
 }
 
 impl Core {
@@ -229,7 +229,6 @@ mod tests {
         fn open_external(&self, _: &str) -> Result<(), ApiError> {
             Ok(())
         }
-        fn set_keep_alive(&self, _: bool) {}
         fn set_badge(&self, _: BadgeState) {}
         fn device_name(&self) -> String {
             "test-box".into()

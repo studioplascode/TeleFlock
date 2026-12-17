@@ -360,8 +360,32 @@ function fakeSession(sid: string, messages: unknown[]) {
 		async waitForIdle() {},
 		asyncJobManager: undefined as unknown,
 		settings: {},
+		/** omp ≥ 19.5's request monitor (`FakeRequests`), when the test gives it one. */
+		requests: undefined as FakeRequests | undefined,
 	};
 	return s;
+}
+
+/** omp ≥ 19.5's RequestMonitor as the bridge reads it: `live` is a getter of the class, and its trace restarts once. */
+class FakeRequests {
+	#live: { restarts: number; restart(): boolean } | undefined;
+	get live() {
+		return this.#live;
+	}
+	begin() {
+		let pending = false;
+		const trace = {
+			restarts: 0,
+			restart(): boolean {
+				if (pending) return false;
+				pending = true;
+				trace.restarts++;
+				return true;
+			},
+		};
+		this.#live = trace;
+		return trace;
+	}
 }
 
 /** omp's AsyncJobManager as the bridge uses it: ids suffixed like omp's (`explore-2`), a job's
@@ -393,11 +417,15 @@ function fakeJobs() {
 	};
 }
 
-async function bridgedOmp(hostd: Awaited<ReturnType<typeof startHostd>>, withTask: boolean, opts: { wake?: boolean } = {}) {
+async function bridgedOmp(hostd: Awaited<ReturnType<typeof startHostd>>, withTask: boolean, opts: { wake?: boolean; requests?: boolean } = {}) {
 	process.env.TF_BRIDGE_SOCK = hostd.sock;
 	const main = fakeSession("S1", [user("go"), ok("spawning", ["t1"]), result("t1", "started"), limitError()]);
 	const sub = fakeSession("sub-explore", [user("explore the repo"), limitError({ timestamp: 2_000 })]);
 	const nested = fakeSession("sub-nested", [user("dig"), limitError({ timestamp: 3_000 })]);
+	if (opts.requests) {
+		main.requests = new FakeRequests();
+		sub.requests = new FakeRequests();
+	}
 	const jobs = fakeJobs();
 	main.asyncJobManager = jobs;
 	const refs = new Map<string, Json>([
@@ -482,8 +510,29 @@ describe("resume ops against a fake hostd", () => {
 		expect((hello.caps as Json).resumeTree).toBe(false);
 		expect((hello.caps as Json).turnError).toBe(true);
 		expect((hello.caps as Json).limitGuard).toBe(true);
+		expect((hello.caps as Json).restartRequest).toBe(false);
 		const res = await hostd.request("retry", { agentId: "explore" });
 		expect(res).toMatchObject({ ok: false, error: { code: "unsupported" } });
+	});
+
+	test("restartRequest: omp's F5 mid-request restarts the request in flight of the session or a subagent", async () => {
+		const hostd = await startHostd();
+		const omp = await bridgedOmp(hostd, true, { requests: true });
+		expect((hostd.lines.find(l => l.t === "hello")!.caps as Json).restartRequest).toBe(true);
+		// Nothing in flight (idle, a tool runs): F5 retries the turn, which hostd asks `retry` for.
+		expect(await hostd.request("restartRequest")).toMatchObject({ ok: true, result: { inFlight: false, started: false } });
+		const trace = omp.main.requests!.begin();
+		expect(await hostd.request("restartRequest", { agentId: "Main" })).toMatchObject({ ok: true, result: { inFlight: true, started: true } });
+		expect(trace.restarts).toBe(1);
+		// A restart already pending: omp's "The request is already being aborted".
+		expect(await hostd.request("restartRequest")).toMatchObject({ ok: true, result: { inFlight: true, started: false } });
+		expect(omp.main.retries).toBe(0);
+		// A subagent's own request; one that sends none (no request monitor here), or that omp does not know, has none.
+		const sub = omp.sub.requests!.begin();
+		expect(await hostd.request("restartRequest", { agentId: "explore" })).toMatchObject({ ok: true, result: { inFlight: true, started: true } });
+		expect(sub.restarts).toBe(1);
+		expect(await hostd.request("restartRequest", { agentId: "nested" })).toMatchObject({ ok: true, result: { inFlight: false, started: false } });
+		expect(await hostd.request("restartRequest", { agentId: "nobody" })).toMatchObject({ ok: true, result: { inFlight: false, started: false } });
 	});
 
 	test("retry: omp's retry for the main session, a parent-owned job for a subagent", async () => {

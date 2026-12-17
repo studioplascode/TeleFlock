@@ -58,13 +58,16 @@ function identityIssue(name: boolean, email: boolean): SetupIssue {
   };
 }
 
-/** gh's host names (`github.com`, `ghe.example.com[:port]`), lowercased; tf-hostd's `check_host`. */
-function checkHost(raw: unknown): string {
-  const h = (typeof raw === "string" ? raw : DEFAULT_HOST).trim().toLowerCase();
+/**
+ * gh's and glab's host names (`github.com`, `gitlab.example.com[:port]`), lowercased, `fallback`
+ * when absent; tf-hostd's `host_name`. `forge` names the forge in the refusal.
+ */
+export function checkForgeHost(raw: unknown, fallback: string, forge: "GitHub" | "GitLab"): string {
+  const h = (typeof raw === "string" ? raw : fallback).trim().toLowerCase();
   const [name = "", port, extra] = h.split(":");
   const label = /^[a-z0-9]([a-z0-9-]*[a-z0-9])?$/;
   const ok = name.length > 0 && name.length <= 253 && name.split(".").every((l) => label.test(l)) && extra === undefined && (port === undefined || (/^\d{1,5}$/.test(port) && Number(port) > 0 && Number(port) < 65536));
-  if (!ok) throw apiError("invalid_params", `hostname: \`${h}\` is not a GitHub host name`);
+  if (!ok) throw apiError("invalid_params", `hostname: \`${h}\` is not a ${forge} host name`);
   return h;
 }
 
@@ -143,7 +146,7 @@ export class DemoGithub {
   }
 
   private start(p: Record<string, unknown>): AuthFlow {
-    const host = checkHost(p.hostname);
+    const host = checkForgeHost(p.hostname, DEFAULT_HOST, "GitHub");
     const setupGit = p.setupGit !== false;
     // One sign-in per GitHub host: asking again follows the running one.
     const running = this.o.auth.list().find((f) => f.kind === "gh" && f.subject === host && (f.state === "starting" || f.state === "waiting"));

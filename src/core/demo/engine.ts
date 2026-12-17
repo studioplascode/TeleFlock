@@ -1,4 +1,4 @@
-import type { AppEvent, DiagReport, ForwardSaveParams, HostProfile, HostSaveParams, HostStatusEntry, SecretStatus, Settings, TunnelInfo } from "@/core/gen";
+import type { AppEvent, ConnStatus, DiagReport, ForwardSaveParams, HostProfile, HostSaveParams, HostStatusEntry, SecretStatus, Settings, TunnelInfo } from "@/core/gen";
 import { apiError } from "../errors";
 import { DemoBrowser, type DemoBrowserKnob, type DemoSignInKnob } from "./browser";
 import { type DemoClock, realClock } from "./clock";
@@ -7,7 +7,9 @@ import { DEMO_GROUP } from "./dispatchAuto";
 import { DemoForwards } from "./forward";
 import { DemoHost, type HostVariant } from "./host";
 import { NotifySync } from "./notifySync";
+import { DemoPower } from "./power";
 import { DemoRecordings } from "./recordings";
+import { DemoTailnet } from "./tailnet";
 import { DEMO_VERSION } from "./version";
 
 export interface DemoEngineOptions {
@@ -31,13 +33,16 @@ const SETTINGS_KEY = "tf.demo.settings";
 
 const NO_SECRETS: SecretStatus = { password: false, privateKey: false, passphrase: false };
 
+/** The page looks like the Android app: Keep me posted and Tailscale in TeleFlock are there. */
+const ANDROID = typeof navigator !== "undefined" && /Android/i.test(navigator.userAgent);
+
 const DEFAULT_SETTINGS: Settings = {
   motion: "system",
   notifyNeeds: true,
   notifyFinished: true,
   notifyErrors: true,
   notifySound: false,
-  keepAlive: true,
+  keepPosted: false,
   terminalFontSize: 13,
   defaultModel: "anthropic/claude-opus-5",
   defaultThinking: "high",
@@ -125,6 +130,12 @@ export class DemoEngine {
   private readonly browser: DemoBrowser | null;
   /** On-device dictation (`dictation.*`, backend mode): the speech model catalog, downloads, sessions hearing a canned ramble. */
   private readonly dictation: DemoDictation | null;
+  /** Tailscale in TeleFlock (`tailnet.*`, backend mode in a page that looks like the Android app); the hosts connect through it while it runs. */
+  private readonly tailnet: DemoTailnet | null;
+  /** The hosts' statuses last said they go through Tailscale in TeleFlock. */
+  private carried = false;
+  /** This device's power source (`app.power`, backend mode): a laptop on its charger that the Appearance row can unplug. */
+  private readonly power: DemoPower | null;
 
   constructor(private readonly opts: DemoEngineOptions) {
     this.clock = opts.clock ?? realClock;
@@ -141,7 +152,10 @@ export class DemoEngine {
         ? new DemoBrowser({ clock: this.clock, emit: (e) => this.emit(e), hosts: () => this.hosts.values(), device: () => this.settings.deviceName, knob: opts.browser, signIn: opts.signIn })
         : null;
     this.dictation =
-      opts.mode === "backend" ? new DemoDictation({ clock: this.clock, emit: (e) => this.emit(e), phone: typeof navigator !== "undefined" && /Android/i.test(navigator.userAgent) }) : null;
+      opts.mode === "backend" ? new DemoDictation({ clock: this.clock, emit: (e) => this.emit(e), phone: ANDROID }) : null;
+    this.tailnet = opts.mode === "backend" && ANDROID ? new DemoTailnet({ clock: this.clock, emit: (e) => this.emit(e), device: () => this.settings.deviceName }) : null;
+    this.carried = this.tailnet?.carriesHosts ?? false;
+    this.power = opts.mode === "backend" ? new DemoPower({ emit: (e) => this.emit(e) }) : null;
     if (opts.mode === "backend" && !opts.empty) {
       for (const p of DEMO_PROFILES) this.addHost(p, p.id === "studio-pc" ? "studio" : "forge", opts.autoStart !== false);
       this.forwards.seed();
@@ -155,12 +169,23 @@ export class DemoEngine {
     return () => this.listeners.delete(cb);
   }
 
-  private emit(e: AppEvent): void {
+  private emit(event: AppEvent): void {
     if (this.disposed) return;
+    const e = event.type === "hostStatus" && this.tailnet?.carriesHosts ? { ...event, status: this.routed(event.status) } : event;
     for (const l of this.listeners) l(e);
     this.notes.observe(e);
     if (e.type === "hostStatus") this.forwards.hostsChanged();
     if (e.type === "hostStatus" || e.type === "hostSnapshot" || e.type === "hostPatch") this.browser?.hostChanged(e.hostId);
+    // The hosts go through Tailscale in TeleFlock from now on, or over the device's network again.
+    if (e.type === "tailnet" && this.tailnet && this.tailnet.carriesHosts !== this.carried) {
+      this.carried = this.tailnet.carriesHosts;
+      for (const [hostId, host] of this.hosts) this.emit({ type: "hostStatus", hostId, status: host.status });
+    }
+  }
+
+  /** A host's status as the app core reports it: carried by Tailscale in TeleFlock while that runs. */
+  private routed(status: ConnStatus): ConnStatus {
+    return this.tailnet?.carriesHosts ? { ...status, appTailnet: true } : status;
   }
 
   private addHost(profile: HostProfile, variant: HostVariant, start: boolean): DemoHost {
@@ -172,6 +197,7 @@ export class DemoEngine {
         longTranscript: this.opts.longTranscript ?? 0,
         tunnelOpen: (hostId, port) => this.tunnels.some((t) => t.hostId === hostId && t.remotePort === port && t.localPort === port),
         notificationsRead: (hostId, ids) => this.notes.remoteRead(hostId, ids),
+        device: () => this.settings.deviceName,
       },
       profile,
       variant,
@@ -210,6 +236,8 @@ export class DemoEngine {
     this.forwards.dispose();
     this.browser?.dispose();
     this.dictation?.dispose();
+    this.power?.dispose();
+    this.tailnet?.dispose();
     for (const h of this.hosts.values()) h.dispose();
     this.hosts.clear();
     this.disposed = true;
@@ -236,10 +264,11 @@ export class DemoEngine {
           platform: "web",
           hostdVersion: DEMO_VERSION,
           dataDir: "(demo: in-memory)",
-          capabilities: { local: false, wsl: false, tunnels: true, notifications: typeof Notification !== "undefined", keepAlive: false },
+          capabilities: { local: false, wsl: false, tunnels: true, notifications: typeof Notification !== "undefined", keepPosted: ANDROID, tailnet: this.tailnet !== null },
         };
       case "app.openExternal": {
         const url = String(p.url ?? "");
+        if (this.tailnet?.opened(url)) return {};
         for (const h of this.hosts.values()) if (h.completeAuth(url) || h.auth.opened(url)) return {};
         if (typeof window !== "undefined" && /^https?:|^blob:/.test(url)) window.open(url, "_blank", "noopener");
         return {};
@@ -255,6 +284,9 @@ export class DemoEngine {
       }
       case "app.presence":
         return {};
+      case "app.power":
+        if (!this.power) throw apiError("unsupported", "the demo answers app.power in backend mode only");
+        return this.power.get();
       case "app.notifyRead": {
         const hostId = String(p.hostId ?? "");
         if (!this.hosts.has(hostId)) throw apiError("not_found", `Unknown host ${hostId}`);
@@ -341,12 +373,19 @@ export class DemoEngine {
         if (method.startsWith("recording.")) return this.recordings.call(method, p);
         if (method.startsWith("browser.") && this.browser) return this.browser.call(method, p);
         if (method.startsWith("dictation.") && this.dictation) return this.dictation.call(method, p);
+        if (method.startsWith("tailnet.")) {
+          if (!this.tailnet) throw apiError("unsupported", "Tailscale in TeleFlock is only available in the Android app");
+          return this.tailnet.call(method, p);
+        }
         throw apiError("unknown_method", `Unknown app method ${method}`);
     }
   }
 
   private statuses(): HostStatusEntry[] {
-    return this.profiles.map((p) => ({ hostId: p.id, status: this.hosts.get(p.id)?.status ?? { phase: "idle", since: this.clock.now(), attempt: 0 } }));
+    return this.profiles.map((p) => {
+      const host = this.hosts.get(p.id);
+      return { hostId: p.id, status: host ? this.routed(host.status) : { phase: "idle", since: this.clock.now(), attempt: 0 } };
+    });
   }
 
   /** Like the app core: the secrets themselves are dropped here; only which ones were given is remembered. */

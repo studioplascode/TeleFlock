@@ -38,6 +38,19 @@ export const PHASE_LABEL: Record<ConnPhase, string> = {
   error: "Error",
 };
 
+/**
+ * A host the app core parked while TeleFlock is in the background (Android, Keep me posted off;
+ * `ConnStatus.paused`, phase `offline`). Not a failure: it connects again as soon as TeleFlock is back on screen.
+ */
+export function isPaused(status: ConnStatus | undefined): boolean {
+  return status?.paused === true;
+}
+
+/** The phase's label, "Paused" for a parked host. */
+export function phaseLabel(status: ConnStatus | undefined): string {
+  return isPaused(status) ? "Paused" : PHASE_LABEL[status?.phase ?? "idle"];
+}
+
 /** "<host> …" for a host that isn't online (board notice, a session shown from its saved copy). */
 export const PHASE_TEXT: Record<ConnPhase, string> = {
   idle: "is not connected",
@@ -87,14 +100,18 @@ const ERROR_REASON: Record<string, string> = {
   version_mismatch: "version mismatch",
   herdr_error: "herdr not answering",
   io_error: "I/O error",
+  "transport.tailnetNotReady": "Tailscale not ready",
+  "transport.tailnetUnknownHost": "not on the tailnet",
+  "transport.tailnetDial": "unreachable",
+  "transport.tailnetUnavailable": "Tailscale unavailable",
 };
 
-/** Short latency/phase text for pills: "14 ms" online, "Error · unreachable", otherwise the phase label. */
+/** Short latency/phase text for pills: "14 ms" online, "Error · unreachable", "Paused" for a parked host, otherwise the phase label. */
 export function connSummary(status: ConnStatus | undefined): string {
   if (!status) return PHASE_LABEL.idle;
   if (status.phase === "online") return status.latencyMs !== undefined ? `${Math.round(status.latencyMs)} ms` : "Online";
   const reason = status.phase === "error" && status.error ? ERROR_REASON[status.error.code] : undefined;
-  return reason ? `${PHASE_LABEL.error} · ${reason}` : PHASE_LABEL[status.phase];
+  return reason ? `${PHASE_LABEL.error} · ${reason}` : phaseLabel(status);
 }
 
 /** Breath speed for an agent orb from its liveness (cheap, state-derived; no pulse subscription). */

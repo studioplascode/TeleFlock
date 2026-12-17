@@ -3,6 +3,7 @@ import { useState } from "react";
 import { parseAgentKey, useAgent } from "@/core";
 import type { SecretAsk, UiRequest } from "@/core/gen";
 import { Button, cn, Elapsed } from "@/design";
+import { AskCountdown } from "@/features/autoAnswer/AskCountdown";
 import { haptic } from "@/features/shell/haptics";
 import { hostCall, usePending } from "../api";
 import { Markdown } from "../markdown/Markdown";
@@ -89,6 +90,8 @@ export function SecretAskCard({ agentKey, request, compact = false }: { agentKey
       <div className="mt-3">
         <SecretAnswerForm agentKey={agentKey} requestId={request.id} secret={secret} tone="sun" />
       </div>
+      {/* decide for me declines it once nobody could be reached (§3.23) */}
+      <AskCountdown agentKey={agentKey} requestId={request.id} compact={compact} />
     </section>
   );
 }

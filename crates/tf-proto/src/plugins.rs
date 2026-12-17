@@ -6,6 +6,8 @@
 //! packages installed from the Skillshare registry (`omp skill install`: `skills.json` +
 //! `skills.lock.json`, unpacked in omp's store). Any skill can be switched off for omp
 //! (`disabledExtensions: skill:<name>`); registry packages are installed, updated and removed.
+//! Hosts ≥ 0.10.0 also install skills from an uploaded `.zip` / `.skill` archive as plain folders
+//! in omp's skill folders (`skills.inspectArchive`, `skills.installArchive`, `skills.removeUploaded`).
 //!
 //! **Plugins** are npm / git / local packages in omp's plugin folder (`omp plugin install`) and
 //! Claude-Code-format plugins installed from a marketplace (`name@marketplace`).
@@ -50,6 +52,17 @@ wire_struct! {
         pub enabled: bool,
         /// Callable but left out of the system prompt's skill list (`hide` / `disable-model-invocation`).
         pub hidden: bool,
+        /// Installed from an uploaded archive (hosts ≥ 0.10.0): `skills.removeUploaded` deletes its folder.
+        pub uploaded: Option<UploadedSkill>,
+    }
+}
+
+wire_struct! {
+    /// What the folder of a skill installed from an archive records (`.teleflock-upload.json`).
+    pub struct UploadedSkill {
+        /// The archive's file name as uploaded (`pdf.skill`).
+        pub archive: String,
+        pub installed_at: Millis,
     }
 }
 
@@ -101,6 +114,8 @@ wire_struct! {
         /// When the registry was asked about newer versions (`updates: true`).
         pub updates_checked_at: Option<Millis>,
         pub omp_version: Option<String>,
+        /// The host installs skills from uploaded archives (`skills.inspectArchive`, hosts ≥ 0.10.0).
+        pub archives: Option<bool>,
     }
 }
 
@@ -207,6 +222,112 @@ wire_struct! {
         pub changes: Vec<String>,
         /// How the change reaches sessions when it isn't a reload (skill switches).
         pub note: Option<String>,
+    }
+}
+
+// ───────────────────────────── skills from an archive ─────────────────────────────
+
+wire_struct! {
+    /// `skills.inspectArchive`: what an uploaded `.zip` / `.skill` holds, read without unpacking it.
+    pub struct SkillArchiveParams {
+        /// A finished `upload.*` of the archive.
+        pub upload_id: String,
+        /// The project whose `.omp/skills` is checked for skills of the same name too.
+        pub cwd: Option<String>,
+    }
+}
+
+wire_struct! {
+    /// A file installing a skill asks about, as for registry skills: an executable, or anything
+    /// under `scripts/`.
+    pub struct ArchiveScript {
+        /// Relative to the skill's folder.
+        pub path: String,
+        #[serde(default)]
+        pub executable: bool,
+    }
+}
+
+wire_struct! {
+    /// A folder in a scope's skills folder that holds a skill of the same name: installing replaces
+    /// it only with `replace`.
+    pub struct ArchiveConflict {
+        pub scope: InstallScope,
+        /// The folder.
+        pub path: String,
+        /// The `name` its SKILL.md gives, when it has one.
+        pub name: Option<String>,
+        /// It was installed from an archive too.
+        #[serde(default)]
+        pub uploaded: bool,
+    }
+}
+
+wire_struct! {
+    /// A skill an archive holds: a folder with a SKILL.md.
+    pub struct ArchiveSkill {
+        /// Its folder in the archive (`pdf`, `my-skills/pdf`); empty: the archive itself is the skill.
+        pub root: String,
+        /// What omp calls it (the SKILL.md `name`, else the folder's): also the folder it installs to.
+        pub name: String,
+        pub description: String,
+        /// Files it installs (SKILL.md included) and their unpacked bytes.
+        pub files: u32,
+        pub bytes: u64,
+        #[serde(default)]
+        pub scripts: Vec<ArchiveScript>,
+        /// Folders of that name in the user's skills folder and the project's.
+        #[serde(default)]
+        pub conflicts: Vec<ArchiveConflict>,
+        /// Why it can't be installed (no description, a name omp refuses, …); the others still can.
+        pub problem: Option<String>,
+    }
+}
+
+wire_struct! {
+    pub struct SkillArchive {
+        /// The uploaded file's name.
+        pub archive: String,
+        /// Its size, and what the skills in it unpack to.
+        pub size: u64,
+        pub unpacked: u64,
+        pub skills: Vec<ArchiveSkill>,
+        /// Files outside every skill (a README next to the skill folders): not installed.
+        #[serde(default)]
+        pub left_out: Vec<String>,
+    }
+}
+
+wire_struct! {
+    /// `skills.installArchive`: unpacks skills of an uploaded archive into omp's skills folder of
+    /// `scope`. A skill whose name is taken there answers `skill_exists` unless `replace`; one that
+    /// ships scripts answers `scripts_need_consent` (the files listed as for registry skills) unless
+    /// `allowScripts`.
+    pub struct SkillArchiveInstallParams {
+        pub upload_id: String,
+        pub scope: InstallScope,
+        /// The project (`project` scope), and the list the answer carries.
+        pub cwd: Option<String>,
+        /// The `ArchiveSkill.name`s to install; absent: every one without a problem.
+        pub names: Option<Vec<String>>,
+        /// Replace the folders their `conflicts` name in `scope` (each removed once the new one is in place).
+        pub replace: Option<bool>,
+        /// With `replace`: per skill name, the `conflicts` paths in `scope` the review showed (absent:
+        /// none). Refused with `skill_exists` when the folders found at install differ, so a folder
+        /// nobody was shown is never replaced.
+        pub replacing: Option<std::collections::BTreeMap<String, Vec<String>>>,
+        pub allow_scripts: Option<bool>,
+    }
+}
+
+wire_struct! {
+    /// `skills.removeUploaded`: deletes the folder of a skill installed from an archive.
+    pub struct SkillRemoveUploadedParams {
+        /// Its SKILL.md (`SkillInfo.path`).
+        pub path: String,
+        /// The project a project skill belongs to (its `.omp/skills`, or one of its parents'), and the
+        /// list the answer carries.
+        pub cwd: Option<String>,
     }
 }
 
@@ -433,5 +554,32 @@ mod tests {
     #[test]
     fn scope_is_camel_case() {
         assert_eq!(serde_json::to_string(&InstallScope::Project).unwrap(), "\"project\"");
+    }
+
+    #[test]
+    fn archive_fields_are_optional_both_ways() {
+        // An older host's skill answers the new app: no `uploaded`, no `archives`.
+        let old: SkillInfo = serde_json::from_str(
+            r#"{"name":"pdf","description":"PDFs","path":"/s/pdf/SKILL.md","provider":"native","providerName":"OMP","level":"user","enabled":true,"hidden":false}"#,
+        )
+        .unwrap();
+        assert!(old.uploaded.is_none());
+        let list: SkillList = serde_json::from_str(r#"{"skills":[],"registryUrl":"https://skills.omp.sh"}"#).unwrap();
+        assert!(list.archives.is_none());
+        // A new host's answer to an older app: the extra fields are just more keys.
+        let skill = ArchiveSkill {
+            root: String::new(),
+            name: "pdf".into(),
+            description: "PDFs".into(),
+            files: 2,
+            bytes: 10,
+            scripts: vec![],
+            conflicts: vec![],
+            problem: None,
+        };
+        let v = serde_json::to_value(&skill).unwrap();
+        assert_eq!((v["root"].as_str(), v.get("problem")), (Some(""), None));
+        let p: SkillArchiveInstallParams = serde_json::from_str(r#"{"uploadId":"up_1","scope":"user"}"#).unwrap();
+        assert!(p.names.is_none() && p.replace.is_none() && p.replacing.is_none() && p.allow_scripts.is_none());
     }
 }

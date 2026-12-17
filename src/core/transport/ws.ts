@@ -40,6 +40,11 @@ const LONG_METHODS: Record<string, true> = {
   "hostSync.plan": true,
   "hostSync.seal": true,
   "hostSync.apply": true,
+  // The core gives rule changes 90 s: omp checks the file and lists the rules again on the host.
+  "rules.save": true,
+  "rules.remove": true,
+  "rules.setEnabled": true,
+  "rules.setBuiltin": true,
 };
 const LONG_TIMEOUT = 185_000;
 /**
@@ -49,6 +54,7 @@ const LONG_TIMEOUT = 185_000;
 const PLUGIN_METHODS: Record<string, true> = {
   "skills.install": true,
   "skills.update": true,
+  "skills.installArchive": true,
   "plugins.install": true,
   "plugins.remove": true,
   "plugins.setEnabled": true,
@@ -57,6 +63,19 @@ const PLUGIN_METHODS: Record<string, true> = {
   "plugins.marketplaceUpdate": true,
 };
 const PLUGIN_TIMEOUT = 305_000;
+
+/**
+ * `ai.complete` / `ai.wait`: the host holds the request for its own `timeoutMs` (default 20 s, clamped to 2–60 s:
+ * `tf_proto::ai_request_ms`; a call that outlives it answers `pending`), the core's link allows that plus 5 s
+ * (`link::host_request_timeout`), and this safety net another 5 s. `ai.prewarm` and `ai.cancel` answer at once (the
+ * core allows 10 s). Undefined for every other method.
+ */
+export function aiRequestTimeout(method: string, params: unknown): number | undefined {
+  if (method === "ai.prewarm" || method === "ai.cancel") return 15_000;
+  if (method !== "ai.complete" && method !== "ai.wait") return undefined;
+  const asked = (params as { timeoutMs?: unknown } | null | undefined)?.timeoutMs;
+  return Math.min(Math.max(typeof asked === "number" ? asked : 20_000, 2_000), 60_000) + 10_000;
+}
 
 const listenerFailed = failureReporter("core event listener (ws)");
 const linkListenerFailed = failureReporter("link listener (ws)");
@@ -161,7 +180,13 @@ export function createWsTransport(opts: WsTransportOptions): CoreTransport {
       const id = nextId++;
       return new Promise((resolve, reject) => {
         const timeout =
-          method === "term.open" ? TERM_OPEN_TIMEOUT : Object.hasOwn(LONG_METHODS, method) ? LONG_TIMEOUT : Object.hasOwn(PLUGIN_METHODS, method) ? PLUGIN_TIMEOUT : (opts.timeoutMs ?? 35_000);
+          method === "term.open"
+            ? TERM_OPEN_TIMEOUT
+            : Object.hasOwn(LONG_METHODS, method)
+              ? LONG_TIMEOUT
+              : Object.hasOwn(PLUGIN_METHODS, method)
+                ? PLUGIN_TIMEOUT
+                : (aiRequestTimeout(method, params) ?? opts.timeoutMs ?? 35_000);
         const timer = setTimeout(() => {
           pending.delete(id);
           reject(apiError("timeout", `${method} timed out`, { retryable: true }));

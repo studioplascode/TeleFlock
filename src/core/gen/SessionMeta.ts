@@ -25,4 +25,10 @@ agentChat?: AgentChatInfo,
  * `agent.secrets`, send one with `agent.secretSend`. Absent from older hosts, which have
  * neither.
  */
-secrets?: number, };
+secrets?: number, 
+/**
+ * omp's precise mode is on (`/precise`, omp ≥ 19.6; hosts ≥ 0.10.0): a turn goes on while
+ * omp finds cut corners. It excludes plan, vibe and goal modes (`mode` is `normal`
+ * meanwhile). Absent while off, and from older hosts.
+ */
+precise?: boolean, };

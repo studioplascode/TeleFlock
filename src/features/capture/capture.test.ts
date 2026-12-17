@@ -4,7 +4,7 @@ import type { HostProfile, HostState } from "@/core/gen";
 import { prefillPlace } from "./prefill";
 import { acceleratorCaps, appClash, chordToAccelerator, parseAccelerator, sameAccelerator, systemClash } from "./shortcut";
 import { buildSnapshot } from "./snapshot";
-import { composeShared, githubRef, mergeDraftText } from "./task";
+import { composeShared, forgeLink, mergeDraftText } from "./task";
 
 const profile = (id: string, group?: string): HostProfile => ({ id, name: id.toUpperCase(), kind: "tailscaleSsh", herdrSession: "default", autoConnect: true, ...(group ? { group } : {}) });
 
@@ -18,9 +18,18 @@ function state(workspaces: { id: string; root: string; remote?: string }[] = [])
 
 describe("task text from a share", () => {
   test("GitHub issue and pull request links name their repository", () => {
-    expect(githubRef("see https://github.com/Studio/TeleFlock/issues/42 please")).toEqual({ repo: "github.com/studio/teleflock", kind: "issue", number: 42 });
-    expect(githubRef("https://www.github.com/o/r.git/pull/7")).toEqual({ repo: "github.com/o/r", kind: "pull", number: 7 });
-    expect(githubRef("https://github.com/o/r")).toBeNull();
+    expect(forgeLink("see https://github.com/Studio/TeleFlock/issues/42 please")).toEqual({ forge: "github", repo: "github.com/studio/teleflock", kind: "issue", number: 42 });
+    expect(forgeLink("https://www.github.com/o/r.git/pull/7")).toEqual({ forge: "github", repo: "github.com/o/r", kind: "pull", number: 7 });
+    expect(forgeLink("https://github.com/o/r")).toBeNull();
+  });
+
+  test("GitLab issue and merge request links name their repository, nested groups and own hosts too", () => {
+    expect(forgeLink("see https://gitlab.com/Demo/Tools/omp-plugins/-/merge_requests/23 please")).toEqual({ forge: "gitlab", repo: "gitlab.com/demo/tools/omp-plugins", kind: "pull", number: 23 });
+    expect(forgeLink("https://code.example.com:8443/team/app/-/issues/5#note_1")).toEqual({ forge: "gitlab", repo: "code.example.com/team/app", kind: "issue", number: 5 });
+    // the first link wins
+    expect(forgeLink("https://gitlab.com/g/r/-/issues/1 then https://github.com/o/r/pull/2")?.forge).toBe("gitlab");
+    expect(forgeLink("https://github.com/o/r/pull/2 then https://gitlab.com/g/r/-/issues/1")?.forge).toBe("github");
+    expect(forgeLink("https://gitlab.com/g/r/-/tree/main")).toBeNull();
   });
 
   test("the subject leads, never twice", () => {
@@ -34,6 +43,15 @@ describe("task text from a share", () => {
 
   test("a bare issue link gets a line naming it", () => {
     expect(composeShared({ text: "https://github.com/o/r/pull/3" })).toEqual({ text: "GitHub pull request o/r#3\nhttps://github.com/o/r/pull/3", repo: "github.com/o/r" });
+    expect(composeShared({ text: "https://gitlab.com/g/sub/r/-/merge_requests/7" })).toEqual({
+      text: "GitLab merge request g/sub/r!7\nhttps://gitlab.com/g/sub/r/-/merge_requests/7",
+      repo: "gitlab.com/g/sub/r",
+    });
+    expect(composeShared({ text: "https://gitlab.com/g/sub/r/-/issues/12" }).text).toBe("GitLab issue g/sub/r#12\nhttps://gitlab.com/g/sub/r/-/issues/12");
+    // GitLab's page title ends in " · GitLab"
+    expect(composeShared({ subject: "Sync Jira states (!7) · Merge requests · g / sub / r · GitLab", text: "https://gitlab.com/g/sub/r/-/merge_requests/7" }).text).toBe(
+      "Sync Jira states (!7) · Merge requests · g / sub / r\nhttps://gitlab.com/g/sub/r/-/merge_requests/7",
+    );
     expect(composeShared({ text: "  just text " })).toEqual({ text: "just text" });
     expect(composeShared({})).toEqual({ text: "" });
   });
@@ -70,6 +88,10 @@ describe("where a prefilled task lands", () => {
     expect(prefillPlace({ ...base, lastHost: "h1", lastRepo: { h1: "/src/app" } }, "github.com/studio/teleflock")).toEqual({ target: "h2", repo: "/code/tf" });
     // An Auto group with a clone keeps the task in the group, keyed by the repository.
     expect(prefillPlace({ ...base, lastHost: "auto:pool", lastRepo: {} }, "github.com/studio/teleflock")).toEqual({ target: "auto:pool", repo: "github.com/studio/teleflock" });
+    // A GitLab merge request link finds its clone through a nested group's remote, any spelling.
+    const gitlab = { ...base, states: { ...states, h3: state([{ id: "w3", root: "/work/plugins", remote: "ssh://git@gitlab.com:22/Demo/Tools/omp-plugins.git" }]) } };
+    const mr = forgeLink("https://gitlab.com/demo/tools/omp-plugins/-/merge_requests/23")?.repo;
+    expect(prefillPlace({ ...gitlab, lastHost: "h1", lastRepo: { h1: "/src/app" } }, mr)).toEqual({ target: "h3", repo: "/work/plugins" });
     // Learned remotes count too (a workspace that is gone now).
     expect(prefillPlace({ ...base, remotes: { "h1\u0000/old/tf": "github.com/o/x" }, lastHost: "h3", lastRepo: { h3: "/work/tf" } }, "github.com/o/x")).toEqual({ target: "h1", repo: "/old/tf" });
     // Nobody has it: the usual place.

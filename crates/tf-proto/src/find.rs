@@ -1,5 +1,6 @@
-//! Find in one session's transcript (`session.find`) and full-text search over every omp session
-//! file on the host (`search.*`). Architecture §3.27.
+//! Find in one session's transcript (`session.find`), full-text search over every omp session
+//! file on the host (`search.*`: the scan, and from 0.10.0 the host's session index,
+//! `search.query`). Architecture §3.27.
 //!
 //! Queries are literal text, never patterns, matched case-insensitively (each character's simple
 //! lowercase, so offsets never move) unless `caseSensitive`. A row's searchable text is what its
@@ -102,16 +103,26 @@ wire_struct! {
         pub row_id: Option<String>,
         /// When omp wrote the entry.
         pub at: Option<Millis>,
+        /// The subagent transcript the match is in (its name, `Advisor` for an advisor's; absent: the
+        /// session's own transcript). `search.query` only.
+        pub transcript: Option<String>,
+        /// That transcript's file (`search.read` opens it), when it is not the session's own.
+        pub file: Option<String>,
     }
 }
 
 wire_struct! {
     pub struct SessionSearchHit {
         pub session: PastSession,
-        /// Occurrences found (counting stops at 1000).
+        /// Occurrences found (counting stops at 1000); `search.query`: matching transcript rows.
         pub matches: u32,
-        /// The first matches (at most 3), oldest first.
+        /// The first matches (at most 3), oldest first; `search.query`: the best ones, oldest first.
         pub snippets: Vec<SearchSnippet>,
+        /// `search.query`: the hit's rank score (higher is better; comparable across hosts).
+        pub score: Option<f64>,
+        /// omp archived the session (`omp gc`, a `.jsonl.gz` under `<agent dir>/archive/sessions`):
+        /// readable, but omp must restore it before it can be resumed.
+        pub archived: Option<bool>,
     }
 }
 
@@ -135,10 +146,63 @@ wire_struct! {
 }
 
 wire_struct! {
+    /// `search.query` (hosts ≥ 0.10.0): ranked search over the host's session index, which holds
+    /// every omp session file of the host (top-level sessions, their subagents' transcripts,
+    /// archived ones). Words match the beginnings of words, all of them in one transcript row (or in
+    /// the session's title or folder); answers at once from what is indexed. Hosts before 0.10.0
+    /// answer `unknown_method` (search with `search.start`).
+    pub struct SearchQueryParams {
+        pub query: String,
+        /// Only sessions that ran in this folder (the Past sessions scope).
+        pub cwd: Option<String>,
+        /// Most sessions returned (default 20, at most 200).
+        pub limit: Option<u32>,
+    }
+}
+
+wire_struct! {
+    /// How far the host's session index is (`search.query`).
+    pub struct SessionIndexStatus {
+        /// Top-level sessions read to their end, and known.
+        pub sessions: u32,
+        pub sessions_total: u32,
+        /// Transcript files (sessions and their subagents') read to their end, and known.
+        pub files: u32,
+        pub files_total: u32,
+        /// Reading new or grown files (the first build, or catching up).
+        pub building: bool,
+        /// The index starts reading at this time (shortly after the host's TeleFlock started).
+        pub starts_at: Option<Millis>,
+        /// The index's size on disk, and the most it may take.
+        pub bytes: u64,
+        pub budget: u64,
+        /// Sessions not indexed: the index is at its size budget or the disk is nearly full (the
+        /// oldest sessions give way to newer ones).
+        pub left_out: u32,
+        /// Why it cannot grow or read, when something is wrong.
+        pub note: Option<String>,
+    }
+}
+
+wire_struct! {
+    pub struct SearchResults {
+        /// Best first.
+        pub hits: Vec<SessionSearchHit>,
+        /// Sessions that matched (`hits` holds the best `limit`).
+        pub total: u32,
+        /// Only the newest matches of a very common query were weighed: `total` is a lower bound.
+        pub partial: bool,
+        pub elapsed_ms: u64,
+        pub index: SessionIndexStatus,
+    }
+}
+
+wire_struct! {
     /// `search.read`: transcript rows of a session file, read-only (the Past sessions preview).
     /// One of `around`, `before`, `after` picks the window; none: the newest `limit` rows.
     pub struct SessionReadParams {
-        /// The session's `.jsonl` (`PastSession.file`).
+        /// The session's `.jsonl` (`PastSession.file`), or a transcript file `search.query` named
+        /// (`SearchSnippet.file`, an archived `.jsonl.gz`).
         pub file: String,
         /// Rows centred on this row (`SearchSnippet.rowId`) …
         pub around: Option<String>,
@@ -177,6 +241,9 @@ mod tests {
         let HostMethod::SearchPoll(p) = req else { panic!("wrong variant") };
         assert_eq!((p.search_id.as_str(), p.after, p.wait_ms), ("s1", 3, Some(500)));
         assert_eq!(HostMethod::parse("search.start", serde_json::json!({})).unwrap_err().code, "invalid_params");
+        let req = HostMethod::parse("search.query", serde_json::json!({ "query": "gizmo", "limit": 5 })).unwrap();
+        let HostMethod::SearchQuery(p) = req else { panic!("wrong variant") };
+        assert_eq!((p.query.as_str(), p.limit, p.cwd), ("gizmo", Some(5), None));
         let page = super::SearchPage {
             search_id: "s1".into(),
             hits: vec![],

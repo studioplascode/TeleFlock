@@ -133,7 +133,7 @@ export function SessionList({ rows, active, selected, needle, groupBy, home, now
                     id={stopId(s, k)}
                     role="option"
                     aria-selected={false}
-                    aria-label={`${snippetLabel(sn)}: ${sn.before}${sn.hit}${sn.after}`}
+                    aria-label={`${sn.transcript ? `${sn.transcript}, ` : ""}${snippetLabel(sn)}: ${sn.before}${sn.hit}${sn.after}`}
                     onPointerMove={() => active !== stop && onHover(stop)}
                     onClick={() => onSnippet(s, sn)}
                     className="relative mr-1 mb-0.5 ml-11 cursor-pointer select-none"
@@ -142,8 +142,9 @@ export function SessionList({ rows, active, selected, needle, groupBy, home, now
                     <div className="relative flex items-start gap-2 px-2 py-1.5">
                       <span className="mt-px w-[68px] shrink-0 truncate rounded-xs bg-ink/6 px-1.5 py-px text-center text-2xs font-semibold text-ink-2">{snippetLabel(sn)}</span>
                       <span className="line-clamp-2 min-w-0 text-xs break-words text-mute">
+                        {sn.transcript && <span className="mr-1.5 rounded-xs bg-accent/12 px-1 py-px text-2xs font-semibold text-accent-hi">{sn.transcript}</span>}
                         {sn.before}
-                        <mark className="rounded-[3px] bg-accent/30 text-ink">{sn.hit}</mark>
+                        {sn.hit && <mark className="rounded-[3px] bg-accent/30 text-ink">{sn.hit}</mark>}
                         {sn.after}
                       </span>
                     </div>

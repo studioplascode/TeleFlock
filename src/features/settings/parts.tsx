@@ -1,6 +1,7 @@
 import { motion } from "motion/react";
 import { type ReactNode, useEffect, useState } from "react";
-import { cn, fadeRise, Input, spring, Tile } from "@/design";
+import { cn, fadeRise, Input, isAndroid, isWindows, spring, Tile } from "@/design";
+import { isMac } from "@/design/lib/platform";
 import { core, useHostIds, useHosts } from "@/core";
 import type { ModelInfo, MotionPref, ThinkingLevel } from "@/core/gen";
 
@@ -12,6 +13,9 @@ export const MOTION_COPY: Record<MotionPref, { label: string; description: strin
   full: { label: "Lively", description: "Every running agent breathes and glows, and the background drifts." },
   reduced: { label: "Reduced", description: "No motion; meaning stays as colour and text." },
 };
+
+/** What this system calls the battery saver that "Depends on power" may count as running on battery (Windows: battery saver before 11 24H2). */
+export const SAVER_NAME = isMac ? "Low Power Mode" : isAndroid ? "Battery Saver" : isWindows ? "Energy saver" : "Power Saver";
 
 /** A settings card: icon, title, description and divided rows. */
 export function Section({ icon, title, description, children, index, action }: { icon: ReactNode; title: string; description?: string; children: ReactNode; index: number; action?: ReactNode }) {
@@ -32,12 +36,13 @@ export function Section({ icon, title, description, children, index, action }: {
   );
 }
 
-/** One setting. `wide` controls (segmented, selects, text) take the full row on phones. */
-export function Row({ label, description, children, htmlFor, wide }: { label: string; description?: ReactNode; children: ReactNode; htmlFor?: string; wide?: boolean }) {
+/** One setting. `wide` controls (segmented, selects, text) take the full row on phones; `lead` sits before the label (a status orb). */
+export function Row({ label, description, children, htmlFor, wide, lead }: { label: string; description?: ReactNode; children: ReactNode; htmlFor?: string; wide?: boolean; lead?: ReactNode }) {
   return (
     <div className="flex flex-wrap items-center gap-x-4 gap-y-2 py-3 first:pt-1 last:pb-1 max-md:gap-x-3 max-md:py-2.5">
       <div className="min-w-0 flex-1 basis-56 max-md:basis-48">
-        <label htmlFor={htmlFor} className="block text-sm font-bold text-ink">
+        <label htmlFor={htmlFor} className={cn("text-sm font-bold text-ink", lead ? "flex items-center gap-2" : "block")}>
+          {lead}
           {label}
         </label>
         {description && <div className="text-xs text-mute">{description}</div>}

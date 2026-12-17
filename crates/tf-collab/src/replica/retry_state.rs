@@ -1,5 +1,6 @@
 //! omp's provider-error retry as the replica reports it to the board: the wait while omp sleeps
-//! before its next attempt (`Replica::retry_wait`) and how the last run ended (`Replica::tail_error`).
+//! before its next attempt (`Replica::retry_wait`), how the last run ended (`Replica::tail_error`)
+//! and whether omp's F5 has a turn to run again (`Replica::tail_retryable`).
 
 use serde_json::{json, Value};
 use tf_proto::{Millis, RetryKind};
@@ -102,4 +103,76 @@ fn a_run_that_ended_in_a_provider_error_is_the_tail_until_the_next_run() {
     ev(&mut r, T0 + 70, json!({ "type": "message_end", "message": ok }));
     ev(&mut r, T0 + 80, json!({ "type": "agent_end" }));
     assert_eq!(r.tail_error(), None);
+}
+
+fn message(r: &mut Replica, at: Millis, msg: &Value) {
+    ev(r, at, json!({ "type": "message_start", "message": msg }));
+    ev(r, at + 1, json!({ "type": "message_end", "message": msg }));
+}
+
+fn entry(r: &mut Replica, at: Millis, msg: &Value) {
+    let entry = json!({ "type": "message", "id": format!("e{}", msg["timestamp"]), "parentId": null, "timestamp": msg["timestamp"], "message": msg });
+    r.apply(&GuestEvent::Frame(crate::frame::HostFrame::Entry { entry }), at);
+}
+
+#[test]
+fn a_failed_or_stopped_turn_is_there_to_retry_until_a_prompt_or_a_new_run() {
+    // Esc (or Stop) before any text: omp ends the turn `aborted` with nothing a row would show.
+    let stopped = json!({ "role": "assistant", "content": [], "stopReason": "aborted", "errorMessage": "Interrupted by user", "timestamp": T0 + 5 });
+    let mut r = Replica::new("a");
+    ev(&mut r, T0, json!({ "type": "agent_start" }));
+    message(&mut r, T0 + 10, &stopped);
+    assert!(!r.tail_retryable(), "still running");
+    ev(&mut r, T0 + 20, json!({ "type": "agent_end" }));
+    assert!(r.tail_retryable());
+    assert!(r.snapshot(usize::MAX).items.is_empty(), "no row tells: the board's flag does");
+    // A prompt after it is what omp runs next.
+    let prompt = json!({ "role": "user", "content": [{ "type": "text", "text": "go on" }], "timestamp": T0 + 30 });
+    ev(&mut r, T0 + 30, json!({ "type": "message_start", "message": prompt }));
+    assert!(!r.tail_retryable());
+
+    // A provider error omp gave up on; not while omp waits to retry it itself.
+    let mut r = Replica::new("b");
+    ev(&mut r, T0, json!({ "type": "agent_start" }));
+    message(&mut r, T0 + 10, &failed(T0 + 10, RATE));
+    ev(&mut r, T0 + 20, json!({ "type": "agent_end" }));
+    start(&mut r, T0 + 21, 1, 60_000, RATE);
+    assert!(!r.tail_retryable(), "omp retries by itself");
+    ev(&mut r, T0 + 30, json!({ "type": "auto_retry_end", "success": false, "attempt": 1, "finalError": RATE }));
+    assert!(r.tail_retryable(), "omp gave up");
+    // The next run answers: nothing to retry.
+    ev(&mut r, T0 + 40, json!({ "type": "agent_start" }));
+    message(&mut r, T0 + 50, &json!({ "role": "assistant", "content": [{ "type": "text", "text": "done" }], "stopReason": "stop", "timestamp": T0 + 50 }));
+    ev(&mut r, T0 + 60, json!({ "type": "agent_end" }));
+    assert!(!r.tail_retryable());
+    // A late entry of the older failure changes nothing.
+    entry(&mut r, T0 + 70, &failed(T0 + 10, RATE));
+    assert!(!r.tail_retryable());
+
+    // A refusal: omp dropped the turn from its context, F5 finds nothing.
+    let mut r = Replica::new("c");
+    let refused = json!({ "role": "assistant", "content": [], "stopReason": "error", "errorMessage": "Refusal (cyber)", "stopDetails": { "type": "refusal", "category": "cyber" }, "timestamp": T0 + 10 });
+    ev(&mut r, T0, json!({ "type": "agent_start" }));
+    message(&mut r, T0 + 10, &refused);
+    ev(&mut r, T0 + 20, json!({ "type": "agent_end" }));
+    assert!(!r.tail_retryable());
+}
+
+#[test]
+fn a_rebuild_from_the_session_file_finds_the_stopped_turn() {
+    let prompt = json!({ "role": "user", "content": [{ "type": "text", "text": "build it" }], "timestamp": T0 });
+    let call = json!({ "role": "assistant", "content": [{ "type": "toolCall", "id": "c1", "name": "bash", "arguments": { "command": "sleep 60" } }], "stopReason": "toolUse", "timestamp": T0 + 10 });
+    let result = json!({ "role": "toolResult", "toolCallId": "c1", "toolName": "bash", "content": [{ "type": "text", "text": "Interrupted" }], "isError": true, "timestamp": T0 + 20 });
+    // Esc while the tool ran: the aborted boundary after its result.
+    let boundary = json!({ "role": "assistant", "content": [], "stopReason": "aborted", "errorMessage": "Interrupted by user", "timestamp": T0 + 30 });
+    let mut r = Replica::new("a");
+    for (i, msg) in [&prompt, &call, &result, &boundary].into_iter().enumerate() {
+        entry(&mut r, T0 + 100 + i as Millis, msg);
+    }
+    assert!(r.tail_retryable());
+    let mut r = Replica::new("b");
+    for (i, msg) in [&prompt, &call, &result].into_iter().enumerate() {
+        entry(&mut r, T0 + 100 + i as Millis, msg);
+    }
+    assert!(!r.tail_retryable(), "no assistant message ended it: omp's retry has nothing to run");
 }

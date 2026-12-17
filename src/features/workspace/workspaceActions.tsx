@@ -1,7 +1,7 @@
 import { Bot, FileDiff, GitBranchPlus, History, type LucideIcon, PanelTopClose, PencilLine, SquareArrowOutUpRight, SquareTerminal, SquareX, Trash2, X } from "lucide-react";
 import type { ReactNode } from "react";
-import { type AgentView, aiNamingEnabled, core, draftKey, drafts, getAgentViews, getHostStates, navigate, suggestTitle, useUi } from "@/core";
-import type { PaneInfo, Tab, Workspace } from "@/core/gen";
+import { type AgentView, aiNamingEnabled, core, draftKey, drafts, getAgentViews, getHostStates, navigate, suggestTitle, toApiError, useUi } from "@/core";
+import type { CloseParams, CloseResult, PaneInfo, Tab, Workspace } from "@/core/gen";
 import {
   ContextMenu,
   ContextMenuContent,
@@ -122,34 +122,131 @@ export async function renameWorkspace(hostId: string, ws: Workspace): Promise<vo
   }
 }
 
-export async function closeWorkspace(hostId: string, ws: Workspace): Promise<void> {
-  const ok = await confirmAction({
-    title: `Close ${ws.label}?`,
-    body: "Closes the workspace's tabs and panes in herdr, including any agents running in them. Files on disk are untouched.",
-    confirmLabel: "Close workspace",
-    danger: true,
-  });
-  if (!ok) return;
-  const call = (group: boolean) => core.host(hostId).call("workspace.close", { workspaceId: ws.id, group });
+/**
+ * What a Close is about, as the user knows it: a shell (`bash`), a tab (`tab dev`) or a workspace (`ordista`); for a
+ * repository's main checkout, how many worktrees are grouped under it (they stay open).
+ */
+export type CloseTarget = { kind: "pane"; id: string; name: string } | { kind: "tab"; id: string; name: string } | { kind: "workspace"; id: string; name: string; worktrees: number };
+
+const CLOSE_METHOD = { pane: "pane.closeOrAsk", tab: "tab.closeOrAsk", workspace: "workspace.closeOrAsk" } as const;
+
+/**
+ * The confirm of a Close the host answered `confirm` for: what runs there in plain words ("npm run dev is running
+ * here"), then the question ("Stop it and close bash?"). Pure.
+ */
+export function closeConfirmText(t: CloseTarget, r: Pick<CloseResult, "running" | "agents" | "unsure">): { title: string; body: string; confirmLabel: string } {
+  const agents = r.agents ?? [];
+  // command lines short enough for a sentence
+  const running = (r.running ?? []).map((cmd) => (cmd.length > 48 ? `${cmd.slice(0, 47)}…` : cmd));
+  const be = (n: number) => (n === 1 ? "is" : "are");
+  const stay = t.kind === "workspace" && t.worktrees > 0 ? ` Its worktree${t.worktrees === 1 ? "" : "s"} stay${t.worktrees === 1 ? "s" : ""} open.` : "";
+  if (agents.length === 0 && running.length === 0) {
+    return { title: `Something may be running in ${t.name}`, body: `What runs there can't be told on this host. Close ${t.name} anyway?${stay}`, confirmLabel: "Close anyway" };
+  }
+  const working = agents.length > 0 ? `${andList(agents)} ${be(agents.length)} working here` : "";
+  const runs = running.length > 0 ? `${andList(running)} ${be(running.length)} running${working ? "" : " here"}` : "";
+  const n = agents.length + running.length;
+  // a shell's name is often the command it runs ("npm run dev is running here. Stop it and close?")
+  const what = (r.running ?? []).includes(t.name) ? "" : ` ${t.name}`;
+  return { title: [working, runs].filter(Boolean).join(", and "), body: `Stop ${n === 1 ? "it" : "them"} and close${what}?${stay}`, confirmLabel: "Stop and close" };
+}
+
+/** What a Close needs from the app; `legacy` closes on a host before 0.10.0 (no `*.closeOrAsk`) the way apps did then. */
+export interface CloseDeps {
+  call(method: (typeof CLOSE_METHOD)[keyof typeof CLOSE_METHOD], params: CloseParams): Promise<CloseResult>;
+  confirm(opts: { title: string; body: string; confirmLabel: string; danger: boolean }): Promise<boolean>;
+  closed(title: string, description?: string): void;
+  failed(title: string, e: unknown): void;
+  legacy(): Promise<boolean>;
+}
+
+/**
+ * One Close (architecture §3.5 "Closing"): closes at once when nothing runs there; when something does, one plain
+ * confirm naming it, then stops it and closes. herdr's worktree groups never show: a repository's main checkout closes
+ * alone and its worktrees stay open. True once it is closed (or was already).
+ */
+export async function runClose(t: CloseTarget, deps: CloseDeps): Promise<boolean> {
+  const method = CLOSE_METHOD[t.kind];
+  const failed = (e: unknown) => {
+    deps.failed(`Couldn't close ${t.name}`, e);
+    return false;
+  };
+  let r: CloseResult;
   try {
-    await call(false);
-    toast({ title: `Closed ${ws.label}`, duration: 2500 });
+    r = await deps.call(method, { id: t.id });
   } catch (e) {
-    if (classifyHerdrError(e).kind !== "groupCloseRequired") return failToast(`Couldn't close ${ws.label}`, e);
-    const group = await confirmAction({
-      title: `${ws.label} has linked worktrees`,
-      body: "This is the primary checkout of a repository whose worktrees are open as their own workspaces. herdr closes them together. The worktrees stay on disk.",
-      confirmLabel: "Close all of them",
-      danger: true,
-    });
-    if (!group) return;
+    return toApiError(e).code === "unknown_method" ? deps.legacy() : failed(e);
+  }
+  if (r.outcome === "confirm") {
+    if (!(await deps.confirm({ ...closeConfirmText(t, r), danger: true }))) return false;
     try {
-      await call(true);
-      toast({ title: `Closed ${ws.label} and its worktrees`, duration: 2500 });
-    } catch (e2) {
-      failToast(`Couldn't close ${ws.label}`, e2);
+      r = await deps.call(method, { id: t.id, stop: true });
+    } catch (e) {
+      return failed(e);
     }
   }
+  if (r.outcome === "gone") deps.closed(`${t.name.charAt(0).toUpperCase()}${t.name.slice(1)} was closed already`);
+  else deps.closed(`Closed ${t.name}`, t.kind === "workspace" && t.worktrees > 0 ? "Its worktrees stay open." : undefined);
+  return true;
+}
+
+function closeDeps(hostId: string, legacy: () => Promise<boolean>): CloseDeps {
+  return {
+    call: (method, params) => core.host(hostId).call(method, params),
+    confirm: confirmAction,
+    closed: (title, description) => toast({ title, description, duration: 2500 }),
+    failed: failToast,
+    legacy,
+  };
+}
+
+/** A host before 0.10.0 refused to close the last of a repository's main checkout (herdr would close its worktrees too). */
+function tooOld(title: string, e: unknown): boolean {
+  const code = toApiError(e).code;
+  if (code === "confirmation_required" || classifyHerdrError(e).kind === "groupCloseRequired") {
+    toast({ title, description: "Closing the last shell of a repository's main checkout needs TeleFlock 0.10.0 or newer on this host.", status: "error" });
+  } else failToast(title, e);
+  return false;
+}
+
+/** Close a workspace: its tabs and panes, never the worktrees grouped under a main checkout. True once it is gone. */
+export function closeWorkspace(hostId: string, ws: Workspace): Promise<boolean> {
+  const worktrees = (getHostStates()[hostId]?.workspaces ?? []).filter((w) => w.worktree?.primaryWorkspaceId === ws.id).length;
+  return runClose(
+    { kind: "workspace", id: ws.id, name: ws.label, worktrees },
+    closeDeps(hostId, async () => {
+      const ok = await confirmAction({
+        title: `Close ${ws.label}?`,
+        body: "Closes the workspace's tabs and panes, including any agents running in them. Files on disk are untouched.",
+        confirmLabel: "Close workspace",
+        danger: true,
+      });
+      if (!ok) return false;
+      const call = (group: boolean) => core.host(hostId).call("workspace.close", { workspaceId: ws.id, group });
+      try {
+        await call(false);
+        toast({ title: `Closed ${ws.label}`, duration: 2500 });
+        return true;
+      } catch (e) {
+        if (classifyHerdrError(e).kind !== "groupCloseRequired") return tooOld(`Couldn't close ${ws.label}`, e);
+        const group = await confirmAction({
+          title: `${ws.label} has worktrees open`,
+          body: "This TeleFlock host (before 0.10.0) can close this checkout only together with its worktrees' workspaces and their agents. The worktrees stay on disk.",
+          confirmLabel: "Close all of them",
+          danger: true,
+        });
+        if (!group) return false;
+        try {
+          await call(true);
+          toast({ title: `Closed ${ws.label} and its worktrees`, duration: 2500 });
+          return true;
+        } catch (e2) {
+          failToast(`Couldn't close ${ws.label}`, e2);
+          return false;
+        }
+      }
+    }),
+  );
 }
 
 /** A linked worktree to remove: its herdr workspace, or, for a parked agent (Mark done closed the workspace), only its folder. */
@@ -290,46 +387,58 @@ export async function renameTab(hostId: string, tab: Tab): Promise<void> {
   }
 }
 
-export async function closeTab(hostId: string, ws: Workspace, tab: Tab): Promise<void> {
-  const agents = tab.panes.filter((p) => p.agentId).length;
-  const ok = await confirmAction({
-    title: `Close tab ${tab.label}?`,
-    body: `Closes its ${tab.panes.length} pane${tab.panes.length === 1 ? "" : "s"}${agents ? `, including ${agents} running agent${agents === 1 ? "" : "s"}` : ""}. Files on disk are untouched.`,
-    confirmLabel: "Close tab",
-    danger: true,
-  });
-  if (!ok) return;
-  try {
-    await core.host(hostId).call("tab.close", { tabId: tab.id });
-    toast({ title: `Closed tab ${tab.label}`, duration: 2500 });
-  } catch (e) {
-    if (classifyHerdrError(e).kind !== "groupCloseRequired") return failToast(`Couldn't close ${tab.label}`, e);
-    const d = describeError(e);
-    // herdr refuses to close the last tab of a primary workspace that still has linked worktrees.
-    toast({
-      title: `${tab.label} is the last tab of ${ws.label}`,
-      description: d.hint ?? "herdr closes this workspace together with its linked worktrees.",
-      status: "error",
-      action: { label: "Close workspace…", onClick: () => void closeWorkspace(hostId, ws) },
-    });
-  }
+/** A tab to close: its id and label, how many panes it has and how many of them agents work in. */
+export interface TabToClose {
+  id: string;
+  label: string;
+  panes: number;
+  agents: number;
 }
 
-export async function closePane(hostId: string, pane: PaneInfo): Promise<void> {
-  const name = paneName(pane);
-  const ok = await confirmAction({
-    title: `Close shell ${name}?`,
-    body: "Ends the shell and any command still running in it.",
-    confirmLabel: "Close pane",
-    danger: true,
-  });
-  if (!ok) return;
-  try {
-    await core.host(hostId).call("pane.close", { paneId: pane.id });
-    toast({ title: `Closed ${name}`, duration: 2500 });
-  } catch (e) {
-    failToast(`Couldn't close ${name}`, e);
-  }
+/** Close a tab: its panes (asks first when something runs there). True once it is gone. */
+export function closeTab(hostId: string, tab: TabToClose): Promise<boolean> {
+  const name = `tab ${tab.label}`;
+  return runClose(
+    { kind: "tab", id: tab.id, name },
+    closeDeps(hostId, async () => {
+      const ok = await confirmAction({
+        title: `Close ${name}?`,
+        body: `Closes its ${tab.panes} pane${tab.panes === 1 ? "" : "s"}${tab.agents ? `, including ${tab.agents} running agent${tab.agents === 1 ? "" : "s"}` : ""}. Files on disk are untouched.`,
+        confirmLabel: "Close tab",
+        danger: true,
+      });
+      if (!ok) return false;
+      try {
+        await core.host(hostId).call("tab.close", { tabId: tab.id });
+        toast({ title: `Closed ${name}`, duration: 2500 });
+        return true;
+      } catch (e) {
+        return tooOld(`Couldn't close ${name}`, e);
+      }
+    }),
+  );
+}
+
+/** Close a shell (or the program a pane no agent owns runs) by its pane: `name` as the user sees it. True once it is gone. */
+export function closeShell(hostId: string, paneId: string, name: string): Promise<boolean> {
+  return runClose(
+    { kind: "pane", id: paneId, name },
+    closeDeps(hostId, async () => {
+      const ok = await confirmAction({ title: `Close ${name}?`, body: "Ends the shell and any command still running in it.", confirmLabel: "Close", danger: true });
+      if (!ok) return false;
+      try {
+        await core.host(hostId).call("pane.close", { paneId });
+        toast({ title: `Closed ${name}`, duration: 2500 });
+        return true;
+      } catch (e) {
+        return tooOld(`Couldn't close ${name}`, e);
+      }
+    }),
+  );
+}
+
+export function closePane(hostId: string, pane: PaneInfo): Promise<boolean> {
+  return closeShell(hostId, pane.id, paneName(pane));
 }
 
 /** Every action that applies to `ws`, in menu order. Pure; safe to call in render. */
@@ -364,22 +473,30 @@ export function workspaceActions(hostId: string, ws: Workspace): WorkspaceAction
     }
     actions.push(
       { id: `renameTab:${tab.id}`, label: "Rename tab…", icon: PencilLine, group: "tabs", section: tab.label, run: () => renameTab(hostId, tab) },
-      { id: `closeTab:${tab.id}`, label: "Close tab…", icon: PanelTopClose, danger: true, group: "tabs", section: tab.label, run: () => closeTab(hostId, ws, tab) },
+      {
+        id: `closeTab:${tab.id}`,
+        label: "Close tab",
+        icon: PanelTopClose,
+        danger: true,
+        group: "tabs",
+        section: tab.label,
+        run: async () => void (await closeTab(hostId, { id: tab.id, label: tab.label, panes: tab.panes.length, agents: tab.panes.filter((p) => p.agentId).length })),
+      },
     );
     for (const pane of tab.panes) {
       if (pane.agentId) continue;
       actions.push({
         id: `closePane:${pane.id}`,
-        label: `Close shell ${paneName(pane)}…`,
+        label: `Close shell ${paneName(pane)}`,
         icon: SquareX,
         danger: true,
         group: "tabs",
         section: tab.label,
-        run: () => closePane(hostId, pane),
+        run: async () => void (await closePane(hostId, pane)),
       });
     }
   }
-  actions.push({ id: "close", label: "Close workspace…", icon: X, danger: true, group: "danger", run: bind(closeWorkspace) });
+  actions.push({ id: "close", label: "Close workspace", icon: X, danger: true, group: "danger", run: async () => void (await closeWorkspace(hostId, ws)) });
   return actions;
 }
 
@@ -397,10 +514,12 @@ export interface WorkspaceActionsMenuProps {
    */
   leading?: ReactNode;
   leadingPanes?: readonly string[];
+  /** Context mode: show only `leading` (a bulk menu over the selection), none of the workspace's own items. */
+  leadingOnly?: boolean;
 }
 
 /** Ready-made menu of `workspaceActions` for the sidebar tree and board. */
-export function WorkspaceActionsMenu({ hostId, workspace, children, mode = "dropdown", home, leading, leadingPanes }: WorkspaceActionsMenuProps) {
+export function WorkspaceActionsMenu({ hostId, workspace, children, mode = "dropdown", home, leading, leadingPanes, leadingOnly }: WorkspaceActionsMenuProps) {
   const covered = mode === "context" ? leadingPanes : undefined;
   const actions = workspaceActions(hostId, workspace).filter((a) => {
     const pane = a.id.startsWith("openPane:") ? a.id.slice(9) : a.id.startsWith("closePane:") ? a.id.slice(10) : undefined;
@@ -414,14 +533,15 @@ export function WorkspaceActionsMenu({ hostId, workspace, children, mode = "drop
       <ContextMenu>
         <ContextMenuTrigger asChild>{children}</ContextMenuTrigger>
         <ContextMenuContent className="max-h-[min(560px,var(--radix-context-menu-content-available-height))] overflow-y-auto">
-          {leading && (
+          {leadingOnly && leading}
+          {!leadingOnly && leading && (
             <>
               {leading}
               <ContextMenuSeparator />
               <ContextMenuLabel className="truncate">Worktree · {workspace.label}</ContextMenuLabel>
             </>
           )}
-          {groups.map((g, i) => (
+          {(leadingOnly ? [] : groups).map((g, i) => (
             <div key={g[0]?.group}>
               {i > 0 && <ContextMenuSeparator />}
               {g.map((a, j) => (

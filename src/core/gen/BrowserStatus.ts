@@ -66,4 +66,10 @@ shareTabs: boolean, attachments: Array<BrowserAttachment>, requests: Array<Brows
  * not navigate, reload or close it. Until unlocked or the tab closes (a browser restart
  * forgets them). Absent when none is locked, and from cores before 0.9.4.
  */
-lockedTabs?: Array<string>, };
+lockedTabs?: Array<string>, 
+/**
+ * Changes whenever `browser.extensions` would answer differently (an extension added,
+ * removed or loaded; an update downloaded, or held because it wants more access): the UI
+ * reads the list again. Absent from cores before 0.10.0.
+ */
+extensionsRev?: number, };

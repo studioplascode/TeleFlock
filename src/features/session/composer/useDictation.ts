@@ -6,6 +6,7 @@ import { DeviceSession } from "@/features/dictation/deviceSession";
 import { ANDROID_ASKS_AGAIN, type AndroidMicPermission, androidMicBlock, refusedBlock } from "@/features/dictation/micAccess";
 import { chosenModel, newSessionId, onDictationSession, openDictationSettings, startDictation, useDictationModels } from "@/features/dictation/store";
 import { checkMicBlock, type MicBlocked, readMicAccess, useMicBlockNotice } from "@/features/dictation/useMicAccess";
+import { biasingOf, hotwordsOf, type Vocabulary } from "@/features/dictation/vocabulary";
 import { errorMessage } from "@/features/shell/errors";
 
 export interface Dictation {
@@ -144,7 +145,10 @@ function checkRecognizer(): Promise<boolean> {
   return recognizerCheck;
 }
 
-function useAndroidDictation(onFinal: (text: string) => void, onEnd?: () => void): Dictation {
+/** The flock vocabulary of the text box's target when a dictation starts (`vocabularyNow`); null: none. */
+export type WordsNow = () => Vocabulary | null;
+
+function useAndroidDictation(onFinal: (text: string) => void, onEnd?: () => void, words?: WordsNow): Dictation {
   const [supported, setSupported] = useState(recognizer === true);
   const [listening, setListening] = useState(false);
   const [interim, setInterim] = useState("");
@@ -156,9 +160,11 @@ function useAndroidDictation(onFinal: (text: string) => void, onEnd?: () => void
   const mounted = useRef(false);
   const finalRef = useRef(onFinal);
   const endRef = useRef(onEnd);
+  const wordsRef = useRef(words);
   useEffect(() => {
     finalRef.current = onFinal;
     endRef.current = onEnd;
+    wordsRef.current = words;
   });
   useEffect(() => {
     mounted.current = true;
@@ -197,8 +203,11 @@ function useAndroidDictation(onFinal: (text: string) => void, onEnd?: () => void
     };
     session.current = ch;
     setListening(true);
+    // Android 13+: the recognizer is told the words to expect (`EXTRA_BIASING_STRINGS`, a hint it may ignore).
+    const vocabulary = wordsRef.current?.();
+    const biasing = vocabulary ? biasingOf(vocabulary) : [];
     try {
-      await invoke(`${PLUGIN}start_dictation`, { channel: ch });
+      await invoke(`${PLUGIN}start_dictation`, { channel: ch, ...(biasing.length ? { biasing } : {}) });
     } catch (e) {
       if (session.current === ch) {
         session.current = null;
@@ -245,7 +254,7 @@ function useAndroidDictation(onFinal: (text: string) => void, onEnd?: () => void
 
 // ── The app core's on-device engine (desktop app, lab devservers; Settings → Dictation) ───────
 
-function useDeviceDictation(onFinal: (text: string) => void, onEnd?: () => void): Dictation & { active: boolean } {
+function useDeviceDictation(onFinal: (text: string) => void, onEnd?: () => void, words?: WordsNow): Dictation & { active: boolean } {
   const active = useDictationModels((s) => chosenModel(s.state) !== null);
   const [listening, setListening] = useState(false);
   const [interim, setInterim] = useState("");
@@ -255,9 +264,11 @@ function useDeviceDictation(onFinal: (text: string) => void, onEnd?: () => void)
   const session = useRef<DeviceSession | null>(null);
   const finalRef = useRef(onFinal);
   const endRef = useRef(onEnd);
+  const wordsRef = useRef(words);
   useEffect(() => {
     finalRef.current = onFinal;
     endRef.current = onEnd;
+    wordsRef.current = words;
   });
   useEffect(() => {
     startDictation();
@@ -273,8 +284,11 @@ function useDeviceDictation(onFinal: (text: string) => void, onEnd?: () => void)
       return;
     }
     const locale = typeof navigator === "undefined" ? "" : navigator.language;
+    // A model with hotwords is biased towards the target's words (taken now: a tap never waits for the host).
+    const vocabulary = wordsRef.current?.();
+    const hotwords = vocabulary ? hotwordsOf(vocabulary) : [];
     const s: DeviceSession = new DeviceSession(
-      { call: (method, params) => core.app(method, params), listen: onDictationSession, id: newSessionId(), ...(locale ? { locale } : {}) },
+      { call: (method, params) => core.app(method, params), listen: onDictationSession, id: newSessionId(), ...(locale ? { locale } : {}), ...(hotwords.length ? { hotwords } : {}) },
       {
         partial: (text) => {
           if (session.current === s) setInterim(text);
@@ -328,7 +342,7 @@ function useDeviceDictation(onFinal: (text: string) => void, onEnd?: () => void)
   return { supported: active, listening, interim, error: error?.message ?? null, openSettings: error?.settings ? openSettings : null, blocked: notice.blocked, toggle, active };
 }
 
-const usePlatformDictation: (onFinal: (text: string) => void, onEnd?: () => void) => Dictation = isTauri() && isAndroid ? useAndroidDictation : useWebDictation;
+const usePlatformDictation: (onFinal: (text: string) => void, onEnd?: () => void, words?: WordsNow) => Dictation = isTauri() && isAndroid ? useAndroidDictation : useWebDictation;
 
 /**
  * The engine the mic uses now: the app core's when a speech model is chosen (`device.active`), else the platform's;
@@ -347,6 +361,6 @@ export function engineInUse<D extends Dictation>(device: D & { active: boolean }
  * app uses the system speech recognizer (its WebView has no working Web Speech API), everything else the Web
  * Speech API.
  */
-export function useDictation(onFinal: (text: string) => void, onEnd?: () => void): Dictation {
-  return engineInUse(useDeviceDictation(onFinal, onEnd), usePlatformDictation(onFinal, onEnd));
+export function useDictation(onFinal: (text: string) => void, onEnd?: () => void, words?: WordsNow): Dictation {
+  return engineInUse(useDeviceDictation(onFinal, onEnd, words), usePlatformDictation(onFinal, onEnd, words));
 }

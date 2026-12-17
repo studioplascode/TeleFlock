@@ -7,5 +7,8 @@
  *   does not say whether there was a turn to retry.
  * * `restore`: a `restart` ticket brought the agent back (relaunched with `--resume` and its
  *   TeleFlock launch) and it went on by omp's restore, its retry, or a note (`crate::restart`).
+ * * `request`: omp's F5 mid-request (`agent.retry` while a provider request is in flight;
+ *   TeleFlock's bridge ≥ 2.10.0 in omp ≥ 19.5): omp fails the request as a stalled stream and
+ *   its automatic retry sends it again; `started` false: it is already being aborted.
  */
-export type RetryVia = "retry" | "command" | "restore";
+export type RetryVia = "retry" | "command" | "restore" | "request";

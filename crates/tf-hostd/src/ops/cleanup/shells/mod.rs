@@ -351,8 +351,11 @@ async fn close_one(ctx: &Ctx, j: &Janitor, sys: &probe::System, window: bool, mi
     }
     let now = now_ms();
     let probe = probe_pane(ctx, j, sys, &ctx.state.pane_shells(), p, now).await;
-    let since = rules::close_check(w, p, Some(&probe), now, minutes, left.len()).map_err(keep_err)?;
-    ctx.herdr.pane_close(&r.pane_id).await.map_err(|e| if e.code == "confirmation_required" { keep_err(Keep::LeadsGroup) } else { herdr_err(e) })?;
+    let since = rules::verdict(w, p, Some(&probe), now, minutes).map_err(keep_err)?;
+    // A main checkout's last pane: its workspace closes alone, the worktrees grouped under it stay.
+    if !crate::ops::workspace::close::close_pane(ctx, &r.pane_id).await.map_err(herdr_err)? {
+        return Err(ApiError::new("not_found", "It is closed already."));
+    }
     lock(&j.watched).remove(&r.pane_id);
     let shell = shell_name(Some(&probe));
     let folder = p.cwd.as_deref().filter(|c| !c.is_empty()).unwrap_or(&w.cwd);

@@ -1,5 +1,6 @@
-// Commands the webview may invoke directly (`plugin:teleflock-android|<name>`). Everything else
-// (keep-alive, notifications) is driven from Rust via `run_mobile_plugin`, which bypasses the ACL.
+// Commands the webview may invoke directly (`plugin:teleflock-android|<name>`). Everything else is
+// driven from Rust, outside the ACL: the permission flow, device name, URLs and the APK install
+// through `run_mobile_plugin`, notifications and Keep me posted through JNI static calls.
 const COMMANDS: &[&str] = &[
     "haptic",
     "notification_permission",

@@ -1,6 +1,5 @@
 import type { AutoResume, AutoResumeConfig, RetryResult } from "@/core/gen";
 import { apiError } from "../errors";
-import { lastRefusalRowId } from "../refusal";
 import { lastTurnRetryable } from "../retryable";
 import type { AgentSim } from "./agent";
 import type { AgentDef } from "./data";
@@ -41,9 +40,20 @@ interface Seed {
   steps: Step[];
   line: string;
   ticket?(now: number, stopped: string[]): AutoResume;
+  /** Stopped (Esc, Stop) before it wrote anything: no row says so, the host's `retryable` does. */
+  stopped?: true;
 }
 
 const SEEDS: Seed[] = [
+  {
+    def: { id: "notes", kind: "omp", workspace: "w10", column: "review", model: "sonnet-5", thinking: "medium", since: 300, age: 1200, ctxPct: 12, cost: 0.21, title: "Write the release notes for 0.10.0", files: [] },
+    line: "Stopped before it wrote anything",
+    steps: [
+      { t: "user", text: "Write the release notes for 0.10.0 from the merged pull requests." },
+      think("Group the merged pull requests by feature first, then write one line each in the user's words.", 2600),
+    ],
+    stopped: true,
+  },
   {
     def: { id: "bench", kind: "omp", workspace: "w2", column: "review", model: "sonnet-5", thinking: "medium", since: 420, age: 2400, ctxPct: 29, cost: 0.86, title: "Load-test the gateway at 2k RPS and find where p99 breaks", files: [] },
     line: "Connection error: socket hang up",
@@ -156,6 +166,18 @@ const SEEDS: Seed[] = [
   },
 ];
 
+/** Its request went quiet mid-turn: the strip offers Restart request (omp's F5 mid-request) until it is sent again. */
+const STALLED: AgentDef = { id: "coldstart", kind: "omp", workspace: "w2", column: "running", model: "opus-5", thinking: "high", since: 180, age: 900, ctxPct: 31, cost: 0.58, title: "Profile the cold start of the desktop app", files: [] };
+const STALLED_HISTORY: Step[] = [
+  { t: "user", text: "Profile the desktop app's cold start and tell me what takes the longest." },
+  think("Read the Tauri setup first, then time each plugin's init.", 2200),
+  read("src-tauri/src/lib.rs", 140),
+];
+const STALLED_REPLY: Step[] = [
+  think("The request went out again. Timing each plugin's setup from the log.", 1800),
+  say("The **updater check** blocks the first frame for ~420 ms; moving it after the window shows halves the cold start."),
+];
+
 /** The retried turn: no new user row, the agent picks the same request up again. */
 function rerun(): Step[] {
   return [
@@ -183,13 +205,21 @@ export class DemoResume {
       sim.agent.live = { ...sim.agent.live, line: s.line };
       const stopped = sim.subagents.filter((x) => x.status === "failed").map((x) => x.id);
       if (s.ticket) sim.agent.autoResume = s.ticket(now, stopped);
+      if (s.stopped) sim.stopped = true;
       sim.refreshDerived();
     }
+    // nothing from the provider for 44 s and counting: the stall strip shows at once
+    const stall = this.host.seedSim(STALLED, STALLED.workspace);
+    stall.seed(STALLED_HISTORY, now - STALLED.age * 1000, now - 60_000);
+    stall.resume([{ t: "wait", ms: 60 * MIN }, ...STALLED_REPLY], 0, true);
+    stall.tick(0);
+    stall.agent.stateSince = now - STALLED.since * 1000;
+    stall.agent.live = { ...stall.agent.live, line: "Reading src-tauri/src/lib.rs", lastEventAt: now - 44_000 };
   }
 
-  /** The director leaves these alone: a stop waiting for Resume, or an auto-resume ticket. */
+  /** The director leaves these alone: a stop or failure waiting for Resume (a refusal waiting for Retry with too), or an auto-resume ticket. */
   holds(sim: AgentSim): boolean {
-    return sim.agent.autoResume != null || (!sim.busy && lastTurnRetryable(sim.items.length, (i) => sim.items[i]));
+    return sim.agent.autoResume != null || (!sim.busy && (sim.stopped || lastTurnRetryable(sim.items.length, (i) => sim.items[i])));
   }
 
   /** Handles the retry and auto-resume methods; `undefined` lets the host answer (`unknown_method`). */
@@ -222,7 +252,7 @@ export class DemoResume {
     }
   }
 
-  /** omp's F5: a subagent alone; else, like hostd, the whole ticket when there is one, or the last turn. */
+  /** omp's F5: a request in flight goes out again; else a subagent alone; else, like hostd, the whole ticket when there is one, or the last turn. */
   private retry(sim: AgentSim, subagentId?: string): RetryResult {
     if (subagentId !== undefined) {
       const sub = sim.subagents.find((s) => s.id === subagentId);
@@ -231,9 +261,13 @@ export class DemoResume {
       this.revive(sim, subagentId);
       return { started: true, via: "retry" };
     }
+    if (sim.busy) {
+      const r = sim.restartRequest();
+      return r.inFlight ? { started: r.started, via: "request" } : { started: false, via: "retry" };
+    }
     if (sim.agent.autoResume) return this.resumeNow(sim);
-    // omp drops a refused turn from its context: its retry has nothing to run (Retry with another model does, `./refusal`)
-    if (sim.busy || !lastTurnRetryable(sim.items.length, (i) => sim.items[i]) || lastRefusalRowId(sim.items.length, (i) => sim.items[i]) !== undefined) return { started: false, via: "retry" };
+    // `retryable` leaves a refused turn out: omp drops it from its context (Retry with another model goes on, `./refusal`)
+    if (!sim.retryable) return { started: false, via: "retry" };
     sim.retryTurn(rerun());
     return { started: true, via: "retry" };
   }

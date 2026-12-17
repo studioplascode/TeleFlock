@@ -430,6 +430,24 @@ export function PlanToggle({ agentKey, compact = false }: { agentKey: string; co
   const { hostId, agentId } = parseAgentKey(agentKey);
   const { meta } = useSession(agentKey);
   const [busy, run] = usePending();
+  // omp ≥ 19.6's precise mode excludes plan mode: while it is on, this slot shows it and leaves it.
+  if (meta?.precise) {
+    return (
+      <Tooltip content="Precise mode: the turn goes on while omp finds cut corners. It excludes plan mode. Click to turn it off." shortcut="/precise">
+        <ControlChip
+          on
+          aria-pressed
+          aria-label="Precise mode on"
+          disabled={!meta.caps.prompt || busy}
+          onClick={() => void run(hostCall(hostId, "agent.slash", { agentId, command: "/precise" }, { success: "Precise mode off" }))}
+        >
+          {busy ? <Spinner size={12} /> : <ListChecks className="size-3.5 max-md:hidden" />}
+          {!compact && "Precise"}
+          <StateTag on>on</StateTag>
+        </ControlChip>
+      </Tooltip>
+    );
+  }
   const mode = meta?.mode ?? "normal";
   const on = mode !== "normal";
   const state = mode === "plan" ? "on" : mode === "planPaused" ? "paused" : "off";

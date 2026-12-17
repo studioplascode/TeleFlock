@@ -4,11 +4,13 @@ import type { AgentBrowser } from "./AgentBrowser";
 import type { AutoResume } from "./AutoResume";
 import type { Column } from "./Column";
 import type { DiffStat } from "./DiffStat";
+import type { FollowUp } from "./FollowUp";
 import type { HerdrState } from "./HerdrState";
 import type { Liveness } from "./Liveness";
 import type { NeedsYou } from "./NeedsYou";
 import type { OmpInfo } from "./OmpInfo";
 import type { Parked } from "./Parked";
+import type { TurnReplies } from "./TurnReplies";
 
 export type Agent = { 
 /**
@@ -62,4 +64,15 @@ chat?: boolean,
  * The TeleFlock Browser (§3.33, hosts ≥ 0.9.0): the agent's pending request to use the
  * user's browser, and whose browser it drives now.
  */
-browser?: AgentBrowser, };
+browser?: AgentBrowser, 
+/**
+ * Suggested replies to the last message of its latest turn (§3.42, hosts ≥ 0.10.0): while
+ * it waits after a turn whose last message asks something. Absent otherwise, and from older
+ * hosts.
+ */
+replies?: TurnReplies, 
+/**
+ * What it left for later that nobody sent, drafted or dismissed yet (§3.42, hosts
+ * ≥ 0.10.0), newest turn first. Absent while there is none, and from older hosts.
+ */
+followUps?: Array<FollowUp>, };

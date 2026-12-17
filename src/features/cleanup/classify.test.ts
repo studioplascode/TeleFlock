@@ -1,6 +1,6 @@
 import { describe, expect, test } from "bun:test";
 import type { CleanupOwner, CleanupOwnerState, CleanupReport, CleanupWorktree } from "@/core/gen";
-import { bulkSet, classify, sortForPage, totals } from "./classify";
+import { bulkSet, classify, repoForge, sortForPage, totals } from "./classify";
 import { CRITICAL_BYTES, diskLevel, showDiskNotice, SNOOZE_MS } from "./disk";
 import { type AgentGroup, type AutomationGroup, groupByAutomation, groupByOwner, ownerLabel } from "./groups";
 
@@ -31,6 +31,16 @@ describe("worktree classification", () => {
     expect(classify(wt("/w/a", { pr: pr("CLOSED") }), NOW, 14)).toMatchObject({ kind: "closed", shipped: true });
     // An open PR is work in review: never stale, however old.
     expect(classify(wt("/w/a", { pr: pr("OPEN"), activeAt: NOW - 400 * DAY }), NOW, 14)).toMatchObject({ kind: "open", shipped: false, stale: false });
+  });
+
+  test("a repository's forge: the board's, else a row's merge request, else glab failing for it", () => {
+    const mr = { ...pr("MERGED"), url: "https://gitlab.com/g/sub/r/-/merge_requests/7", forge: "gitlab" as const };
+    expect(repoForge({ worktrees: [wt("/w/a"), wt("/w/b", { pr: mr })] })).toBe("gitlab");
+    expect(repoForge({ worktrees: [wt("/w/a")], prError: "glab (the GitLab CLI) is missing on this host" })).toBe("gitlab");
+    expect(repoForge({ worktrees: [wt("/w/a")], prError: "glab has no working sign-in for gitlab.example.com" })).toBe("gitlab");
+    expect(repoForge({ worktrees: [wt("/w/a")], prError: "no GitHub remote" })).toBeUndefined();
+    expect(repoForge({ worktrees: [wt("/w/a")] }, "gitlab")).toBe("gitlab");
+    expect(repoForge({ worktrees: [wt("/w/a", { pr: pr("OPEN") })] })).toBe("github");
   });
 
   test("stale: no pull request, nothing open in it, untouched for the chosen days", () => {

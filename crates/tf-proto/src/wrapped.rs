@@ -126,8 +126,10 @@ wire_struct! {
         pub url: String,
         pub number: u64,
         pub title: String,
-        /// `owner/name`.
+        /// `owner/name` (GitLab: `group/sub/name`).
         pub repo: String,
         pub merged_at: Millis,
+        /// `gitlab`: a merge request (`number` is its `!iid`). Absent: GitHub.
+        pub forge: Option<crate::forge::Forge>,
     }
 }

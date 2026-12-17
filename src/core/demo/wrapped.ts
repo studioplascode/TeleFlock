@@ -3,7 +3,7 @@ import { hash, Rng } from "./rng";
 
 /*
  * `host.wrapped` on the demo hosts: a believable week, the same every time it is asked. forge is
- * the busy one (automations, nights, pull requests); studio-pc adds a little, shares three commits
+ * the busy one (automations, nights, pull requests, a GitLab merge request); studio-pc adds a little, shares three commits
  * with forge (its clone fetched them: the card counts them once) and has gh signed out. The first
  * ask of a week answers `pending` (git and GitHub "still counting"), the next ones everything.
  */
@@ -20,6 +20,9 @@ const SHARED: Omit<WrappedCommit, "at">[] = [
   { sha: "a03c77e41d29", repo: "teleflock", added: 64, removed: 51 },
   { sha: "c9b2e5f80a17", repo: "teleflock", added: 18, removed: 4 },
 ];
+
+/** forge's merge request in omp-plugins, the demo's GitLab repository (`demo/tools/omp-plugins`). */
+const MR = { title: "Jira tool: sync issue states", repo: "demo/tools/omp-plugins", iid: 19, day: 2, hour: 15.5 };
 
 const PRS: { title: string; repo: string; day: number; hour: number }[] = [
   { title: "Flock Wrapped: the week on one card", repo: "demo/teleflock", day: 4, hour: 16.5 },
@@ -170,7 +173,8 @@ export function demoWrapped(hostId: string, rich: boolean, p: { since: number; u
   commits.sort((a, b) => b.at - a.at);
   report.code = { repos: shape.repos.map(([name]) => ({ name, path: `/home/demo/${name}` })), commits };
   if (rich) {
-    const prs: WrappedPr[] = PRS.map((pr, i) => ({ url: `https://github.com/${pr.repo}/pull/${412 + i}`, number: 412 + i, title: pr.title, repo: pr.repo, mergedAt: at(pr.day, pr.hour) }))
+    const mr: WrappedPr = { url: `https://gitlab.com/${MR.repo}/-/merge_requests/${MR.iid}`, number: MR.iid, title: MR.title, repo: MR.repo, mergedAt: at(MR.day, MR.hour), forge: "gitlab" };
+    const prs: WrappedPr[] = [...PRS.map((pr, i) => ({ url: `https://github.com/${pr.repo}/pull/${412 + i}`, number: 412 + i, title: pr.title, repo: pr.repo, mergedAt: at(pr.day, pr.hour) })), mr]
       .filter((pr) => pr.mergedAt < end)
       .toSorted((a, b) => b.mergedAt - a.mergedAt);
     report.prs = prs;

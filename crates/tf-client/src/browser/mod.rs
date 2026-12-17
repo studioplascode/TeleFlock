@@ -24,11 +24,13 @@
 mod agents;
 mod cdp;
 mod discover;
+mod extensions;
 mod files;
 #[cfg(not(target_os = "android"))]
 mod install;
 mod launch;
 pub(crate) mod proxy;
+mod restore;
 mod run;
 mod signin;
 mod streams;
@@ -138,6 +140,10 @@ pub(crate) struct Browser {
     /// The status last sent: `AppEvent::Browser` goes out on changes only.
     sent: Mutex<Option<BrowserStatus>>,
     actor: OnceLock<mpsc::UnboundedSender<Cmd>>,
+    /// The user's tabs saved across restarts (`restore`).
+    tabs: Mutex<restore::State>,
+    /// Extensions added from TeleFlock (`extensions`).
+    extensions: extensions::Extensions,
 }
 
 /// A Chrome for Testing download running now (`St::install` shows it).
@@ -193,6 +199,8 @@ impl Browser {
             versions: Mutex::default(),
             sent: Mutex::new(None),
             actor: OnceLock::new(),
+            tabs: Mutex::default(),
+            extensions: extensions::Extensions::default(),
         };
         if available {
             let found = b.found();
@@ -407,6 +415,7 @@ pub(crate) fn status(inner: &Inner) -> BrowserStatus {
             requests,
             tabs: Vec::new(),
             locked_tabs: Vec::new(),
+            extensions_rev: b.available.then(|| b.extensions.rev()),
         };
         (status, st.proxy.clone(), st.agents.names.clone(), conns)
     };
@@ -488,6 +497,9 @@ fn running(inner: &Arc<Inner>, p: &launch::Proc, engine: BrowserEngine, switched
             }
         }
     };
+    // The user's tabs: judged against the saved ones, then saved as they change; the extensions
+    // added from TeleFlock load.
+    restore::after_start(inner, px.clone());
     if fresh {
         // Tab owners and agents' activity reach the UI.
         let mut changes = px.changes();
@@ -1387,6 +1399,7 @@ async fn clear(inner: &Arc<Inner>, what: BrowserClearWhat) -> Result<(), ApiErro
             {
                 return Err(ApiError::new("io_error", format!("can't remove {}: {e}", profile.display())));
             }
+            restore::forget(inner);
             log::info!("browser: the profile was cleared");
             match headed {
                 Some(h) => start_browser(inner, Some(h)).await,
@@ -1447,6 +1460,15 @@ pub(crate) async fn call(inner: &Arc<Inner>, m: AppMethod) -> Result<Value, ApiE
             running_proxy(inner)?.lend_tab(&p.target_id, &who)?;
         }
         AppMethod::BrowserLockTab(p) => running_proxy(inner)?.lock_tab(&p.target_id, p.locked)?,
+        AppMethod::BrowserExtensionsReq(_) => return to_value(&extensions::list(inner)),
+        AppMethod::BrowserExtensionInspect(p) => return to_value(&extensions::inspect(inner, &p.source).await?),
+        AppMethod::BrowserExtensionAdd(p) => return to_value(&extensions::add(inner, &p).await?),
+        AppMethod::BrowserExtensionRemove(p) => return to_value(&extensions::remove(inner, &p.id).await?),
+        AppMethod::BrowserExtensionKeep(p) => return to_value(&extensions::keep(inner, &p.id).await?),
+        AppMethod::BrowserExtensionAction(p) => {
+            extensions::action(inner, &p.id, &p.target_id).await?;
+            return to_value(&Empty {});
+        }
         other => return Err(ApiError::new("internal", format!("not a browser method: {:?}", other.name()))),
     }
     emit(inner);

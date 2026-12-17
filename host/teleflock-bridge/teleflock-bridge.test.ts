@@ -455,7 +455,7 @@ describe("dialog race", () => {
 		const tui = fakeTui();
 		const prompt = { full: "Allow tool: bash\nCommand: ls", compact: "Allow tool: bash", session: "Approve bash for this session" };
 		const p = raceMember(hub, "approve", tui.target.approve as never, tui.target, [prompt], fallbackApproval);
-		expect(requests()[0]).toEqual({ kind: "select", title: prompt.full, options: ["Approve", "Approve bash for this session", "Deny"], reqId: 1 });
+		expect(requests()[0]).toEqual({ kind: "select", title: prompt.full, options: ["Approve", "Approve bash for this session", "Deny"], approval: true, reqId: 1 });
 		hub.answer(1, "Approve bash for this session");
 		expect(await p).toBe("session");
 		expect(tui.open[0]!.aborted).toBe(true);
@@ -1075,7 +1075,7 @@ describe("extension against a fake hostd", () => {
 		const hostd = await startHostd();
 		const omp = await bridged(hostd);
 		const hello = hostd.lines.find(l => l.t === "hello")!;
-		expect(hello.bridgeVersion).toBe("2.9.1");
+		expect(hello.bridgeVersion).toBe("2.10.0");
 		// The fake omp has no shell visualization: no `shellViz` (shellviz.test.ts has one).
 		expect(hello.caps).toMatchObject({ live: 1, dialogs: true, subagentCtl: false, prompt: true, shell: true, shellViz: false });
 

@@ -33,7 +33,7 @@ export interface PlaceInputs {
   remotes: Readonly<Record<string, string>>;
 }
 
-/** Checkout roots of repository `id` (`github.com/o/r`) per host: learned remotes and live workspaces. */
+/** Checkout roots of repository `id` (`github.com/o/r`, `gitlab.com/group/sub/name`) per host: learned remotes and live workspaces. */
 function clonesOf(i: PlaceInputs, hostIds: readonly string[], id: string): Map<string, string> {
   const out = new Map<string, string>();
   for (const [k, remote] of Object.entries(i.remotes)) {
@@ -49,7 +49,7 @@ function clonesOf(i: PlaceInputs, hostIds: readonly string[], id: string): Map<s
 }
 
 /**
- * Where a prefilled task lands. A task about a repository (a shared GitHub issue or pull request)
+ * Where a prefilled task lands. A task about a repository (a shared GitHub issue or pull request, a GitLab issue or merge request)
  * goes to a clone of it: on the current target when it has one (an Auto group keeps the task in
  * the group, keyed by the repository), else on the first host that has one. Otherwise: Dispatch's
  * current target and its last repo. `repo: null` = none picked yet (Dispatch asks; the task waits).

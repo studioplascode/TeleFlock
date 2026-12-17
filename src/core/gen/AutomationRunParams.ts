@@ -5,7 +5,7 @@
  */
 export type AutomationRunParams = { id: string, 
 /**
- * Context for this run, which reaches the agent as data after the prompt (hosts ≥ 0.9.11;
+ * Context for this run, which reaches the agent as data after the prompt (hosts ≥ 0.10.0;
  * older ones ignore it).
  */
 text?: string, };

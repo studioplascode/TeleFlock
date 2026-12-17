@@ -38,8 +38,12 @@ wire_struct! {
         pub local_root: Option<String>,
         /// Newest first.
         pub files: Vec<ArtifactFile>,
-        /// More files exist than are listed (500 at most).
+        /// More files exist than are listed (500 at most, `.log` files not counted).
         pub truncated: bool,
+        /// How many older `.log` files are not listed: only the newest 100 are (omp's tool-output
+        /// spill files, `local://<N>.log`, which a long session counts in thousands). Absent when
+        /// none are left out and on hosts before 0.10.0.
+        pub logs_omitted: Option<u64>,
     }
 }
 

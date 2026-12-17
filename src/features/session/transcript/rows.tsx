@@ -14,6 +14,8 @@ import { ImagePlaceholder, useImageSources, useOriginal } from "../lib/images";
 import { ToolCard } from "../tools/ToolCard";
 import { ErrorCard } from "./ErrorCard";
 import { retryNoticeText } from "./limitRuns";
+import { RefsText } from "@/features/refs/ForgeChip";
+import { MakeRuleButton } from "@/features/rules/MakeRule";
 
 /** `in:<peer>` / `out:<peer>` for IRC rows (consecutive rows with the same key group), else null. */
 export function ircThreadKey(item: TranscriptItem | undefined): string | null {
@@ -50,7 +52,7 @@ export const Row = memo(function Row({ agentKey, itemId, prevId, nextId, rail = 
   if (!item) return null;
   if (item.kind === "notice" && item.source === "retry") return <RetryNoticeRow agentKey={agentKey} item={item} />;
   const irc = ircThreadKey(item);
-  return <ItemRow item={item} rail={rail} up={prevTool} down={nextTool} ircPrev={irc != null && prevIrc === irc} ircNext={irc != null && nextIrc === irc} messages={messages} />;
+  return <ItemRow item={item} rail={rail} up={prevTool} down={nextTool} ircPrev={irc != null && prevIrc === irc} ircNext={irc != null && nextIrc === irc} messages={messages} own />;
 });
 
 /**
@@ -66,6 +68,7 @@ export const ItemRow = memo(function ItemRow({
   ircPrev = false,
   ircNext = false,
   messages,
+  own = false,
 }: {
   item: TranscriptItem;
   rail?: boolean;
@@ -75,11 +78,13 @@ export const ItemRow = memo(function ItemRow({
   ircNext?: boolean;
   /** The transcript the item is in, for its "Copy as Markdown" (the agent's messages carry one). */
   messages?: MessageSource;
+  /** The session's own transcript (not a subagent's or a past session's): the user's messages offer "Make a rule from this". */
+  own?: boolean;
 }) {
   const irc = ircOf(item);
   if (irc) return <IrcBubble entry={irc} withPrev={ircPrev} withNext={ircNext} />;
   if (rail && item.kind === "tool" && !item.userRun) return <ToolRow item={item} up={up} down={down} />;
-  return <ItemView item={item} messages={messages} />;
+  return <ItemView item={item} messages={messages} own={own} />;
 });
 
 const RAIL_DOT: Record<ToolItem["status"], string> = {
@@ -104,10 +109,10 @@ function ToolRow({ item, up, down }: { item: ToolItem; up: boolean; down: boolea
 }
 
 /** Pure renderer for one transcript item. */
-function ItemView({ item, messages }: { item: TranscriptItem; messages?: MessageSource }) {
+function ItemView({ item, messages, own = false }: { item: TranscriptItem; messages?: MessageSource; own?: boolean }) {
   switch (item.kind) {
     case "user":
-      return <UserRow item={item} />;
+      return <UserRow item={item} own={own} />;
     case "assistant":
       return <AssistantRow item={item} messages={messages} />;
     case "thinking":
@@ -143,7 +148,7 @@ function useForeignAuthor(author: string | undefined): string | null {
   return author;
 }
 
-function UserRow({ item }: { item: UserItem }) {
+function UserRow({ item, own }: { item: UserItem; own: boolean }) {
   const author = useForeignAuthor(item.author);
   if (item.synthetic) {
     return (
@@ -153,8 +158,9 @@ function UserRow({ item }: { item: UserItem }) {
     );
   }
   return (
-    <div className="flex flex-col items-end gap-1 pt-2 max-md:gap-0.5 max-md:pt-0.5">
+    <div className="group/msg flex flex-col items-end gap-1 pt-2 max-md:gap-0.5 max-md:pt-0.5">
       <div data-find-skip className="flex items-center gap-2 pr-1 text-[11px] font-bold text-mute-2">
+        {own && <MakeRuleButton text={item.text} />}
         {item.steering && (
           <span className="flex items-center gap-1 rounded-full bg-accent/14 px-2 py-0.5 text-[10px] tracking-wider text-accent-hi uppercase" title="Sent while the agent was working">
             <CornerDownRight className="size-3" />
@@ -172,7 +178,7 @@ function UserRow({ item }: { item: UserItem }) {
             : "bg-tile-4 shadow-[inset_0_1px_0_rgb(255_255_255/0.06),var(--shadow-d1)]",
         )}
       >
-        {item.text}
+        <RefsText text={item.text} message />
         {item.images.length > 0 && <UserImages images={item.images} />}
       </div>
     </div>

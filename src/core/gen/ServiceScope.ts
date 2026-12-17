@@ -4,22 +4,46 @@ import type { ServiceScopeKind } from "./ServiceScopeKind";
 
 export type ServiceScope = { kind: ServiceScopeKind, 
 /**
- * The broker's runtime folder: the scope's stable key.
+ * The scope's stable key: omp's scope id (`global`, `project:<folder>`, `session:<id>`;
+ * omp ≥ 19), older omp's broker runtime folder.
  */
 runtimeDir: string, 
 /**
- * Project folder of a project scope (absent when the broker never recorded it).
+ * Project folder of a project scope (absent when an older broker never recorded it).
  */
 projectDir?: string, 
 /**
- * Name of a global scope (`browser-relay`, `text-predict`).
+ * The repository the project folder is in: its main checkout's folder name.
+ */
+repo?: string, 
+/**
+ * The linked git worktree the project folder is (git's name for it).
+ */
+worktree?: string, 
+/**
+ * Name of an older omp's global scope (`browser-relay`, `text-predict`).
  */
 service?: string, 
 /**
- * The scope's broker, while one runs.
+ * omp session id of a session scope.
+ */
+session?: string, 
+/**
+ * The board agent running that session, when it is on this herdr session's board.
+ */
+agentId?: string, 
+/**
+ * The daemon answering for the scope (older omp: its broker), while one runs.
  */
 brokerPid?: number, 
 /**
- * Live ones first, then exited and failed ones (newest first).
+ * The commands omp runs here (omp ≥ 19 `proc` units; older omp: every broker process):
+ * live ones first, then exited and failed ones (newest first).
  */
-services: Array<Service>, };
+services: Array<Service>, 
+/**
+ * omp's own units here (omp ≥ 19), to look at rather than act on: its machine services
+ * (`mcp`, `agents`, `predict`, `lsp`, …) and the processes sessions registered
+ * (`external`: eval kernels, terminals). Live ones first, then ended ones (newest first).
+ */
+ompUnits?: Array<Service>, };

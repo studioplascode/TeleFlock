@@ -10,6 +10,7 @@ const TAG_TONE: Record<TemplateTag, string> = {
   Token: "bg-warn/12 text-warn",
   "No sign-in": "bg-done/12 text-done",
   Local: "bg-review/12 text-review",
+  Remote: "bg-accent/14 text-accent-ink",
 };
 
 const TAG_HINT: Record<TemplateTag, string> = {
@@ -17,13 +18,14 @@ const TAG_HINT: Record<TemplateTag, string> = {
   Token: "Paste an access token",
   "No sign-in": "Works right away",
   Local: "Runs as a program on the host",
+  Remote: "omp connects to it; it may ask you to sign in",
 };
 
 /**
  * "✓ Added · Open" in the corner of a card whose server is already set up on the host: opens that
  * one. The card itself still adds another copy (the form says it's one).
  */
-function AddedOpen({ server, onOpen }: { server: McpServer; onOpen(s: McpServer): void }) {
+export function AddedOpen({ server, onOpen }: { server: McpServer; onOpen(s: McpServer): void }) {
   return (
     <button
       type="button"
@@ -42,11 +44,11 @@ function AddedOpen({ server, onOpen }: { server: McpServer; onOpen(s: McpServer)
   );
 }
 
-/** Popular servers as cards (curated in `templates.ts`); one the host already has offers to open it. */
-export function TemplateGrid({ servers, onPick, onOpen }: { servers: readonly McpServer[]; onPick(t: McpTemplate): void; onOpen(s: McpServer): void }) {
+/** Recommended servers as cards (curated in `templates.ts`); one the host already has offers to open it. */
+export function TemplateGrid({ servers, templates = MCP_TEMPLATES, onPick, onOpen, className }: { servers: readonly McpServer[]; templates?: readonly McpTemplate[]; onPick(t: McpTemplate): void; onOpen(s: McpServer): void; className?: string }) {
   return (
-    <div className="grid grid-cols-1 gap-2 sm:grid-cols-2">
-      {MCP_TEMPLATES.map((t) => {
+    <div className={cn("grid grid-cols-1 gap-2 sm:grid-cols-2", className)}>
+      {templates.map((t) => {
         const added = findSame(t.server, servers)[0];
         return (
           <div key={t.id} className="relative flex min-w-0">

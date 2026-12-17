@@ -36,6 +36,9 @@ pub struct SessionOpts {
     /// The device locale (`de-DE`): the language for a model that needs one when the user's
     /// choice is `auto`.
     pub locale: Option<String>,
+    /// Words the person is likely to say (the flock vocabulary, best first): a model with a
+    /// hotword vocabulary is biased towards them ([`crate::hotwords`]); others ignore them.
+    pub hotwords: Vec<String>,
 }
 
 pub(crate) enum Cmd {
@@ -70,6 +73,8 @@ impl Session {
         #[cfg(feature = "engine")]
         {
             let (store, model, language) = crate::chosen(&opts.data_dir, None, opts.locale.as_deref())?;
+            // Encoded once: every decode of the session carries them.
+            let hotwords = model.vocab.as_ref().and_then(|_| crate::hotwords::encode(&opts.hotwords)).and_then(|h| std::ffi::CString::new(h).ok());
             let mic = Arc::new(Mutex::new(Some(crate::mic::open()?)));
             let (cmd, cmd_rx) = mpsc::channel();
             sink(Event::Listening);
@@ -81,8 +86,8 @@ impl Session {
                         &held,
                         cmd_rx,
                         || crate::engine::Vad::new(&crate::vad_model(&store)?, crate::engine::DICTATION_VAD),
-                        || crate::recognizer(&store, model, language),
-                        |recognizer, audio| recognizer.decode(audio),
+                        || crate::recognizer(&store, model, language, hotwords.is_some()),
+                        |recognizer, audio| recognizer.decode(audio, hotwords.as_deref()),
                         &sink,
                     );
                     if let Err(e) = listened {

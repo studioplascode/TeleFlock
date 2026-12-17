@@ -606,4 +606,32 @@ describe("formDialog race", () => {
 		hub.answer(3, "me@example.com");
 		expect(formData(await accepted)).toEqual({ email: "me@example.com" });
 	});
+
+	test("2.10.0: a declinable form's checked option is the MCP server's default, never ★ (decide for me would pick it); the agent's ask form keeps its ★", async () => {
+		const { form } = sessionForm();
+		const omp = {
+			declinableFormDialog(_html: string, opts?: { signal?: AbortSignal }): Promise<unknown> {
+				const { promise, resolve } = Promise.withResolvers<unknown>();
+				opts?.signal?.addEventListener("abort", () => resolve("cancel"));
+				return promise;
+			},
+			formDialog(_html: string, opts?: { signal?: AbortSignal }): Promise<unknown> {
+				const { promise, resolve } = Promise.withResolvers<unknown>();
+				opts?.signal?.addEventListener("abort", () => resolve(undefined));
+				return promise;
+			},
+		};
+		const { hub, last } = hubWithFrames();
+		const elicit = raceMember(hub, "declinableFormDialog", omp.declinableFormDialog as never, omp, ["<form>…</form>", {}], fallbackApproval, kit(form));
+		await tick();
+		// The server's default still opens the select; its label carries no ★ mark.
+		expect(last()).toMatchObject({ kind: "select", title: "Session store", options: ["SQLite: one file, no new service", "Redis: shared across instances, needs ops", OTHER], initialIndex: 0, reqId: 1 });
+		hub.answer(1, DECLINE);
+		expect(await elicit).toBe("decline");
+		const ask = raceMember(hub, "formDialog", omp.formDialog as never, omp, ["<form>…</form>", {}], fallbackApproval, kit(form));
+		await tick();
+		expect(last()).toMatchObject({ kind: "select", options: ["SQLite: one file, no new service (Recommended)", "Redis: shared across instances, needs ops", OTHER], reqId: 2 });
+		hub.answer(2, undefined);
+		expect(await ask).toBeUndefined();
+	});
 });

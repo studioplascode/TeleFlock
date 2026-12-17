@@ -1,6 +1,6 @@
 import { describe, expect, test } from "bun:test";
 import type { ConnStatus } from "@/core/gen";
-import { connSummary, hostsHealth } from "./status";
+import { connSummary, hostsHealth, isPaused, phaseLabel } from "./status";
 
 describe("hostsHealth", () => {
   test("worst phase wins the orb", () => {
@@ -23,5 +23,30 @@ describe("connSummary", () => {
     expect(connSummary(err)).toBe("Error · unreachable");
     expect(connSummary({ phase: "offline", since: 0, attempt: 0 })).toBe("Offline");
     expect(connSummary(undefined)).toBe("Not connected");
+  });
+
+  test("Tailscale in TeleFlock's errors get their own short reasons", () => {
+    const err = (code: string): ConnStatus => ({ phase: "error", since: 0, attempt: 1, error: { code, message: "x", retryable: false } });
+    expect(connSummary(err("transport.tailnetNotReady"))).toBe("Error · Tailscale not ready");
+    expect(connSummary(err("transport.tailnetUnknownHost"))).toBe("Error · not on the tailnet");
+    expect(connSummary(err("transport.tailnetDial"))).toBe("Error · unreachable");
+  });
+});
+
+describe("paused hosts", () => {
+  const paused: ConnStatus = { phase: "offline", since: 0, attempt: 0, message: "Paused while TeleFlock is in the background", appTailnet: true, paused: true };
+
+  test("a host parked in the background reads Paused, not Offline", () => {
+    expect(isPaused(paused)).toBe(true);
+    expect(connSummary(paused)).toBe("Paused");
+    expect(phaseLabel(paused)).toBe("Paused");
+  });
+
+  test("other offline hosts stay Offline, whatever their message says", () => {
+    const gone: ConnStatus = { phase: "offline", since: 0, attempt: 0, message: "studio-pc is offline" };
+    expect(isPaused(gone)).toBe(false);
+    expect(phaseLabel(gone)).toBe("Offline");
+    expect(isPaused({ ...paused, paused: undefined })).toBe(false);
+    expect(phaseLabel(undefined)).toBe("Not connected");
   });
 });

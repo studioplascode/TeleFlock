@@ -1,9 +1,10 @@
-import { Check, ClipboardPaste, Copy, Download, FileUp, MoreHorizontal, Palette, Pencil, Plus, RotateCcw, Trash2 } from "lucide-react";
+import { BatteryMedium, Check, ClipboardPaste, Copy, Download, FileUp, Leaf, MoreHorizontal, Palette, Pencil, PlugZap, Plus, RotateCcw, Trash2 } from "lucide-react";
 import { useState } from "react";
 import {
   Button,
   type CustomTheme,
   cn,
+  countsAsBattery,
   Dialog,
   DialogContent,
   DropdownMenu,
@@ -12,14 +13,17 @@ import {
   DropdownMenuLabel,
   DropdownMenuSeparator,
   DropdownMenuTrigger,
+  effectivePreference,
   hasErrors,
   IconButton,
   inspectThemeCss,
   Kbd,
   nameFromFileName,
+  type PowerSnapshot,
   PRESETS,
   presetById,
   SegmentedControl,
+  Switch,
   THEME_ESCAPE_KEYS,
   type ThemeIssue,
   toast,
@@ -29,10 +33,11 @@ import {
   useThemeStore,
 } from "@/design";
 import { useSettings } from "@/core";
+import { demoPower } from "@/core/demo/power";
 import type { MotionPref, Settings } from "@/core/gen";
 import { errorHint, errorMessage } from "@/features/shell/errors";
 import { haptic } from "@/features/shell/haptics";
-import { MOTION_COPY, Row, Section } from "./parts";
+import { MOTION_COPY, Row, SAVER_NAME, Section } from "./parts";
 import { type EditorTarget, ThemeEditor } from "./ThemeEditor";
 import { MiniSpecimen, ThemeScope } from "./ThemePreview";
 import { canDownloadThemes, downloadTheme, pickThemeFile, readClipboardText, startingCss } from "./themeFiles";
@@ -305,41 +310,108 @@ function PasteBody({ draft, onImport, onClose }: { draft: { text: string; name?:
   );
 }
 
-/** The motion level, saved in app Settings (`settings.set`) and applied live. */
+/**
+ * The motion level, saved in app Settings (`settings.set`) and applied live. Where a battery is reported (`power.ts`), "Depends on power"
+ * adds a level on battery, which the battery saver may take too; the row says which source powers the device now.
+ */
 function AnimationRow() {
   const mobile = useIsMobile();
   const settings = useSettings();
-  const setMotion = useMotionPreference((s) => s.setPreference);
+  const power = useMotionPreference((s) => s.power);
+  const inForce = useMotionPreference(effectivePreference);
+  const onBattery = settings.motionOnBattery ?? null;
+  const saver = settings.motionSaver !== false;
   const update = (patch: Partial<Settings>) => {
     haptic("tick");
+    // In force at once; the saved settings follow (App's motion sync).
+    const next = { ...settings, ...patch };
+    useMotionPreference.getState().setMotion({ preference: next.motion, onBattery: next.motionOnBattery ?? null, saver: next.motionSaver !== false });
     settings.update(patch).catch((err: unknown) => {
       toast({ title: `Couldn't save settings: ${errorMessage(err)}`, description: errorHint(err), status: "error" });
     });
   };
+  const levels = MOTION_ORDER.map((m) => ({ value: m, label: MOTION_COPY[m].label }));
+  // Offered where a battery is reported; kept while switched on, so it can be switched off.
+  const offered = power?.hasBattery === true || onBattery !== null;
+  const demo = demoPower();
   return (
-    <Row
-      label="Animation"
-      wide
-      description={
-        <ul className="mt-1 flex flex-col gap-0.5">
-          {MOTION_ORDER.map((m) => (
-            <li key={m} className={cn(settings.motion === m && "text-ink-2")}>
-              <b className="font-bold">{MOTION_COPY[m].label}</b> · {MOTION_COPY[m].description}
-            </li>
-          ))}
-        </ul>
-      }
-    >
-      <SegmentedControl<MotionPref>
-        value={settings.motion}
-        onValueChange={(motion) => {
-          setMotion(motion);
-          update({ motion });
-        }}
-        options={MOTION_ORDER.map((m) => ({ value: m, label: MOTION_COPY[m].label }))}
-        aria-label="Animation"
-        fill={mobile}
-      />
-    </Row>
+    <>
+      <Row
+        label={onBattery === null ? "Animation" : "Animation, plugged in"}
+        wide
+        description={
+          <ul className="mt-1 flex flex-col gap-0.5">
+            {MOTION_ORDER.map((m) => (
+              <li key={m} className={cn(inForce === m && "text-ink-2")}>
+                <b className="font-bold">{MOTION_COPY[m].label}</b> · {MOTION_COPY[m].description}
+              </li>
+            ))}
+          </ul>
+        }
+      >
+        <SegmentedControl<MotionPref>
+          value={settings.motion}
+          onValueChange={(motion) => update({ motion })}
+          options={levels}
+          aria-label={onBattery === null ? "Animation" : "Animation while plugged in"}
+          fill={mobile}
+        />
+      </Row>
+      {offered && (
+        <Row
+          label="Depends on power"
+          description={
+            <>
+              One level while plugged in, another on battery.
+              {power?.hasBattery && (
+                <span className="mt-1 flex flex-wrap items-center gap-x-2.5 gap-y-1 text-ink-2">
+                  <span className="inline-flex items-center gap-1.5" aria-live="polite">
+                    <PowerNow power={power} saver={onBattery !== null && saver} />
+                    {onBattery !== null && <span className="text-mute">· {MOTION_COPY[inForce].label}</span>}
+                  </span>
+                  {demo && (
+                    <button type="button" onClick={() => demo.toggle()} className="rounded-xs font-bold text-accent-hi touch-hit focus-ring hover:underline">
+                      {power.onBattery ? "Plug in" : "Unplug"} (demo)
+                    </button>
+                  )}
+                </span>
+              )}
+            </>
+          }
+        >
+          <Switch
+            checked={onBattery !== null}
+            // Lively plugged in suggests Calm on battery; otherwise the same level until another is picked.
+            onCheckedChange={(on) => update({ motionOnBattery: on ? (settings.motion === "full" ? "system" : settings.motion) : undefined })}
+            label="Animation depends on power"
+          />
+        </Row>
+      )}
+      {offered && onBattery !== null && (
+        <Row label="Animation, on battery" wide description={power?.saver !== undefined && saver ? `While unplugged, and while ${SAVER_NAME} is on.` : "While unplugged."}>
+          <SegmentedControl<MotionPref> value={onBattery} onValueChange={(motionOnBattery) => update({ motionOnBattery })} options={levels} aria-label="Animation on battery" fill={mobile} />
+        </Row>
+      )}
+      {offered && onBattery !== null && power?.saver !== undefined && (
+        <Row label={`${SAVER_NAME} counts as on battery`} description={`With ${SAVER_NAME} on, the level on battery applies while plugged in too.`}>
+          <Switch checked={saver} onCheckedChange={(motionSaver) => update({ motionSaver })} label={`${SAVER_NAME} counts as on battery`} />
+        </Row>
+      )}
+    </>
+  );
+}
+
+/** What powers the device now, live: plugged in, on battery, or plugged in with the battery saver on when that counts. */
+function PowerNow({ power, saver }: { power: PowerSnapshot; saver: boolean }) {
+  const [Icon, text] = power.onBattery
+    ? [BatteryMedium, "On battery now"]
+    : countsAsBattery(power, saver)
+      ? [Leaf, `Plugged in, ${SAVER_NAME} on`]
+      : [PlugZap, "Plugged in now"];
+  return (
+    <span className="inline-flex items-center gap-1 font-bold">
+      <Icon className="size-3.5 shrink-0" aria-hidden />
+      {text}
+    </span>
   );
 }

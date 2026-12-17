@@ -89,6 +89,10 @@ pub struct CtlState {
     pub context: Option<ContextUsage>,
     #[serde(default)]
     pub leaf_id: Option<String>,
+    /// Bridge ≥ 2.10.0: how many step captions the session has. A caption is a `model_usage` entry
+    /// that does not move the leaf; the tree's labels change when it lands.
+    #[serde(default)]
+    pub tree_rev: Option<u64>,
     #[serde(default = "empty_queue")]
     pub queue: QueueInfo,
     #[serde(default)]
@@ -110,6 +114,9 @@ pub struct CtlState {
     /// named secrets and its `secrets.enabled`. Absent from older bridges.
     #[serde(default, deserialize_with = "lenient")]
     pub secret_masking: Option<tf_proto::SecretMasking>,
+    /// omp's precise mode is on (bridge ≥ 2.10.0 on omp ≥ 19.6; `SessionMeta.precise`).
+    #[serde(default)]
+    pub precise: bool,
 }
 
 impl Default for CtlState {
@@ -124,12 +131,14 @@ impl Default for CtlState {
             idle: true,
             context: None,
             leaf_id: None,
+            tree_rev: None,
             queue: empty_queue(),
             plan_review: None,
             attached: false,
             user_wait: None,
             progress: None,
             secret_masking: None,
+            precise: false,
         }
     }
 }
@@ -214,6 +223,8 @@ pub struct RoleModelsState {
     pub overlays: Vec<String>,
     /// `setRoleModels`: why the session did not switch to a changed `default` role.
     pub warning: Option<String>,
+    /// The omp model preset the session is on (bridge ≥ 2.10.0, omp ≥ 19.6.1); its roles are in `host`.
+    pub preset: Option<String>,
 }
 
 /// Data-plane features a bridge announces in `hello.caps` (bridge ≥ 2.0.0; all off before).
@@ -323,6 +334,17 @@ pub struct BridgeCaps {
     /// the other instances in the room ([`BridgeSession::mesh`], `crate::mesh`).
     #[serde(default)]
     pub mesh: bool,
+    /// Requests declined while nobody could be reached reach the model with why (2.10.0, §3.23):
+    /// `uiResponse.unreachable` ([`BridgeHandle::ui_response_unreachable`]: the result of the
+    /// bridge's own tool that asked carries it), `browserAnswer.unreachable`, and `note`
+    /// ([`BridgeHandle::note`]), TeleFlock's own message in the session.
+    #[serde(default)]
+    pub unreachable: bool,
+    /// omp's F5 mid-request (2.10.0, omp ≥ 19.5 traces its provider requests): `restartRequest`
+    /// fails the main session's or a subagent's request in flight as a stalled stream, so omp's
+    /// automatic retry sends it again ([`BridgeHandle::restart_request`], §3.22 "F5").
+    #[serde(default)]
+    pub restart_request: bool,
 }
 
 impl BridgeCaps {
@@ -552,6 +574,18 @@ pub struct FailedTails {
 #[derive(Deserialize)]
 struct Started {
     started: bool,
+}
+
+/// `restartRequest` result (2.10.0 `caps.restartRequest`).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Deserialize)]
+#[serde(rename_all = "camelCase", default)]
+pub struct RequestRestart {
+    /// A provider request was in flight. False: none was (idle, a tool runs, omp waits to retry),
+    /// so F5 is the turn's retry.
+    pub in_flight: bool,
+    /// omp fails it as a stalled stream and sends it again. False with `in_flight`: it is already
+    /// being aborted.
+    pub started: bool,
 }
 
 /// `retryRefused` result (2.3.0 `refusals`).
@@ -950,6 +984,20 @@ impl BridgeHandle {
             .await
     }
 
+    /// [`Self::ui_response`] for a dialog TeleFlock declines because nobody could be reached
+    /// (`caps.unreachable`, §3.23): the agent reads `text`, in the result of the bridge's own tool
+    /// that asked (an agent-tool approval, `request_secret`), else in a note the bridge adds once
+    /// omp took the decline (omp's own dialogs, whose results it cannot change).
+    pub async fn ui_response_unreachable(&self, session_id: &str, req_id: u64, value: Option<&str>, text: &str) -> Result<(), BridgeError> {
+        self.unit(session_id, "uiResponse", json!({ "reqId": req_id, "value": value, "unreachable": text }), QUICK).await
+    }
+
+    /// `note {text}` (`caps.unreachable`, §3.23): a message from TeleFlock the model reads, shown in
+    /// the session (omp's `sendMessage`): steered in while omp works, else a turn of its own.
+    pub async fn note(&self, session_id: &str, text: &str) -> Result<(), BridgeError> {
+        self.unit(session_id, "note", json!({ "text": text }), QUICK).await
+    }
+
     /// Subagent control, as omp's collab host does it for guests (chat steers or revives, kill
     /// aborts and tombstones).
     pub async fn agent_cmd(
@@ -1207,6 +1255,13 @@ impl BridgeHandle {
             .await
     }
 
+    /// [`Self::slash`] only while the session is idle (2.10.0 `idleOnly`): refused `busy`, before
+    /// anything is typed, while a turn runs or a message is queued. Older bridges ignore the flag.
+    pub async fn slash_when_idle(&self, session_id: &str, command: &str) -> Result<(), BridgeError> {
+        self.unit(session_id, "slash", json!({ "command": command, "idleOnly": true }), TUI)
+            .await
+    }
+
     /// Runs one of omp's quick commands (2.5.0 `shell`, `caps.shell`): `text` as typed (trimmed,
     /// `!`, `!!`, `$` or `$$` first) goes through the TUI composer as if typed + Enter. `settled`
     /// false: omp still runs it after the bridge's 15 s.
@@ -1223,6 +1278,13 @@ impl BridgeHandle {
     pub async fn retry(&self, session_id: &str, agent_id: Option<&str>) -> Result<bool, BridgeError> {
         let r: Started = self.typed(session_id, "retry", json!({ "agentId": agent_id }), TUI).await?;
         Ok(r.started)
+    }
+
+    /// omp's F5 mid-request (2.10.0 `restartRequest`): the main session's (`None`) or subagent
+    /// `agent_id`'s provider request in flight fails as a stalled stream, so omp's automatic retry
+    /// sends it again.
+    pub async fn restart_request(&self, session_id: &str, agent_id: Option<&str>) -> Result<RequestRestart, BridgeError> {
+        self.typed(session_id, "restartRequest", json!({ "agentId": agent_id }), QUICK).await
     }
 
     /// The sessions of the omp process whose last turn failed or was stopped (2.1.0 `failedTails`).
@@ -1308,7 +1370,7 @@ pub struct SecretRegistered {
 }
 
 /// How a `use_user_browser` request ends (`browserAnswer`).
-#[derive(Debug, Clone, PartialEq, Serialize)]
+#[derive(Debug, Clone, Default, PartialEq, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct BrowserVerdict {
     pub allow: bool,
@@ -1321,6 +1383,11 @@ pub struct BrowserVerdict {
     /// Not allowed because no TeleFlock app with a browser could answer (else the user said no).
     #[serde(skip_serializing_if = "std::ops::Not::not")]
     pub unavailable: bool,
+    /// With `unavailable`: no TeleFlock app was connected for decide for me's whole wait, so the
+    /// user could not be reached (2.10.0; `message` says so, and that the agent hears when the user
+    /// is back). Older bridges read `unavailable` and `message`.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub unreachable: bool,
     /// What the agent is told, in words, besides the outcome.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub message: Option<String>,

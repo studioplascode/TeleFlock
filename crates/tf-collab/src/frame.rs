@@ -235,6 +235,12 @@ fn lenient_media<'de, D: serde::Deserializer<'de>>(d: D) -> Result<Vec<String>, 
     })
 }
 
+/// A select's `approval` mark: anything but `false` / `null` / absent marks it (a shape this hostd
+/// cannot read included), so an unreadable mark never lets an approval pass for a question.
+fn lenient_flag<'de, D: serde::Deserializer<'de>>(d: D) -> Result<bool, D::Error> {
+    Ok(!matches!(Option::<Value>::deserialize(d)?, None | Some(Value::Null) | Some(Value::Bool(false))))
+}
+
 /// An editor's `secret`: what the bridge says about it, or bare (`true`, a shape this hostd cannot
 /// read): never lost, so an unreadable one never shows its answer in the clear.
 fn lenient_secret<'de, D: serde::Deserializer<'de>>(d: D) -> Result<Option<tf_proto::SecretAsk>, D::Error> {
@@ -277,6 +283,11 @@ pub enum UiRequestFrame {
         /// 2.9.0: the pictures `about` and the card's content name as `media:<n>`.
         #[serde(default, deserialize_with = "lenient_media", skip_serializing_if = "Vec::is_empty")]
         media: Vec<String>,
+        /// omp's permission mark (`approval: true`): a tool approval, omp's collab-aware permission
+        /// selects (its collab mirroring; the bridge ≥ 2.10.0 too) and, omp ≥ 19.5.1, any select
+        /// opened with the `approval` dialog option. Such a select is an approval, whatever it reads.
+        #[serde(default, deserialize_with = "lenient_flag", skip_serializing_if = "std::ops::Not::not")]
+        approval: bool,
     },
     Editor {
         req_id: u64,

@@ -41,9 +41,9 @@ interface Form {
   autoAnswer?: AutoAnswer;
   catchUp: boolean;
   enabled: boolean;
-  /** Hosts before 0.9.11: its one trigger, a schedule. */
+  /** Hosts before 0.10.0: its one trigger, a schedule. */
   schedule: ScheduleDraft;
-  /** Hosts ≥ 0.9.11 (`AutomationList.triggerKinds`): what starts it; empty = only Run now. */
+  /** Hosts ≥ 0.10.0 (`AutomationList.triggerKinds`): what starts it; empty = only Run now. */
   triggers: TriggerDraft[];
 }
 
@@ -89,7 +89,7 @@ export function initialForm(a: Automation | undefined): Form {
  * host has decide for me; only such a host gets the runs' own policy. `takesRoles` = its tf-hostd
  * takes the runs' own roles. `modes` = it knows worktree modes (`AutomationList.worktreeModes`, hosts
  * ≥ 0.9.7): it gets `worktreeMode`; older hosts get `worktree` alone, as they always did. `triggers` = it
- * knows triggers (`AutomationList.triggerKinds`, hosts ≥ 0.9.11): it gets `triggers`, and `schedule` the
+ * knows triggers (`AutomationList.triggerKinds`, hosts ≥ 0.10.0): it gets `triggers`, and `schedule` the
  * first schedule's cron (or ""); older hosts get the schedule alone.
  */
 export function automationDraft(form: Form, id: string | undefined, decides: boolean, takesRoles = true, modes = true, triggers = false): AutomationDraft {
@@ -116,11 +116,11 @@ export function automationDraft(form: Form, id: string | undefined, decides: boo
 type FieldKey = "name" | "cwd" | "prompt" | "schedule" | "triggers" | "roles";
 
 /** How tf-hostd's messages about a trigger begin (`store::check_trigger`, `store::validate`, `resolve_repos`). */
-const TRIGGER_ERROR = /^(GitHub trigger: |The schedule `|Give the schedule trigger |Pick a date and time for the one-time run|Its one-time run is past)/;
+const TRIGGER_ERROR = /^(GitHub trigger: |GitLab trigger: |The schedule `|Give the schedule trigger |Pick a date and time for the one-time run|Its one-time run is past)/;
 
 /**
  * The field a save error is about (tf-hostd's `store::validate` messages), shown under it; else null (the footer).
- * `triggers`: the host has triggers (≥ 0.9.11): its trigger messages, told by how they begin, go under the Triggers
+ * `triggers`: the host has triggers (≥ 0.10.0): its trigger messages, told by how they begin, go under the Triggers
  * section; there is no Schedule field to take the rest.
  */
 export function errorField(message: string, triggers = false): FieldKey | null {
@@ -199,7 +199,7 @@ function inRepo(cwd: string, repoRoot: string): boolean {
 }
 
 /**
- * What the picked mode does with this automation's worktrees: each run's branch (a GitHub event's run's too), its own
+ * What the picked mode does with this automation's worktrees: each run's branch (a GitHub or GitLab event's run's too), its own
  * worktree (as saved, made when saving, by its next run when saved paused, or anew in another repository), or that its
  * own worktree stays when it switches away.
  */
@@ -240,13 +240,23 @@ function WhereNote({ form, automation, home }: { form: Form; automation?: Automa
       <>
         {form.mode === "perRun" && <>Each run gets branch {code(`automation/${slug}-<yyyymmdd-hhmm>`)}, kept after the run: Cleanup lists them with this automation. </>}
         {form.mode === "perRun" && form.triggers.some((t) => t.kind === "github") && (
-          <>A GitHub event's run gets {code(`automation/${slug}-pr123-<yyyymmdd-hhmm>`)} (issue45, release-v1-2-0), forked from a pull request's own branch unless it comes from a fork. </>
+          <>
+            A GitHub event's run gets {code(`automation/${slug}-pr123-<yyyymmdd-hhmm>`)} (issue45, release-v1-2-0), forked from a pull request's own branch on the
+            folder's remote of its repository unless it comes from a fork.{" "}
+          </>
         )}
+        {form.mode === "perRun" && form.triggers.some((t) => t.kind === "gitlab") && (
+          <>
+            A GitLab event's run gets {code(`automation/${slug}-mr12-<yyyymmdd-hhmm>`)} (issue45, release-v1-2-0), forked from a merge request's own branch on the
+            folder's remote of its project unless it comes from a fork.{" "}
+          </>
+        )}
+        {form.mode === "inPlace" && <>Runs share the folder: while the last run's agent still works, a new run (an event's too) is skipped, never started beside it. </>}
         {own && <>Its own worktree {code(own.branch, own.path)} stays (Cleanup lists it with this automation); switching back uses it again.</>}
       </>
     );
   }
-  return form.mode === "inPlace" && !own ? null : <p className="text-xs text-mute">{note}</p>;
+  return <p className="text-xs text-mute">{note}</p>;
 }
 
 export interface AutomationEditorProps {
@@ -257,7 +267,7 @@ export interface AutomationEditorProps {
   timezone?: string;
   /** The worktree modes the host runs automations in (`AutomationList.worktreeModes`; absent before 0.9.7). */
   worktreeModes?: readonly AutomationWorktreeMode[];
-  /** The trigger kinds the host offers (`AutomationList.triggerKinds`; absent before 0.9.11: a schedule alone). */
+  /** The trigger kinds the host offers (`AutomationList.triggerKinds`; absent before 0.10.0: a schedule alone). */
   triggerKinds?: readonly AutomationTriggerKind[];
   /** How to fire an automation's API trigger on the host (`AutomationList.fireCommand`). */
   fireCommand?: string;
@@ -285,7 +295,7 @@ export function AutomationEditor({ hostId, automation, timezone, worktreeModes, 
     setError(null);
   };
 
-  // Hosts ≥ 0.9.11 take triggers (a Triggers section); older ones a schedule alone, previewed here.
+  // Hosts ≥ 0.10.0 take triggers (a Triggers section); older ones a schedule alone, previewed here.
   const withTriggers = triggerKinds !== undefined;
   const cron = scheduleToCron(form.schedule);
   const preview = useSchedulePreview(hostId, cron, open && !withTriggers);
@@ -293,11 +303,12 @@ export function AutomationEditor({ hostId, automation, timezone, worktreeModes, 
   const triggersBlocked = withTriggers ? triggersProblem(form.triggers, form.enabled, Date.now()) : null;
   const kindsUsed = withTriggers ? [...new Set(form.triggers.map((t) => t.kind))] : (["schedule"] as AutomationTriggerKind[]);
   const timed = kindsUsed.includes("schedule") || kindsUsed.includes("once");
-  const catchUpAbout = !kindsUsed.includes("github")
+  const forges = [kindsUsed.includes("github") && "GitHub", kindsUsed.includes("gitlab") && "GitLab"].filter((x) => x !== false).join(" or ");
+  const catchUpAbout = !forges
     ? "Run once when the host comes back after missing a run"
     : timed
-      ? "When the host comes back: one run for the missed schedule, one for each GitHub event it missed"
-      : "When the host comes back, run for each GitHub event it missed";
+      ? `When the host comes back: one run for the missed schedule, one for each ${forges} event it missed`
+      : `When the host comes back, run for each ${forges} event it missed`;
   const enabledAbout = !form.enabled ? "Paused: only Run now starts it" : withTriggers ? (startsOn(kindsUsed) ?? "No triggers: only Run now starts it") : "Runs on schedule";
 
   const catalog = useModelCatalog(hostId);
@@ -482,6 +493,7 @@ export function AutomationEditor({ hostId, automation, timezone, worktreeModes, 
                 active={open}
                 touched={touched}
                 error={fieldError("triggers")}
+                watches={automation?.watches}
               />
             </Section>
           ) : (

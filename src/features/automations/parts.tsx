@@ -1,4 +1,4 @@
-import { ArrowUpCircle, CalendarClock, CircleAlert, CircleCheck, CircleDot, FolderOpen, GitBranch, GitBranchPlus, GitPullRequest, Globe2, Repeat, Server, Tag, Webhook } from "lucide-react";
+import { ArrowUpCircle, CalendarClock, CircleAlert, CircleCheck, CircleDot, FolderOpen, GitBranch, GitBranchPlus, GitMerge, GitPullRequest, Globe2, Repeat, Server, Tag, Webhook } from "lucide-react";
 import type { ReactNode } from "react";
 import { navigate, useHostState } from "@/core";
 import type { AutomationRun, AutomationScheduler, AutomationTriggerKind, AutomationWorktreeMode, GithubEvent } from "@/core/gen";
@@ -9,8 +9,8 @@ import { RUN_STATUS, TRIGGER_LABEL, formatWhen } from "./format";
 /** Each worktree mode's icon: a fresh branch, its own branch, the folder. */
 export const MODE_ICON: Record<AutomationWorktreeMode, ReactNode> = { perRun: <GitBranchPlus />, dedicated: <GitBranch />, inPlace: <FolderOpen /> };
 
-/** Each trigger kind's icon, and a GitHub trigger's by its event. */
-export const TRIGGER_ICON: Record<AutomationTriggerKind, ReactNode> = { schedule: <Repeat />, once: <CalendarClock />, github: <GitPullRequest />, api: <Webhook /> };
+/** Each trigger kind's icon, and a GitHub (GitLab) trigger's by its event. */
+export const TRIGGER_ICON: Record<AutomationTriggerKind, ReactNode> = { schedule: <Repeat />, once: <CalendarClock />, github: <GitPullRequest />, gitlab: <GitMerge />, api: <Webhook /> };
 export const EVENT_ICON: Record<GithubEvent, ReactNode> = { pullRequest: <GitPullRequest />, issue: <CircleDot />, release: <Tag /> };
 
 /**

@@ -46,6 +46,11 @@ export interface QuickAnswerProps {
   mobile?: boolean;
   /** Offer "Chat about this" when the ask allows it (off on dense surfaces; the session has it). */
   chat?: boolean;
+  /**
+   * The agent's suggested replies (`Agent.replies`, §6.31) instead of its pending request: a Review
+   * card's chips while the host is not sure the message waits (a sure one is `needs` already).
+   */
+  replies?: boolean;
   onAnswered?: () => void;
   className?: string;
 }
@@ -61,7 +66,7 @@ export interface QuickAnswerProps {
  */
 export function QuickAnswer(props: QuickAnswerProps) {
   const secret = useAgent(props.agentKey)?.needs?.secret;
-  return secret ? <SecretQuickAnswer agentKey={props.agentKey} mobile={props.mobile} onAnswered={props.onAnswered} /> : <QuickAnswerControls {...props} />;
+  return secret && !props.replies ? <SecretQuickAnswer agentKey={props.agentKey} mobile={props.mobile} onAnswered={props.onAnswered} /> : <QuickAnswerControls {...props} />;
 }
 
 function QuickAnswerControls({
@@ -73,10 +78,12 @@ function QuickAnswerControls({
   hotkeys = false,
   mobile = false,
   chat = true,
+  replies = false,
   onAnswered,
   className,
 }: QuickAnswerProps) {
-  const needs = useAgent(agentKey)?.needs;
+  const agent = useAgent(agentKey);
+  const needs = replies ? agent?.replies?.ask : agent?.needs;
   const requestId = needs?.requestId ?? "";
   const live = !!needs?.answerable && requestId !== "";
   const step = needs?.step;
@@ -98,6 +105,8 @@ function QuickAnswerControls({
   // Dictation into "Other…", tidied by Rambler when it is on (Settings → Dictation).
   const ramble = useRamblerDictation({
     hostId: parseAgentKey(agentKey).hostId,
+    // The asking agent's flock vocabulary biases the speech recognizer and goes to Rambler.
+    target: parseAgentKey(agentKey),
     ...(needs?.title ? { about: `Agent question: ${needs.title}` } : {}),
     text: otherText,
     setText: setOtherText,

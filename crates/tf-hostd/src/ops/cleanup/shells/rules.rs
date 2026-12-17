@@ -15,9 +15,9 @@
 //! 5. no input or output for the threshold, counting time the host was awake. Unknown counts as
 //!    recent.
 //!
-//! herdr closes a primary checkout's linked worktree workspaces together with it, so closing the
-//! last pane of a workspace that leads such a group would take the group down: of a group
-//! leader's panes at least one always stays.
+//! The last pane of a repository's main checkout closes like any other: its workspace closes
+//! alone, never with the linked worktree workspaces herdr groups under it
+//! (`ops::workspace::close::close_pane`).
 
 use std::collections::{HashMap, HashSet};
 use std::path::Path;
@@ -25,7 +25,6 @@ use std::path::Path;
 use tf_proto::{Agent, Millis, Workspace};
 
 use crate::herdr_health::idle::{is_shell, runs_jobs_inside};
-use crate::state::parked::leads_worktree_group;
 use crate::state::persist::ParkedRecord;
 
 /// Why a pane is not an idle shell (or not closed).
@@ -35,7 +34,6 @@ pub enum Keep {
     WorkspaceAgent,
     Attached,
     OnScreen,
-    LeadsGroup,
     Unknown,
     NotShell,
     Busy,
@@ -51,7 +49,6 @@ impl Keep {
             Keep::WorkspaceAgent => "its workspace has an agent (running, done or ended)",
             Keep::Attached => "a TeleFlock terminal shows it",
             Keep::OnScreen => "it is in herdr's focused workspace while a herdr window is open",
-            Keep::LeadsGroup => "it is the last pane of a workspace that linked worktrees are grouped under: closing it would close them all",
             Keep::Unknown => "what runs in it can't be told",
             Keep::NotShell => "it runs a program, not a shell",
             Keep::Busy => "a command runs in it",
@@ -81,8 +78,6 @@ pub struct WorkspaceFacts {
     pub cwd: String,
     /// An agent runs in one of its panes, or a parked or ended card belongs to it.
     pub agent: bool,
-    /// Linked worktree workspaces are grouped under it (herdr closes them with it).
-    pub leads_group: bool,
     /// herdr's focused workspace while a herdr window is (or may be) open.
     pub on_screen: bool,
     /// In tab order.
@@ -141,7 +136,6 @@ pub fn facts(workspaces: &[Workspace], agents: &[Agent], parked: &[ParkedRecord]
                 label: ws.label.clone(),
                 cwd: ws.cwd.clone(),
                 agent: panes.iter().any(|p| p.agent) || live.iter().any(|a| a.workspace_id == ws.id) || parked.iter().any(|r| holds(r, ws)),
-                leads_group: leads_worktree_group(ws, workspaces),
                 on_screen: herdr_window && focused,
                 panes,
             }
@@ -166,7 +160,7 @@ pub fn screen(ws: &WorkspaceFacts, pane: &PaneFacts) -> Result<(), Keep> {
     Ok(())
 }
 
-/// One pane's verdict, without the group rule: `Ok(idle since)`.
+/// One pane's verdict: `Ok(idle since)`.
 pub fn verdict(ws: &WorkspaceFacts, pane: &PaneFacts, probe: Option<&Probe>, now: Millis, minutes: u32) -> Result<Millis, Keep> {
     screen(ws, pane)?;
     let p = probe.ok_or(Keep::Unknown)?;
@@ -195,30 +189,12 @@ pub fn verdict(ws: &WorkspaceFacts, pane: &PaneFacts, probe: Option<&Probe>, now
     Ok(since)
 }
 
-/// Every pane's verdict, `(workspace index, pane index, verdict)`. Of a group leader whose panes
-/// are all idle shells, the first stays (closing them all would close the group).
+/// Every pane's verdict, `(workspace index, pane index, verdict)`.
 pub fn assess(all: &[WorkspaceFacts], probes: &HashMap<String, Probe>, now: Millis, minutes: u32) -> Vec<(usize, usize, Result<Millis, Keep>)> {
-    let mut out = Vec::new();
-    for (wi, ws) in all.iter().enumerate() {
-        let start = out.len();
-        for (pi, pane) in ws.panes.iter().enumerate() {
-            out.push((wi, pi, verdict(ws, pane, probes.get(&pane.id), now, minutes)));
-        }
-        if ws.leads_group && !ws.panes.is_empty() && out[start..].iter().all(|(_, _, v)| v.is_ok()) {
-            out[start].2 = Err(Keep::LeadsGroup);
-        }
-    }
-    out
-}
-
-/// Right before closing one pane: its verdict, and not the last pane (`panes_left`, as herdr
-/// counts its workspace's panes now) of a group leader.
-pub fn close_check(ws: &WorkspaceFacts, pane: &PaneFacts, probe: Option<&Probe>, now: Millis, minutes: u32, panes_left: usize) -> Result<Millis, Keep> {
-    let since = verdict(ws, pane, probe, now, minutes)?;
-    if ws.leads_group && panes_left <= 1 {
-        return Err(Keep::LeadsGroup);
-    }
-    Ok(since)
+    all.iter()
+        .enumerate()
+        .flat_map(|(wi, ws)| ws.panes.iter().enumerate().map(move |(pi, pane)| (wi, pi, verdict(ws, pane, probes.get(&pane.id), now, minutes))))
+        .collect()
 }
 
 #[cfg(test)]
@@ -384,30 +360,21 @@ mod tests {
         assert!(one("bash").is_ok());
     }
 
+    /// `main · bash`: the last shell of a main checkout that linked worktrees are grouped under is
+    /// an idle shell like any other (its workspace closes alone, `close::close_pane`); a worktree
+    /// whose agent runs keeps only its own workspace.
     #[test]
-    fn a_group_leader_keeps_a_pane() {
-        // `w1` is the primary checkout that the linked worktree `w2` is grouped under.
+    fn a_main_checkouts_last_shell_is_an_idle_shell_too() {
         let workspaces = [
             ws("w1", "/r/ordista", &[("w1:p1", None)], None),
             ws("w2", "/r/ordista-wt", &[("w2:p1", None)], Some("w1")),
-            ws("w3", "/r/two", &[("w3:p1", None), ("w3:p2", None)], None),
-            ws("w4", "/r/two-wt", &[("w4:p1", Some("omp-4"))], Some("w3")),
+            ws("w3", "/r/ordista-wt2", &[("w3:p1", Some("omp-3"))], Some("w1")),
         ];
-        let all = facts(&workspaces, &[agent("omp-4", "w4:p1", "w4", "omp")], &[], &HashSet::new(), false);
-        assert!(all[0].leads_group && !all[1].leads_group && all[2].leads_group);
-        let p = probes(&["w1:p1", "w2:p1", "w3:p1", "w3:p2"], idle_shell());
+        let all = facts(&workspaces, &[agent("omp-3", "w3:p1", "w3", "omp")], &[], &HashSet::new(), false);
+        let p = probes(&["w1:p1", "w2:p1", "w3:p1"], idle_shell());
         let v = verdicts(&all, &p, DAY);
-        assert_eq!(v[0].1, Err(Keep::LeadsGroup));
-        // The linked worktree's own shell closes only its workspace.
-        assert!(v[1].1.is_ok());
-        // Of two idle shells one goes, the other keeps the workspace (and its group) open.
-        assert_eq!(v[2].1, Err(Keep::LeadsGroup));
-        assert!(v[3].1.is_ok());
-        // Right before closing, herdr's count decides.
-        let (w3, p2) = (&all[2], &all[2].panes[1]);
-        assert!(close_check(w3, p2, p.get("w3:p2"), NOW, DAY, 2).is_ok());
-        assert_eq!(close_check(w3, p2, p.get("w3:p2"), NOW, DAY, 1), Err(Keep::LeadsGroup));
-        assert!(close_check(&all[1], &all[1].panes[0], p.get("w2:p1"), NOW, DAY, 1).is_ok());
+        assert!(v[0].1.is_ok() && v[1].1.is_ok(), "{v:?}");
+        assert_eq!(v[2].1, Err(Keep::Agent));
     }
 
     #[test]

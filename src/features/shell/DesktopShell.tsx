@@ -4,7 +4,7 @@ import { useUi } from "@/core";
 import { NotificationBell } from "@/features/notify/NotificationCenter";
 import { Sidebar } from "./Sidebar";
 import { SplitFrame } from "./SplitView";
-import { GlobalHeartbeat, HostPill, NeedsCounter, SearchField } from "./TitleBarParts";
+import { GlobalHeartbeat, HostLoad, HostPill, NeedsCounter, SearchField } from "./TitleBarParts";
 import { ViewStage } from "./ViewStage";
 
 /**
@@ -20,6 +20,7 @@ export function DesktopShell() {
         subtitle={
           <span className="flex items-center gap-3">
             <HostPill />
+            <HostLoad />
             <GlobalHeartbeat className="hidden lg:flex" />
           </span>
         }

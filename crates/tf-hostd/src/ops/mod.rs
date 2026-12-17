@@ -27,6 +27,7 @@ pub mod automation;
 pub mod chat;
 pub mod cleanup;
 pub mod digest;
+pub mod subagent_digest;
 pub mod fs;
 pub mod gh;
 pub mod gh_auth;
@@ -39,8 +40,12 @@ pub mod limits;
 pub mod mcp;
 pub mod moves;
 pub mod omp_config;
+pub mod omp_recommend;
 pub mod plugins;
+pub mod pulls;
+pub mod refs;
 pub mod roles;
+pub mod rules;
 pub mod services;
 pub mod search;
 pub mod secrets;
@@ -49,6 +54,7 @@ pub mod term;
 pub mod tools;
 pub mod upload;
 pub mod usage;
+pub mod vocabulary;
 pub mod workspace;
 pub mod worktree;
 pub mod wrapped;
@@ -133,8 +139,12 @@ impl Ctx {
         let health = crate::herdr_health::begin(&ctx).await;
         tools::follow(&ctx);
         crate::priority::follow(&ctx);
+        // TeleFlock's recommended omp settings: `HostInfo.ompRecommendations` (§3.10).
+        omp_recommend::follow(&ctx);
         upload::start(&daemon.paths, daemon.shutdown.child_token());
         crate::autoanswer::start_session(&ctx);
+        // Suggested replies and follow-ups (§3.42): before the board's first build.
+        crate::replies::start_session(&ctx);
         crate::state::start(&ctx).await;
         // Restarts, idle updates, `HostInfo.herdrHealth`.
         health.spawn();
@@ -209,12 +219,18 @@ pub async fn dispatch(ctx: &Arc<Ctx>, req: HostMethod, client: &ClientHandle) ->
         "fs" => fs::handle(ctx, req, client).await,
         "git" => git::handle(ctx, req, client).await,
         "gh" => gh::handle(ctx, req, client).await,
+        "glab" => crate::forge::glab_auth::handle(ctx, req).await,
         "term" => term::handle(ctx, req, client).await,
         "host" => host::handle(ctx, req, client).await,
         "omp" => omp_config::handle(ctx, req, client).await,
         "skills" | "plugins" => plugins::handle(ctx, req).await,
+        "rules" => rules::handle(ctx, req).await,
         "automation" => automation::handle(ctx, req, client).await,
         "fanout" => crate::bestof::handle(ctx, req).await,
+        "pulls" => pulls::handle(ctx, req, client).await,
+        "prFeedback" => crate::prfeedback::handle(ctx, req, client).await,
+        "radar" => crate::radar::handle(ctx, req).await,
+        "forge" => refs::handle(req).await,
         "cleanup" => cleanup::handle(ctx, req, client).await,
         "ai" => ai::handle(ctx, req, client).await,
         "upload" => upload::handle(ctx, req, client).await,

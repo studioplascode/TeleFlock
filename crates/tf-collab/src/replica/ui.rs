@@ -219,7 +219,7 @@ fn map(frame: &UiRequestFrame, call: &RequestCall, now: Millis) -> (UiRequest, N
             };
             (req, needs)
         }
-        UiRequestFrame::Select { title, options, help_text, .. } => {
+        UiRequestFrame::Select { title, options, help_text, approval, .. } => {
             if let Some(mapped) = cfg_approval(&id, title, options, call_id.clone(), now) {
                 return mapped;
             }
@@ -292,6 +292,8 @@ fn map(frame: &UiRequestFrame, call: &RequestCall, now: Millis) -> (UiRequest, N
                 };
                 return (req, needs);
             }
+            // An approval is omp's (or an extension's), never a running ask's: no "Agent said".
+            let context = if *approval { None } else { context };
             let allow_other = options.iter().any(|o| o.label() == OTHER_LABEL);
             let allow_chat = options.iter().any(|o| o.label() == CHAT_LABEL);
             let multi = is_checkbox(frame);
@@ -311,8 +313,9 @@ fn map(frame: &UiRequestFrame, call: &RequestCall, now: Millis) -> (UiRequest, N
                         id: o.label().to_owned(),
                         label: label.to_owned(),
                         description: o.description().map(str::to_owned),
-                        recommended: marked || call.recommended == Some(i),
-                        tone: OptionTone::Neutral,
+                        // An approval is never an ask call's question.
+                        recommended: marked || (!approval && call.recommended == Some(i)),
+                        tone: if *approval && label.starts_with("Deny") { OptionTone::Danger } else { OptionTone::Neutral },
                     }
                 })
                 .collect();
@@ -343,8 +346,16 @@ fn map(frame: &UiRequestFrame, call: &RequestCall, now: Millis) -> (UiRequest, N
             // A plain Yes / No select is a confirmation (omp's `showHookConfirm`, the bridge's
             // `confirm`, the report_tool_issue consent): nothing in it is ★, decide for me never takes it.
             let confirm = !ask && opts.len() == 2 && opts[0].id == "Yes" && opts[1].id == "No";
+            // omp's permission mark (`approval`) makes any select an approval: decide for me never
+            // answers it (★ or not), only declines it once nobody could be reached.
             let needs = NeedsYou {
-                kind: if confirm { NeedsKind::Confirm } else { NeedsKind::Ask },
+                kind: if *approval {
+                    NeedsKind::Approval
+                } else if confirm {
+                    NeedsKind::Confirm
+                } else {
+                    NeedsKind::Ask
+                },
                 request_id: Some(id),
                 since: now,
                 title: if ask { "Question".into() } else if confirm { "Confirm".into() } else { "Choose".into() },
@@ -358,7 +369,7 @@ fn map(frame: &UiRequestFrame, call: &RequestCall, now: Millis) -> (UiRequest, N
                 answerable: true,
                 // A confirmation is omp's (or an extension's), not the agent asking: no "Agent said"
                 // (the app would otherwise show the end of the last assistant message, maybe a turn old).
-                context: if confirm { Some(context.unwrap_or_default()) } else { context },
+                context: if confirm || *approval { Some(context.unwrap_or_default()) } else { context },
                 step,
                 browser: false,
                 secret: None,
@@ -754,6 +765,7 @@ mod tests {
             about: None,
             card: None,
             media: vec![],
+            approval: false,
         }
     }
 
@@ -971,6 +983,7 @@ mod tests {
             about: None,
             card: None,
             media: vec![],
+            approval: true,
         };
         ui.request(&f, &RequestCall { call_id: Some("call_1".into()), ..no_call() }, 10);
         let n = ui.needs(true).unwrap();
@@ -997,7 +1010,42 @@ mod tests {
             about: None,
             card: None,
             media: vec![],
+            approval: false,
         }
+    }
+
+    #[test]
+    fn an_approval_flagged_select_is_an_approval_whatever_it_reads() {
+        // omp's permission mark (omp ≥ 19.5.1's `approval` dialog option, its collab-aware
+        // permission selects; bridge 2.10.0): an extension's select whose ★ reads like an ask.
+        let flagged = |req_id: u64, title: &str, labels: &[&str]| {
+            let mut f = select(req_id, title, labels);
+            let UiRequestFrame::Select { approval, .. } = &mut f else { unreachable!() };
+            *approval = true;
+            f
+        };
+        let mut ui = UiState::default();
+        let call = RequestCall { call_id: Some("ask_1".into()), recommended: Some(1), context: Some("I'll deploy next.".into()) };
+        ui.request(&flagged(2, "Deploy to production?\nPushes main to prod.", &["Deploy (Recommended)", "Not now", "Deny"]), &call, 0);
+        let n = ui.needs(true).unwrap();
+        assert_eq!(n.kind, NeedsKind::Approval);
+        assert_eq!((n.question.as_str(), n.detail.as_deref()), ("Deploy to production?", Some("Pushes main to prod.")));
+        // omp's own mark stays a highlight; a running ask's `recommended` never applies; no "Agent said".
+        assert_eq!(n.options.iter().filter(|o| o.recommended).map(|o| o.id.as_str()).collect::<Vec<_>>(), ["Deploy (Recommended)"]);
+        assert_eq!(n.options.iter().map(|o| o.tone).collect::<Vec<_>>(), [OptionTone::Neutral, OptionTone::Neutral, OptionTone::Danger]);
+        assert_eq!(n.context.as_deref(), Some(""));
+        assert_eq!(ui.answer("2", &answer(&["Not now"], None)).unwrap()[0].value.as_deref(), Some("Not now"));
+        // omp's report_tool_issue consent (a permission Yes / No) is an approval, not a confirmation.
+        let mut ui = UiState::default();
+        ui.request(&flagged(3, "Report this tool issue?", &["Yes", "No"]), &no_call(), 0);
+        assert_eq!(ui.needs(true).unwrap().kind, NeedsKind::Approval);
+        // Unflagged, the same selects are an ask (its ★ decide for me may pick) and a confirmation.
+        let mut ui = UiState::default();
+        ui.request(&select(4, "Deploy to production?\nPushes main to prod.", &["Deploy (Recommended)", "Not now", "Deny"]), &no_call(), 0);
+        assert_eq!(ui.needs(true).unwrap().kind, NeedsKind::Ask);
+        let mut ui = UiState::default();
+        ui.request(&select(5, "Report this tool issue?", &["Yes", "No"]), &no_call(), 0);
+        assert_eq!(ui.needs(true).unwrap().kind, NeedsKind::Confirm);
     }
 
     #[test]

@@ -15,49 +15,50 @@ import { OMP_PAGES, VIEWS } from "@/features/shell/vocab";
 import { QuickCaptureSettings } from "@/features/capture/QuickCaptureSettings";
 import { HostAlerts } from "@/features/notify/HostAlerts";
 import { AutoAnswerSettings } from "@/features/autoAnswer/HostDefaults";
+import { PrFeedbackSettings } from "@/features/prFeedback/PrFeedbackSettings";
 import { RefusalFallbackSettings } from "@/features/refusal/RefusalSettings";
 import { RecordingsSettings } from "@/features/recording/RecordingsSettings";
 import { BrowserSettings } from "@/features/browser/BrowserSettings";
 import { DictationSettings } from "@/features/dictation/DictationSettings";
+import { RepliesSetting } from "@/features/replies/RepliesSetting";
+import { RadarSettings } from "@/features/radar/IgnoreSettings";
 import { AgentToolsSettings } from "./AgentTools";
 import { Appearance } from "./Appearance";
 import { MutedAgents } from "./MutedAgents";
 import { AutoResumeSettings } from "./AutoResume";
+import { FreshOmpSettings } from "./FreshOmp";
 import { IdleShellsSettings } from "./IdleShells";
+import { HOST_ALERTS_ID, KeepPostedRows } from "./KeepPosted";
 import { ModelPresets } from "./ModelPresets";
 import { CommitInput, Row, Section, THINKING, useModels } from "./parts";
 import { PresenceRows } from "./PresenceRows";
+import { TailnetSettings } from "./TailnetSettings";
 import { Templates } from "./Templates";
 import { Updates } from "./Updates";
 
 type PermState = "granted" | "denied" | "prompt" | "prompt-with-rationale";
 
 const PERM_COPY: Record<PermState, string> = {
-  granted: "Granted. Needs-you alerts can reach you while the app is closed.",
-  prompt: "Not granted yet. Android needs your permission to show needs-you alerts.",
+  granted: "Granted. Agents' alerts show as notifications; with Keep me posted on, also while TeleFlock is closed.",
+  prompt: "Not granted yet. Android needs your permission to show agents' alerts.",
   "prompt-with-rationale": "Not granted. Without it, agents that need you can't alert you.",
   denied: "Blocked for TeleFlock. Grant opens Android's notification settings.",
 };
 
-function AndroidRows() {
+function NotificationPermissionRow() {
   const [perm, setPerm] = useState<PermState | null>(null);
-  const [battery, setBattery] = useState<boolean | null>(null);
   useEffect(() => {
+    // Also coming back from Android's settings screen: pick up what the user changed there.
     const refresh = () => {
+      if (document.visibilityState !== "visible") return;
       invoke<{ postNotification: PermState }>("plugin:teleflock-android|notification_permission").then(
         (r) => setPerm(r.postNotification),
         () => setPerm(null),
       );
-      invoke<{ ignoringOptimizations: boolean }>("plugin:teleflock-android|battery_status").then(
-        (r) => setBattery(r.ignoringOptimizations),
-        () => setBattery(null),
-      );
     };
-    // Coming back from Android's settings screen: pick up what the user changed there.
-    const onVisible = () => document.visibilityState === "visible" && refresh();
     refresh();
-    document.addEventListener("visibilitychange", onVisible);
-    return () => document.removeEventListener("visibilitychange", onVisible);
+    document.addEventListener("visibilitychange", refresh);
+    return () => document.removeEventListener("visibilitychange", refresh);
   }, []);
   return (
     <>
@@ -84,26 +85,6 @@ function AndroidRows() {
                 Grant
               </Button>
             </span>
-          )}
-        </Row>
-      )}
-      {battery !== null && (
-        <Row label="Battery optimisation" description={battery ? "TeleFlock may run in the background without being killed." : "Android may stop the background connection. Exempt TeleFlock for reliable alerts."}>
-          {battery ? (
-            <span className="text-sm font-bold text-done">Exempt</span>
-          ) : (
-            <Button
-              size="sm"
-              variant="secondary"
-              onClick={() =>
-                invoke("plugin:teleflock-android|request_ignore_battery_optimizations").then(
-                  () => invoke<{ ignoringOptimizations: boolean }>("plugin:teleflock-android|battery_status").then((r) => setBattery(r.ignoringOptimizations)),
-                  (err: unknown) => toast({ title: `Couldn't open the setting: ${errorMessage(err)}`, status: "error" }),
-                )
-              }
-            >
-              Exempt
-            </Button>
           )}
         </Row>
       )}
@@ -171,6 +152,7 @@ export function SettingsView() {
           >
             <Switch checked={aiNaming} onCheckedChange={setAiNaming} label="AI naming" />
           </Row>
+          <RepliesSetting />
         </Section>
 
         <DictationSettings index={1} />
@@ -237,12 +219,14 @@ export function SettingsView() {
               </Button>
             </Row>
           )}
-          {isTauri() && isAndroid && <AndroidRows />}
+          {isTauri() && isAndroid && <NotificationPermissionRow />}
         </Section>
 
         <MutedAgents index={2} />
 
-        <HostAlerts index={2} />
+        <div id={HOST_ALERTS_ID} className="scroll-mt-4 max-md:scroll-mt-16">
+          <HostAlerts index={2} />
+        </div>
 
         <Section index={2} icon={<Bot />} title="New agents" description="Defaults for agents you start from TeleFlock, and what Mark done does to them.">
           <Row label="Model" htmlFor="tf-default-model" wide>
@@ -303,13 +287,18 @@ export function SettingsView() {
 
         <AutoResumeSettings index={3} />
 
+        <FreshOmpSettings index={3} />
+
         <RefusalFallbackSettings index={3} />
 
         <AgentToolsSettings index={3} />
 
         <AutoAnswerSettings index={3} />
 
+        <PrFeedbackSettings index={3} />
+
         <IdleShellsSettings index={3} />
+        <RadarSettings index={3} />
 
         <Section index={3} icon={<SquareTerminal />} title="Terminal">
           <Row label="Font size" description={<span className="font-mono" style={{ fontSize: settings.terminalFontSize }}>~/teleflock $ herdr agent list</span>}>
@@ -335,11 +324,7 @@ export function SettingsView() {
           <Row label="Device name" description="Shown to other clients as the author of prompts you send." htmlFor="tf-device-name" wide>
             <CommitInput id="tf-device-name" value={settings.deviceName} onCommit={(deviceName) => update({ deviceName: deviceName.trim() || settings.deviceName })} className="w-56" />
           </Row>
-          {(isAndroid || info?.capabilities.keepAlive) && (
-            <Row label="Stay connected in the background" description="Keeps host connections alive in a foreground service so needs-you alerts arrive while the app is closed.">
-              <Switch checked={settings.keepAlive} onCheckedChange={(keepAlive) => update({ keepAlive })} label="Stay connected in the background" />
-            </Row>
-          )}
+          <KeepPostedRows update={update} />
           {!mobile && (
             <Row label="Keyboard shortcuts" description={<>Press <Kbd>?</Kbd> anywhere.</>}>
               <Button size="sm" variant="secondary" icon={<Keyboard />} onClick={() => openDialog({ kind: "shortcuts" })}>
@@ -348,6 +333,8 @@ export function SettingsView() {
             </Row>
           )}
         </Section>
+
+        <TailnetSettings index={4} />
 
         <QuickCaptureSettings index={4} />
 

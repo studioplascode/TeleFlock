@@ -1,5 +1,5 @@
 import { AnimatePresence, motion } from "motion/react";
-import { ArrowUp, Check, ClipboardList, Cpu, Goal, Layers, LayoutTemplate, Lock, Mic, MicOff, Paperclip, Slash, SlidersHorizontal, Sparkles, Split, X } from "lucide-react";
+import { ArrowUp, Check, ClipboardList, Cpu, Goal, Hash, Layers, LayoutTemplate, Lock, Mic, MicOff, Paperclip, Slash, SlidersHorizontal, Sparkles, Split, X } from "lucide-react";
 import { type ClipboardEvent, type DragEvent, forwardRef, type KeyboardEvent, useImperativeHandle, useMemo, useRef, useState } from "react";
 import { type DraftImage, useAiNaming, useAiSuggestion, useCore, useDraft, useDraftImages, useHosts, useSettings } from "@/core";
 import { attachImages, dragHasFiles, splitAttachments, transferFiles } from "@/core/clipboardImages";
@@ -19,6 +19,7 @@ import { useModelCatalog } from "@/features/workspace/shared/AgentFields";
 import { ResponsiveDialog } from "@/features/workspace/shared/ResponsiveDialog";
 import { templateSummary } from "@/features/workspace/shared/templates";
 import { useRamblerDictation } from "@/features/dictation/useRamblerDictation";
+import { rememberTerms } from "@/features/dictation/vocabulary";
 import { PasteChips, PasteMenu } from "@/features/session/composer/PasteChips";
 import { isSlashDraft } from "@/features/session/composer/slash";
 import { useSlashPalette } from "@/features/session/composer/SlashPalette";
@@ -26,6 +27,10 @@ import { usePasteAttach } from "@/features/session/composer/usePasteAttach";
 import { useUndoHistory } from "@/features/session/composer/useUndoHistory";
 import { ACTIONS } from "@/features/shell/vocab";
 import { UploadChips } from "@/features/session/composer/UploadChips";
+import { useComposerRefs } from "@/features/refs/ComposerRefs";
+import { useFolderRefScope } from "@/features/refs/scope";
+import { isChatRepo } from "@/core/chats";
+import { type DispatchIssue, dispatchIssue } from "./issues";
 import { type FirstCommand, firstCommand, NEW_AGENT_OFFER, useNewAgentCommands } from "./commands";
 import { MAX_TASK_IMAGES } from "./images";
 import { type DispatchOptions, suggestDispatchName } from "./store";
@@ -58,7 +63,9 @@ export interface DispatchComposerProps {
    * agent runs (`command`; the text as typed); false = refused (the draft stays). The composer clears
    * itself and keeps focus.
    */
-  onSend(prompt: string, images: readonly DraftImage[], uploads: readonly string[], command?: FirstCommand): boolean;
+  onSend(prompt: string, images: readonly DraftImage[], uploads: readonly string[], command?: FirstCommand, issues?: DispatchIssue[]): boolean;
+  /** Issues checked in the `#` picker: start one task per issue (`note`: the rest of the draft, for each). */
+  onIssues?(issues: DispatchIssue[], note: string): void;
   /** Why sending is impossible right now (no repo, host offline); disables the composer. */
   disabledReason?: string | null;
   /** Present for a repository thread: the "Fan out" button beside Send (desktop; phones show it under the composer, `DispatchView`) hands the task to the Fan out dialog. */
@@ -79,7 +86,7 @@ export interface DispatchComposerProps {
  * button (desktop), "Fan out" (`onFanOut`) hands the task to the Fan out dialog instead.
  */
 export const DispatchComposer = forwardRef<DispatchComposerHandle, DispatchComposerProps>(function DispatchComposer(
-  { hostId, repo, folder = false, draftKey, uploadHost, options, onOptionsChange, onSend, disabledReason, onFanOut, placeholder, mobile },
+  { hostId, repo, folder = false, draftKey, uploadHost, options, onOptionsChange, onSend, onIssues, disabledReason, onFanOut, placeholder, mobile },
   ref,
 ) {
   const [text, setText, clearText] = useDraft(draftKey);
@@ -100,12 +107,30 @@ export const DispatchComposer = forwardRef<DispatchComposerHandle, DispatchCompo
   const disabled = !!disabledReason;
   // Dictation, tidied into a task by a model on the target host when Rambler is on (Settings → Dictation).
   const about = rambleAbout(repo, folder);
-  const ramble = useRamblerDictation({ ...(hostId ? { hostId } : {}), ...(about ? { about } : {}), text, setText, field: ta, mobile });
+  // The repository's words (its files and changes) bias the speech recognizer and go to Rambler.
+  const target = hostId && repo && about ? { hostId, cwd: repo } : undefined;
+  const ramble = useRamblerDictation({ ...(hostId ? { hostId } : {}), ...(about ? { about } : {}), ...(target ? { target } : {}), text, setText, field: ta, mobile });
   const dictation = ramble.dictation;
   const canSend = !disabled && (!!text.trim() || images.length > 0 || uploads.length > 0);
   // The `/` palette: omp's commands a new agent can run, and the folder's skills, prompt templates and extension commands.
   const known = useNewAgentCommands(hostId, repo);
   const palette = useSlashPalette({ custom: known.commands, setText, ta, mobile, offer: NEW_AGENT_OFFER, badge: (c) => (c.source === "omp" || c.source === "teleflock" ? null : c.source) });
+  // `#142` in the repository: chips under the text, their cards, the `#` picker (features/refs); checked issues start a task each.
+  const shownText = dictation.listening && dictation.interim ? `${text}${text && !text.endsWith(" ") ? " " : ""}${dictation.interim}` : text;
+  const refScope = useFolderRefScope(hostId, repo && !folder && !isChatRepo(repo) ? repo : null);
+  const refs = useComposerRefs({
+    scope: refScope,
+    text: shownText,
+    ta,
+    setText,
+    mobile,
+    message: true,
+    picker: onIssues && refScope ? { onStart: (items, at, note) => onIssues(items.map((i) => dispatchIssue(i, at, refScope)), note) } : undefined,
+  });
+  /** The issues the task names (resolved `#142`): their text goes with it. */
+  const issuesOf = (t: string): DispatchIssue[] =>
+    refs.repo && refScope ? refs.resolved(t).flatMap((i) => (i.kind === "issue" && refs.repo ? [dispatchIssue(i, refs.repo, refScope)] : [])) : [];
+  const named = isSlashDraft(text) ? [] : issuesOf(text);
   // Ctrl+Z / Ctrl+Shift+Z over every edit, the palette's and paste chips' included; the palette follows an undo, a paste's menu closes.
   const undo = useUndoHistory({
     key: draftKey,
@@ -114,7 +139,8 @@ export const DispatchComposer = forwardRef<DispatchComposerHandle, DispatchCompo
     ta,
     onRestore: (value, caret) => {
       paste.close();
-      palette.update(value, caret);
+      if (palette.update(value, caret)) refs.picker.close();
+      else refs.picker.update(value, caret);
     },
   });
   // Judged on what was typed, as the session composer judges it; a message with attachments is a prompt.
@@ -151,7 +177,8 @@ export const DispatchComposer = forwardRef<DispatchComposerHandle, DispatchCompo
       toast({ title: command.title, description: command.description, status: "error" });
       return;
     }
-    if (!onSend(prepared.text.trim(), sent, sentUploads, command?.command)) return;
+    if (!onSend(prepared.text.trim(), sent, sentUploads, command?.command, command ? undefined : issuesOf(prepared.text))) return;
+    rememberTerms(prepared.text);
     clearText();
     undo.reset("");
     paste.sent(prepared.carried);
@@ -194,7 +221,7 @@ export const DispatchComposer = forwardRef<DispatchComposerHandle, DispatchCompo
   };
 
   const onKeyDown = (e: KeyboardEvent<HTMLTextAreaElement>) => {
-    if (e.nativeEvent.isComposing || undo.onKeyDown(e) || paste.onKeyDown(e) || palette.onKeyDown(e) || e.key !== "Enter") return;
+    if (e.nativeEvent.isComposing || undo.onKeyDown(e) || paste.onKeyDown(e) || palette.onKeyDown(e) || refs.picker.onKeyDown(e) || e.key !== "Enter") return;
     if ((!mobile && !e.shiftKey && !e.altKey) || e.ctrlKey || e.metaKey) {
       e.preventDefault();
       void send();
@@ -213,7 +240,7 @@ export const DispatchComposer = forwardRef<DispatchComposerHandle, DispatchCompo
       onDragLeave={() => setDragging(false)}
       onDrop={onDrop}
     >
-      <AnimatePresence>{!paste.menu && palette.element}</AnimatePresence>
+      <AnimatePresence>{!paste.menu && (palette.element ?? refs.picker.element)}</AnimatePresence>
       <AnimatePresence>{paste.menu && <PasteMenu key="paste" paste={paste} mobile={mobile} />}</AnimatePresence>
       {images.length > 0 && (
         <div className="flex gap-2 overflow-x-auto px-3 pt-1 pb-2" aria-label="Attached images">
@@ -237,6 +264,15 @@ export const DispatchComposer = forwardRef<DispatchComposerHandle, DispatchCompo
       <UploadChips uploads={uploads} onRemove={(id) => removeDraftUpload(draftKey, id)} onRetry={(id) => retryUploads([id])} mobile={mobile} className={cn("px-3 pb-2", images.length > 0 ? "pt-0" : "pt-1")} />
       <PasteChips paste={paste} mobile={mobile} className={cn("px-3 pb-2", images.length > 0 || uploads.length > 0 ? "pt-0" : "pt-1")} />
       {ramble.panel}
+      {named.length > 0 && !palette.open && !refs.picker.open && (
+        <p role="status" className="flex min-w-0 items-start gap-1.5 px-3 pb-2 text-2xs font-semibold text-mute">
+          <Hash className="mt-px size-3 shrink-0" />
+          <span className="min-w-0 truncate">
+            {named.map((i) => i.id).join(", ")} · {named.length === 1 ? "its" : "their"} text and comments go with the task
+            {named.length === 1 ? `, named after it` : ""}
+          </span>
+        </p>
+      )}
       {routed && !palette.open && (
         <p role="status" className={cn("flex min-w-0 items-start gap-1.5 px-3 pb-2 text-2xs font-semibold", routed.ok ? "text-mute" : "text-error")}>
           <Slash className="mt-px size-3 shrink-0" />
@@ -257,20 +293,41 @@ export const DispatchComposer = forwardRef<DispatchComposerHandle, DispatchCompo
       <Textarea
         ref={ta}
         data-own-undo=""
-        value={dictation.listening && dictation.interim ? `${text}${text && !text.endsWith(" ") ? " " : ""}${dictation.interim}` : text}
+        value={shownText}
+        backdrop={
+          <>
+            {refs.backdrop}
+            {ramble.marks.backdrop}
+          </>
+        }
+        onPointerMove={(e) => {
+          refs.pointer.onPointerMove(e);
+          ramble.marks.pointer.onPointerMove(e);
+        }}
+        onPointerLeave={() => {
+          refs.pointer.onPointerLeave();
+          ramble.marks.pointer.onPointerLeave();
+        }}
+        onPointerUp={(e) => {
+          refs.pointer.onPointerUp(e);
+          ramble.marks.pointer.onPointerUp(e);
+        }}
         onChange={(e) => {
           const r = paste.change(e.target.value, e.target.selectionStart ?? e.target.value.length, (e.nativeEvent as InputEvent).isComposing === true);
-          palette.update(r.text, r.caret);
+          if (palette.update(r.text, r.caret)) refs.picker.close();
+          else refs.picker.update(r.text, r.caret);
         }}
         onSelect={(e) => {
           undo.onSelect(e.currentTarget);
           paste.onSelect(e.currentTarget);
+          if (refs.picker.open || e.currentTarget.value.includes("#")) refs.picker.update(e.currentTarget.value, e.currentTarget.selectionStart ?? e.currentTarget.value.length);
         }}
         onCopy={(e) => paste.onCopy(e)}
         onCut={(e) => paste.onCopy(e, true)}
         onBlur={() =>
           window.setTimeout(() => {
             palette.close();
+            refs.picker.close();
             if (document.activeElement !== ta.current) paste.close();
           }, 120)
         }
@@ -408,7 +465,9 @@ function OptionsPopover({ hostId, options, onChange, mobile }: { hostId?: string
 
   const modelOptions = useMemo<SelectOption[]>(() => {
     const defaultRole = mainSelector(DEFAULT, hostRoles, options.roleModels);
-    const opts: SelectOption[] = [{ value: DEFAULT, label: "Host default", hint: defaultRole ? selectorLabel(models, defaultRole) : "omp's default role", icon: <Sparkles /> }];
+    // omp ≥ 19.6.1: new sessions start on the host's default model preset, whose roles `catalog.roles` already are.
+    const onPreset = catalog?.preset ? ` · preset ${catalog.preset}` : "";
+    const opts: SelectOption[] = [{ value: DEFAULT, label: "Host default", hint: `${defaultRole ? selectorLabel(models, defaultRole) : "omp's default role"}${onPreset}`, icon: <Sparkles /> }];
     for (const r of mainRoles(hostRoles, options.roleModels)) {
       const can = takesRoles || demo;
       opts.push({
@@ -422,7 +481,7 @@ function OptionsPopover({ hostId, options, onChange, mobile }: { hostId?: string
     for (const m of models) opts.push({ value: `${m.provider}/${m.id}`, label: m.label ?? m.id, hint: m.provider });
     if (options.model !== DEFAULT && !opts.some((o) => o.value === options.model)) opts.push({ value: options.model, label: options.model });
     return opts;
-  }, [models, hostRoles, options.roleModels, options.model, takesRoles, demo]);
+  }, [models, hostRoles, options.roleModels, options.model, takesRoles, demo, catalog?.preset]);
   // The levels of the model the choice runs (a role's, the host default's), `max` and `auto` included where it has them.
   const levels = thinkingChoices(models, mainSelector(options.model, hostRoles, options.roleModels));
   const thinking = options.thinking === DEFAULT || levels.includes(options.thinking) ? options.thinking : DEFAULT;

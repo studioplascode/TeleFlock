@@ -294,6 +294,8 @@ function structureOf(version: string, dirs: Map<string, string | undefined>): W.
 
 interface TeleFlock extends W.TeleFlockSide {
   imports: W.OmpImport[];
+  /** tf-hostd's sources, for its `--json` call sites once omp's command names are known. */
+  hostdSources: W.SourceFile[];
 }
 
 function readTeleFlock(): TeleFlock {
@@ -313,7 +315,27 @@ function readTeleFlock(): TeleFlock {
     imports: W.extractOmpImports(host),
     uses: W.usesOf(host),
     commandLines: W.ompCommandLines(hostdSources),
+    hostdSources,
   };
+}
+
+/** What one version declares behind each JSON output tf-hostd parses (`W.JSON_OUTPUTS`), by command. */
+function jsonShapes(dirs: Map<string, string | undefined>): Record<string, W.JsonShape> {
+  const read = (pkg: string, file: string) => {
+    const dir = dirs.get(pkg);
+    const path = dir && join(dir, file);
+    return path && isFile(path) ? readFileSync(path, "utf8") : undefined;
+  };
+  return Object.fromEntries(
+    W.JSON_OUTPUTS.map((o) => {
+      const types = W.typeClosure(o.types ?? [], read);
+      const printed = (o.printers ?? []).map((p) => {
+        const source = read(p.package ?? MAIN, p.file);
+        return { name: p.name, decls: source === undefined ? undefined : W.printedShapes(source, p.package ? `${p.package}/${p.file}` : p.file, p.name) };
+      });
+      return [o.command, { decls: [...types.decls, ...printed.flatMap((p) => p.decls ?? [])], missing: [...types.missing, ...printed.filter((p) => !p.decls).map((p) => p.name)] }];
+    }),
+  );
 }
 
 // ── TeleFlock's omp imports against a tree ──
@@ -518,6 +540,8 @@ async function main(): Promise<void> {
   requireBabel7();
   const teleflock = readTeleFlock();
   const importedNames = new Set(teleflock.imports.map((i) => i.specifier.split("/")[1] ?? "").filter(Boolean));
+  // A package declaring JSON tf-hostd parses is read in both trees too.
+  for (const o of W.JSON_OUTPUTS) for (const r of [...(o.types ?? []), ...(o.printers ?? [])]) importedNames.add(r.package ?? MAIN);
   const imported = [...importedNames].filter((n) => !PACKAGES.some((p) => p.name === n));
   // A package host/ imports is read in both trees, to check its modules.
   const uses: PackageUse[] = [...PACKAGES.map((p) => (importedNames.has(p.name) ? { ...p, sources: true } : p)), ...imported.map((name) => ({ name, changelog: false, sources: true }))];
@@ -577,6 +601,9 @@ async function main(): Promise<void> {
   const releases = agentMeta
     ? W.sortVersions([...agentMeta.versions.keys()].filter((v) => W.inRange(v, since, to))).reverse()
     : [...new Set(changelogs.find((c) => c.package === MAIN)?.releases.map((r) => r.version) ?? [])];
+  const ompCommands = new Set([...Object.keys(before.areas), ...Object.keys(after.areas)].filter((k) => k.startsWith("omp ")).map((k) => k.slice(4)));
+  const shapesBefore = jsonShapes(dirsBefore);
+  const json: W.JsonInput = { outputs: W.JSON_OUTPUTS, before: shapesBefore, after: since === to ? shapesBefore : jsonShapes(dirsAfter), calls: W.ompJsonCalls(teleflock.hostdSources, ompCommands) };
   const report = W.buildReport({
     meta: {
       since,
@@ -595,6 +622,7 @@ async function main(): Promise<void> {
     teleflock,
     imports,
     signatures,
+    json,
   });
   report.meta.elapsedMs = Math.round(performance.now() - started);
   const output = args.json ? `${JSON.stringify(report, null, 2)}\n` : W.renderMarkdown(report);

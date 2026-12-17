@@ -4,10 +4,15 @@ import type { McpServerDraft } from "./McpServerDraft";
 
 export type McpTestParams = { cwd?: string, name: string, 
 /**
- * Which saved definition (`server` absent) or whose stored secrets fill masked values of
- * `server`.
+ * Which saved definition (`server` absent), or the scope of `previous_name`.
  */
 scope?: McpScope, 
+/**
+ * Editing: the saved server (its name in `scope` before this edit) whose stored secrets
+ * fill masked values of `server`. Absent: a new server, whose draft may hold no masked
+ * value (hosts ≥ 0.10.0; older ones filled them from the server named `name`).
+ */
+previousName?: string, 
 /**
  * An unsaved definition to try (absent: the saved one).
  */

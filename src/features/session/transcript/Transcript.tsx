@@ -13,7 +13,8 @@ import { type TranscriptFind, useFindPainter } from "../find/painter";
 import { FindScopeCtx } from "../find/reveal";
 import { useSessionUi } from "../state";
 import { arrivedSince, type ListMark } from "./arrivals";
-import { estimateRowHeight, initialScrollOffset } from "./estimate";
+import { estimateRowHeight, heldEstimates, initialScrollOffset } from "./estimate";
+import { domView, prepended, ScrollKeeper } from "./keeper";
 import { EmptyTranscript } from "./FreshStart";
 import { lastMessage, type MessageKind, messageKind, nearestMessage, type ReadingRows, readingRows, sameMessage, type StepDir, stepMessage } from "./lastMessage";
 import { LimitRunRow } from "./LimitRunRow";
@@ -39,6 +40,8 @@ const JUMP_SETTLE_MS = 1000;
 const JUMP_ENDERS = ["wheel", "touchstart", "pointerdown", "keydown"] as const;
 /** A page of earlier rows that brought nothing in by then ends the step waiting for it (rows that came are in by the next frame). */
 const PAGE_SETTLE_MS = 1000;
+/** The virtualiser corrects no scroll position itself: the keeper (./keeper) does, every one. */
+const NO_ADJUST = () => false;
 
 /** The message steppers, left to right: the agent's (its rows sit left), then the prompts (theirs sit right). */
 const STEP_KINDS: readonly MessageKind[] = ["assistant", "user"];
@@ -268,7 +271,14 @@ export function TranscriptLog({
   const [loadingOlder, setLoadingOlder] = useState(false);
   // The same for handlers: a second page must not start before the first one's rows are in.
   const loadingRef = useRef(false);
-  const anchor = useRef<{ id: string; delta: number } | null>(null);
+  // The scroll keeper (./keeper): holds what the reader looks at still while rows change size.
+  const keeper = useRef<ScrollKeeper<Element> | null>(null);
+  // The first row as the previous render had it: an older page that came in moved it down.
+  const firstId = useRef(ids[0]);
+  // Where the last scroll event left the list: the next one moved it down from there or not.
+  const lastTop = useRef(0);
+  const gapRef = useRef(ROW_GAP);
+  gapRef.current = dense ? ROW_GAP_DENSE : ROW_GAP;
   // Count 0, not ids.length: a transcript mounting with rows already loaded lands at the bottom instantly.
   const lastShown = useRef<ListMark>({ count: 0, lastId: undefined, view });
   const glideRaf = useRef(0);
@@ -297,10 +307,17 @@ export function TranscriptLog({
   const loadOlderRef = useRef(onLoadOlder);
   loadOlderRef.current = onLoadOlder;
 
+  // Each row keeps its first estimate (`heldEstimates`): one measured at exactly its estimate stays
+  // where it was measured while its content changes (a streaming message's estimate jumped a line
+  // and moved the rows below it, the message unchanged on screen). New ones for a new density.
+  const held = useMemo(() => new Map<string, number>(), [dense]);
+  const estimate = useMemo(
+    () => heldEstimates(held, ids, (i) => (estimateSize ? estimateSize(i) : estimateRowHeight(items?.[i], dense))),
+    [held, ids, items, dense, estimateSize],
+  );
+  const initialHeight = typeof window === "undefined" ? 800 : window.innerHeight;
   // Stable while the rows are: a new getItemKey makes the virtualizer re-measure every row (O(n))
   // on each render, which scrolling a long transcript does dozens of times a second.
-  const estimate = useCallback((i: number) => (estimateSize ? estimateSize(i) : estimateRowHeight(items?.[i], dense)), [items, dense, estimateSize]);
-  const initialHeight = typeof window === "undefined" ? 800 : window.innerHeight;
   const itemKey = useCallback((i: number) => ids[i] ?? i, [ids]);
   const virtualizer = useVirtualizer({
     count: ids.length,
@@ -318,7 +335,47 @@ export function TranscriptLog({
     // Scrolling re-renders with React's normal batching instead of flushSync inside every scroll
     // event: rows entering view mount once per frame, not once per event (overscan covers the edge).
     useFlushSync: false,
+    // Rows' places and the list's height go straight to the DOM as rows are measured, in the frame
+    // the keeper corrects the scroll position in (a render after it painted one frame with the
+    // correction and the old places: the view jumped by the change and back).
+    directDomUpdates: true,
+    directDomUpdatesMode: "position",
+    onChange: () => keeper.current?.keep(),
   });
+  virtualizer.shouldAdjustScrollPositionOnItemSizeChange = NO_ADJUST;
+  // An older page came in above: the rows the reader is on sit lower by its height. The virtualiser
+  // renders around their new place, not around the old scroll position (now the page's first rows),
+  // and the keeper scrolls down with them once they are in.
+  const paged = prepended(firstId.current, ids);
+  firstId.current = ids[0];
+  if (paged > 0 && virtualizer.scrollOffset !== null) {
+    virtualizer.getTotalSize(); // lays out this render's rows
+    const places = virtualizer.measurementsCache;
+    virtualizer.scrollOffset += (places[paged]?.start ?? 0) - (places[0]?.start ?? 0);
+  }
+  const listNode = useCallback(
+    (node: HTMLDivElement | null) => {
+      listRef.current = node;
+      virtualizer.containerRef(node);
+    },
+    [virtualizer],
+  );
+
+  // The keeper from the first layout on, and a look after every render (rows in or out, a page above),
+  // after the virtualiser has placed the rows.
+  useLayoutEffect(() => {
+    const el = scrollRef.current;
+    const content = contentRef.current;
+    if (!el || !content) return;
+    keeper.current = new ScrollKeeper(
+      domView(el, content, () => listRef.current, () => gapRef.current),
+      () => stick.current,
+    );
+    return () => {
+      keeper.current = null;
+    };
+  }, []);
+  useLayoutEffect(() => keeper.current?.keep());
 
   const setStick = (v: boolean) => {
     stick.current = v;
@@ -340,11 +397,17 @@ export function TranscriptLog({
     },
   });
 
+  // The list scrolling itself (`write`), with the keeper's corrections up to then and its probes after.
+  const scrollList = (write: () => void) => (keeper.current ? keeper.current.scroll(write) : write());
+
   const toBottom = (smooth = false) => {
     const el = scrollRef.current;
     if (!el) return;
     if (smooth) el.scrollTo({ top: el.scrollHeight, behavior: "smooth" });
-    else el.scrollTop = el.scrollHeight;
+    else
+      scrollList(() => {
+        el.scrollTop = el.scrollHeight;
+      });
   };
 
   // Follow the bottom with an eased glide instead of snapping on every streamed line, so text
@@ -359,22 +422,30 @@ export function TranscriptLog({
       const gap = el.scrollHeight - el.clientHeight - el.scrollTop;
       if (gap <= 0.5) return;
       if (gap > GLIDE_MAX_PX || !settledRef.current || document.documentElement.dataset.motion === "reduced") {
-        el.scrollTop = el.scrollHeight;
+        toBottom();
         return;
       }
-      el.scrollTop += Math.max(1, gap * 0.2);
+      scrollList(() => {
+        el.scrollTop += Math.max(1, gap * 0.2);
+      });
       glideRaf.current = requestAnimationFrame(step);
     };
     glideRaf.current = requestAnimationFrame(step);
   };
 
-  // Follow growth (new rows, streaming text, rows measuring) and viewport shrink (ask card,
-  // queue chips, keyboard) while stuck to the bottom.
+  // Follow growth (new rows, streaming text, rows measuring) while stuck to the bottom. A view that
+  // got shorter or taller (ask card, queue chips, keyboard) keeps the last row on its bottom in the
+  // same frame; scrolled up, what the reader looks at stays (the keeper).
   useEffect(() => {
     const content = contentRef.current;
     const viewport = scrollRef.current;
     if (!content || !viewport) return;
+    let height = viewport.clientHeight;
     const ro = new ResizeObserver(() => {
+      keeper.current?.keep();
+      const resized = viewport.clientHeight !== height;
+      height = viewport.clientHeight;
+      if (stick.current && resized) toBottom();
       if (stick.current) glide();
       else locate();
     });
@@ -391,17 +462,6 @@ export function TranscriptLog({
   useLayoutEffect(() => {
     const prev = lastShown.current;
     lastShown.current = { count: ids.length, lastId: ids[ids.length - 1], view };
-    const a = anchor.current;
-    if (a) {
-      // Prepend: keep the previously first-visible row exactly where it was.
-      const idx = ids.indexOf(a.id);
-      anchor.current = null;
-      if (idx > 0 && scrollRef.current) {
-        const [offset] = virtualizer.getOffsetForIndex(idx, "start") ?? [0];
-        scrollRef.current.scrollTop = offset + a.delta;
-        return;
-      }
-    }
     if (stick.current) {
       // First paint of a session lands at the bottom instantly; later rows glide in.
       if (prev.count === 0) toBottom();
@@ -527,7 +587,9 @@ export function TranscriptLog({
     const place = (row: HTMLElement) => {
       const to = Math.max(0, Math.min(el.scrollHeight - el.clientHeight, el.scrollTop + row.getBoundingClientRect().top - el.getBoundingClientRect().top - JUMP_TOP_PX));
       if (Math.abs(to - el.scrollTop) <= 1) return false;
-      el.scrollTop = to;
+      scrollList(() => {
+        el.scrollTop = to;
+      });
       return true;
     };
     const row = rowEl();
@@ -562,16 +624,14 @@ export function TranscriptLog({
     };
   }, []);
 
-  // Pages earlier rows in above without moving the view: the first row on screen keeps its place
-  // (the `[ids]` layout effect puts it back). One page at a time.
+  // Pages earlier rows in above without moving the view: whatever the reader looks at when they come
+  // in (they may have scrolled meanwhile, rows may have come in below) keeps its place (the keeper).
+  // One page at a time.
   const pageOlder = () => {
     const el = scrollRef.current;
     const load = loadOlderRef.current;
     const top = idsRef.current[0];
     if (!el || !load || loadingRef.current || top == null) return;
-    const first = virtualizer.getVirtualItems().find((v) => v.end > el.scrollTop);
-    const id = first ? idsRef.current[first.index] : undefined;
-    if (first && id) anchor.current = { id, delta: el.scrollTop - first.start };
     loadingRef.current = true;
     setLoadingOlder(true);
     void load()
@@ -660,13 +720,22 @@ export function TranscriptLog({
     // eslint-disable-next-line react-hooks/exhaustive-deps -- reads refs only
   }, [stepKeys]);
 
-  // Unsticking is driven by user input (wheel, touch, keys, scrollbar) only: the virtualizer moves
-  // scrollTop on its own while rows measure, which would read as the user scrolling up.
+  // Unsticking is driven by user input (wheel, touch, keys, scrollbar) only: the list moves scrollTop
+  // on its own while rows change size (the keeper) and while it follows (the glide).
   const onScroll = () => {
     const el = scrollRef.current;
     if (!el) return;
+    const k = keeper.current;
+    const top = el.scrollTop;
+    const reader = !k?.own(top);
+    const down = top > lastTop.current + 0.5;
+    k?.keep(true);
+    lastTop.current = el.scrollTop;
+    // Only the reader scrolling down to the bottom follows it again: not the list's own scroll (a
+    // correction, the glide still running when they let go, whose event lands after the release),
+    // nor a scroll up that stays near the bottom.
     const fromBottom = el.scrollHeight - el.scrollTop - el.clientHeight;
-    if (fromBottom <= STICK_PX && !stick.current) setStick(true);
+    if (fromBottom <= STICK_PX && !stick.current && reader && down) setStick(true);
     if (el.scrollTop < LOAD_OLDER_PX && hasMore) pageOlder();
     locate();
   };
@@ -704,7 +773,8 @@ export function TranscriptLog({
           if (el && el.scrollHeight - el.scrollTop - el.clientHeight > STICK_PX && stick.current) setStick(false);
         }}
         className={cn(
-          "min-h-0 flex-1 overflow-y-auto overscroll-contain [scrollbar-gutter:stable]",
+          // No scroll anchoring of the browser's own: the keeper is the list's one correction.
+          "min-h-0 flex-1 overflow-y-auto overscroll-contain [overflow-anchor:none] [scrollbar-gutter:stable]",
           dense ? "[-webkit-mask-image:linear-gradient(transparent,#000_20px)]" : "[-webkit-mask-image:linear-gradient(transparent,#000_28px)]",
         )}
         role="log"
@@ -724,7 +794,8 @@ export function TranscriptLog({
           ) : ids.length === 0 ? (
             empty
           ) : (
-            <div ref={listRef} className="relative w-full" style={{ height: virtualizer.getTotalSize() }}>
+            // Its height and the rows' places come from the virtualiser, straight to the DOM.
+            <div ref={listNode} className="relative w-full">
               {visible.map((v) => {
                 const id = ids[v.index];
                 if (!id) return null;
@@ -736,7 +807,6 @@ export function TranscriptLog({
                     data-find-active={find?.active?.id === id || undefined}
                     ref={virtualizer.measureElement}
                     className="absolute top-0 left-0 w-full [contain:layout_style]"
-                    style={{ transform: `translateY(${v.start}px)` }}
                   >
                     {renderRow(id, ids[v.index - 1], ids[v.index + 1], gutter > 0)}
                   </div>
@@ -882,25 +952,29 @@ function WorkingFooter({ agentKey, lastId }: { agentKey: string; lastId: string 
     ((last.kind === "assistant" && last.streaming) || (last.kind === "thinking" && last.streaming) || (last.kind === "tool" && (last.status === "running" || last.status === "pending")));
   const show = running && !lastLive;
   const since = agent?.omp?.turnStartedAt ?? agent?.stateSince ?? Date.now();
+  // Its room stays while the agent runs, the heartbeat fading in and out of it: a footer that came and
+  // went with every streamed reply and tool call moved the whole transcript under the reader.
+  if (!running) return null;
   return (
-    <AnimatePresence>
-      {show && (
-        <motion.div
-          initial={{ opacity: 0, y: 6 }}
-          animate={{ opacity: 1, y: 0 }}
-          exit={{ opacity: 0 }}
-          className="flex items-center gap-2.5 pt-3 pl-[var(--tf-gutter,38px)] text-xs font-semibold text-mute"
-          aria-live="polite"
-        >
-          <span data-status="running" className="relative grid size-5 place-items-center">
-            <span className="tf-loop absolute inset-0 animate-breathe rounded-full bg-accent/25 [--tf-breath:2.8s]" />
-            <StatusOrb status="running" activity="calm" size={8} label={null} />
-          </span>
-          <Shimmer>{agent?.live.thinking ? "Thinking" : agent?.live.line ? agent.live.line : "Working"}…</Shimmer>
-          <Elapsed since={since} className="text-mute-2 tabular" />
-        </motion.div>
-      )}
-    </AnimatePresence>
+    <div className="h-8 pt-3 pl-[var(--tf-gutter,38px)]" aria-live="polite">
+      <AnimatePresence>
+        {show && (
+          <motion.div
+            initial={{ opacity: 0, y: 6 }}
+            animate={{ opacity: 1, y: 0 }}
+            exit={{ opacity: 0 }}
+            className="flex h-5 min-w-0 items-center gap-2.5 overflow-hidden text-xs leading-5 font-semibold whitespace-nowrap text-mute"
+          >
+            <span data-status="running" className="relative grid size-5 shrink-0 place-items-center">
+              <span className="tf-loop absolute inset-0 animate-breathe rounded-full bg-accent/25 [--tf-breath:2.8s]" />
+              <StatusOrb status="running" activity="calm" size={8} label={null} />
+            </span>
+            <Shimmer className="min-w-0 truncate">{agent?.live.thinking ? "Thinking" : agent?.live.line ? agent.live.line : "Working"}…</Shimmer>
+            <Elapsed since={since} className="shrink-0 text-mute-2 tabular" />
+          </motion.div>
+        )}
+      </AnimatePresence>
+    </div>
   );
 }
 

@@ -23,7 +23,10 @@ impl Engine {                                 // Clone (Arc inside)
     pub fn emit(&self, ev: AppEvent);                                         // inject (OpenAgent, AnswerNext)
     pub async fn notification_action(&self, host_id: &str, notification_id: &str,
                                      action_id: Option<&str>, reply: Option<String>) -> Result<(), ApiError>;
-    pub fn resume(&self, why: Resume);        // Focus (desktop) | Foreground | Network (Android)
+    pub fn resume(&self, why: Resume);        // Focus (desktop) | Foreground | Network (Android); nothing while parked
+    pub fn app_foreground(&self, on: bool);   // Android: the whole app on/off screen (background grace, lifecycle.rs)
+    pub fn app_closed(&self);                 // Android: the last activity finished: park now unless Keep me posted
+    pub async fn set_keep_posted(&self, on: bool) -> Result<(), ApiError>; // the shell's tile / notification Stop
     pub fn page_closed(&self);                // Tauri: webview reload/navigation → close the page's terminals + sessions
     pub fn allow_browser_origins(&self, origins: impl IntoIterator<Item = String>); // devserver / dev webview pages
     pub async fn shutdown(&self);             // hosts, then the TeleFlock Browser
@@ -32,15 +35,28 @@ impl Engine {                                 // Clone (Arc inside)
 pub trait Platform: Send + Sync + 'static {
     fn notify(&self, host: Option<&HostProfile>, n: &Notification, style: NotifyStyle); // None = app.notifyTest
     fn open_external(&self, url: &str) -> Result<(), ApiError>;
-    fn set_keep_alive(&self, on: bool);              // settings.keepAlive && any host wanted
+    fn set_keep_posted(&self, _on: bool) {}          // Android: settings.keepPosted → foreground service
+    fn tailnet_library(&self) -> Option<String> { None } // Android: "libtf_tailnet.so" (Tailscale in TeleFlock)
     fn set_badge(&self, badge: BadgeState);          // { needs, running } over live hosts
     fn device_name(&self) -> String;
     fn supports_notifications(&self) -> bool { true }
+    fn power(&self) -> Option<PowerState> { None }                   // this device's power source; None: can't tell
+    fn watch_power(&self, changed: PowerChanged) -> bool { false }   // OS change events; false: polled while in view
 }
 pub struct NotifyStyle { pub sound: bool, pub silent: bool /* quiet hours */, pub reply: bool /* offer inline reply */ }
 ```
 
 ## Behaviour
+* Background (Android, `lifecycle.rs`, architecture §5.2): connections run while the app is on screen,
+  for 30 s after it left, while Keep me posted is on and while a hold lasts (Tailscale sign-in in the
+  browser, an answer from a notification); otherwise every host gets `ConnCmd::Pause` (link closed,
+  still wanted, `offline` "Paused while TeleFlock is in the background") and Tailscale in TeleFlock
+  stops, until the app is back. Settings files of apps before 0.10.0 load `keepAlive` as `keepPosted`
+  (`settings::migrate`).
+* Tailscale in TeleFlock (`tailnet.rs`, `tailnet.*`, `AppEvent::Tailnet`, feature `tailnet`): the
+  node from `Platform::tailnet_library` (tf-transport `EmbeddedNode`), its sign-in, status and
+  sign-out; hosts it carries (`Tailnet::routes`) wait for it in `connect_and_serve` and dial through
+  it (`ConnectOptions::tailnet`). Tests drive it with a fake `TailnetNode`.
 * `call(None, "app.*" | "hosts.*" | "wsl.*" | "settings.*" | "tunnel.*", …)` is handled locally;
   any other method needs `Some(host_id)` and is forwarded to that host's `tf-hostd`
   (30 s timeout, `term.open` 15 s). Errors are `tf_proto::ApiError` (`not_connected` is retryable).
@@ -50,8 +66,14 @@ pub struct NotifyStyle { pub sound: bool, pub silent: bool /* quiet hours */, pu
   fallbacks). Refused (`invalid_params`): more than 32 presets, an id that is not
   `[A-Za-z0-9][A-Za-z0-9._-]` (≤ 64) or is used twice, a preset without a name, and roles or chains
   beyond what tf-hostd takes for one agent (64 roles, 64 chains of ≤ 16 fallbacks, 256-byte selectors).
+* Power (`power.rs`, architecture §5.2 "Power"): `Platform::power()` is read at start, after each
+  change `watch_power` reports, when the UI comes into view (`app.presence`) and every 30 s while it
+  is in view where there are no change events (3 s per read); changes go out as `AppEvent::Power`
+  and `app.power` answers the latest (`unsupported` where the platform has no source: the page asks
+  its browser). `power::motion(&settings, power)` is the animation level in force;
+  `power::{windows, macos, linux}` read each system's answers for the shell.
 * `subscribe_with_replay` returns, atomically with the event stream: `Profiles`, `Settings`,
-  `Tunnels`, then per host `HostStatus` + `HostSnapshot` (cached state with a non-online status
+  `Tunnels`, `Power` (where the platform reads one), then per host `HostStatus` + `HostSnapshot` (cached state with a non-online status
   = stale). On `RecvError::Lagged`, call it again, resend the replay, and call `resend_sessions`
   (each session the UI has open on a `sessionSync` mirror comes again as a `reset`).
 * Connection phases: `connecting → authenticating → (authRequired) → deploying → starting → online`;

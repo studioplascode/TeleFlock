@@ -28,8 +28,14 @@ pub(crate) enum ConnCmd {
     /// Drop the current attempt/link and connect again now (profile changed).
     Reconnect,
     Disconnect,
+    /// Close the link and wait, still wanted, for `Connect` (the app went to the background:
+    /// `lifecycle.rs`).
+    Pause,
     Shutdown,
 }
+
+/// The status line of a host whose connection is parked in the background.
+pub(crate) const PAUSED: &str = "Paused while TeleFlock is in the background";
 
 /// Client-side view of one host, guarded by `HostRt::view`.
 pub(crate) struct HostView {
@@ -94,7 +100,22 @@ fn idle_status() -> ConnStatus {
         last_online_at: None,
         hostd_version: None,
         host_key: None,
+        app_tailnet: None,
+        paused: None,
     }
+}
+
+/// The host's connection is parked in the background ([`ConnCmd::Pause`]).
+fn show_paused(eng: &Inner, rt: &HostRt) {
+    eng.update_status(rt, |s| {
+        s.phase = ConnPhase::Offline;
+        s.message = Some(PAUSED.into());
+        s.paused = Some(true);
+        s.error = None;
+        s.next_retry_at = None;
+        s.auth_url = None;
+        s.host_key = None;
+    });
 }
 
 /// Host key policy for one connect attempt: tailnet addresses are trusted on first use
@@ -354,23 +375,28 @@ impl<H: Holding, F: FnMut(Option<&str>) -> Result<H, TransportError>> DistroHold
 pub(crate) async fn run(inner: Weak<Inner>, rt: Arc<HostRt>, mut rx: mpsc::UnboundedReceiver<ConnCmd>) {
     let mut attempt: u32 = 0;
     let mut hold = DistroHold::new(WslKeepalive::start);
+    // Parked in the background: wanted, but waiting for `Connect`.
+    let mut paused = false;
     loop {
-        if !rt.wanted.load(Ordering::SeqCst) {
-            hold.release();
+        if !rt.wanted.load(Ordering::SeqCst) || paused {
+            if !rt.wanted.load(Ordering::SeqCst) {
+                hold.release();
+            }
             match rx.recv().await {
                 None | Some(ConnCmd::Shutdown) => break,
                 Some(ConnCmd::Connect | ConnCmd::Reconnect) => {
                     rt.wanted.store(true, Ordering::SeqCst);
+                    paused = false;
                     attempt = 0;
-                    if let Some(i) = inner.upgrade() {
-                        i.refresh_keep_alive();
-                    }
                 }
+                Some(ConnCmd::Pause) => continue,
                 Some(ConnCmd::Disconnect) => {
-                    // Cancel on the host key card: leave `hostKey` for `offline`.
-                    if rt.status().phase == ConnPhase::HostKey
+                    // Cancel on the host key card, or Disconnect while parked: `offline`.
+                    if (paused || rt.status().phase == ConnPhase::HostKey)
                         && let Some(eng) = inner.upgrade()
                     {
+                        rt.wanted.store(false, Ordering::SeqCst);
+                        paused = false;
                         rt.view.lock().unwrap().approved_key = None;
                         eng.set_phase(&rt, ConnPhase::Offline, Some("Disconnected".into()));
                     }
@@ -413,7 +439,10 @@ pub(crate) async fn run(inner: Weak<Inner>, rt: Arc<HostRt>, mut rx: mpsc::Unbou
             Outcome::Cmd(Some(ConnCmd::Disconnect)) => {
                 rt.wanted.store(false, Ordering::SeqCst);
                 eng.set_phase(&rt, ConnPhase::Offline, Some("Disconnected".into()));
-                eng.refresh_keep_alive();
+            }
+            Outcome::Cmd(Some(ConnCmd::Pause)) => {
+                paused = true;
+                show_paused(&eng, &rt);
             }
             Outcome::Cmd(Some(_)) => attempt = 0,
             Outcome::Ended(result, online) => {
@@ -435,7 +464,6 @@ pub(crate) async fn run(inner: Weak<Inner>, rt: Arc<HostRt>, mut rx: mpsc::Unbou
                         s.next_retry_at = None;
                         s.auth_url = None;
                     });
-                    eng.refresh_keep_alive();
                     continue;
                 }
                 attempt += 1;
@@ -459,7 +487,12 @@ pub(crate) async fn run(inner: Weak<Inner>, rt: Arc<HostRt>, mut rx: mpsc::Unbou
                             rt.wanted.store(false, Ordering::SeqCst);
                             if let Some(eng) = inner.upgrade() {
                                 eng.set_phase(&rt, ConnPhase::Offline, Some("Disconnected".into()));
-                                eng.refresh_keep_alive();
+                            }
+                        }
+                        Some(ConnCmd::Pause) => {
+                            paused = true;
+                            if let Some(eng) = inner.upgrade() {
+                                show_paused(&eng, &rt);
                             }
                         }
                         Some(ConnCmd::Connect | ConnCmd::Reconnect) => {}
@@ -519,6 +552,7 @@ async fn connect_and_serve(
     if profile.kind == HostKind::Demo {
         return Err(ApiError::new("unsupported", "demo hosts are simulated by the frontend"));
     }
+    let via_tailnet = eng.tailnet.routes(profile);
     eng.update_status(rt, |s| {
         s.phase = ConnPhase::Connecting;
         s.message = Some(if attempt > 0 { format!("Reconnecting (retry {attempt})…") } else { "Connecting…".into() });
@@ -526,6 +560,8 @@ async fn connect_and_serve(
         s.next_retry_at = None;
         s.auth_url = None;
         s.host_key = None;
+        s.app_tailnet = via_tailnet.then_some(true);
+        s.paused = None;
     });
 
     // Transport events → status.
@@ -570,6 +606,15 @@ async fn connect_and_serve(
     let mut opts = ConnectOptions::new(eng.data_dir().join("known_hosts"));
     opts.secrets = eng.ssh_secrets(profile).await?;
     opts.host_key_policy = host_key_policy(rt.view.lock().unwrap().approved_key.take());
+    if via_tailnet {
+        // Tailscale in TeleFlock: no OS DNS or sockets; the node resolves and dials.
+        opts.tailnet = Some(crate::tailnet::ready(eng, |w| crate::tailnet::show_wait(eng, rt, w)).await?);
+        // Back from waiting for the node (its sign-in page included).
+        eng.update_status(rt, |s| {
+            s.phase = ConnPhase::Connecting;
+            s.auth_url = None;
+        });
+    }
     let transport = tf_transport::connect(profile, &opts, ev_tx).await.map_err(|e| {
         if let TransportError::HostKeyUnconfirmed { address, algorithm, fingerprint, .. } = &e {
             // `run` moves to `hostKey`; the card shows this until `hosts.trustKey`.

@@ -195,6 +195,10 @@ wire_struct! {
         #[serde(default, skip_serializing_if = "Vec::is_empty")]
         #[ts(as = "Option<Vec<String>>", optional)]
         pub locked_tabs: Vec<String>,
+        /// Changes whenever `browser.extensions` would answer differently (an extension added,
+        /// removed or loaded; an update downloaded, or held because it wants more access): the UI
+        /// reads the list again. Absent from cores before 0.10.0.
+        pub extensions_rev: Option<u64>,
     }
 }
 
@@ -398,6 +402,136 @@ wire_struct! {
     }
 }
 
+wire_enum! {
+    /// Where an extension of the browser's profile comes from:
+    /// * `teleflock`: added from TeleFlock (`browser.extensionAdd`): TeleFlock keeps its copy from
+    ///   the Chrome Web Store, loads it into the browser at every start and updates it.
+    /// * `browser`: installed in the browser's own window, with the browser's own prompt: the browser
+    ///   keeps and updates it.
+    pub enum BrowserExtensionSource { Teleflock, Browser }
+}
+
+wire_struct! {
+    /// An extension of the browser's profile (`browser.extensions`).
+    pub struct BrowserExtension {
+        /// The extension id (32 letters a–p), the one the Chrome Web Store gives it.
+        pub id: String,
+        pub name: String,
+        pub version: String,
+        pub source: BrowserExtensionSource,
+        /// Its toolbar icon as a `data:` URL; absent when it has none TeleFlock can read.
+        pub icon: Option<String>,
+        /// It has a toolbar button: `browser.extensionAction` opens its popup (or clicks it) for a
+        /// tab, as the button in the browser's own toolbar does.
+        pub action: bool,
+        /// The page its toolbar button opens (the manifest's `default_popup`, `popup.html`): the
+        /// browser shows it as a page of its own (`chrome-extension://<id>/<popup>`), which the UI
+        /// shows over the tab, never as a tab. Absent: the button only clicks.
+        pub popup: Option<String>,
+        pub enabled: bool,
+        /// `teleflock`: why it did not load into the running browser.
+        pub error: Option<String>,
+        /// `teleflock`: a newer version TeleFlock downloaded that asks for nothing beyond what the
+        /// user approved; it loads when the browser starts next.
+        pub update: Option<String>,
+        /// `teleflock`: a newer version that wants more access than the user approved. It is held:
+        /// the approved version keeps loading until the user reviews the new one and adds it
+        /// (`browser.extensionInspect`, then `browser.extensionAdd`) or keeps the version they
+        /// have (`browser.extensionKeep`).
+        pub held: Option<BrowserExtensionHeld>,
+        /// `teleflock`: when TeleFlock last asked the Chrome Web Store for a newer version.
+        pub checked: Option<Millis>,
+    }
+}
+
+wire_struct! {
+    /// A newer version of one of TeleFlock's extensions that wants more access than the user
+    /// approved ([`BrowserExtension::held`]).
+    pub struct BrowserExtensionHeld {
+        pub version: String,
+        /// What it wants beyond what the user approved, in the words of the browser's own install
+        /// prompt where it has them ("Read your browsing history", "Read and change your data on
+        /// example.com"), else naming the permission.
+        pub added: Vec<String>,
+        /// When the update check found it.
+        pub at: Millis,
+    }
+}
+
+wire_struct! {
+    /// `browser.extensions`, and the result of adding or removing one.
+    pub struct BrowserExtensions {
+        /// The browser that runs (or would run) loads extensions for TeleFlock and opens their
+        /// popups for the panel (Chromium 149 or newer: Google Chrome, Microsoft Edge, Brave,
+        /// Chromium, Chrome for Testing). False: [`BrowserExtensions::message`] says why.
+        pub supported: bool,
+        pub message: Option<String>,
+        pub items: Vec<BrowserExtension>,
+    }
+}
+
+wire_struct! {
+    /// `browser.extensionInspect`: a Chrome Web Store extension, by the address of its page in the
+    /// store or by its id.
+    pub struct BrowserExtensionSourceParams {
+        pub source: String,
+    }
+}
+
+wire_struct! {
+    /// What adding an extension adds (`browser.extensionInspect`, which downloads it from the Chrome
+    /// Web Store and checks it); `browser.extensionAdd {id}` then adds it.
+    pub struct BrowserExtensionOffer {
+        pub id: String,
+        pub name: String,
+        pub version: String,
+        pub description: Option<String>,
+        pub icon: Option<String>,
+        /// What it may do, in the words of the browser's own install prompt ("Read and change all
+        /// your data on all websites", …).
+        pub permissions: Vec<String>,
+        /// It is in the profile already (`teleflock`: adding it again updates it).
+        pub installed: Option<BrowserExtensionSource>,
+        /// SHA-256 of the package as TeleFlock downloaded and checked it (hex):
+        /// `browser.extensionAdd` adds exactly this package, nothing else.
+        pub hash: String,
+        /// One of TeleFlock's already: what this version wants beyond what the user approved
+        /// before (as [`BrowserExtensionHeld::added`]); empty when it wants nothing more.
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        #[ts(as = "Option<Vec<String>>", optional)]
+        pub added: Vec<String>,
+    }
+}
+
+wire_struct! {
+    /// `browser.extensionAdd`: the package `browser.extensionInspect` offered, as the user approved
+    /// it (its id, version and hash). Any other package is refused (`invalid_params`); an offer
+    /// TeleFlock no longer holds (15 minutes after the inspection) is `stale`: inspect it again and
+    /// show the user what it is now before adding it.
+    pub struct BrowserExtensionAddParams {
+        pub id: String,
+        pub version: String,
+        pub hash: String,
+    }
+}
+
+wire_struct! {
+    /// `browser.extensionRemove` / `browser.extensionKeep` (only extensions added from TeleFlock).
+    pub struct BrowserExtensionRef {
+        pub id: String,
+    }
+}
+
+wire_struct! {
+    /// `browser.extensionAction`: what the extension's toolbar button does, for the tab whose page is
+    /// `targetId` (its popup opens over that tab, a page the UI shows like a tab; the extension
+    /// gets the tab as the active one, with its `activeTab` grant).
+    pub struct BrowserExtensionActionParams {
+        pub id: String,
+        pub target_id: String,
+    }
+}
+
 // ───────────────────────────── wire (tf-client ⇄ tf-hostd) ─────────────────────────────
 
 wire_struct! {
@@ -493,6 +627,7 @@ mod tests {
             requests: vec![],
             tabs: vec![],
             locked_tabs: vec![],
+            extensions_rev: None,
         };
         let v = serde_json::to_value(&s).unwrap();
         assert_eq!(v["state"], "running");
@@ -527,5 +662,28 @@ mod tests {
         assert_eq!(w.what, BrowserClearWhat::Everything);
         let b = AgentBrowser { request: Some(BrowserAsk { id: "r".into(), reason: "log in".into(), at: 5 }), attached: None };
         assert_eq!(serde_json::to_string(&b).unwrap(), r#"{"request":{"id":"r","reason":"log in","at":5}}"#);
+        let x = BrowserExtension {
+            id: "ghmbeldphafepmbegfdlkpapadhbakde".into(),
+            name: "Proton Pass".into(),
+            version: "1.46.0".into(),
+            source: BrowserExtensionSource::Teleflock,
+            icon: None,
+            action: true,
+            popup: Some("popup.html".into()),
+            enabled: true,
+            error: None,
+            update: None,
+            held: Some(BrowserExtensionHeld { version: "1.47.0".into(), added: vec!["Read your browsing history".into()], at: 9 }),
+            checked: Some(8),
+        };
+        let v = serde_json::to_value(BrowserExtensions { supported: true, message: None, items: vec![x] }).unwrap();
+        assert_eq!(v["items"][0]["source"], "teleflock");
+        assert!(v["items"][0].get("icon").is_none() && v.get("message").is_none());
+        assert_eq!(v["items"][0]["held"]["added"][0], "Read your browsing history");
+        let add: BrowserExtensionAddParams = serde_json::from_str(r#"{"id":"x","version":"1.2","hash":"ab"}"#).unwrap();
+        assert_eq!((add.version.as_str(), add.hash.as_str()), ("1.2", "ab"));
+        assert!(serde_json::from_str::<BrowserExtensionAddParams>(r#"{"id":"x"}"#).is_err(), "an add names the approved package");
+        let a: BrowserExtensionActionParams = serde_json::from_str(r#"{"id":"x","targetId":"P"}"#).unwrap();
+        assert_eq!(a.target_id, "P");
     }
 }

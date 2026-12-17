@@ -3,16 +3,24 @@ import * as fs from "node:fs";
 import * as os from "node:os";
 import * as path from "node:path";
 import {
+	bucketOf,
 	catalogRow,
+	frontmatterTypeError,
+	offReason,
 	packageRow,
 	disabledSkillNames,
 	packumentOf,
 	readInstalls,
 	registryIdOf,
 	resolveRange,
+	ruleProblem,
+	ruleRow,
+	type RuleLike,
 	searchHit,
+	shadowWinners,
 	skillRow,
 	updateInfo,
+	yamlMessage,
 } from "./teleflock-plugins";
 
 const packument = packumentOf({
@@ -113,5 +121,56 @@ describe("rows", () => {
 		expect(packageRow({ name: "lab", version: "0.1.0", path: real, manifest: { description: "From omp" }, enabledFeatures: ["b"], enabled: true })).toMatchObject({ description: "From omp", linked: false });
 		expect(packageRow({ name: "gone", version: "1.0.0", path: path.join(dir, "gone"), enabledFeatures: null, enabled: true }).description).toBeUndefined();
 		fs.rmSync(dir, { recursive: true, force: true });
+	});
+});
+
+describe("rules", () => {
+	const rule = (r: Partial<RuleLike> & { name: string }): RuleLike => ({ path: `/r/${r.name}.md`, content: "Do it.", ...r });
+
+	test("buckets as omp's bucketRules: an accepted trigger, then alwaysApply, then a description", () => {
+		const both = rule({ name: "both", condition: ["npm i"], alwaysApply: true, description: "d" });
+		expect(bucketOf(both, true)).toBe("trigger");
+		// TTSR off or a trigger it refuses: the rule falls through to what else it has.
+		expect(bucketOf(both, false)).toBe("always");
+		expect(bucketOf(rule({ name: "q", question: "Did it lie?", description: "d" }), false)).toBe("onRequest");
+		expect(bucketOf(rule({ name: "bare" }), false)).toBe("never");
+		expect(bucketOf(rule({ name: "globbed", globs: ["*.ts"] }), true)).toBe("never");
+	});
+
+	test("off: the switch, then ttsr.disabledRules, then the built-in set; a hidden rule names its winner", () => {
+		const s = { disabledIds: new Set(["rule:a"]), disabledRules: new Set(["a", "b"]), builtinRules: false };
+		expect(offReason(rule({ name: "a" }), s)).toBe("switch");
+		expect(offReason(rule({ name: "b" }), s)).toBe("disabledRules");
+		expect(offReason(rule({ name: "c", _source: { provider: "builtin-defaults" } }), s)).toBe("builtin");
+		expect(offReason(rule({ name: "c", _source: { provider: "native" } }), s)).toBeUndefined();
+		const all = [rule({ name: "t", path: "/p/.omp/rules/t.md" }), rule({ name: "t", path: "/u/rules/t.md", _shadowed: true }), rule({ name: "u" })];
+		expect(shadowWinners(all).get("t")).toBe("/p/.omp/rules/t.md");
+	});
+
+	test("problems say what omp drops: no text, a regex it can't compile, a scope that reaches nothing", () => {
+		const compile = (p: string) => new RegExp(p);
+		expect(ruleProblem(rule({ name: "e", content: "" }), false, "Rule must have content", compile)).toBe("It has no text: omp drops it.");
+		expect(ruleProblem(rule({ name: "r", condition: ["ok", "(unclosed"] }), false, undefined, compile)).toContain("“(unclosed”");
+		expect(ruleProblem(rule({ name: "s", condition: ["x"], scope: ["nothing"] }), false, undefined, compile)).toContain("scope reaches no stream");
+		expect(ruleProblem(rule({ name: "fine", condition: ["x"] }), true, undefined, compile)).toBeUndefined();
+	});
+
+	test("rows keep omp's fields, drop values omp ignores and clip long texts", () => {
+		const r = ruleRow(rule({ name: "x", interruptMode: "sometimes", repeatMode: "once", content: "y".repeat(70_000), _source: { provider: "native", providerName: "OMP", level: "project" } }), {
+			applies: "never",
+			fileOff: true,
+		});
+		expect(r).toMatchObject({ name: "x", interruptMode: undefined, repeatMode: "once", level: "project", enabled: false, off: "file", providerName: "OMP" });
+		expect((r.body as string).length).toBe(64 * 1024 + 1);
+		expect(ruleRow(rule({ name: "y" }), { applies: "onRequest", off: "switch" })).toMatchObject({ enabled: false, off: "switch", provider: "unknown" });
+	});
+
+	test("frontmatter values omp would silently ignore are refused before a write", () => {
+		expect(frontmatterTypeError({ description: "d", globs: "*.ts", condition: ["a", "b"], scope: "text, thinking", name: 5 })).toBeUndefined();
+		expect(frontmatterTypeError({ alwaysApply: "yes" })).toBe("alwaysApply: true or false expected");
+		expect(frontmatterTypeError({ globs: [1] })).toBe("globs: text or a list of texts expected");
+		expect(frontmatterTypeError({ description: ["a"] })).toBe("description: text expected");
+		expect(frontmatterTypeError({ interruptMode: "sometimes" })).toBe("interruptMode: one of never, prose-only, tool-only, always");
+		expect(yamlMessage(new Error("Failed to parse YAML frontmatter (/a/b.md): Unexpected token at line 2\nSource: …"))).toBe("Unexpected token at line 2");
 	});
 });

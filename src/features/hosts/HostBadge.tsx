@@ -2,7 +2,8 @@ import { Pencil, Server } from "lucide-react";
 import { type ReactNode, useEffect, useRef, useState } from "react";
 import { navigate, useCore, useHosts, useUi } from "@/core";
 import { Button, cn, Popover, PopoverContent, PopoverTrigger, StatusOrb } from "@/design";
-import { connSummary, PHASE_LABEL, PHASE_STATUS } from "@/features/shell/status";
+import { connSummary, PHASE_STATUS, phaseLabel } from "@/features/shell/status";
+import { APP_TAILNET } from "./appTailnet";
 import { hostAccent, KIND_META, kindBadge, profileAddress } from "./kinds";
 
 const OS_NAME: Record<string, string> = { linux: "Linux", macos: "macOS", windows: "Windows" };
@@ -76,7 +77,7 @@ export function HostBadge({ hostId, className }: { hostId: string; className?: s
       <PopoverTrigger asChild>
         <button
           type="button"
-          aria-label={`Host ${name}, ${PHASE_LABEL[phase].toLowerCase()}. Show details`}
+          aria-label={`Host ${name}, ${phaseLabel(status).toLowerCase()}. Show details`}
           onPointerEnter={(e) => {
             if (e.pointerType === "mouse" && !open) via.current = "hover";
             hover(true, OPEN_MS)(e);
@@ -118,10 +119,11 @@ export function HostBadge({ hostId, className }: { hostId: string; className?: s
             "State",
             <span className="inline-flex items-center gap-1.5">
               <StatusOrb status={PHASE_STATUS[phase]} size={7} label={null} />
-              {PHASE_LABEL[phase]}
+              {phaseLabel(status)}
               {online && status?.latencyMs !== undefined && <span className="font-mono text-mute">· {connSummary(status)}</span>}
             </span>,
           )}
+          {status?.appTailnet && detail("Route", APP_TAILNET)}
           {profile && detail("Address", <span className="font-mono">{profileAddress(profile)}</span>)}
           {info?.hostname && detail("Hostname", <span className="font-mono">{info.hostname}</span>)}
           {os && detail("System", os)}

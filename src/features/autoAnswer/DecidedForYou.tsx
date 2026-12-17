@@ -1,4 +1,4 @@
-import { ArrowUpRight, Check, CheckCheck, PenLine, Send } from "lucide-react";
+import { ArrowUpRight, Ban, Check, CheckCheck, PenLine, Send } from "lucide-react";
 import { motion } from "motion/react";
 import { type KeyboardEvent, type RefObject, useEffect, useId, useMemo, useRef, useState } from "react";
 import { agentKey, useCore, useHosts } from "@/core";
@@ -33,7 +33,8 @@ import { useDecisionFocus } from "./reviewFocus";
  * that nobody reviewed yet, oldest first, between Needs you and Updates while there are any. Each
  * row says what was asked, what was sent and what was not, when, after how long a wait and by whose
  * setting; Looks good marks it reviewed on every device, Open shows the conversation, Change answer
- * tells a live agent to go another way.
+ * tells a live agent to go another way. A request declined while nobody was connected (`declined`)
+ * says so instead, and has no answer to change: the agent hears when an app connects.
  */
 
 const NO_AGENTS: readonly Agent[] = [];
@@ -155,14 +156,24 @@ function DecisionRow({ d, index, mobile, flash }: { d: HostDecision; index: numb
           <Ticks text={question} className="text-[0.88em]" />
         </p>
       </div>
-      <p className="flex items-start gap-1.5 text-sm">
-        <Check className="mt-0.5 size-4 shrink-0 text-done" aria-hidden />
-        <span className="min-w-0 break-words">
-          <span className="text-mute">{d.earlier ? "Sent " : "Picked "}</span>
-          <span className="font-bold text-ink">{pickedText(d)}</span>
-        </span>
-      </p>
-      {others.length > 0 && (
+      {d.declined ? (
+        <p className="flex items-start gap-1.5 text-sm">
+          <Ban className="mt-0.5 size-4 shrink-0 text-mute" aria-hidden />
+          <span className="min-w-0 break-words">
+            <span className="font-bold text-ink">{d.away ? "Declined while you were away. " : "Declined while nobody was connected. "}</span>
+            <span className="text-mute">{name} was told you could not be reached; TeleFlock tells it you are back when an app connects, so it can ask again.</span>
+          </span>
+        </p>
+      ) : (
+        <p className="flex items-start gap-1.5 text-sm">
+          <Check className="mt-0.5 size-4 shrink-0 text-done" aria-hidden />
+          <span className="min-w-0 break-words">
+            <span className="text-mute">{d.earlier ? "Sent " : "Picked "}</span>
+            <span className="font-bold text-ink">{pickedText(d)}</span>
+          </span>
+        </p>
+      )}
+      {!d.declined && others.length > 0 && (
         <p className="pl-5.5 text-xs break-words text-mute">
           Not picked: {others.map((o) => `${o.recommended ? "★ " : ""}${o.label}`).join(" · ")}
         </p>
@@ -175,24 +186,26 @@ function DecisionRow({ d, index, mobile, flash }: { d: HostDecision; index: numb
         <Button size="sm" variant="ghost" icon={<ArrowUpRight />} onClick={open} aria-label={agent ? `Open ${name}'s session` : `Open ${name}'s past session`}>
           Open
         </Button>
-        <Button
-          size="sm"
-          variant="ghost"
-          icon={<PenLine />}
-          aria-disabled={block !== null || pending || undefined}
-          aria-describedby={block ? reasonId : undefined}
-          aria-expanded={block ? undefined : changing}
-          onClick={() => block === null && !pending && setChanging((c) => !c)}
-        >
-          Change answer
-        </Button>
-        {block && (
+        {!d.declined && (
+          <Button
+            size="sm"
+            variant="ghost"
+            icon={<PenLine />}
+            aria-disabled={block !== null || pending || undefined}
+            aria-describedby={block ? reasonId : undefined}
+            aria-expanded={block ? undefined : changing}
+            onClick={() => block === null && !pending && setChanging((c) => !c)}
+          >
+            Change answer
+          </Button>
+        )}
+        {!d.declined && block && (
           <span id={reasonId} className="text-2xs font-semibold text-mute-2">
             {changeBlockText(block, name, hostName)}
           </span>
         )}
       </div>
-      {agent && block === null && (changing || mobile) && <ChangeAnswer d={d} agent={agent} mobile={mobile} open={changing} onClose={() => setChanging(false)} />}
+      {!d.declined && agent && block === null && (changing || mobile) && <ChangeAnswer d={d} agent={agent} mobile={mobile} open={changing} onClose={() => setChanging(false)} />}
     </motion.article>
   );
 }

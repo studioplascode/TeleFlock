@@ -3,7 +3,7 @@ import type { AutoAnswerStatus } from "./AutoAnswerStatus";
 
 /**
  * The countdown on an agent's pending question (`NeedsYou` of kind `ask` with a ★
- * recommended option).
+ * recommended option), or with `decline` on a request decide for me cannot answer.
  */
 export type AutoAnswerCountdown = { 
 /**
@@ -27,4 +27,17 @@ picks: Array<string>,
  * The question already has the user's answer (`NeedsYou.step`: Back reopened it, or it
  * came up again): that answer is sent, not ★ (hosts ≥ 0.8.0).
  */
-earlier?: boolean, };
+earlier?: boolean, 
+/**
+ * The request has nothing decide for me may pick (an approval, a confirmation, a browser
+ * or secret request, a free-text input, an ask without ★): once the wait ran out with no
+ * app connected it is declined (deny, no, cancel) and the agent is told the user could not
+ * be reached. Its clock runs only while no app is connected, whatever `onlyWhenNoApp`
+ * says, so an app sees it `waitingForNoApp`; `picks` is empty (hosts ≥ 0.10.0).
+ */
+decline?: boolean, 
+/**
+ * The clock counts only because the user is away (`HostInfo.away`): an app is connected,
+ * and without the window it would stand (`onlyWhenNoApp`, or a decline). Hosts ≥ 0.10.0.
+ */
+away?: boolean, };

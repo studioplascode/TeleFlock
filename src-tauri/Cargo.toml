@@ -71,8 +71,11 @@ windows = { version = "0.62", features = [
     "UI_Notifications",
     "Win32_Foundation",
     "Win32_System_Com",
+    # The power source and battery saver (src/power.rs).
+    "Win32_System_Power",
     "Win32_System_StationsAndDesktops",
     "Win32_System_SystemInformation",
+    "Win32_System_SystemServices",
     "Win32_UI_Input_KeyboardAndMouse",
     "Win32_UI_Shell",
     "Win32_UI_WindowsAndMessaging",
@@ -82,8 +85,9 @@ windows = { version = "0.62", features = [
 webview2-com = "0.39"
 
 [target.'cfg(target_os = "linux")'.dependencies]
-# Desktop notifications and idle time over the session bus (xdg_notify.rs, idle.rs). Already in the
-# build through tauri-plugin-single-instance (same default features), so no new crate.
+# Desktop notifications and idle time over the session bus (xdg_notify.rs, idle.rs), the power
+# source over the system bus (power.rs: UPower, power-profiles-daemon). Already in the build
+# through tauri-plugin-single-instance (same default features), so no new crate.
 zbus = "5"
 # The webview's GTK widget (edit_keys.rs) and settings (frames.rs; WebRTC's switch needs 2.38). The
 # versions and features tauri/wry build, so no new crate.
@@ -91,8 +95,8 @@ gtk = "0.18"
 webkit2gtk = { version = "2", features = ["v2_38"] }
 
 [target.'cfg(target_os = "macos")'.dependencies]
-# UNUserNotificationCenter (mac_notify.rs). Same versions tauri/wry use on macOS; only the
-# bindings crate is new to the build.
+# UNUserNotificationCenter (mac_notify.rs); Low Power Mode and its notification (power.rs). Same
+# versions tauri/wry use on macOS; only the bindings crate is new to the build.
 block2 = "0.6"
 objc2 = "0.6"
 objc2-foundation = "0.3"
@@ -100,3 +104,5 @@ objc2-user-notifications = "0.3"
 
 [target.'cfg(target_os = "android")'.dependencies]
 tauri-plugin-teleflock-android = { path = "plugins/teleflock-android" }
+# Tailscale in TeleFlock: the app's own Tailscale node (libtf_tailnet.so, scripts/build-tailnet.sh).
+tf-client = { path = "../crates/tf-client", features = ["tailnet"] }

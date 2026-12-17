@@ -125,6 +125,80 @@ pub(crate) async fn run_cmd<S: AsRef<OsStr>>(
     stdin: Option<&[u8]>,
     timeout: Duration,
 ) -> io::Result<CmdOut> {
+    let mut child = spawn_cmd(program, args, cwd, env, stdin.is_some())?;
+    if let Some(input) = stdin
+        && let Some(mut pipe) = child.stdin.take() {
+            let input = input.to_vec();
+            tokio::spawn(async move {
+                let _ = pipe.write_all(&input).await;
+                let _ = pipe.shutdown().await;
+            });
+        }
+    match tokio::time::timeout(timeout, child.wait_with_output()).await {
+        Ok(out) => {
+            let out = out?;
+            Ok(CmdOut {
+                code: out.status.code().unwrap_or(-1),
+                stdout: out.stdout,
+                stderr: String::from_utf8_lossy(&out.stderr).into_owned(),
+            })
+        }
+        Err(_) => Err(io::Error::new(io::ErrorKind::TimedOut, format!("timed out after {}s", timeout.as_secs()))),
+    }
+}
+
+/// [`run_cmd`] without input, keeping at most `max` bytes of stdout: a child with more to say is
+/// killed once it has said that much, so a huge output (a diff with a generated file in it) is
+/// never read whole. `true` when stdout was cut there; the exit code is then the kill's (-1).
+pub(crate) async fn run_cmd_capped<S: AsRef<OsStr>>(
+    program: &Path,
+    args: &[S],
+    cwd: Option<&Path>,
+    env: &[(&str, &str)],
+    max: usize,
+    timeout: Duration,
+) -> io::Result<(CmdOut, bool)> {
+    let mut child = spawn_cmd(program, args, cwd, env, false)?;
+    let (Some(mut out), Some(mut err)) = (child.stdout.take(), child.stderr.take()) else {
+        return Err(io::Error::other("the child's output is not piped"));
+    };
+    let run = async move {
+        let stdout = async move {
+            let mut buf = Vec::new();
+            (&mut out).take(max as u64).read_to_end(&mut buf).await?;
+            let cut = buf.len() == max && out.read(&mut [0u8; 1]).await? > 0;
+            if cut {
+                let _ = child.start_kill();
+            }
+            drop(out);
+            let status = child.wait().await?;
+            io::Result::Ok((buf, cut, status))
+        };
+        // Read alongside: a child blocked on a full stderr pipe would never end. Its start is kept.
+        let stderr = async move {
+            let mut buf = Vec::new();
+            let _ = (&mut err).take(64 * 1024).read_to_end(&mut buf).await;
+            let _ = tokio::io::copy(&mut err, &mut tokio::io::sink()).await;
+            buf
+        };
+        let (res, stderr) = tokio::join!(stdout, stderr);
+        let (stdout, cut, status) = res?;
+        Ok((CmdOut { code: status.code().unwrap_or(-1), stdout, stderr: String::from_utf8_lossy(&stderr).into_owned() }, cut))
+    };
+    match tokio::time::timeout(timeout, run).await {
+        Ok(res) => res,
+        Err(_) => Err(io::Error::new(io::ErrorKind::TimedOut, format!("timed out after {}s", timeout.as_secs()))),
+    }
+}
+
+/// The child of [`run_cmd`] and [`run_cmd_capped`]: stdout and stderr piped, stdin when `input`.
+fn spawn_cmd<S: AsRef<OsStr>>(
+    program: &Path,
+    args: &[S],
+    cwd: Option<&Path>,
+    env: &[(&str, &str)],
+    input: bool,
+) -> io::Result<tokio::process::Child> {
     let low = crate::priority::low::active();
     let mut std_cmd = std::process::Command::new(program);
     std_cmd.args(args);
@@ -143,7 +217,7 @@ pub(crate) async fn run_cmd<S: AsRef<OsStr>>(
         None => std_cmd,
     };
     let mut cmd = tokio::process::Command::from(std_cmd);
-    cmd.stdin(if stdin.is_some() { Stdio::piped() } else { Stdio::null() })
+    cmd.stdin(if input { Stdio::piped() } else { Stdio::null() })
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
         .kill_on_drop(true);
@@ -168,30 +242,12 @@ pub(crate) async fn run_cmd<S: AsRef<OsStr>>(
         // CREATE_NO_WINDOW: never flash a console window from the background daemon.
         cmd.creation_flags(0x0800_0000 | if low { crate::priority::low::CHILD_CLASS } else { 0 });
     }
-    let mut child = cmd.spawn()?;
+    let child = cmd.spawn()?;
     #[cfg(target_os = "linux")]
     if let Some(g) = gate {
         g.release_for(child.id(), "a background git or gh command");
     }
-    if let Some(input) = stdin
-        && let Some(mut pipe) = child.stdin.take() {
-            let input = input.to_vec();
-            tokio::spawn(async move {
-                let _ = pipe.write_all(&input).await;
-                let _ = pipe.shutdown().await;
-            });
-        }
-    match tokio::time::timeout(timeout, child.wait_with_output()).await {
-        Ok(out) => {
-            let out = out?;
-            Ok(CmdOut {
-                code: out.status.code().unwrap_or(-1),
-                stdout: out.stdout,
-                stderr: String::from_utf8_lossy(&out.stderr).into_owned(),
-            })
-        }
-        Err(_) => Err(io::Error::new(io::ErrorKind::TimedOut, format!("timed out after {}s", timeout.as_secs()))),
-    }
+    Ok(child)
 }
 
 /// Locates an executable: `PATH` first, then the well-known install dirs
@@ -331,13 +387,23 @@ async fn git_run<S: AsRef<OsStr>>(
     let full = hardened_args(args);
     let env: std::borrow::Cow<[(&str, &str)]> =
         if extra_env.is_empty() { GIT_ENV.into() } else { GIT_ENV.iter().chain(extra_env).copied().collect::<Vec<_>>().into() };
-    run_cmd(&bin, &full, Some(cwd), &env, stdin, timeout).await.map_err(|e| match e.kind() {
+    run_cmd(&bin, &full, Some(cwd), &env, stdin, timeout).await.map_err(|e| run_error(e, cwd, args))
+}
+
+/// [`git`] keeping at most `max` bytes of what git prints ([`run_cmd_capped`]): `true` when git
+/// had more to say and was stopped there.
+pub(crate) async fn git_capped<S: AsRef<OsStr>>(cwd: &Path, args: &[S], max: usize, timeout: Duration) -> Result<(CmdOut, bool), ApiError> {
+    let bin = git_bin()?;
+    run_cmd_capped(&bin, &hardened_args(args), Some(cwd), GIT_ENV, max, timeout).await.map_err(|e| run_error(e, cwd, args))
+}
+
+/// A git run that failed to run (a non-zero exit is no failure here): timed out, `cwd` gone, or git missing.
+fn run_error<S: AsRef<OsStr>>(e: io::Error, cwd: &Path, args: &[S]) -> ApiError {
+    match e.kind() {
         io::ErrorKind::TimedOut => ApiError::new("timeout", format!("git {} timed out", first_arg(args))).retryable(),
-        io::ErrorKind::NotFound if !cwd.exists() => {
-            ApiError::new("not_found", format!("{} does not exist", cwd.display()))
-        }
+        io::ErrorKind::NotFound if !cwd.exists() => ApiError::new("not_found", format!("{} does not exist", cwd.display())),
         _ => ApiError::new("git_error", format!("failed to run git: {e}")),
-    })
+    }
 }
 
 /// [`git`] with extra environment (e.g. a temporary index: `GIT_INDEX_FILE`).
@@ -936,6 +1002,7 @@ pub async fn repo_info_at(t: &RepoTop) -> RepoInfo {
         dirty: st.as_ref().map(|s| s.entries.len() as u32),
         ahead: st.as_ref().filter(|s| s.upstream.is_some()).map(|s| s.ahead),
         behind: st.as_ref().filter(|s| s.upstream.is_some()).map(|s| s.behind),
+        forge: remote_url.as_deref().and_then(crate::forge::forge_of_url),
         remote_url,
         worktree_created_at: if top == root { None } else { worktree_created_at(top) },
     }

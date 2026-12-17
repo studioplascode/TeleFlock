@@ -673,7 +673,9 @@ function PaneTabs({
   return (
     <div role="tablist" aria-label="Panes" onKeyDown={onKeyDown} className="flex min-w-0 items-center gap-1.5 overflow-x-auto p-0.5 [scrollbar-width:none]">
       {panes.map((e, i) => {
-        const tabPaneIds = panes.filter((p) => p.tabId === e.tabId).map((p) => p.pane.id);
+        const tabPanes = panes.filter((p) => p.tabId === e.tabId);
+        const tabPaneIds = tabPanes.map((p) => p.pane.id);
+        const tabAgentCount = tabPanes.filter((p) => p.pane.agentId).length;
         return (
           <PaneTab
             key={e.pane.id}
@@ -684,6 +686,7 @@ function PaneTabs({
             onPick={onPick}
             compact={compact}
             tabPaneIds={tabPaneIds}
+            tabAgentCount={tabAgentCount}
             onClosed={(closed) => {
               // Closing the attached pane: move to the nearest survivor.
               if (!active || !closed.includes(active)) return;
@@ -727,6 +730,7 @@ function PaneTab({
   onPick,
   compact,
   tabPaneIds,
+  tabAgentCount,
   onClosed,
 }: {
   hostId: string;
@@ -736,6 +740,7 @@ function PaneTab({
   onPick(id: string): void;
   compact: boolean;
   tabPaneIds: string[];
+  tabAgentCount: number;
   onClosed(paneIds: string[]): void;
 }) {
   const agent = useAgent(agentKey(hostId, entry.pane.agentId ?? ""));
@@ -753,6 +758,7 @@ function PaneTab({
           label,
           hasAgent: Boolean(entry.pane.agentId),
           tabPaneCount: tabPaneIds.length,
+          tabAgentCount,
         }}
         tabPaneIds={tabPaneIds}
         onClosed={onClosed}

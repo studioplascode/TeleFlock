@@ -6,6 +6,8 @@ The app-side transports (architecture §5.1). There is one `Transport` per host 
 - **Local**: `tokio::process` with no shell.
 - **WSL**: `wsl.exe` through the local process layer.
 
+SSH reaches the host through the OS network, or through an embedded Tailscale node when `ConnectOptions::tailnet` is set ("Tailscale in TeleFlock", see below).
+
 The owner is AppTransport. tf-client (AppCore) consumes it.
 
 ## API
@@ -50,6 +52,29 @@ pub struct HostKeyCheck { pub host: String, pub address: IpAddr, pub algorithm: 
 pub enum HostKeyDecision { Trust, Confirm }
 impl HostKeyPolicy { fn new(impl Fn(&HostKeyCheck) -> HostKeyDecision); fn tailnet_only() -> Self; fn decide(&self, &HostKeyCheck) }
 pub fn is_tailnet_ip(ip: IpAddr) -> bool;      // 100.64.0.0/10, fd7a:115c:a1e0::/48 (incl. v4-mapped)
+
+// Tailscale in TeleFlock (also at tf_transport::tailnet::*)
+// ConnectOptions gains: pub tailnet: Option<Arc<dyn TailnetDialer>>   (None: OS network)
+#[async_trait] pub trait TailnetDialer: Send + Sync {
+    async fn resolve(&self, host: &str) -> Result<IpAddr, TransportError>;                  // netmap only
+    async fn dial(&self, host: &str, port: u16, timeout: Duration) -> Result<TailnetStream, TransportError>;
+}
+#[async_trait] pub trait TailnetNode: TailnetDialer {
+    async fn start(&self, opts: NodeOptions) -> Result<(), TransportError>;   // restarts a started node
+    async fn next_status(&self, after: u64, wait: Duration) -> Result<NodeStatus, TransportError>;
+    async fn login(&self) -> Result<(), TransportError>;    // interactive: a fresh auth_url arrives in the status
+    async fn logout(&self) -> Result<(), TransportError>;   // at the control server, then stopped
+    async fn stop(&self);                                   // state kept; none of its goroutines keeps running
+    fn network_changed(&self) {}                            // returns at once
+}
+pub struct TailnetStream { pub stream: BoxedStream, pub peer: IpAddr }
+pub struct NodeOptions { pub dir: PathBuf, pub hostname: String, pub auth_key: Option<String> /* Debug redacts */, pub control_url: Option<String> }
+pub struct NodeStatus { pub seq: u64, pub state: NodeState, pub auth_url, pub tailnet, pub magic_dns_suffix, pub dns_name: Option<String>,
+                        pub ips: Vec<IpAddr>, pub user: Option<String>, pub tags: Vec<String>, pub key_expiry_ms: Option<i64>,
+                        pub expired: bool, pub error: Option<String> }
+pub enum NodeState { Stopped /* default */, Starting, NeedsLogin, NeedsMachineAuth, Running }
+#[cfg(all(feature = "tailnet", unix))]
+impl tailnet::EmbeddedNode { pub fn load(library: &str) -> Result<Arc<Self>, TransportError> }  // implements TailnetNode
 ```
 
 Differences from the architecture sketch:
@@ -152,6 +177,39 @@ Differences from the architecture sketch:
 | Policy refusal | `ForwardDenied` |
 | Target unreachable | `ForwardFailed` |
 
+## Tailscale in TeleFlock (`tailnet`)
+
+An embedded userspace Tailscale node (tsnet, no VPN) that the app dials tailnet hosts through. On Android it replaces the system Tailscale app for TeleFlock's own connections.
+
+**Dialing**
+
+- With `ConnectOptions::tailnet` set, `SshTransport` neither resolves through the OS nor opens an OS socket: `TailnetDialer::dial(address, port, connect_timeout)` returns the stream and the tailnet address it reached. The host-key policy judges that address (`tailnet_only()` trusts it silently), and known_hosts pins the key under the profile's address as usual.
+- Names resolve from the node's netmap only: a full MagicDNS name with or without the trailing dot, a short name (this tailnet's devices first, then devices shared into it), or a tailnet address of a peer. Anything else is `TailnetUnknownHost`, never a system DNS lookup.
+- A dial while the node is still starting waits for it, up to the timeout. Errors:
+
+  | Error | Code | Retryable | Hint |
+  |---|---|---|---|
+  | `TailnetNotReady { state }` | `transport.tailnetNotReady` | yes | sign in / approve the device in the admin console / still connecting |
+  | `TailnetUnknownHost { host, tailnet }` | `transport.tailnetUnknownHost` | no | use the MagicDNS name or Tailscale IP from `tailscale status` |
+  | `TailnetDial { addr, detail }`, `detail` = `TAILNET_REFUSED` … | `transport.tailnetDial` | yes | `tailscale set --ssh` on the host |
+  | `TailnetDial`, `detail` starting with `TAILNET_TIMED_OUT` | `transport.tailnetDial` | yes | the host may be offline, or the tailnet policy may not let this device reach the port; a tagged auth key acts as its tags |
+  | `TailnetUnavailable(detail)` | `transport.tailnetUnavailable` | no | sign out to use the Tailscale app |
+
+**The node** (`TailnetNode`)
+
+- `start(opts)` returns once the node is started; the sign-in proceeds in the background and shows in `next_status`. `auth_key` signs in a node that is not signed in yet and is used for that start only: `EmbeddedNode` zeroes the caller's `String` and its own copy right after the call, and a later `login()` restarts the node without it (the control client would retry the key otherwise).
+- `next_status(after, wait)` returns as soon as the status' `seq` is above `after`, else the unchanged status after `wait`. `seq` grows across restarts. A status carries the backend state, the interactive sign-in URL, the tailnet's name and MagicDNS suffix, the node's MagicDNS name and addresses, its owner's login name (or its tags), its key expiry and whether it expired, and the latest error (e.g. a rejected auth key), cleared once the node runs.
+- `logout()` signs the node out at the coordination server (skipped for a node that never signed in) and stops it; the caller deletes `dir`. `stop()` returns once none of the node's goroutines runs, open dials included.
+
+**`EmbeddedNode`** (feature `tailnet`, unix)
+
+- `EmbeddedNode::load(library)` opens libtf_tailnet once per process (`"libtf_tailnet.so"` on Android, from the APK's native library dir) and never closes it: a Go runtime cannot be unloaded. Several nodes may run in one process, each with its own `dir`.
+- The library is `crates/tf-transport/tailnet/`, a Go module (tailscale.com v1.106.7) with a small C API (`capi.go`) over `tsnet.Server` and its in-process LocalAPI client (no loopback listener). Its calls block, so `EmbeddedNode` makes them on tokio's blocking threads. The status comes from the IPN bus (`NotifyInitialState | NotifyInitialStatus`, then `SelfChange`, `BrowseToURL`, `ErrMessage`) and the LocalAPI status.
+- A dial hands over one end of a CLOEXEC `AF_UNIX` socket pair; the library pumps the other end to the gVisor TCP connection, passing EOFs on as half-closes.
+- Logs: tsnet's lines go to the `log` crate at debug, target `tf_transport::tailnet`, with auth keys (the start's key, `tskey-…`, `hskey-…`) and the paths of URLs (sign-in URLs) removed. The library is built without logtail, so nothing is uploaded to log.tailscale.com.
+- Android: an app may not use `RTM_GETLINK`, so Go's `net.Interfaces` fails there and netmon could not start. The library registers a `netmon` interface getter built on bionic's `getifaddrs` (names and flags come through ioctls on Android 11+) and finds the default route's interface by connecting a UDP socket (which sends nothing). netmon polls only every 10 minutes on Android, so the app calls `network_changed()` on connectivity changes. Names resolve through bionic's resolver (cgo, as Go always does on Android) and TLS roots come from `/system/etc/security/cacerts`, with Tailscale's baked-in LetsEncrypt roots as a fallback.
+- Build: `scripts/build-tailnet.sh` (Go 1.27.5, `-buildmode=c-shared`, the `ts_omit_*` tags of the features TeleFlock does not use) writes `target/android-tailnet/jniLibs/arm64-v8a/libtf_tailnet.so` (NDK clang for API 24, 16 KB pages, stripped; the APK packages it) and `target/android-tailnet/linux-amd64/libtf_tailnet.so` for the tests.
+
 ## WSL specifics
 
 - Commands run as `wsl.exe -d <distro> --exec sh -c <bootstrap> sh <base64>` (see Commands), with `WSL_UTF8=1` set.
@@ -184,6 +242,11 @@ Differences from the architecture sketch:
   cargo run -p tf-transport --example probe -- ssh <100.x IP> --user <u> -- herdr --version
   ```
   Add `--forward 127.0.0.1:<port>` to exercise a tunnel. For a regular sshd: `--key <file>` (passphrase in `$TF_PROBE_PASSPHRASE`) or `--password` (`$TF_PROBE_PASSWORD`), and `--trust SHA256:…` to pin a non-tailnet host key.
+- Tailscale in TeleFlock:
+  - `tests/tailnet.rs`: SSH through a fake `TailnetDialer` to the test server, under a name the OS cannot resolve; host-key trust follows the dialer's address; its errors reach the caller unchanged.
+  - With `--features tailnet`, the `tailnet::embedded` unit tests run against the linux-amd64 library (`scripts/build-tailnet.sh linux` first; `TF_TAILNET_LIB` overrides the path; skipped without it): states and errors without a reachable control server, restarts, an unusable state directory, the auth key never logged, and no goroutine left after `stop`.
+  - In the Go module: `go test -tags <the script's ts_omit_ tags> .` (netmap name matching, log redaction, the getifaddrs interface list against `net.Interfaces`).
+  - `scripts/lab/tailnet/lab.sh`: Headscale 0.29.8 (checksum verified) with its embedded DERP and STUN, a second tsnet node forwarding tailnet port 22 to the test SSH server, and `tests/tailnet_lab.rs`: pre-auth key, a rejected key, the interactive URL approved with `headscale auth register`, resolution, SSH, a raw dial with half-close, a refused port, sign-out, and no goroutine left.
 - Cross checks:
   - `cargo xwin check --target x86_64-pc-windows-msvc -p tf-transport`
-  - `cargo check --target aarch64-linux-android -p tf-transport`, with NDK `CC_`/`AR_` set as in `docs/build.md`.
+  - `cargo check --target aarch64-linux-android -p tf-transport [--features tailnet]`, with NDK `CC_`/`AR_` set as in `docs/build.md`.

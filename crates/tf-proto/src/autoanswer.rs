@@ -6,6 +6,17 @@
 //! recommendation qualify: never approvals, plan reviews, confirmations or free-text input. Every
 //! answer it sent stays a review item ([`AutoDecision`], `HostInfo.decisions`) until someone marks
 //! it reviewed on any device (`host.autoAnswerReview`).
+//!
+//! What decide for me cannot answer (approvals, confirmations, browser and secret requests,
+//! free-text inputs, asks without ★; hosts ≥ 0.10.0) waits the same policy's time, counted only
+//! while no app is connected, and is then declined: the agent is told nobody could be reached
+//! ([`AutoAnswerCountdown::decline`], [`AutoDecision::declined`]).
+//!
+//! "Away until <time>" (hosts ≥ 0.10.0; `host.awaySet`, published as `HostInfo.away`): a
+//! time-boxed window in which both clocks count as if no app were connected, so decide for me
+//! picks ★ and unreachable requests are declined although an app (the phone) stays connected.
+//! What qualifies never changes: approvals are declined, never approved, and plan reviews wait.
+//! The window ends by itself at `until` ([`AwayWindow`]).
 
 use crate::Millis;
 
@@ -15,6 +26,12 @@ pub const AUTO_ANSWER_MIN_SECS: u32 = 60;
 pub const AUTO_ANSWER_MAX_SECS: u32 = 86_400;
 /// The wait a new policy starts with (20 minutes).
 pub const AUTO_ANSWER_DEFAULT_SECS: u32 = 1_200;
+/// Shortest Away window (1 minute from when it is set).
+pub const AWAY_MIN_SECS: u32 = 60;
+/// Longest Away window (24 hours from when it is set): it always ends by itself.
+pub const AWAY_MAX_SECS: u32 = 86_400;
+/// Plan items an Away window keeps ([`AwayWindow::plan`]).
+pub const AWAY_PLAN_MAX: usize = 40;
 
 wire_struct! {
     /// A decide-for-me policy.
@@ -69,7 +86,7 @@ wire_enum! {
 
 wire_struct! {
     /// The countdown on an agent's pending question (`NeedsYou` of kind `ask` with a ★
-    /// recommended option).
+    /// recommended option), or with `decline` on a request decide for me cannot answer.
     pub struct AutoAnswerCountdown {
         /// `NeedsYou.requestId` of the question.
         pub request_id: String,
@@ -86,6 +103,19 @@ wire_struct! {
         #[serde(default, skip_serializing_if = "std::ops::Not::not")]
         #[ts(as = "Option<bool>", optional)]
         pub earlier: bool,
+        /// The request has nothing decide for me may pick (an approval, a confirmation, a browser
+        /// or secret request, a free-text input, an ask without ★): once the wait ran out with no
+        /// app connected it is declined (deny, no, cancel) and the agent is told the user could not
+        /// be reached. Its clock runs only while no app is connected, whatever `onlyWhenNoApp`
+        /// says, so an app sees it `waitingForNoApp`; `picks` is empty (hosts ≥ 0.10.0).
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        #[ts(as = "Option<bool>", optional)]
+        pub decline: bool,
+        /// The clock counts only because the user is away (`HostInfo.away`): an app is connected,
+        /// and without the window it would stand (`onlyWhenNoApp`, or a decline). Hosts ≥ 0.10.0.
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        #[ts(as = "Option<bool>", optional)]
+        pub away: bool,
     }
 }
 
@@ -97,6 +127,11 @@ wire_struct! {
         pub policy: AutoAnswer,
         pub source: AutoAnswerSource,
         pub countdown: Option<AutoAnswerCountdown>,
+        /// The countdown on a pending request decide for me declines once nobody could be reached
+        /// (`decline` set; hosts ≥ 0.10.0). Kept apart from `countdown` so apps before 0.10.0 never
+        /// show it as a pick. `agent.autoAnswerCancel` / `agent.autoAnswerPostpone` take it as they
+        /// take a countdown.
+        pub decline: Option<AutoAnswerCountdown>,
     }
 }
 
@@ -162,6 +197,18 @@ wire_struct! {
         pub text: Option<String>,
         /// The question's earlier answer was sent (Back reopened it, or it came up again), not ★.
         pub earlier: bool,
+        /// Not answered but declined: nothing could be picked (an approval, a confirmation, a
+        /// browser or secret request, a free-text input, an ask without ★) and no app was connected
+        /// for the whole wait. No option is `picked`; the agent was told the user could not be
+        /// reached, and is told again when an app connects (hosts ≥ 0.10.0).
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        #[ts(as = "Option<bool>", optional)]
+        pub declined: bool,
+        /// Answered or declined while the user was away (`HostInfo.away`), maybe with an app
+        /// connected (hosts ≥ 0.10.0).
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        #[ts(as = "Option<bool>", optional)]
+        pub away: bool,
         /// When it was answered (host clock).
         pub at: Millis,
         /// How long the question waited for a person (the policy's wait plus postponements, ms).
@@ -197,5 +244,71 @@ wire_struct! {
     /// What `host.autoAnswerReview` marked: the ids that were unreviewed until now.
     pub struct AutoAnswerReviewed {
         pub reviewed: Vec<String>,
+    }
+}
+
+wire_struct! {
+    /// `HostInfo.away` (hosts ≥ 0.10.0, where it is always present: apps offer "Away until" only
+    /// there): this herdr session's Away window while it holds, else the last one for a day after
+    /// it ended, so every device's "While you were away" can report against its plan.
+    pub struct AwayInfo {
+        pub window: Option<AwayWindow>,
+    }
+}
+
+wire_struct! {
+    /// "Away until <time>": while it holds (no `endedAt`, before `until`), decide for me's clocks
+    /// count as if no app were connected, so a ★ question is picked after its wait and a request
+    /// decide for me cannot answer is declined although an app stays connected; the notes that tell
+    /// agents the user is back wait for its end. Nothing else changes: approvals are declined, never
+    /// approved; plan reviews, terminal-only prompts and errors wait for a person; a policy that is
+    /// off stays off. Saved with the session's decide-for-me data, so it survives restarts.
+    pub struct AwayWindow {
+        /// Kept while the window holds (setting it again moves `until`).
+        pub id: String,
+        /// When it was set (host clock).
+        pub since: Millis,
+        /// When it ends by itself (host clock), at most 24 hours after it was last set.
+        pub until: Millis,
+        /// When it ended: `until`, or earlier when someone ended it (`endedBy`); absent while it
+        /// holds.
+        pub ended_at: Option<Millis>,
+        /// The device that set it.
+        pub by: String,
+        /// The device that ended it before `until`.
+        pub ended_by: Option<String>,
+        /// What "Before you go" foresaw on this host when the window was set, oldest first, as the
+        /// app sent it (at most [`AWAY_PLAN_MAX`]).
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        #[ts(as = "Option<Vec<AwayPlanItem>>", optional)]
+        pub plan: Vec<AwayPlanItem>,
+    }
+}
+
+wire_struct! {
+    /// One stall "Before you go" foresaw ([`AwayWindow::plan`]). tf-hostd keeps it as the app sent
+    /// it (clipped) and never acts on it.
+    pub struct AwayPlanItem {
+        /// What kind of stall: `prompt` (a request nothing would answer), `limit` (a usage limit
+        /// running out before it resets), `ci` (a Review item with failing checks), `power` (a
+        /// host on battery), `stopped` (an agent that won't go on by itself), `ask` (decisions
+        /// asked for in advance); others may follow.
+        pub kind: String,
+        /// The agent it is about, if one.
+        pub agent_id: Option<String>,
+        /// How it read, e.g. "fix-auth · approval “Delete the build cache?”".
+        pub label: String,
+        /// The user took its fix before leaving.
+        pub fixed: bool,
+    }
+}
+
+wire_struct! {
+    /// `host.awaySet`: the user is away for the next `secs` seconds ([`AWAY_MIN_SECS`] to
+    /// [`AWAY_MAX_SECS`]; a window that holds keeps its id and start, and `plan` replaces its plan
+    /// when given), or (`secs` absent) back now: the window ends. Answers `HostInfo.away`.
+    pub struct AwaySetParams {
+        pub secs: Option<u32>,
+        pub plan: Option<Vec<AwayPlanItem>>,
     }
 }

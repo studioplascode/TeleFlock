@@ -19,6 +19,7 @@ import {
   PanelLeft,
   Plug,
   PlugZap,
+  RotateCw,
   Send,
   Server,
   Sparkles,
@@ -27,7 +28,7 @@ import {
   Zap,
 } from "lucide-react";
 import { motion } from "motion/react";
-import { type ReactNode, useEffect, useRef, useState } from "react";
+import { Fragment, type ReactNode, useEffect, useRef, useState } from "react";
 import {
   CommandDialog,
   CommandEmpty,
@@ -68,9 +69,13 @@ import { COLUMN_STATUS, PHASE_STATUS } from "@/features/shell/status";
 import { ACTIONS, type ActionDef, type ViewDef, VIEWS } from "@/features/shell/vocab";
 import { paneDetail, paneName } from "@/features/terminal/panes";
 import { openWhatsNew } from "@/features/updates/releaseNotes";
+import { retryTurn } from "@/features/session/resume/actions";
+import { f5Offer } from "@/features/session/resume/words";
 import { rankItem } from "./fuzzy";
 import { type PaletteCommand, useContributed, useRecents } from "./registry";
 import { hostCall, type PalettePage, sessionCommands } from "./sessionCommands";
+import { runPick, SessionsGroup, usePaletteSessions } from "./SessionHits";
+import { SECTION_RANK } from "./sessions";
 
 /** One row in the palette. */
 interface Entry {
@@ -119,6 +124,12 @@ function useEntries(): Entry[] {
     }
     if (ctxAgent.column === "running") {
       entries.push({ id: "session:stop", title: ACTIONS.stopTurn.label, group: "This session", keywords: ["stop", "interrupt", "cancel", "esc", name], icon: <Square />, hint: ACTIONS.stopTurn.description, run: () => stopAgent(ctxAgent.key) });
+    }
+    // omp's F5: resume a stopped turn, or restart a request the provider sends nothing on.
+    const f5 = f5Offer(ctxAgent, Date.now());
+    if (f5) {
+      const def = f5 === "resume" ? ACTIONS.resumeTurn : ACTIONS.restartRequest;
+      entries.push({ id: "session:resume", title: `${def.label} ${name}`, group: "This session", keywords: ["resume", "retry", "f5", "restart", "stalled", name], icon: <RotateCw />, shortcut: def.shortcut, hint: def.description, run: () => retryTurn(ctxAgent.key) });
     }
     const muted = (settings.mutedAgents ?? []).includes(ctxAgent.key);
     const muteDef = muted ? ACTIONS.unmute : ACTIONS.mute;
@@ -225,9 +236,11 @@ function useEntries(): Entry[] {
     { id: "omp", keys: ["omp config", "models", "roles", "model roles", "harness", "tools", "approval", "compaction"] },
     { id: "mcp", keys: ["mcp", "tools", "servers", "model context protocol", "integrations", "oauth"] },
     { id: "plugins", keys: ["skills", "plugins", "marketplace", "claude code plugins", "skill registry", "skillshare", "install", "extensions", "npm", "commands", "hooks"] },
+    { id: "rules", keys: ["rules", "omfg", "ttsr", "AGENTS.md", "CLAUDE.md", "RULES.md", "guidelines", "instructions", "conventions", "always apply", "cursor rules", "trigger"] },
     { id: "accounts", keys: ["accounts", "login", "sign in", "subscription", "provider", "claude", "chatgpt", "codex", "link account"] },
     { id: "cleanup", keys: ["janitor", "worktrees", "disk", "space", "prune", "merged", "stale", "gc", "storage", "delete worktrees", "free space"] },
     { id: "wall", keys: ["grid", "monitor", "big screen", "tiles", "2x2", "3x3", "split", "side by side", "transcripts"] },
+    { id: "pulls", keys: ["pull requests", "prs", "github", "merge requests", "mrs", "gitlab", "review", "merge", "merge order", "checks", "ci", "pipelines"] },
   ];
   for (const v of views) {
     const def: ViewDef = VIEWS[v.id];
@@ -307,8 +320,11 @@ function useEntries(): Entry[] {
   return entries;
 }
 
-/** Rank and group entries for a query. Empty query: recents first, then every group in order. */
-function arrange(entries: Entry[], query: string, recents: string[]): [string, Entry[]][] {
+/**
+ * Rank and group entries for a query, each group with its best score (the fuzzy scale of
+ * `fuzzy.ts`). Empty query: recents first, then every group in order.
+ */
+function arrange(entries: Entry[], query: string, recents: string[]): [string, Entry[], number][] {
   const q = query.trim();
   if (!q) {
     const byId = new Map(entries.map((e) => [e.id, e]));
@@ -325,7 +341,7 @@ function arrange(entries: Entry[], query: string, recents: string[]): [string, E
       const i = GROUP_ORDER.indexOf(g);
       return i < 0 ? GROUP_ORDER.length - 1 : i;
     };
-    return [...groups.entries()].sort((a, b) => rank(a[0]) - rank(b[0]));
+    return [...groups.entries()].sort((a, b) => rank(a[0]) - rank(b[0])).map(([g, list]) => [g, list, 0]);
   }
   const scored: { e: Entry; s: number }[] = [];
   for (const e of entries) {
@@ -343,7 +359,7 @@ function arrange(entries: Entry[], query: string, recents: string[]): [string, E
     g.list.push(e);
     groups.set(e.group, g);
   }
-  return [...groups.entries()].sort((a, b) => b[1].best - a[1].best).map(([g, v]) => [g, v.list]);
+  return [...groups.entries()].sort((a, b) => b[1].best - a[1].best).map(([g, v]) => [g, v.list, v.best]);
 }
 
 function ModelPage({ hostId, agentId, query, done }: { hostId: string; agentId: string; query: string; done: () => void }) {
@@ -413,7 +429,9 @@ function ThinkingPage({ hostId, agentId, query, done }: { hostId: string; agentI
 
 /**
  * The command palette (Ctrl+K): ranked fuzzy search over agents, workspaces, shells (existing panes), hosts, views and
- * actions; slash commands for the current session with argument pages; recents first.
+ * actions; slash commands for the current session with argument pages; recents first. From two characters on, the
+ * sessions of every connected host too (their session indexes, `./SessionHits`), as a Sessions group ranked among the
+ * others.
  */
 export function CommandPalette() {
   const { paletteOpen, setPalette } = useUi();
@@ -432,6 +450,7 @@ function PaletteBody({ close }: { close: () => void }) {
   const [page, setPage] = useState<PalettePage | null>(null);
   const [busy, setBusy] = useState(false);
   const listRef = useRef<HTMLDivElement>(null);
+  const sessionHosts = usePaletteSessions(page ? "" : query);
 
   // cmdk scrolls the newly selected first result into view before React re-orders the ranked list,
   // which left the list scrolled deep into the old order with the top match out of sight.
@@ -463,7 +482,20 @@ function PaletteBody({ close }: { close: () => void }) {
       : page.kind === "model"
         ? "Search models…"
         : "Pick a thinking level…"
-    : "Search agents, workspaces, shells, hosts, or run a command…";
+    : "Search agents, sessions, workspaces, shells, hosts, or run a command…";
+
+  const groups = page ? [] : arrange(entries, query, recents);
+  // The Sessions group goes above the groups whose best command matched only weakly.
+  const sessionsAt = groups.findIndex(([, , best]) => best < SECTION_RANK);
+  const sessionsGroup = (
+    <SessionsGroup
+      hosts={sessionHosts}
+      onPick={(p) => {
+        close();
+        runPick(p);
+      }}
+    />
+  );
 
   return (
     <>
@@ -517,17 +549,21 @@ function PaletteBody({ close }: { close: () => void }) {
         )}
         {!page && (
           <>
-            <CommandEmpty>No matches. Try an agent name, a repo, or “new”.</CommandEmpty>
-            {arrange(entries, query, recents).map(([group, list]) => (
-              <CommandGroup key={group} heading={group}>
-                {list.map((e) => (
-                  <CommandItem key={`${group}:${e.id}`} value={`${group}:${e.id}`} icon={e.icon} shortcut={e.shortcut} onSelect={() => choose(e)}>
-                    {e.title}
-                    {e.hint && <span className="ml-2 text-xs font-medium text-mute-2">{e.hint}</span>}
-                  </CommandItem>
-                ))}
-              </CommandGroup>
+            <CommandEmpty>No matches. Try an agent name, a repo, a word from a session, or “new”.</CommandEmpty>
+            {groups.map(([group, list], i) => (
+              <Fragment key={group}>
+                {i === sessionsAt && sessionsGroup}
+                <CommandGroup heading={group}>
+                  {list.map((e) => (
+                    <CommandItem key={`${group}:${e.id}`} value={`${group}:${e.id}`} icon={e.icon} shortcut={e.shortcut} onSelect={() => choose(e)}>
+                      {e.title}
+                      {e.hint && <span className="ml-2 text-xs font-medium text-mute-2">{e.hint}</span>}
+                    </CommandItem>
+                  ))}
+                </CommandGroup>
+              </Fragment>
             ))}
+            {sessionsAt < 0 && sessionsGroup}
           </>
         )}
       </CommandList>

@@ -9,6 +9,8 @@ export type Route =
   /** Review of a workspace's diff; `file` (`?file=<path>`) opens it at that file: a path on the host, or one in the repository. */
   | { name: "review"; hostId: string; workspaceId: string; file?: string }
   | { name: "inbox" }
+  /** Pull requests agents presented for review (§6.29): every host's sets, or one set; `pr` (`?pr=<n>`) one of its pull requests. */
+  | { name: "pulls"; hostId?: string; setId?: string; pr?: number }
   | { name: "activity" }
   | { name: "usage" }
   /** The week's digest of every host in view, shared as an image; opened from Usage (`parentRoute`). */
@@ -31,6 +33,8 @@ export type Route =
   | { name: "mcp"; hostId?: string }
   /** omp's skills and plugins of one host (installed, switches, updates, the registry, marketplaces). */
   | { name: "plugins"; hostId?: string }
+  /** omp's rules of one host: Global and per project folder (write, edit, switch, duplicate, delete). */
+  | { name: "rules"; hostId?: string }
   /** One host's linked worktrees (pull request, age, changes, size, last agent) and omp's storage cleanup. */
   | { name: "cleanup"; hostId?: string }
   /** Subscription accounts and API keys omp signs in with on one host; `link` opens the Link
@@ -78,10 +82,14 @@ export function routeToHash(route: Route): string {
       return `#/terminal/${enc(route.hostId)}`;
     case "review":
       return `#/review/${enc(route.hostId)}/${enc(route.workspaceId)}${route.file ? `?file=${enc(route.file)}` : ""}`;
+    case "pulls":
+      if (!route.hostId || !route.setId) return "#/pulls";
+      return `#/pulls/${enc(route.hostId)}/${enc(route.setId)}${route.pr ? `?pr=${route.pr}` : ""}`;
     case "automations":
     case "omp":
     case "mcp":
     case "plugins":
+    case "rules":
     case "cleanup":
       return route.hostId ? `#/${route.name}/${enc(route.hostId)}` : `#/${route.name}`;
     case "accounts":
@@ -120,7 +128,12 @@ export function parseHash(hash: string): Route {
     const file = q < 0 ? null : new URLSearchParams(raw.slice(q + 1)).get("file");
     return file ? { name: "review", hostId: a, workspaceId: b, file } : { name: "review", hostId: a, workspaceId: b };
   }
-  if (head === "automations" || head === "omp" || head === "mcp" || head === "plugins" || head === "cleanup") return a ? { name: head, hostId: a } : { name: head };
+  if (head === "pulls") {
+    if (!a || !b) return { name: "pulls" };
+    const pr = q < 0 ? NaN : Number(new URLSearchParams(raw.slice(q + 1)).get("pr"));
+    return Number.isInteger(pr) && pr > 0 ? { name: "pulls", hostId: a, setId: b, pr } : { name: "pulls", hostId: a, setId: b };
+  }
+  if (head === "automations" || head === "omp" || head === "mcp" || head === "plugins" || head === "rules" || head === "cleanup") return a ? { name: head, hostId: a } : { name: head };
   if (head === "accounts") {
     if (!a) return { name: "accounts" };
     return b === "link" ? { name: "accounts", hostId: a, link: c ?? "" } : { name: "accounts", hostId: a };

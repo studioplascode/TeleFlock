@@ -86,7 +86,8 @@ import type {
  *         the TUI band, and a change goes to hostd at once.
  *  2.5.0: (no flag) omp ≥ 18.18's ask tool asks with one HTML form (`formDialog`): the form reaches
  *         hostd field by field like an ask's questions (`nav`, Back), each dialog with `about`, the
- *         form's text before the field; a radio's checked option carries omp's ` (Recommended)`.
+ *         form's text before the field; a radio's checked option carries omp's ` (Recommended)`
+ *         (2.10.0: in the agent's ask form only, not in a declinable form's).
  *         (no flag) `present` also shows Mermaid diagrams, PDFs, audio, video and any other file
  *         (kinds `mermaid`, `pdf`, `audio`, `video`, `file`); binary snapshots up to 64 MiB.
  *         (no flag) `use_user_browser` says to use the agent's own browser unless the task needs the
@@ -176,8 +177,43 @@ import type {
  *  2.9.1: TeleFlock 0.9.9: `teleflock_message` is gone. Agents message each other through omp's own
  *         agent messages (`agent://<pid>`, the `mesh` above), which wake the recipient and bring its
  *         reply back; hostd ≥ 0.9.9 answers a `message` call `unknown_method`.
+ *  2.10.0: TeleFlock 0.10.0 (docs/bridge-protocol.md "Bridge 2.10.0").
+ *          `present_pull_requests` (every session, `loadMode: essential`): the agent presents GitHub
+ *          pull requests it opened for the user to review in TeleFlock (architecture §3.40), as the
+ *          agent-tool call `pulls` with the tool call's id (`callId`); a hostd before 0.10.0 answers
+ *          `unknown_method`, which the tool tells the model in words.
+ *          `getTree` labels an assistant node with omp's step caption (`model_usage` `step-summary`,
+ *          omp ≥ 19.4.11), else its text, else its tool calls' intents, else their names with a short
+ *          argument, instead of `[tool calls]`.
+ *          - `restartRequest` (`caps.restartRequest`, omp ≥ 19.5 `AgentSession.requests`): omp's F5
+ *            mid-request: the main session's or a subagent's provider request in flight fails as a
+ *            stalled stream, so omp's automatic retry sends it again (`inFlight: false` when none is).
+ *          - (no flag) omp 19.7.0: `state.precise` while omp's precise mode is on (omp ≥ 19.6, the
+ *            branch's latest mode change; it excludes plan mode, so `setPlan {on: true}` refuses);
+ *            `ctx.ui.searchSelect` (omp ≥ 19.6.1: the `/review` pull-request picker, extensions)
+ *            races omp's selector against omp's own dialog fallback offered to hostd (a select of
+ *            the first page with "Load more…" and "Search …", the query in an editor); a select that
+ *            asks for a permission carries omp's collab `approval` (tool approvals, the `cfg://`
+ *            approvals and the report_tool_issue consent, an `approval` dialog option);
+ *            `getRoleModels` reads a session on an omp ≥ 19.6.1 model preset (`preset`; the preset's
+ *            roles are the host's side, only the runtime layer's own roles the session's). The bridge
+ *            registers no widget and no `onTerminalInput` listener (omp 19.4.10 scopes those to a
+ *            conversation); its `⇄ teleflock` status and keystroke watch outlive `/new` and `/resume`.
+ *            A declinable form's (MCP elicitation's) checked options are the server's defaults: no
+ *            ` (Recommended)` mark (★) on them, only the agent's ask form keeps it.
+ *          - `unreachable`: what hostd declines because no TeleFlock app was connected for decide for
+ *            me's whole wait reaches the model with why (the user could not be reached, not their no):
+ *            `uiResponse {…, unreachable}` puts hostd's words in the result of the bridge's own tool
+ *            that asked (an agent-tool approval ends as `unreachable`, `request_secret` too), and
+ *            in a TeleFlock note after omp's own dialogs; `browserAnswer {…, unreachable}` makes its
+ *            message the `use_user_browser` result; `note {text}` is TeleFlock's message in the
+ *            session (`teleflock-note`, shown), at the next step boundary while the agent works,
+ *            else a turn of its own.
+ *          - (no flag) `slash {idleOnly: true}` fails `busy`, before anything is typed, unless no
+ *            turn runs and no message is queued: hostd's `/exit` before it restarts an idle agent
+ *            onto a newer omp never cuts off a turn that began meanwhile.
  */
-const BRIDGE_VERSION = "2.9.1";
+const BRIDGE_VERSION = "2.10.0";
 const PROTOCOL = 1;
 const RETRY_MS = 5_000;
 const TICK_MS = 1_000;
@@ -261,6 +297,18 @@ interface GoalLike {
 }
 const isGoalLike = (g: unknown): g is GoalLike =>
 	!!g && typeof g === "object" && "objective" in g && typeof g.objective === "string";
+
+/** 2.10.0: whether omp's precise mode (`/precise`, omp ≥ 19.6) is on for a session branch. omp's
+ *  session context is in the mode of the branch's latest mode change (`buildSessionContext`), and
+ *  precise mode leaves with `none` before plan, vibe or goal mode may enter. */
+export function preciseMode(branch: readonly unknown[]): boolean {
+	for (let i = branch.length - 1; i >= 0; i--) {
+		const e = branch[i];
+		if (isObj(e) && e.type === "mode_change") return e.mode === "precise";
+	}
+	return false;
+}
+
 const ANSI = /\x1b\[[0-?]*[ -/]*[@-~]|\x1b\][^\x07\x1b]*(?:\x07|\x1b\\)|\x1b[@-Z\\-_]/g;
 
 /**
@@ -1000,6 +1048,9 @@ interface CtlState {
 	idle: boolean;
 	context?: { tokens: number; window: number; pct: number };
 	leafId?: string;
+	/** 2.10.0: how many step captions the session has (absent: none). A caption is a `model_usage` entry that does
+	 *  not move the leaf, so this is what tells hostd the tree's labels changed. */
+	treeRev?: number;
 	queue: { steering: string[]; followUp: string[] };
 	planReview?: ReviewInfo;
 	attached: boolean;
@@ -1011,6 +1062,9 @@ interface CtlState {
 	progress?: MainProgress;
 	/** 2.9.0 (`caps.secrets`): whether omp masks the session's secrets now. */
 	secretMasking?: SecretMasking;
+	/** 2.10.0: omp's precise mode is on (`/precise`, omp ≥ 19.6; it excludes plan, vibe and goal
+	 *  modes): the branch's latest mode change entered it. Absent while off. */
+	precise?: true;
 }
 
 interface ReviewInfo {
@@ -1037,19 +1091,232 @@ interface TreeInfo {
 	leafId: string | null;
 }
 
-/** First text block of a message's content, or a placeholder for tool-call/image-only content. */
+/** First text block of a message's content, or `[image]` for image-only content. */
 function contentText(content: unknown): string {
 	if (typeof content === "string") return content;
 	if (!Array.isArray(content)) return "";
-	let toolCall = false;
 	let image = false;
 	for (const b of content) {
 		if (!b || typeof b !== "object" || !("type" in b)) continue;
 		if (b.type === "text" && "text" in b && typeof b.text === "string") return b.text;
-		if (b.type === "toolCall") toolCall = true;
 		if (b.type === "image") image = true;
 	}
-	return toolCall ? "[tool calls]" : image ? "[image]" : "";
+	return image ? "[image]" : "";
+}
+
+/** `purpose` of the `model_usage` entry that saves a step's caption (omp ≥ 19.4.11, `display.stepSummaries`). */
+const STEP_SUMMARY_PURPOSE = "step-summary";
+/** Longest tree label, in UTF-16 units (omp's step caption is cut at the same width). */
+const TREE_LABEL_MAX = 120;
+/** Longest argument shown after a tool's name in a label. */
+const TOOL_ARG_MAX = 60;
+
+/**
+ * omp's `STEP_CAPTION_MAX_WIDTH`-wide caption of a step: omp's `normalizeStepSummary` (src/step-summary,
+ * src/utils/caption) without the terminal-width cut. The first non-empty line as plain text: paired
+ * emphasis and code marks, a list marker, a `Summary:` / `Caption:` label, wrapping quotes and the final
+ * period gone, the home directory shortened to `~`. `undefined` when nothing is left.
+ */
+export function normalizeStepSummary(reply: string, home: string = os.homedir()): string | undefined {
+	const plain = reply
+		.replace(
+			/(`[^`\n]*`)|(?<![\w*/.\\])(\*{1,3})(?![\s*])(?!(?<=(?:^|[^*])\*)\.)([^\n]*?[^\s*])\2(?![\w*/]|\.\S)/g,
+			(_m, code: string | undefined, _mark: string, text: string) => code ?? text,
+		)
+		.replace(/`([^`\n]*)`/g, "$1");
+	const line = plain
+		.split("\n")
+		.map(t => t.trim())
+		.find(t => t.length > 0);
+	if (!line) return undefined;
+	const finalPeriod = /\s*(?<!\.)\.?\s*$/;
+	let cleaned = line
+		.toWellFormed()
+		// biome-ignore lint/suspicious/noControlCharactersInRegex: terminal escapes and control characters are what goes
+		.replace(/\x1b\[[0-9;?]*[ -/]*[@-~]|[\x00-\x08\x0b-\x1f\x7f]/g, "")
+		.replace(/^(?:[-*•>#]+(?:\s+|$))+/, "")
+		.replace(/^(?:summary|caption)\s*:\s*/i, "")
+		.replace(finalPeriod, "")
+		.replace(/^["'`“”‘’]+|["'`“”‘’]+$/g, "")
+		.replace(finalPeriod, "")
+		.replace(/\s+/g, " ")
+		.trim();
+	if (!cleaned) return undefined;
+	if (home.length > 1) {
+		const escaped = home.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+		cleaned = cleaned.replace(new RegExp(`(^|[^\\w.-])${escaped}(?=[/\\\\]|$|[^\\w.-])`, "g"), "$1~");
+	}
+	return cleaned.length <= TREE_LABEL_MAX ? cleaned : `${cleaned.slice(0, TREE_LABEL_MAX - 1)}…`;
+}
+
+/** The one line of a tool argument, cut to {@link TOOL_ARG_MAX}. */
+function toolArgLine(value: string): string {
+	const line = value.split("\n").map(l => l.trim()).find(l => l.length > 0) ?? "";
+	return line.length > TOOL_ARG_MAX ? `${line.slice(0, TOOL_ARG_MAX - 1)}…` : line;
+}
+
+/** A tool call as its name and short primary argument: `read docs/x.md`, `bash git log`. */
+function toolCallBrief(name: string, args: unknown): string {
+	const a: Record<string, unknown> = isObj(args) ? args : {};
+	const text = (v: unknown): string => (typeof v === "string" ? v : "");
+	let arg = ["command", "pattern", "query", "path", "file_path", "url", "name"].map(k => text(a[k])).find(Boolean) ?? "";
+	if (!arg && Array.isArray(a.tasks)) {
+		arg = a.tasks
+			.map(t => (isObj(t) ? text(t.name) || text(t.agent) : ""))
+			.filter(Boolean)
+			.join(", ");
+	}
+	if (!arg) arg = Object.values(a).find((v): v is string => typeof v === "string" && v.trim().length > 0) ?? "";
+	const line = toolArgLine(arg);
+	return line ? `${name} ${line}` : name;
+}
+
+/**
+ * Label of an assistant message that has no caption: its first text block, else what its tool calls
+ * say they do (omp's intent argument `i`, deduplicated, joined with " · "), else the calls' names with
+ * a short primary argument, else `[image]`.
+ */
+export function assistantLabel(content: unknown): string {
+	if (typeof content === "string") return content;
+	if (!Array.isArray(content)) return "";
+	const intents: string[] = [];
+	const briefs: string[] = [];
+	let image = false;
+	for (const b of content) {
+		if (!b || typeof b !== "object" || !("type" in b)) continue;
+		if (b.type === "text" && "text" in b && typeof b.text === "string" && b.text.trim()) return b.text;
+		if (b.type === "image") image = true;
+		if (b.type !== "toolCall") continue;
+		const args = "arguments" in b ? b.arguments : undefined;
+		const fromArgs = isObj(args) ? args.i : undefined;
+		const intent = [("intent" in b ? b.intent : undefined), fromArgs].find((v): v is string => typeof v === "string" && v.trim().length > 0);
+		if (intent) {
+			const t = intent.replace(/\s+/g, " ").trim();
+			if (!intents.includes(t)) intents.push(t);
+		}
+		const brief = toolCallBrief("name" in b && typeof b.name === "string" ? b.name : "tool", args);
+		if (!briefs.includes(brief)) briefs.push(brief);
+	}
+	if (intents.length) return intents.join(" · ");
+	if (briefs.length) return briefs.join(" · ");
+	return image ? "[image]" : "";
+}
+
+/** Entry shapes the tree reads (omp's session entries, loosely: a bridge outlives omp's types). */
+type TreeEntry = {
+	id: string;
+	parentId: string | null;
+	type: string;
+	timestamp: string;
+	[k: string]: unknown;
+};
+
+/**
+ * Step captions of a session (omp ≥ 19.4.11): entry id of the assistant message a caption belongs to →
+ * the caption. A caption is a `model_usage` entry with `purpose: "step-summary"` whose parent is its
+ * step or an entry after it; the step is the latest assistant message at or before that parent (omp's
+ * `stepSummariesFromUsage`). Failed and aborted attempts and replies that were not saved make none.
+ */
+function stepCaptions(entries: readonly TreeEntry[], parentOf: ReadonlyMap<string, string | null>, isAssistant: (id: string) => boolean): Map<string, string> {
+	const out = new Map<string, string>();
+	for (const e of entries) {
+		if (e.type !== "model_usage" || e.purpose !== STEP_SUMMARY_PURPOSE) continue;
+		if (e.stopReason === "error" || e.stopReason === "aborted") continue;
+		const reply = isObj(e.completion) && typeof e.completion.reply === "string" ? e.completion.reply : "";
+		if (!reply || e.parentId === null) continue;
+		let step: string | null = e.parentId;
+		for (let guard = 0; step && guard < 1_000_000 && !isAssistant(step); guard++) step = parentOf.get(step) ?? null;
+		if (!step) continue;
+		const caption = normalizeStepSummary(reply);
+		if (caption) out.set(step, caption);
+	}
+	return out;
+}
+
+/**
+ * How many step captions a session has, counted incrementally: entries are only appended, so each read
+ * scans what came since the last (a session switch or a shorter list starts over).
+ */
+export class CaptionCount {
+	#session: string | undefined;
+	#seen = 0;
+	#count = 0;
+
+	read(sessionId: string, entries: readonly TreeEntry[]): number {
+		if (sessionId !== this.#session || entries.length < this.#seen) {
+			this.#session = sessionId;
+			this.#seen = 0;
+			this.#count = 0;
+		}
+		for (; this.#seen < entries.length; this.#seen++) {
+			const e = entries[this.#seen]!;
+			if (e.type === "model_usage" && e.purpose === STEP_SUMMARY_PURPOSE && isObj(e.completion) && typeof e.completion.reply === "string" && e.completion.reply) this.#count++;
+		}
+		return this.#count;
+	}
+}
+
+/**
+ * The session tree (`getTree`): conversational entries only, housekeeping entries folded into their
+ * nearest conversational ancestor. An assistant node is labelled with omp's step caption when the
+ * session has one, else with {@link assistantLabel}.
+ */
+export function buildTree(entries: readonly TreeEntry[], leafId: string | null): TreeInfo {
+	const parentOf = new Map<string, string | null>();
+	for (const e of entries) parentOf.set(e.id, e.parentId);
+	// Only conversational entries are tree nodes; housekeeping entries (model/thinking/title changes,
+	// custom state) collapse into their nearest conversational ancestor.
+	const kinds = new Map<string, TreeNodeOut["kind"]>();
+	for (const e of entries) {
+		if (e.type === "message") {
+			const role = isObj(e.message) ? e.message.role : undefined;
+			if (role === "user" || role === "assistant") kinds.set(e.id, role);
+		} else if (e.type === "branch_summary") kinds.set(e.id, "summary");
+		else if (e.type === "compaction") kinds.set(e.id, "compaction");
+		else if (e.type === "custom_message") kinds.set(e.id, "other");
+	}
+	const nearestIncluded = (start: string | null): string | null => {
+		let cur = start;
+		for (let guard = 0; cur && guard < 1_000_000; guard++) {
+			if (kinds.has(cur)) return cur;
+			cur = parentOf.get(cur) ?? null;
+		}
+		return null;
+	};
+	const captions = stepCaptions(entries, parentOf, id => kinds.get(id) === "assistant");
+	const onPath = new Set<string>();
+	for (let cur = leafId, guard = 0; cur && guard < 1_000_000; guard++) {
+		onPath.add(cur);
+		cur = parentOf.get(cur) ?? null;
+	}
+	const nodes: TreeNodeOut[] = [];
+	const childCount = new Map<string, number>();
+	for (const e of entries) {
+		const kind = kinds.get(e.id);
+		if (!kind) continue;
+		const parentId = nearestIncluded(e.parentId);
+		if (parentId) childCount.set(parentId, (childCount.get(parentId) ?? 0) + 1);
+		let text = "";
+		if (e.type === "message") {
+			const msg: Json = isObj(e.message) ? e.message : {};
+			text = (kind === "assistant" ? captions.get(e.id) || assistantLabel(msg.content) : contentText(msg.content)) || (msg.stopReason === "aborted" ? "[aborted]" : "");
+		} else if (e.type === "branch_summary" || e.type === "compaction") text = String(e.summary ?? "");
+		else if (e.type === "custom_message")
+			text = (e.customType === "advisor" ? advisorText(e.details) : "") || contentText(e.content) || String(e.customType ?? "");
+		text = text.replace(/\s+/g, " ").trim();
+		const ts = Date.parse(e.timestamp);
+		nodes.push({
+			id: e.id,
+			parentId,
+			kind,
+			label: (text.length > TREE_LABEL_MAX ? `${text.slice(0, TREE_LABEL_MAX - 1)}…` : text) || e.type,
+			at: Number.isFinite(ts) ? ts : 0,
+			onPath: onPath.has(e.id),
+			children: 0,
+		});
+	}
+	for (const n of nodes) n.children = childCount.get(n.id) ?? 0;
+	return { nodes, leafId: nearestIncluded(leafId) };
 }
 
 /** omp advisor notes: readable text lives in `details.notes`, `content` is the `<advisory>` envelope. */
@@ -2041,7 +2308,9 @@ export type AskNav = {
  *  content besides the question, as Markdown. */
 export type DialogCard = { yes: string; no: string; content?: string };
 /** 2.5.0: `about` (TeleFlock's addition too): the text of an ask form that leads to the field, as Markdown.
- *  2.9.0: `media`, the pictures `about` and a card's content show (`![alt](media:<n>)`, as `data:` URLs). */
+ *  2.9.0: `media`, the pictures `about` and a card's content show (`![alt](media:<n>)`, as `data:` URLs).
+ *  2.10.0: `approval`, omp's collab mark of a select that asks for a permission (a tool approval, a
+ *  settings change, a select opened with omp ≥ 19.5.1's `approval` dialog option), not an answer. */
 export type DialogDraft =
 	| {
 			kind: "select";
@@ -2052,6 +2321,7 @@ export type DialogDraft =
 			checkedIndices?: number[];
 			markableCount?: number;
 			helpText?: string;
+			approval?: true;
 			nav?: AskNav;
 			about?: string;
 			card?: DialogCard;
@@ -2063,9 +2333,13 @@ export type DialogRequest = DialogDraft & { reqId: number };
  *  will come (the dialog was settled locally, aborted, or this bridge stood down). */
 export type RemoteResult = { kind: "answered"; value: string | undefined } | { kind: "unavailable" };
 
+/** 2.10.0: the tool that opened a dialog hears why hostd declined it (nobody could be reached, §3.23),
+ *  and puts that in its result. */
+export type UnreachableHook = (why: string) => void;
+
 /** Pending dialogs offered to hostd (omp's CollabHost.requestGuestUi, minus the transport). */
 export class DialogHub {
-	readonly #pending = new Map<number, { request: DialogRequest; settle(result: RemoteResult): void }>();
+	readonly #pending = new Map<number, { request: DialogRequest; settle(result: RemoteResult): void; unreachable?: UnreachableHook }>();
 
 	constructor(
 		readonly nextId: () => number,
@@ -2077,8 +2351,9 @@ export class DialogHub {
 	}
 
 	/** Offers a dialog (`ui-request`), settled by `answer`, an abort of `signal` or `close`; each
-	 *  settlement emits `ui-request-end`. `null` when it cannot be offered (aborted, too many pending). */
-	request(draft: DialogDraft, signal?: AbortSignal): Promise<RemoteResult> | null {
+	 *  settlement emits `ui-request-end`. `null` when it cannot be offered (aborted, too many pending).
+	 *  `unreachable`: the asking tool's hook for {@link DialogHub.decline}. */
+	request(draft: DialogDraft, signal?: AbortSignal, unreachable?: UnreachableHook): Promise<RemoteResult> | null {
 		if (signal?.aborted || this.#pending.size >= MAX_PENDING_DIALOGS) return null;
 		const reqId = this.nextId();
 		const request = { ...draft, reqId } as DialogRequest;
@@ -2094,7 +2369,7 @@ export class DialogHub {
 			resolve(result);
 		};
 		signal?.addEventListener("abort", onAbort, { once: true });
-		this.#pending.set(reqId, { request, settle });
+		this.#pending.set(reqId, { request, settle, unreachable });
 		this.emit({ t: "ui-request", request });
 		return promise;
 	}
@@ -2105,6 +2380,18 @@ export class DialogHub {
 		if (!pending) return false;
 		pending.settle({ kind: "answered", value });
 		return true;
+	}
+
+	/** 2.10.0: hostd declined `reqId` with `value` (as {@link DialogHub.answer} takes it) because nobody
+	 *  could be reached; `why` is for the agent. True when the tool that asked heard it (its hook: its
+	 *  result says so), false when nobody listens (omp's own dialog: the agent needs a note),
+	 *  `undefined` when `reqId` is not pending. */
+	decline(reqId: number, value: string | undefined, why: string): boolean | undefined {
+		const pending = this.#pending.get(reqId);
+		if (!pending) return undefined;
+		pending.unreachable?.(why);
+		pending.settle({ kind: "answered", value });
+		return pending.unreachable !== undefined;
 	}
 
 	/** Pending requests, oldest first. */
@@ -2130,11 +2417,12 @@ export async function raceDialog<T>(
 	signal: AbortSignal | undefined,
 	local: (signal: AbortSignal) => T | Promise<T>,
 	fromRemote: (value: string | undefined) => T,
+	unreachable?: UnreachableHook,
 ): Promise<T> {
 	const localAbort = new AbortController();
 	const remoteAbort = new AbortController();
 	const localSignal = anySignal(signal, localAbort.signal);
-	const remote = hub.request(draft, anySignal(signal, remoteAbort.signal));
+	const remote = hub.request(draft, anySignal(signal, remoteAbort.signal), unreachable);
 	if (!remote) return local(localSignal);
 	type Winner = { source: "local" | "remote"; value: T };
 	const localWinner = attempt(() => local(localSignal)).then((value): Winner => ({ source: "local", value }));
@@ -2435,6 +2723,137 @@ export function raceAsk<T>(
 	return raceFlow(signal, local, s => runGuestAsk(hub, normalized, s));
 }
 
+// ─── 2.10.0: searchable selectors (`ctx.ui.searchSelect`, omp ≥ 19.6.1) ──────────────────────────
+// omp's live search selector (the `/review` and `/annotate code-review` pull-request pickers, an
+// extension's `searchSelect`) refetches its list as the user types, which a hostd dialog cannot.
+// The bridge offers it as omp's own helper does on hosts without one (`search-select.ts`, RPC and
+// ACP): a select of the source's first page with "Load more…" and "Search <noun>…" rows, the search
+// asked in an editor; a query the source resolves by itself (a number, a URL) is taken at once, one
+// that matches nothing (or fails, or is too short) shows the list before with a line saying so. The
+// pick resolves to the item's own value. It races omp's selector, which goes on querying for itself.
+
+/** The slice of omp's `ExtensionUISearchSource` the guest flow uses. */
+interface SearchSource {
+	search(query: string, cursor: string | undefined, signal: AbortSignal): unknown;
+	direct?(query: string): unknown;
+	noun?: unknown;
+	placeholder?: unknown;
+	minQueryLength?: unknown;
+}
+interface SearchItem {
+	label: string;
+	description?: string;
+	value: unknown;
+}
+interface SearchPage {
+	items: SearchItem[];
+	next?: string;
+}
+const SEARCH_MORE = "Load more…";
+
+const isSearchSource = (v: unknown): v is SearchSource => isObj(v) && typeof v.search === "function";
+
+/** A source's items, those shaped as omp's `ExtensionUISearchItem` (a label and a value). */
+function searchItems(raw: unknown): SearchItem[] {
+	if (!Array.isArray(raw)) return [];
+	const out: SearchItem[] = [];
+	for (const item of raw) {
+		if (!isObj(item) || typeof item.label !== "string") continue;
+		out.push({ label: item.label, value: item.value, ...(typeof item.description === "string" && item.description ? { description: item.description } : {}) });
+	}
+	return out;
+}
+
+/** The guest flow's pick: the item's value (`undefined`: the user dismissed the selector in TeleFlock). */
+class SearchPick {
+	constructor(readonly value: unknown) {}
+}
+
+/** omp's search fallback as hostd dialogs; `unavailable` when hostd gives no answer (or the first page
+ *  fails: omp's own selector shows the error), which leaves the pick to omp's selector. */
+export async function runGuestSearchSelect(hub: DialogHub, title: string, source: SearchSource, signal: AbortSignal): Promise<SearchPick | "unavailable"> {
+	const noun = typeof source.noun === "string" && source.noun.trim() ? source.noun.trim() : "results";
+	const searchLabel = `Search ${noun}…`;
+	const minLength = Math.max(1, typeof source.minQueryLength === "number" && Number.isFinite(source.minQueryLength) ? source.minQueryLength : 1);
+	const fetchPage = async (query: string, cursor: string | undefined): Promise<SearchPage | undefined> => {
+		try {
+			const page: unknown = await source.search(query, cursor, signal);
+			if (!isObj(page) || !Array.isArray(page.items)) return undefined;
+			return { items: searchItems(page.items), ...(typeof page.next === "string" ? { next: page.next } : {}) };
+		} catch {
+			return undefined;
+		}
+	};
+	const first = await fetchPage("", undefined);
+	if (!first || signal.aborted) return "unavailable";
+	const unfiltered = { query: "", ...first };
+	let shown: { query: string } & SearchPage = unfiltered;
+	let note: string | undefined = first.items.length === 0 && first.next === undefined ? `No ${noun}` : undefined;
+	for (;;) {
+		const labels = displayLabels(
+			shown.items.map(item => item.label),
+			[SEARCH_MORE, searchLabel],
+		);
+		// Picks are labels: unique ones, never a row of the flow's own.
+		const options: WireSelectItem[] = shown.items.map((item, i) => (item.description ? { label: labels[i]!, description: item.description } : labels[i]!));
+		if (shown.next !== undefined) options.push(SEARCH_MORE);
+		options.push(searchLabel);
+		const heading = shown.query ? `${title} matching "${shown.query}"` : title;
+		const picked = await requestString(hub, { kind: "select", title: note ? `${heading}\n${note}` : heading, options }, signal);
+		note = undefined;
+		if (picked.kind === "unavailable") return "unavailable";
+		if (picked.kind === "cancelled") return new SearchPick(undefined);
+		if (picked.value === SEARCH_MORE && shown.next !== undefined) {
+			const page = await fetchPage(shown.query, shown.next);
+			if (page) shown = { query: shown.query, items: [...shown.items, ...page.items], ...(page.next !== undefined ? { next: page.next } : {}) };
+			else note = `Loading more ${noun} failed`;
+			continue;
+		}
+		if (picked.value !== searchLabel) {
+			const at = labels.indexOf(picked.value);
+			return new SearchPick(at >= 0 ? shown.items[at]!.value : undefined);
+		}
+		const placeholder = typeof source.placeholder === "string" && source.placeholder.trim() ? source.placeholder : searchLabel;
+		const typed = await requestString(hub, { kind: "editor", title: placeholder }, signal);
+		if (typed.kind === "unavailable") return "unavailable";
+		if (typed.kind === "cancelled") continue;
+		const query = typed.value.trim();
+		if (!query) {
+			shown = unfiltered;
+			continue;
+		}
+		let direct: SearchItem[] = [];
+		try {
+			direct = searchItems(source.direct?.(query));
+		} catch {
+			// a source that cannot resolve the text searches for it
+		}
+		if (direct.length > 0) return new SearchPick(direct[0]!.value);
+		if (query.length < minLength) {
+			note = `Type at least ${minLength} characters to search ${noun}`;
+			continue;
+		}
+		const page = await fetchPage(query, undefined);
+		if (!page) note = `Searching ${noun} for "${query}" failed`;
+		else if (page.items.length === 0) {
+			note = `No ${noun} matching "${query}"`;
+			shown = unfiltered;
+		} else shown = { query, ...page };
+	}
+}
+
+/** omp's search selector (`local`) against the guest flow above. */
+export async function raceSearchSelect(
+	hub: DialogHub,
+	title: string,
+	source: SearchSource,
+	signal: AbortSignal | undefined,
+	local: (signal: AbortSignal) => unknown,
+): Promise<unknown> {
+	const won = await raceFlow(signal, local, s => runGuestSearchSelect(hub, title, source, s));
+	return won instanceof SearchPick ? won.value : won;
+}
+
 // ─── 2.5.0: the ask tool's HTML form (omp ≥ 18.18, `formDialog`) ─────────────────────────────────
 // omp's ask tool asks with one HTML <form> (`tools/ask.ts`) through the UI context's `formDialog`,
 // which omp mirrors to its collab guests one field at a time (extension-ui-controller
@@ -2446,7 +2865,8 @@ export function raceAsk<T>(
 // error while the answer is invalid. A form of several fields carries `nav` (Back, as an ask's
 // questions do), and every field `about`: the form's text before it (its intro, legends, notes,
 // lists, tables) as Markdown. A radio's checked option is the agent's recommendation (omp tells the
-// model to preselect it) and carries omp's ` (Recommended)` mark. The result is omp's `{data}`
+// model to preselect it) and carries omp's ` (Recommended)` mark; not so a declinable form's (an MCP
+// server's elicitation, 2.10.0), whose checked options are the server's defaults. The result is omp's `{data}`
 // (hidden fields included); a cancel ends the ask as omp's Esc does (`undefined`).
 //
 // 2.9.0 keeps the user's answers. Each question of a form of several carries `nav.skip`: it stays
@@ -2893,7 +3313,7 @@ async function guestFormField(
 	kit: FormKit,
 	field: FormField,
 	question: string,
-	extra: { place?: FormPlace; about?: string; pictures: readonly string[] },
+	extra: { place?: FormPlace; about?: string; pictures: readonly string[]; recommends: boolean },
 	earlier: FormFieldState | undefined,
 	signal: AbortSignal,
 ): Promise<FormFieldAnswer> {
@@ -2927,9 +3347,10 @@ async function guestFormField(
 	}
 	const enabled = field.options.flatMap((o, i) => (o.disabled ? [] : [i]));
 	// The agent's picks (omp: preselect your recommendation): a radio group's or checkboxes' checked
-	// options, not a `<select>`'s (omp preselects its first option when the form names none). A
-	// single choice opens on its preselected option, a `<select>`'s too.
-	const marked = new Set(field.select ? [] : enabled.flatMap((i, at) => (field.options[i]!.checked ? [at] : [])));
+	// options, not a `<select>`'s (omp preselects its first option when the form names none), and
+	// only in the agent's own ask form (2.10.0, `recommends`). A single choice opens on its
+	// preselected option, a `<select>`'s too.
+	const marked = new Set(field.select || !extra.recommends ? [] : enabled.flatMap((i, at) => (field.options[i]!.checked ? [at] : [])));
 	const preselected = field.multi ? -1 : enabled.findIndex(i => field.options[i]!.checked);
 	const raw = enabled.map((i, at) => {
 		const o = field.options[i]!;
@@ -3061,6 +3482,11 @@ export async function runGuestForm(hub: DialogHub, kit: FormKit, form: FormSpec,
 	];
 	// A form of cards only: its text leads to the first card.
 	const intro = asked.some(q => "field" in q) ? undefined : formText(form, pictures.ref);
+	// 2.10.0: a checked option is the agent's recommendation (★) in its own ask form only (omp's ask
+	// tool calls `formDialog`). A declinable form is an MCP server's elicitation (or an extension's):
+	// what it checks is the server's default (the schema's `default`) or the user's draft when it
+	// reopens, never the agent's pick; marked ★, decide for me would answer with it.
+	const recommends = run.declinable !== true;
 	const states = new Map<FormQuestion, FormFieldState>();
 	const values = new Map<FormQuestion, unknown>();
 	const nameOf = (q: FormQuestion): string => ("field" in q ? q.field.name : q.card.name);
@@ -3092,7 +3518,7 @@ export async function runGuestForm(hub: DialogHub, kit: FormKit, form: FormSpec,
 						q.field,
 						sanitizeCR(questions.get(q.field) ?? q.field.name).replace(/\s+/g, " ").trim() || q.field.name,
 						// A lone field of a form that cannot be declined goes without `nav`, as before 2.9.0.
-						{ place: several || place.decline ? place : undefined, about: about.get(q.field), pictures: pictures.urls },
+						{ place: several || place.decline ? place : undefined, about: about.get(q.field), pictures: pictures.urls, recommends },
 						states.get(q),
 						signal,
 					);
@@ -3209,7 +3635,7 @@ export const fallbackApproval: ApprovalLabels = {
 	},
 };
 
-export const DIALOG_MEMBERS = ["askDialog", "formDialog", "declinableFormDialog", "approve", "select", "editor", "confirm", "input"] as const;
+export const DIALOG_MEMBERS = ["askDialog", "formDialog", "declinableFormDialog", "approve", "select", "searchSelect", "editor", "confirm", "input"] as const;
 export type DialogMember = (typeof DIALOG_MEMBERS)[number];
 type AnyFn = (this: unknown, ...args: unknown[]) => unknown;
 const DIALOG_WRAP = Symbol.for("teleflock.bridge.dialogWrap");
@@ -3335,8 +3761,10 @@ const numberField = (o: Json | undefined, key: string): number | undefined => {
 	return typeof v === "number" && Number.isFinite(v) ? v : undefined;
 };
 
-/** omp's collab `select` request for a selector's title, options and dialog options. */
-function selectDraft(title: string, options: readonly unknown[], opts: Json | undefined): DialogDraft {
+/** omp's collab `select` request for a selector's title, options and dialog options; `permission`:
+ *  omp asks for a permission (its collab `approval`), as is any select opened with the `approval`
+ *  dialog option (omp ≥ 19.5.1). */
+export function selectDraft(title: string, options: readonly unknown[], opts: Json | undefined, permission = false): DialogDraft {
 	const marker = opts?.selectionMarker;
 	const checked = opts?.checkedIndices;
 	return {
@@ -3348,6 +3776,7 @@ function selectDraft(title: string, options: readonly unknown[], opts: Json | un
 		checkedIndices: Array.isArray(checked) ? checked.filter((n): n is number => typeof n === "number") : undefined,
 		markableCount: numberField(opts, "markableCount"),
 		helpText: typeof opts?.helpText === "string" ? opts.helpText : undefined,
+		...(permission || opts?.approval === true ? { approval: true as const } : {}),
 	};
 }
 
@@ -3405,12 +3834,18 @@ export function raceMember(
 		const s = optsAt(i)?.signal;
 		return s instanceof AbortSignal ? s : undefined;
 	};
+	/** 2.10.0: the bridge's own tool that asked (`teleflockUnreachable` in its dialog options) hears why
+	 *  hostd declined it. */
+	const heard = (i: number): UnreachableHook | undefined => {
+		const hook = optsAt(i)?.teleflockUnreachable;
+		return typeof hook === "function" ? (hook as UnreachableHook) : undefined;
+	};
 	const same = (v: string | undefined) => v;
 	switch (name) {
 		case "select": {
 			const [title, options] = args;
 			if (typeof title !== "string" || !Array.isArray(options) || keepsLocal(optsAt(2))) return undefined;
-			return raceDialog(hub, selectDraft(title, options, optsAt(2)), signalAt(2), local(2), same);
+			return raceDialog(hub, selectDraft(title, options, optsAt(2)), signalAt(2), local(2), same, heard(2));
 		}
 		case "editor": {
 			const [title, prefill] = args;
@@ -3423,9 +3858,9 @@ export function raceMember(
 			if (typeof title !== "string") return undefined;
 			// 2.9.0: a secret input goes to a hostd that masks it and never keeps its answer.
 			const opts = optsAt(2);
-			if (opts?.secret === true) return secretDialogs ? raceDialog(hub, { kind: "editor", title, secret: secretDraft(opts) }, signalAt(2), local(2), same) : undefined;
+			if (opts?.secret === true) return secretDialogs ? raceDialog(hub, { kind: "editor", title, secret: secretDraft(opts) }, signalAt(2), local(2), same, heard(2)) : undefined;
 			if (keepsLocal(opts)) return undefined;
-			return raceDialog(hub, { kind: "editor", title }, signalAt(2), local(2), same);
+			return raceDialog(hub, { kind: "editor", title }, signalAt(2), local(2), same, heard(2));
 		}
 		case "confirm": {
 			const [title, message] = args;
@@ -3437,8 +3872,13 @@ export function raceMember(
 			const [prompt] = args;
 			if (!isObj(prompt) || typeof prompt.full !== "string") return undefined;
 			const p = prompt as unknown as ApprovalPrompt;
-			const draft: DialogDraft = { kind: "select", title: p.full, options: approval.approvalChoiceLabels(p) };
+			const draft: DialogDraft = { kind: "select", title: p.full, options: approval.approvalChoiceLabels(p), approval: true };
 			return raceDialog(hub, draft, signalAt(1), local(1), v => approval.approvalAnswerForChoice(p, v));
+		}
+		case "searchSelect": {
+			const [title, source] = args;
+			if (typeof title !== "string" || !isSearchSource(source)) return undefined;
+			return raceSearchSelect(hub, title, source, signalAt(2), local(2));
 		}
 		case "askDialog": {
 			const [questions] = args;
@@ -3517,9 +3957,15 @@ export function raceOmpDialog(hub: DialogHub, name: OmpDialogMethod, original: A
 	const same = (v: string | undefined) => v;
 	switch (name) {
 		case "showCollabAwareSelector":
-		case "showHookSelector":
+		case "showHookSelector": {
 			if (!Array.isArray(second) || keepsLocal(opts)) return undefined;
-			return raceDialog(hub, selectDraft(title, second, opts), signal, local, same);
+			// omp marks its collab-aware permission selects (the `cfg://` approvals, the report_tool_issue
+			// consent) as approvals for its guests (`extra.kind`); a hook selector's permission kind is a
+			// confirmation's, which stays one.
+			const extra = isObj(args[3]) ? args[3] : undefined;
+			const permission = name === "showCollabAwareSelector" && extra?.kind === "permission";
+			return raceDialog(hub, selectDraft(title, second, opts, permission), signal, local, same);
+		}
 		case "showCollabAwareEditor":
 		case "showHookEditor":
 			return raceDialog(hub, { kind: "editor", title, prefill: typeof second === "string" ? second : undefined }, signal, local, same);
@@ -4903,6 +5349,13 @@ export interface RoleStore {
 	getProjectSettings(): unknown;
 	getConfigFiles(): readonly string[];
 	reloadFromDisk(): Promise<void>;
+	/** omp ≥ 19.6.1: the model preset the session is on (`SessionModelPreset {preset, roles?,
+	 *  defaultThinkingLevel?}`: its name and the session's own edits of it). */
+	readonly sessionModelPreset?: unknown;
+	/** omp ≥ 19.6.1: a saved preset (`modelPresets.<name>`) from the layer that defines it. */
+	getOwnedModelPreset?(name: string): { entry: unknown } | undefined;
+	/** omp ≥ 19.6.1: this instance's own runtime override of a setting (`undefined`: none). */
+	ownOverrideValue?(setting: unknown): unknown;
 }
 /** A registered omp setting (`config/registry` `Setting`). */
 export interface SettingHandle<T> {
@@ -4932,6 +5385,8 @@ export interface RoleModelsView {
 	/** The `--config` overlays omp was started with. */
 	overlays: string[];
 	warning?: string;
+	/** 2.10.0: the omp model preset the session is on (omp ≥ 19.6.1); the roles it sets are in `host`. */
+	preset?: string;
 }
 
 /** `layer.<path…>` of a raw settings layer. */
@@ -4952,23 +5407,67 @@ function chainsOf(v: unknown): Record<string, string[]> {
 	return out;
 }
 
+/** omp's `modelRoleValueFromUnknown`: a selector, or a list of them joined by commas. */
+function roleSelector(value: unknown): string | undefined {
+	if (typeof value === "string") return value;
+	return Array.isArray(value) && value.every(v => typeof v === "string") ? value.join(",") : undefined;
+}
+
+/**
+ * 2.10.0: the model preset the session is on (omp ≥ 19.6.1) and the roles it decides, as omp layers
+ * them (`Settings.#sessionPresetValues`): the saved preset's roles, then the session's own edits of
+ * it; `null` unsets a role. None when the session is on no preset, or on one that is gone and holds
+ * no edits (omp's roles are config's alone then).
+ */
+export function sessionPresetRoles(store: RoleStore): { name: string; roles: Record<string, string | null> } | undefined {
+	let current: unknown;
+	try {
+		current = store.sessionModelPreset;
+	} catch {
+		return undefined;
+	}
+	if (!isObj(current) || typeof current.preset !== "string") return undefined;
+	const entry = typeof store.getOwnedModelPreset === "function" ? store.getOwnedModelPreset(current.preset)?.entry : undefined;
+	const base = isObj(entry) && isObj(entry.modelRoles) ? entry.modelRoles : undefined;
+	const edits = isObj(current.roles) ? current.roles : undefined;
+	if (!base && !edits && current.defaultThinkingLevel === undefined) return undefined;
+	const roles: Record<string, string | null> = {};
+	for (const layer of [base, edits]) {
+		for (const [role, value] of Object.entries(layer ?? {})) {
+			if (UNSAFE_KEYS.has(role)) continue;
+			if (value === null) roles[role] = null;
+			else {
+				const selector = roleSelector(value);
+				if (selector !== undefined) roles[role] = selector;
+			}
+		}
+	}
+	return { name: current.preset, roles };
+}
+
 /** The session's own and the host's roles and chains. A session chain equal to the host's chain of
- *  the same key reads as the host's. */
+ *  the same key reads as the host's. On omp ≥ 19.6.1 a role the session's model preset sets is the
+ *  host's side too (omp reports it as a runtime one): what the session runs without its own. */
 export function readRoleModels(rs: RoleSettings, active?: string): RoleModelsView {
 	const store = rs.store();
 	const global = store.getGlobalSettings();
 	const project = store.getProjectSettings();
+	const preset = sessionPresetRoles(store);
 	const names = new Set<string>(BUILTIN_ROLES);
-	for (const roles of [store.getModelRoles(), at(global, "modelRoles"), at(project, "modelRoles")]) {
+	for (const roles of [store.getModelRoles(), at(global, "modelRoles"), at(project, "modelRoles"), preset?.roles]) {
 		if (isObj(roles)) for (const k of Object.keys(roles)) if (!UNSAFE_KEYS.has(k)) names.add(k);
 	}
+	// omp ≥ 19.6.1 reports the preset's roles as `runtime`: the runtime layer's own entries tell them
+	// apart (`--model`, `PI_*_MODEL`, `setRoleModels`). Older omp: every runtime role is the session's.
+	const ownRuntime: unknown = typeof store.ownOverrideValue === "function" ? (store.ownOverrideValue(rs.roles) ?? {}) : undefined;
 	const session: Record<string, string> = {};
 	const host: Record<string, string> = {};
 	for (const role of names) {
-		const hostValue = store.getProjectModelRole(role) ?? store.getGlobalModelRole(role);
+		const hostValue = preset && Object.hasOwn(preset.roles, role) ? preset.roles[role] : (store.getProjectModelRole(role) ?? store.getGlobalModelRole(role));
 		if (hostValue) host[role] = hostValue;
 		const layer = store.getModelRoleProvenance(role);
-		if (layer === "runtime" || layer === "overlay") {
+		const runtimeOwns = ownRuntime === undefined || (isObj(ownRuntime) && roleSelector(ownRuntime[role]) !== undefined);
+		if (layer === "overlay" || (layer === "runtime" && runtimeOwns)) {
 			const value = store.getModelRole(role);
 			if (value) session[role] = value;
 		}
@@ -4979,7 +5478,7 @@ export function readRoleModels(rs: RoleSettings, active?: string): RoleModelsVie
 		const hostChain = Object.hasOwn(hostChains, key) ? hostChains[key] : undefined;
 		if (!hostChain || hostChain.length !== chain.length || hostChain.some((s, i) => s !== chain[i])) sessionChains[key] = chain;
 	}
-	return { session, host, sessionChains, hostChains, active, overlays: [...store.getConfigFiles()] };
+	return { session, host, sessionChains, hostChains, active, overlays: [...store.getConfigFiles()], ...(preset ? { preset: preset.name } : {}) };
 }
 
 /** `setRoleModels` params: the session's complete own roles and chains, and the overlay hostd rewrote. */
@@ -5909,6 +6408,22 @@ export interface RetrySession extends AgentSessionLike {
 	readonly agent?: { state?: { streamMessage?: unknown; messages?: unknown[] } };
 }
 export const isRetrySession = (s: unknown): s is RetrySession => isSession(s) && "retry" in s && typeof s.retry === "function";
+
+/** omp ≥ 19.5's trace of a session's provider request in flight (`AgentSession.requests.live`, a `RequestTrace`). */
+export interface LiveRequest {
+	/** Fails the current attempt as a stalled stream, so omp's automatic retry sends the request again; false once its reply ended or a restart is already pending. */
+	restart(): boolean;
+}
+
+/** Whether `session` traces its provider requests (omp ≥ 19.5 `AgentSession.requests`, a `RequestMonitor`), so F5 can restart one in flight. */
+export const tracesRequests = (session: unknown): boolean => isObj(session) && isObj(session.requests) && "live" in session.requests;
+
+/** The provider request `session` has in flight (omp ≥ 19.5 `requests.live`: from when the main loop sends it to its reply's `message_end`), if any. */
+export function liveRequest(session: unknown): LiveRequest | undefined {
+	if (!isObj(session) || !isObj(session.requests)) return undefined;
+	const live: unknown = session.requests.live;
+	return isObj(live) && typeof live.restart === "function" ? (live as unknown as LiveRequest) : undefined;
+}
 
 /** The parts of omp's AgentSession `/session pin` uses (omp ≥ 18.20). */
 export interface PinSession {
@@ -7152,6 +7667,9 @@ export interface BrowserVerdict {
 	scope?: BrowserScope;
 	/** Not allowed because nothing could answer or omp cannot use it (else the user said no). */
 	unavailable?: boolean;
+	/** 2.10.0, with `unavailable`: no TeleFlock app was connected for decide for me's whole wait, so
+	 *  hostd declined it; `message` is hostd's word for the agent, its whole result. */
+	unreachable?: boolean;
 	/** In words, for the agent. */
 	message?: string;
 }
@@ -7343,7 +7861,10 @@ export class BrowserLink {
 		const allow = bool(p, "allow") ?? fail("invalid_params", 'missing "allow"');
 		const verdict: BrowserVerdict = { allow };
 		if (allow) verdict.scope = browserScope(p.scope);
-		else if (bool(p, "unavailable") === true) verdict.unavailable = true;
+		else if (bool(p, "unavailable") === true) {
+			verdict.unavailable = true;
+			if (bool(p, "unreachable") === true) verdict.unreachable = true;
+		}
 		const message = str(p, "message")?.trim();
 		if (message) verdict.message = message.slice(0, 500);
 		this.#end(ask, verdict);
@@ -7486,6 +8007,7 @@ export function browserToolText(o: BrowserOutcome): string {
 		].join("\n");
 	}
 	if (o.allow) return "The user allowed it, but TeleFlock detached the browser again before you could use it. Ask again if you still need it.";
+	if (o.unreachable && o.message) return o.message;
 	if (o.unavailable) {
 		return `The user's TeleFlock Browser is not available: ${o.message ?? "no TeleFlock app with a browser is connected"}. Go on without it, or tell the user what you need it for: they can let you use it from TeleFlock on their computer.`;
 	}
@@ -7524,7 +8046,7 @@ export function registerBrowserTool(pi: ExtensionAPI, ask: (reason: string, sign
 			if (!reason) throw new Error("Give a `reason`: what you need the user's browser for. The user reads it.");
 			const signal = args.find((a): a is AbortSignal => a instanceof AbortSignal);
 			const out = await ask(reason, signal, args.find(isToolContext));
-			const details: Json = { allowed: out.attached, scope: out.attached ? out.scope : undefined, unavailable: out.unavailable === true || undefined };
+			const details: Json = { allowed: out.attached, scope: out.attached ? out.scope : undefined, unavailable: out.unavailable === true || undefined, unreachable: out.unreachable === true || undefined };
 			return { content: [{ type: "text", text: browserToolText(out) }], details };
 		},
 	};
@@ -7565,6 +8087,18 @@ export interface CallOptions {
 }
 
 export const callFailure = (code: string, message: string): CallReply => ({ ok: false, error: { code, message } });
+
+/** 2.10.0 `caps.unreachable`: the custom type of TeleFlock's own messages in the session (decide for
+ *  me: why a request was declined, that the user is back; docs/bridge-protocol.md "Bridge 2.10.0"). */
+export const TELEFLOCK_NOTE = "teleflock-note";
+
+/** How a TeleFlock note reaches the agent (omp's `sendMessage` options): at the next step boundary
+ *  while it works (`aside`, which never cuts a tool batch short; omp before `aside` steers it), and
+ *  while it is idle a turn of its own (`wake`), else with its next prompt. */
+export function noteDelivery(streaming: boolean, wake: boolean): { deliverAs: "aside" | "nextTurn"; triggerTurn?: true } {
+	if (wake) return { deliverAs: "aside", triggerTurn: true };
+	return { deliverAs: streaming ? "aside" : "nextTurn" };
+}
 
 function callError(e: unknown): CallError {
 	if (!isObj(e)) return { code: "omp_error", message: "TeleFlock refused the call" };
@@ -7643,12 +8177,15 @@ export const toolTimeoutMs = (method: string): number => TOOL_TIMEOUT_MS[method]
 export interface AgentToolPort {
 	call(method: string, params: Json, opts: CallOptions): Promise<CallReply>;
 	/** Asks the user the approval question: their pick, `null` when they dismissed it, `undefined`
-	 *  when nobody could be asked. */
-	ask(question: string, signal?: AbortSignal): Promise<string | null | undefined>;
+	 *  when nobody could be asked, `{unreachable}` when hostd declined it because nobody could be
+	 *  reached (2.10.0, its words for the agent). */
+	ask(question: string, signal?: AbortSignal): Promise<string | null | undefined | { unreachable: string }>;
 }
 
 /** One tool call: to hostd, and when hostd says the user has to allow it, the question to the user
- *  and the call again with their answer (once: a second `approval_required` is the answer). */
+ *  and the call again with their answer (once: a second `approval_required` is the answer). A
+ *  question hostd declined because nobody could be reached ends the call there, with hostd's words:
+ *  hostd knows, and the user said nothing. */
 export async function runAgentTool(port: AgentToolPort, method: string, params: Json, agent: Json | undefined, signal?: AbortSignal): Promise<CallReply> {
 	const timeoutMs = toolTimeoutMs(method);
 	const first = await port.call(method, params, { agent, timeoutMs, signal });
@@ -7656,6 +8193,7 @@ export async function runAgentTool(port: AgentToolPort, method: string, params: 
 	const choice = await port.ask(first.error.ask.question, signal);
 	if (signal?.aborted) return callFailure("aborted", "the tool call was aborted");
 	if (choice === undefined) return callFailure("unanswered", "Nobody could be asked to allow it: no terminal or TeleFlock app shows this session's questions.");
+	if (typeof choice === "object" && choice !== null) return callFailure("unreachable", choice.unreachable);
 	return port.call(method, params, { agent, approve: approvalAnswer(choice), timeoutMs, signal });
 }
 
@@ -7670,7 +8208,7 @@ export function agentToolResult(reply: CallReply, signal?: AbortSignal): { conte
 	const e = reply.error;
 	if (e.code === "aborted") throw abortError(signal);
 	const text = `${e.message}${/[.!?)]$/.test(e.message) ? "" : "."}${e.hint ? ` ${e.hint}.` : ""}`;
-	if (e.code === "denied" || e.code === "off" || e.code === "unanswered") return { content: [{ type: "text", text }], details: { allowed: false, code: e.code } };
+	if (e.code === "denied" || e.code === "off" || e.code === "unanswered" || e.code === "unreachable") return { content: [{ type: "text", text }], details: { allowed: false, code: e.code } };
 	throw new Error(text);
 }
 
@@ -7857,6 +8395,84 @@ export function registerAgentTools(pi: ExtensionAPI, run: (method: string, param
 		const definition = tool as unknown as Parameters<ExtensionAPI["registerTool"]>[0];
 		pi.registerTool(definition);
 	}
+	return true;
+}
+
+// ─── 2.10.0: pull requests for review (`present_pull_requests`) ──────────────────────────────────
+// docs/bridge-protocol.md "Bridge 2.10.0", architecture §3.40. An agent shows the user a set of
+// GitHub pull requests it opened; the user reviews them in TeleFlock (description, changes, CI,
+// conflicts between them) and answers with one message: what to merge in which order, what to
+// change. The tool is one agent-tool `call` (method `pulls`) through the owner copy, with the tool
+// call's id (`callId`) so TeleFlock can show the set on the call's transcript row. hostd reads every
+// pull request through gh before it records the set, and answers older hostds' way with
+// `unknown_method`, which the tool tells the model in words.
+
+const PULLS_DESCRIPTION = [
+	"Present GitHub pull requests (or GitLab merge requests) you opened to the user for review in TeleFlock, the app they follow this session in. They see each one's description, changes, CI checks, reviews and conflicts (also between the pull requests you present), put them in a merge order, and tell you in one message what to merge in which order and what to change; or merge one themselves.",
+	"Use it once you have opened pull requests the user should review, especially several related ones. Give `pulls` (their numbers) of one repository: `repo` as owner/name or a folder on this host, by default your own repository. When the order matters, suggest a merge `order` and `depends_on` (pull requests that must merge before another; stacked pull requests are found from their branches). Add a short `title` and a `note` in Markdown: what the set does, what to look at, the risks.",
+	"GitLab merge requests work the same way: give their iids (7 for !7), and `repo` as a folder whose remote is on GitLab (your own repository is the default), the project's URL, or host/group/name (gitlab.com/group/sub/name). Their checks are the pipeline's jobs and GitLab's approvals stand in for reviews (needs TeleFlock 0.10.0 or newer on this host).",
+	"The user's decision comes later as a message: don't merge the pull requests before it, and end your turn unless you have other work. After changing them as asked, present the set again (`set`: the id this returns) so the user reviews the new version.",
+].join("\n");
+
+interface PullsSchemaField extends ToolSchemaField {
+	int(): PullsSchemaField;
+}
+interface PullsSchema {
+	object(shape: Record<string, unknown>): PullsSchemaField;
+	string(): ToolSchemaField;
+	number(): PullsSchemaField;
+	array(item: unknown): ToolSchemaField;
+}
+/** omp's `pi.zod` with what `present_pull_requests` declares. */
+const isPullsSchema = (v: unknown): v is PullsSchema => isToolSchema(v) && typeof Reflect.get(v as object, "array") === "function";
+
+/** The tool's result for hostd's answer: as the agent tools' ({@link agentToolResult}), and a hostd that
+ *  predates the method as words the model reads (it can still give the user the links). */
+export function pullsToolResult(reply: CallReply, signal?: AbortSignal): { content: Array<{ type: "text"; text: string }>; details: Json } {
+	if (!reply.ok && (reply.error.code === "unknown_method" || reply.error.code === "unsupported")) {
+		const text = "This host's TeleFlock cannot show pull requests for review (it needs TeleFlock 0.10.0 or newer on this host): give the user the pull requests' links instead.";
+		return { content: [{ type: "text", text }], details: { presented: false, code: reply.error.code } };
+	}
+	return agentToolResult(reply, signal);
+}
+
+/** Registers `present_pull_requests` with omp (needs the extension API's `zod` with arrays; false
+ *  without it). `run` gets the parameters, with the tool call's id as `callId`. */
+export function registerPullsTool(pi: ExtensionAPI, run: (params: Json, signal?: AbortSignal, ctx?: ExtensionContext) => Promise<CallReply>): boolean {
+	const api: unknown = pi;
+	const z = isObj(api) && isPullsSchema(api.zod) ? api.zod : undefined;
+	if (!z || typeof pi.registerTool !== "function") return false;
+	const pull = () => z.number().int();
+	const parameters = z.object({
+		pulls: z.array(pull()).describe("The pull requests' numbers, at most 20, of one repository."),
+		repo: z.string().optional().describe("owner/name, or a folder on this host whose origin is the repository. Default: your own repository."),
+		order: z.array(pull()).optional().describe("Your suggested merge order (numbers of `pulls`); the rest follow as listed."),
+		depends_on: z
+			.array(z.object({ pull: pull(), after: z.array(pull()) }))
+			.optional()
+			.describe("Pull requests that must merge after others: `pull` waits for every one of `after`."),
+		title: z.string().optional().describe("A short name for the set (≤ 120 characters)."),
+		note: z.string().optional().describe("For the user, Markdown (≤ 8 KiB): what the set does, what to look at, risks."),
+		set: z.string().optional().describe("Present this set again (the id an earlier call returned): its next version, after changes."),
+	});
+	const tool = {
+		name: "present_pull_requests",
+		label: "Present pull requests",
+		description: PULLS_DESCRIPTION,
+		loadMode: "essential",
+		parameters,
+		async execute(...args: unknown[]) {
+			const params: Json = isObj(args[1]) ? { ...args[1] } : {};
+			// The call's own id, never the model's: TeleFlock shows the set on this call's row.
+			delete params.callId;
+			if (typeof args[0] === "string" && args[0]) params.callId = args[0];
+			const signal = args.find((a): a is AbortSignal => a instanceof AbortSignal);
+			return pullsToolResult(await run(params, signal, args.find(isToolContext)), signal);
+		},
+	};
+	// execute reads omp's arguments by shape, not by the position omp's typings give them.
+	const definition = tool as unknown as Parameters<ExtensionAPI["registerTool"]>[0];
+	pi.registerTool(definition);
 	return true;
 }
 
@@ -8086,7 +8702,9 @@ export interface SecretRequest {
 }
 /** How a `request_secret` call ended. */
 export interface SecretOutcome {
-	kind: "stored" | "existing" | "declined" | "unavailable";
+	/** `unreachable` (2.10.0): hostd declined it because no TeleFlock app was connected for decide for
+	 *  me's whole wait; `why` is hostd's word for the agent. */
+	kind: "stored" | "existing" | "declined" | "unavailable" | "unreachable";
 	name: string;
 	path?: string;
 	size?: number;
@@ -8102,6 +8720,7 @@ const SECRET_USE =
 export function secretToolText(o: SecretOutcome): string {
 	if (o.kind === "declined") return `The user declined to give ${o.name}. Do not ask for it again unless the user says so; go on without it or ask how to proceed.`;
 	if (o.kind === "unavailable") return `Nobody could be asked for ${o.name}: ${o.why ?? "no one can answer"}.`;
+	if (o.kind === "unreachable") return o.why ?? `Nobody could be reached to give ${o.name}: no TeleFlock app was connected.`;
 	const lines = [`${o.kind === "existing" ? `The user gave ${o.name} before. It` : `The user gave ${o.name}. It`} is in the file ${o.path} (${o.size} bytes, readable by this user only).`];
 	if (o.masking === "omp" && o.placeholder) lines.push(`omp hides the value from you: tool output shows ${o.placeholder} in its place, and ${o.placeholder} in the arguments of a bash command (or another of omp's own tools) becomes the value when it runs.`);
 	else if (o.masking === "off") lines.push("omp's secret protection is off in this session (secrets.enabled: off), so nothing hides the value from you: never read it.");
@@ -8316,6 +8935,15 @@ function bridge(pi: ExtensionAPI) {
 			bridgeLog(`browser note: ${String(err)}`);
 		}
 	};
+	/** 2.10.0 `caps.unreachable`: a message from TeleFlock the model reads, shown in the session
+	 *  ({@link noteDelivery}): why omp's own dialog was declined, that the user is back. */
+	const teleflockNote = (text: string, wake: boolean): void => {
+		try {
+			pi.sendMessage({ customType: TELEFLOCK_NOTE, content: text, display: true }, noteDelivery(isStreaming(), wake));
+		} catch (err) {
+			bridgeLog(`note: ${String(err)}`);
+		}
+	};
 	// 2.3.0 `browser` (see "the TeleFlock Browser").
 	const browserLink = new BrowserLink({
 		settings: () => internals.browser,
@@ -8468,7 +9096,7 @@ function bridge(pi: ExtensionAPI) {
 	};
 
 	// ─── state ────────────────────────────────────────────────────────────────────────────────
-	const readMode = (ctx: ExtensionContext): { mode: CtlState["mode"]; goal?: CtlState["goal"] } => {
+	const readMode = (ctx: ExtensionContext): { mode: CtlState["mode"]; goal?: CtlState["goal"]; precise: boolean } => {
 		let mode: CtlState["mode"] = "normal";
 		let goal: CtlState["goal"];
 		let seenPlan = false;
@@ -8488,7 +9116,7 @@ function bridge(pi: ExtensionAPI) {
 				if (m === "goal" && isGoalLike(g)) goal = toGoal(g);
 			}
 		}
-		return { mode, goal };
+		return { mode, goal, precise: preciseMode(branch) };
 	};
 
 	const toGoal = (g: GoalLike): CtlState["goal"] => {
@@ -8547,9 +9175,21 @@ function bridge(pi: ExtensionAPI) {
 		return readBand();
 	};
 
+	const captionCount = new CaptionCount();
+	/** 2.10.0: the session's step captions so far (`CtlState.treeRev`). */
+	const captionRev = (ctx: ExtensionContext): number => {
+		try {
+			const sm = ctx.sessionManager;
+			const view: unknown = "getEntriesView" in sm && typeof sm.getEntriesView === "function" ? sm.getEntriesView() : sm.getEntries();
+			return captionCount.read(sm.getSessionId(), (Array.isArray(view) ? view : []) as readonly TreeEntry[]);
+		} catch {
+			return 0;
+		}
+	};
+
 	const readState = (ctx: ExtensionContext): CtlState => {
 		const model = ctx.model;
-		const { mode, goal } = readMode(ctx);
+		const { mode, goal, precise } = readMode(ctx);
 		const usage = ctx.getContextUsage();
 		const thinking = pi.getThinkingLevel();
 		return {
@@ -8569,12 +9209,14 @@ function bridge(pi: ExtensionAPI) {
 						}
 					: undefined,
 			leafId: ctx.sessionManager.getLeafId() ?? undefined,
+			treeRev: captionRev(ctx) || undefined,
 			queue: readQueue(),
 			planReview: pendingReview,
 			attached: bridgeSlot().cmdCtx !== undefined,
 			userWait: userWaitInfo(),
 			progress: progressProbe.progress,
 			secretMasking: secretMaskingOf(agentSession ?? findSession(ctx)),
+			...(precise ? { precise: true as const } : {}),
 		};
 	};
 
@@ -8618,7 +9260,8 @@ function bridge(pi: ExtensionAPI) {
 			// 2.8.0: `shellViz` bash frames carry omp's script view instead of the trace; `shellPresent`.
 			// 2.9.0: `mesh` `mesh` events say where this omp stands in omp's agent mesh, with the other instances.
 			// 2.9.0: `secrets` `secretRegister`, the `request_secret` tool, `state.secretMasking`.
-			caps: { live: 1, dialogs: dialogsReady, subagentCtl: internals.lifecycle !== undefined, prompt: true, roleModels: internals.roles !== undefined, ...resumeCaps(ctx), notices: true, context: true, jobs: jobsReady(ctx), restore: restoreReady(ctx), restoreSelect: restoreSelectReady(ctx), ompDialogs: ompUiProto !== undefined && bridgeSlot().ompController !== undefined, userWaits: userWaitsReady, browser: internals.browser !== undefined, agentChat: internals.ircTap === true, shell: ctx.mode === "tui", shellViz: internals.shellViz !== undefined, mesh: true, agentTools: agentToolsReady, secrets: true },
+			// 2.10.0: `unreachable` `uiResponse.unreachable`, `browserAnswer.unreachable`, `note`.
+			caps: { live: 1, dialogs: dialogsReady, subagentCtl: internals.lifecycle !== undefined, prompt: true, roleModels: internals.roles !== undefined, ...resumeCaps(ctx), notices: true, context: true, jobs: jobsReady(ctx), restore: restoreReady(ctx), restoreSelect: restoreSelectReady(ctx), ompDialogs: ompUiProto !== undefined && bridgeSlot().ompController !== undefined, userWaits: userWaitsReady, browser: internals.browser !== undefined, agentChat: internals.ircTap === true, shell: ctx.mode === "tui", shellViz: internals.shellViz !== undefined, mesh: true, agentTools: agentToolsReady, secrets: true, unreachable: true },
 			state: readState(ctx),
 		};
 	};
@@ -9234,16 +9877,20 @@ function bridge(pi: ExtensionAPI) {
 		const title = `The agent asks for the secret ${req.name}\n${req.reason}${req.multiline ? "\nLine breaks become spaces here: give a multi-line value in TeleFlock." : ""}`;
 		const secret: Json = { name: req.name, reason: req.reason, ...(req.multiline ? { multiline: true } : {}) };
 		let value: string | undefined;
+		// 2.10.0: hostd declined it because nobody could be reached (`DialogHub.decline`).
+		let unreachable: string | undefined;
+		const teleflockUnreachable: UnreachableHook = why => (unreachable = why);
 		if (ctx.hasUI) {
 			const ui = baseContext(ctx).ui as unknown as { input(title: string, placeholder?: string, opts?: Json): Promise<string | undefined> };
-			value = await ui.input(title, "Type or paste it", { secret: true, signal, teleflockSecret: secret });
+			value = await ui.input(title, "Type or paste it", { secret: true, signal, teleflockSecret: secret, teleflockUnreachable });
 		} else if (connected && secretDialogsOk) {
-			const answered = await hub.request({ kind: "editor", title, secret }, signal);
+			const answered = await hub.request({ kind: "editor", title, secret }, signal, teleflockUnreachable);
 			value = answered?.kind === "answered" ? answered.value : undefined;
 		} else {
 			return { kind: "unavailable", name: req.name, why: "omp runs without a terminal and TeleFlock is not connected" };
 		}
 		if (signal?.aborted) throw new Error("request_secret was cancelled");
+		if (unreachable !== undefined) return { kind: "unreachable", name: req.name, why: unreachable };
 		if (value === undefined || value === "") return { kind: "declined", name: req.name };
 		const stored = storeSecret(home, sid, req.name, value, "requested", req.reason);
 		const reg = await registerEverywhere(stored.name, value);
@@ -9720,15 +10367,22 @@ function bridge(pi: ExtensionAPI) {
 	});
 	/** The approval question: the main session's select (raced against TeleFlock through the dialog
 	 *  wrappers), else, without a UI, the question to TeleFlock alone. */
-	const askApproval = async (question: string, signal?: AbortSignal): Promise<string | null | undefined> => {
+	const askApproval = async (question: string, signal?: AbortSignal): Promise<string | null | undefined | { unreachable: string }> => {
 		const ctx = ctxRef;
+		// 2.10.0: hostd declined it because nobody could be reached (`DialogHub.decline`).
+		let unreachable: string | undefined;
+		const teleflockUnreachable: UnreachableHook = why => (unreachable = why);
 		if (ctx?.hasUI) {
-			const choice: unknown = await ctx.ui.select(question, [...APPROVAL_CHOICES], { signal });
+			// The dialog wrappers read `teleflockUnreachable` from the options; omp ignores it.
+			const ui = ctx.ui as unknown as { select(title: string, options: string[], opts?: Json): Promise<unknown> };
+			const choice = await ui.select(question, [...APPROVAL_CHOICES], { signal, teleflockUnreachable });
+			if (unreachable !== undefined) return { unreachable };
 			return typeof choice === "string" ? choice : null;
 		}
-		const remote = writer?.subscribed ? hub.request({ kind: "select", title: question, options: [...APPROVAL_CHOICES] }, signal) : null;
+		const remote = writer?.subscribed ? hub.request({ kind: "select", title: question, options: [...APPROVAL_CHOICES] }, signal, teleflockUnreachable) : null;
 		if (!remote) return undefined;
 		const r = await remote;
+		if (unreachable !== undefined) return { unreachable };
 		return r.kind === "answered" ? (r.value ?? null) : undefined;
 	};
 	/** One `teleflock_*` call of any session of this process (`me.agentCall`). */
@@ -9910,8 +10564,10 @@ function bridge(pi: ExtensionAPI) {
 	 * kept out of the submission and restored if the command cleared it. Resolves once the command
 	 * finished, or after SUBMIT_SETTLE_MS when it is waiting on a TUI dialog (`settled: false`).
 	 */
-	const submit = async (ctx: ExtensionContext, text: string): Promise<{ settled: boolean }> => {
+	const submit = async (ctx: ExtensionContext, text: string, guard?: () => void): Promise<{ settled: boolean }> => {
 		const composer = await findComposer(ctx);
+		// Checked once the composer is found, so nothing runs between the check and the Enter.
+		guard?.();
 		const draft = composer.hold();
 		let run: Promise<unknown>;
 		// omp's dialogs opened while the command runs are TeleFlock's to answer (raceOmpDialog).
@@ -10016,63 +10672,18 @@ function bridge(pi: ExtensionAPI) {
 		if (!ctx.isIdle()) fail("busy", `${what} needs the agent to be idle`);
 	};
 
+	/** 2.10.0 `slash {idleOnly}`: no turn runs and no message waits in omp's queue to start one. */
+	const requireQuiet = (ctx: ExtensionContext, what: string): void => {
+		requireIdle(ctx, what);
+		const queued = readQueue();
+		if (queued.steering.length + queued.followUp.length > 0 || ctx.hasPendingMessages()) {
+			fail("busy", `${what} needs the agent to be idle: messages are queued`);
+		}
+	};
+
 	const treeInfo = (ctx: ExtensionContext): TreeInfo => {
 		const sm = ctx.sessionManager;
-		const entries = sm.getEntries();
-		const parentOf = new Map<string, string | null>();
-		for (const e of entries) parentOf.set(e.id, e.parentId);
-		// Only conversational entries are tree nodes; housekeeping entries (model/thinking/title changes,
-		// custom state) collapse into their nearest conversational ancestor.
-		const kinds = new Map<string, TreeNodeOut["kind"]>();
-		for (const e of entries) {
-			if (e.type === "message") {
-				const role = e.message.role;
-				if (role === "user" || role === "assistant") kinds.set(e.id, role);
-			} else if (e.type === "branch_summary") kinds.set(e.id, "summary");
-			else if (e.type === "compaction") kinds.set(e.id, "compaction");
-			else if (e.type === "custom_message") kinds.set(e.id, "other");
-		}
-		const nearestIncluded = (start: string | null): string | null => {
-			let cur = start;
-			for (let guard = 0; cur && guard < 1_000_000; guard++) {
-				if (kinds.has(cur)) return cur;
-				cur = parentOf.get(cur) ?? null;
-			}
-			return null;
-		};
-		const leafId = sm.getLeafId() ?? null;
-		const onPath = new Set<string>();
-		for (let cur = leafId, guard = 0; cur && guard < 1_000_000; guard++) {
-			onPath.add(cur);
-			cur = parentOf.get(cur) ?? null;
-		}
-		const nodes: TreeNodeOut[] = [];
-		const childCount = new Map<string, number>();
-		for (const e of entries) {
-			const kind = kinds.get(e.id);
-			if (!kind) continue;
-			const parentId = nearestIncluded(e.parentId);
-			if (parentId) childCount.set(parentId, (childCount.get(parentId) ?? 0) + 1);
-			let text = "";
-			if (e.type === "message")
-				text = contentText(e.message.content) || ("stopReason" in e.message && e.message.stopReason === "aborted" ? "[aborted]" : "");
-			else if (e.type === "branch_summary" || e.type === "compaction") text = e.summary;
-			else if (e.type === "custom_message")
-				text = (e.customType === "advisor" ? advisorText(e.details) : "") || contentText(e.content) || e.customType;
-			text = text.replace(/\s+/g, " ").trim();
-			const ts = Date.parse(e.timestamp);
-			nodes.push({
-				id: e.id,
-				parentId,
-				kind,
-				label: (text.length > 120 ? `${text.slice(0, 119)}…` : text) || e.type,
-				at: Number.isFinite(ts) ? ts : 0,
-				onPath: onPath.has(e.id),
-				children: 0,
-			});
-		}
-		for (const n of nodes) n.children = childCount.get(n.id) ?? 0;
-		return { nodes, leafId: nearestIncluded(leafId) };
+		return buildTree(sm.getEntries() as unknown as readonly TreeEntry[], sm.getLeafId() ?? null);
 	};
 
 	// ─── /btw ─────────────────────────────────────────────────────────────────────────────────
@@ -10844,9 +11455,11 @@ function bridge(pi: ExtensionAPI) {
 	};
 
 	/** `hello.caps` of the resume features (2.3.0: `refusals`). */
-	const resumeCaps = (ctx: ExtensionContext): { retry: boolean; resumeTree: boolean; turnError: boolean; limitGuard: boolean; refusals: boolean; pinAccount: boolean } => {
+	const resumeCaps = (ctx: ExtensionContext): { retry: boolean; resumeTree: boolean; turnError: boolean; limitGuard: boolean; refusals: boolean; pinAccount: boolean; restartRequest: boolean } => {
 		const main = mainRetry(ctx);
 		return {
+			// 2.10.0
+			restartRequest: tracesRequests(main),
 			// 2.7.0
 			pinAccount: isPinSession(main),
 			retry: main !== undefined,
@@ -11051,6 +11664,26 @@ function bridge(pi: ExtensionAPI) {
 		}
 		const main = mainRetry(ctx) ?? fail("unsupported", "this omp has no retry for its session");
 		return { started: await main.retry() };
+	};
+
+	/**
+	 * `restartRequest` (2.10.0 `caps.restartRequest`): omp's F5 mid-request (`InputController.restartRequest`):
+	 * the provider request in flight of the main session (no `agentId`, or its own) or of subagent
+	 * `agentId` fails as a stalled stream, so omp's automatic retry sends it again. `inFlight: false`:
+	 * none is in flight (idle, a tool runs, omp waits to retry, a subagent not running), and `retry`
+	 * is what F5 does then; `started: false` with `inFlight`: it is already being aborted.
+	 */
+	const restartRequestOp = (ctx: ExtensionContext, p: Params): { inFlight: boolean; started: boolean } => {
+		const agentId = str(p, "agentId");
+		let session: unknown;
+		if (!agentId || agentId === ctx.agent?.id) session = mainRetry(ctx) ?? fail("unsupported", "this omp has no session to restart a request of");
+		else {
+			// A subagent omp does not run has no request in flight (nor a registry ref, when parked).
+			const ref = internals.registry?.get(agentId);
+			session = ref?.kind === "sub" ? ref.session : undefined;
+		}
+		const live = liveRequest(session);
+		return live ? { inFlight: true, started: live.restart() } : { inFlight: false, started: false };
 	};
 
 	/** The model and thinking level a session ran before `retryRefused` switched it. */
@@ -11293,6 +11926,8 @@ function bridge(pi: ExtensionAPI) {
 			case "setPlan": {
 				const on = bool(p, "on") ?? fail("invalid_params", 'missing "on"');
 				requireTui(ctx);
+				// 2.10.0: omp refuses /plan while precise mode is on (they exclude each other).
+				if (on && readMode(ctx).precise) fail("unsupported", "precise mode is on: leave it first (/precise)");
 				// /plan cycles normal → plan → planPaused → normal; walk it to the target (≤ 2 steps).
 				const target = on ? "plan" : "normal";
 				for (let step = 0; step < 3 && readMode(ctx).mode !== target; step++) {
@@ -11303,7 +11938,7 @@ function bridge(pi: ExtensionAPI) {
 				}
 				const { mode } = readMode(ctx);
 				if (mode !== target)
-					fail(on ? "unsupported" : "busy", on ? "plan mode did not turn on (goal/vibe mode active, or plan.enabled is off)" : "plan mode did not turn off");
+					fail(on ? "unsupported" : "busy", on ? "plan mode did not turn on (goal, vibe or precise mode active, or plan.enabled is off)" : "plan mode did not turn off");
 				return readState(ctx);
 			}
 			case "goal": {
@@ -11463,7 +12098,10 @@ function bridge(pi: ExtensionAPI) {
 				const command = str(p, "command", true).trim();
 				if (!command.startsWith("/")) fail("invalid_params", "command must start with /");
 				if (/\r|\n/.test(command)) fail("invalid_params", "command must be a single line");
-				const { settled } = await submit(ctx, command);
+				// 2.10.0 `idleOnly` (hostd's `/exit` before a restart onto a newer omp): refused unless the
+				// session is idle when the command would be typed, so a turn that began meanwhile goes on.
+				const guard = bool(p, "idleOnly") === true ? () => requireQuiet(ctx, command) : undefined;
+				const { settled } = await submit(ctx, command, guard);
 				return { settled };
 			}
 			case "shell": {
@@ -11519,14 +12157,31 @@ function bridge(pi: ExtensionAPI) {
 				const reqId = num(p, "reqId") ?? fail("invalid_params", 'missing "reqId"');
 				const value = p.value;
 				if (value !== undefined && value !== null && typeof value !== "string") fail("invalid_params", '"value" must be a string or null');
+				const answer = typeof value === "string" ? value : undefined;
+				// 2.10.0: hostd declined it because nobody could be reached (§3.23): the bridge's own tool
+				// that asked says why in its result; omp's own dialog gets a note, its result is omp's.
+				const why = str(p, "unreachable")?.trim();
+				if (why) {
+					const heard = hub.decline(reqId, answer, why);
+					if (heard === undefined) feedLive({ t: "ui-request-end", reqId });
+					else if (!heard) teleflockNote(why, false);
+					return {};
+				}
 				// An answer to a settled (or unknown) dialog: say it is over, as omp's collab host does.
-				if (!hub.answer(reqId, typeof value === "string" ? value : undefined)) feedLive({ t: "ui-request-end", reqId });
+				if (!hub.answer(reqId, answer)) feedLive({ t: "ui-request-end", reqId });
 				return {};
 			}
+			case "note":
+				// 2.10.0 `caps.unreachable`: TeleFlock tells the agent something (decide for me: the user is
+				// back, and what it could not get while nobody was), waking it while it is idle.
+				teleflockNote(str(p, "text", true), true);
+				return {};
 			case "agentCmd":
 				return agentCmd(p);
 			case "retry":
 				return retryOp(ctx, p);
+			case "restartRequest":
+				return restartRequestOp(ctx, p);
 			case "pinAccount": {
 				const id = num(p, "credentialId") ?? fail("invalid_params", 'missing "credentialId"');
 				const agentId = str(p, "agentId");
@@ -11643,6 +12298,20 @@ function bridge(pi: ExtensionAPI) {
 		});
 	} catch (err) {
 		bridgeLog(`agent tools: ${String(err)}`);
+	}
+
+	// 2.10.0 `present_pull_requests`: registered in every session (subagents too); the owner copy sends
+	// it to hostd as the agent-tool call `pulls`, a subagent's call naming that subagent.
+	try {
+		registerPullsTool(pi, (params, signal, ctx) => {
+			const owner = bridgeSlot().owners[endpoint];
+			if (!owner?.agentCall) return Promise.resolve(callFailure("not_connected", "TeleFlock is not connected to this omp session"));
+			const agent = ctx?.agent;
+			const asker = agent?.kind === "sub" ? { id: agent.id, name: (isObj(agent) && typeof agent.name === "string" && agent.name) || agent.id } : undefined;
+			return owner.agentCall("pulls", params, asker, signal);
+		});
+	} catch (err) {
+		bridgeLog(`present_pull_requests: ${String(err)}`);
 	}
 
 	// ─── omp wiring ───────────────────────────────────────────────────────────────────────────

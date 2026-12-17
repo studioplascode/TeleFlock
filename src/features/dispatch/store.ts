@@ -2,13 +2,14 @@ import { create } from "zustand";
 import { createJSONStorage, persist, type StateStorage } from "zustand/middleware";
 import { aiNamingEnabled, apiError, core, type DraftImage, getAgentViews, getHostStates, suggestBranch, toApiError, useSettings } from "@/core";
 import { CHAT_TARGET, CHATS_NEED_UPDATE, chatsUnsupported, isChatRepo } from "@/core/chats";
-import type { Agent, AgentSpec, AutoAnswer, BranchList, Column, StartTarget, ThinkingLevel, Workspace } from "@/core/gen";
+import type { Agent, AgentSpec, AutoAnswer, BranchList, Column, ForgeIssue, StartTarget, ThinkingLevel, Workspace } from "@/core/gen";
 import { discardUploads, getUpload, releaseUploads, retryUploads, startUploads, type UploadKind, whenUploaded, withUploadRefs } from "@/core/draftUploads";
 import { classifyHerdrError, describeError, type HerdrFailure } from "@/features/workspace/shared/errors";
 import { hostTakesRoles, launchOverrides } from "@/features/agentRoles/roles";
 import { hostDecides, specAutoAnswer } from "@/features/autoAnswer/format";
 import type { FirstCommand } from "./commands";
 import { deleteEntryImages, loadEntryImages, saveEntryImages, sweepEntryImages } from "./images";
+import { type DispatchIssue, issuePrompt, issueSlug } from "./issues";
 import { type BranchSuggester, baseSlug, branchNamesTaken, commandSlug, commandTask, nameDispatch, resolveAgent, slimThreads, threadBase, uniqueSlug } from "./thread";
 
 /*
@@ -153,6 +154,11 @@ export interface DispatchEntry {
   chat?: boolean;
   /** Sent "In this folder": its agent runs in `repo` itself (a workspace opened there, no worktree), no branch or base. */
   inPlace?: boolean;
+  /**
+   * The issues it works on (`#142` picked or typed; hosts ≥ 0.10.0): its card's origin chips; their text and
+   * comments are read when its agent is started and go with the first prompt (`issuePrompt`).
+   */
+  issues?: DispatchIssue[];
 }
 
 /** Persisted thread key: one thread per target (host id or `auto:<group>`) + repo (root, or Auto's repo id). */
@@ -174,6 +180,21 @@ export function entryRepo(key: string, e: Pick<DispatchEntry, "repo">): string {
 export function inWorktree(e: Pick<DispatchEntry, "chat" | "inPlace">): boolean {
   return !e.chat && !e.inPlace;
 }
+
+/**
+ * An unsent task in a thread: a follow-up an agent left for later (`Draft in Dispatch`, Mark done's
+ * "Keep as drafts"; architecture §6.31), sent as it stands or edited in the task box.
+ */
+export interface DispatchDraft {
+  id: string;
+  text: string;
+  /** The agent that left it. */
+  from?: string;
+  createdAt: number;
+}
+
+/** Unsent drafts kept per thread (the oldest go first). */
+export const MAX_DRAFTS = 50;
 
 /** How a thread picked in the browser runs its messages: in the folder itself, and whether that is a folder and no repository root. */
 export interface PickedPlace {
@@ -201,6 +222,8 @@ interface DispatchState {
   options: DispatchOptions | null;
   /** Canonical remote per host + checkout root, learned from workspaces (Auto matches clones by it). */
   remotes: Record<string, string>;
+  /** Unsent drafts per thread, oldest first. */
+  drafts: Record<string, DispatchDraft[]>;
   /** Task box focus requests (a nonce, 0 = none; `openChat`), consumed by the Dispatch view. Not persisted. */
   composerFocus: number;
   /** The target, and its repo (`place`: picked in the browser, so how its thread runs too). */
@@ -214,11 +237,13 @@ interface DispatchState {
   patch(key: string, id: string, patch: Partial<DispatchEntry>): void;
   remove(key: string, ids: readonly string[]): void;
   clear(key: string): void;
+  addDrafts(key: string, drafts: readonly DispatchDraft[]): void;
+  removeDraft(key: string, id: string): void;
   focusComposer(): void;
   consumeComposerFocus(): void;
 }
 
-type Persisted = Pick<DispatchState, "threads" | "lastHost" | "lastRepo" | "bases" | "legacyBases" | "inPlace" | "folders" | "trusted" | "options" | "remotes">;
+type Persisted = Pick<DispatchState, "threads" | "lastHost" | "lastRepo" | "bases" | "legacyBases" | "inPlace" | "folders" | "trusted" | "options" | "remotes" | "drafts">;
 
 /** `record` with `key` set, or left out. */
 function flag(record: Record<string, true>, key: string, on: boolean): Record<string, true> {
@@ -269,6 +294,7 @@ export const useDispatch = create<DispatchState>()(
       trusted: {},
       options: null,
       remotes: {},
+      drafts: {},
       composerFocus: 0,
       select: (target, repo, place) =>
         set((s) => {
@@ -316,6 +342,17 @@ export const useDispatch = create<DispatchState>()(
           delete threads[key];
           return { threads };
         }),
+      addDrafts: (key, drafts) => set((s) => ({ drafts: { ...s.drafts, [key]: [...(s.drafts[key] ?? []), ...drafts].slice(-MAX_DRAFTS) } })),
+      removeDraft: (key, id) =>
+        set((s) => {
+          const list = s.drafts[key];
+          if (!list?.some((d) => d.id === id)) return s;
+          const drafts = { ...s.drafts };
+          const rest = list.filter((d) => d.id !== id);
+          if (rest.length) drafts[key] = rest;
+          else delete drafts[key];
+          return { drafts };
+        }),
       focusComposer: () => set((s) => ({ composerFocus: s.composerFocus + 1 })),
       consumeComposerFocus: () => set((s) => (s.composerFocus ? { composerFocus: 0 } : s)),
     }),
@@ -334,6 +371,7 @@ export const useDispatch = create<DispatchState>()(
         trusted: s.trusted,
         options: s.options,
         remotes: s.remotes,
+        drafts: s.drafts,
       }),
       // v1 → v2: bases remembered back when the default base was the local default branch.
       // v2 → v3: an entry's uploads were `videos` while nothing else was uploaded.
@@ -417,15 +455,39 @@ export function goalCommand(task: string): string {
 }
 
 /**
+ * The text and comments of the issues a task works on, read now (`forge.issue`, hosts ≥ 0.10.0): where each was
+ * found (`via`), else, or when that host can't read it now, on the task's own host in its checkout `cwd`.
+ */
+async function readIssues(issues: readonly DispatchIssue[], hostId: string, cwd: string | undefined): Promise<ForgeIssue[]> {
+  const read = (at: { hostId: string; cwd: string }, n: number) => core.host(at.hostId).call("forge.issue", { cwd: at.cwd, number: n });
+  return Promise.all(
+    issues.map(async (i) => {
+      const own = cwd ? { hostId, cwd } : null;
+      const first = i.via ?? own;
+      if (!first) throw apiError("invalid_params", `Can't read ${i.id}: the task has no checkout of ${i.repo}`);
+      try {
+        return await read(first, i.number);
+      } catch (err) {
+        if (!own || (first.hostId === own.hostId && first.cwd === own.cwd)) throw err;
+        return read(own, i.number);
+      }
+    }),
+  );
+}
+
+/**
  * The agent spec of an entry for `hostId`, the host it goes to: its images read back from storage
- * (an entry whose images are gone fails), a reference line per uploaded file after the task, and
- * its own decide-for-me policy only when that host has decide for me (Auto: whichever host it got).
+ * (an entry whose images are gone fails), a reference line per uploaded file after the task, the
+ * text of the issues it works on, and its own decide-for-me policy only when that host has decide
+ * for me (Auto: whichever host it got).
  */
 async function specOf(e: DispatchEntry, hostId: string): Promise<AgentSpec> {
   const template = useSettings.getState().templates.find((t) => t.id === e.options.templateId);
   const uploads = e.uploads ?? [];
   if (uploads.some((u) => !u.path)) throw apiError("uploads_missing", "The task's files didn't reach the host", { hint: "Retry uploads them again" });
-  const task = withUploadRefs(e.prompt.trim(), uploads.map((u) => ({ name: u.name, size: u.size, path: u.path ?? "", ...(u.kind ? { kind: u.kind } : {}), ...(u.ref ? { ref: u.ref } : {}) })));
+  const typed = withUploadRefs(e.prompt.trim(), uploads.map((u) => ({ name: u.name, size: u.size, path: u.path ?? "", ...(u.kind ? { kind: u.kind } : {}), ...(u.ref ? { ref: u.ref } : {}) })));
+  // The issues it works on, read now (a retry reads them again): their text and comments follow the task.
+  const task = e.issues?.length ? issuePrompt(typed, await readIssues(e.issues, hostId, e.repo)) : typed;
   const images = e.images ? await loadEntryImages(e.id) : null;
   if (e.images && !images) {
     throw apiError("images_missing", "The task's images are no longer stored on this device", { hint: "Dismiss it and send the task again with its images" });
@@ -626,9 +688,14 @@ function taskText(e: Pick<DispatchEntry, "prompt" | "uploads" | "command">): str
   return e.uploads.some((u) => u.kind !== "file") ? VIDEO_TASK : FILE_TASK;
 }
 
-/** Its name without AI naming: the slug of the text it is named after; a command without a task: the command's own words (`commandSlug`). */
-function fallbackSlug(e: Pick<DispatchEntry, "prompt" | "uploads" | "command">): string {
-  return e.command ? commandSlug(e.command) : baseSlug(taskText(e));
+/**
+ * Its name without AI naming: the slug of the text it is named after; a command without a task: the command's own
+ * words (`commandSlug`); a task on one issue: the issue's (`issue-142-login-crash`).
+ */
+function fallbackSlug(e: Pick<DispatchEntry, "prompt" | "uploads" | "command" | "issues">): string {
+  if (e.command) return commandSlug(e.command);
+  const [only, ...more] = e.issues ?? [];
+  return only && more.length === 0 ? issueSlug(only) : baseSlug(taskText(e));
 }
 
 /** A thread's base choice, resolved against the branches of the host a task actually goes to. */
@@ -674,6 +741,8 @@ export function dispatchTask(args: {
   /** The message is a command its agent runs; `prompt` is the text as typed. */
   command?: FirstCommand;
   suggest?: BranchSuggester | null;
+  /** The issues it works on: their text goes with the first prompt; a task on one is named after it (no AI naming). */
+  issues?: readonly DispatchIssue[];
 }): DispatchEntry {
   const key = args.key ?? threadKey(args.hostId, args.repo);
   const chat = isChatRepo(args.repo);
@@ -684,12 +753,13 @@ export function dispatchTask(args: {
     const u = getUpload(upload);
     return u ? [{ name: u.name, size: u.size, ...(u.kind ? { kind: u.kind } : {}), ...(u.path && u.hostId === args.hostId ? { path: u.path, ...(u.ref ? { ref: u.ref } : {}) } : { upload }) }] : [];
   });
-  const named = { prompt: args.prompt, uploads, command: args.command?.line };
+  const issues = args.command ? [] : [...(args.issues ?? [])];
+  const named = { prompt: args.prompt, uploads, command: args.command?.line, issues };
   const name = uniqueSlug(fallbackSlug(named), reservedNames(args.hostId, taken));
   const suggest =
     args.suggest !== undefined
       ? args.suggest
-      : (named.command ? commandTask(named.command).task : !!args.prompt.trim()) && aiNamingEnabled(args.hostId)
+      : issues.length !== 1 && (named.command ? commandTask(named.command).task : !!args.prompt.trim()) && aiNamingEnabled(args.hostId)
         ? (prompt: string) => suggestDispatchName(args.hostId, args.repo, prompt)
         : null;
   const images = args.images ?? [];
@@ -708,6 +778,7 @@ export function dispatchTask(args: {
     ...(images.length ? { images: images.length } : {}),
     ...(uploads.length ? { uploads } : {}),
     ...(args.placed ? { placed: args.placed } : {}),
+    ...(issues.length && !chat ? { issues } : {}),
   };
   void saveEntryImages(entry.id, images);
   // Uploads start now (Auto: on the host just picked), alongside the naming.

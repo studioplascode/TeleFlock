@@ -26,6 +26,7 @@ import { SessionPane } from "@/features/session/SessionPane";
 import { useSessionUi } from "@/features/session/state";
 import { COLUMN_STATUS } from "@/features/shell/status";
 import { ACTIONS, type AgentStateId, agentStateId, agentStateWord, stateTime } from "@/features/shell/vocab";
+import { RadarChip } from "@/features/radar/RadarChip";
 import { AgentPicker } from "./AgentPicker";
 import { isPinned, useWall } from "./store";
 
@@ -151,6 +152,7 @@ function TileHeader({ index, agentKey, pinned, size, onReply }: { index: number;
         {multiHost && <HostTag hostId={agent.hostId} />}
         <RepoTag hostId={agent.hostId} repo={agent.repo} branch={agent.branch} cwd={agent.cwd} chat={isChat(agent)} className="min-w-0" />
       </span>
+      <RadarChip agentKey={agentKey} className="max-w-[9rem]" />
       <TileTime hostId={agent.hostId} state={state} since={since} stale={stale} />
       {pinned && (
         <Tooltip content="Pinned to this tile">

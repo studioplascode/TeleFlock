@@ -3,7 +3,8 @@ import { useAgent, useUi } from "@/core";
 import { openAgent, openAnswerHud, openTerminal } from "./agentActions";
 import { useBoard } from "./boardStore";
 
-function typing(target: EventTarget | null): boolean {
+/** Whether a key event comes from a field or an open menu/dialog/list, which own their keys. */
+export function typing(target: EventTarget | null): boolean {
   if (!(target instanceof HTMLElement)) return false;
   return target.isContentEditable || target.tagName === "INPUT" || target.tagName === "TEXTAREA" || target.tagName === "SELECT" || !!target.closest("[role='dialog'],[role='menu'],[role='listbox']");
 }

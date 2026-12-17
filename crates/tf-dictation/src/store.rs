@@ -2,6 +2,8 @@
 //! - `models/<id>/<file>`: a model's files, verified by sha256 when downloaded;
 //!   `models/<id>/.complete` holds the commit they came from (written after the last check).
 //! - `models/<id>/<file>.part`: an interrupted download, resumed with an HTTP range request.
+//! - `models/<id>/bpe.vocab`: a model's hotword vocabulary (`Model::vocab`), optional: fetched
+//!   after its files, and for a model installed before the catalog had it ([`Store::fetch_vocab`]).
 //! - `dictation.json`: the chosen model, language and microphone.
 
 use std::{
@@ -68,6 +70,35 @@ impl Store {
         let dir = self.model_dir(model);
         fs::read_to_string(dir.join(MARKER)).is_ok_and(|c| c.trim() == model.commit)
             && model.files.iter().all(|f| fs::metadata(dir.join(f.name)).is_ok_and(|m| m.len() == f.size))
+    }
+
+    /// Its hotword vocabulary, downloaded and whole; none for a model without one.
+    pub fn vocab_path(&self, model: &Model) -> Option<PathBuf> {
+        let v = model.vocab.as_ref()?;
+        let path = self.model_dir(model).join(v.file.name);
+        fs::metadata(&path).is_ok_and(|m| m.len() == v.file.size).then_some(path)
+    }
+
+    /// Downloads the hotword vocabulary of an installed model that lacks it: one installed before
+    /// the catalog listed it, or whose first download of it failed. Blocking. `Ok(true)`: it is
+    /// there now; `Ok(false)`: the model has none or isn't installed.
+    pub fn fetch_vocab(&self, model: &Model, client: &Downloader, cancel: &AtomicBool) -> Result<bool, VoiceError> {
+        self.fetch_vocab_from(model, &|f| source(model, f), client, cancel)
+    }
+
+    fn fetch_vocab_from(&self, model: &Model, url: &dyn Fn(&File) -> String, client: &Downloader, cancel: &AtomicBool) -> Result<bool, VoiceError> {
+        let Some(v) = &model.vocab else { return Ok(false) };
+        if !self.installed(model) {
+            return Ok(false);
+        }
+        if self.vocab_path(model).is_some() {
+            return Ok(true);
+        }
+        let dir = self.model_dir(model);
+        let part = part_path(&dir, &v.file);
+        client.fetch(&url(&v.file), &part, &Expect { name: v.file.name, size: v.file.size, sha256: v.file.sha256 }, cancel, &|_| {})?;
+        fs::rename(&part, dir.join(v.file.name)).map_err(io_err)?;
+        Ok(true)
     }
 
     /// Bytes on disk of a download in progress or interrupted.
@@ -140,7 +171,8 @@ impl Store {
             }
             for f in fs::read_dir(&dir).into_iter().flatten().flatten() {
                 let n = f.file_name().to_string_lossy().into_owned();
-                let owned = n == MARKER || model.files.iter().any(|mf| mf.name == n || format!("{}.part", mf.name) == n);
+                let owned = n == MARKER
+                    || model.files.iter().chain(model.vocab.as_ref().map(|v| &v.file)).any(|mf| mf.name == n || format!("{}.part", mf.name) == n);
                 if !owned {
                     let _ = fs::remove_file(f.path());
                 }
@@ -183,6 +215,10 @@ impl Store {
             last.set(Instant::now());
         }
         fs::write(dir.join(MARKER), model.commit).map_err(io_err)?;
+        // Optional: the model works without it, and the next start tries again (`fetch_vocab`).
+        if let Err(e) = self.fetch_vocab_from(model, url, client, cancel) {
+            log::warn!("tf-dictation: {}'s hotword vocabulary: {e}", model.id);
+        }
         Ok(())
     }
 }
@@ -190,15 +226,17 @@ impl Store {
 /// Download progress goes out at most this often.
 const PROGRESS_EVERY: Duration = Duration::from_millis(250);
 
-/// Where `f` of `model` is downloaded from: Hugging Face, or in debug builds a mirror at
-/// `TF_DICTATION_MIRROR` (`<mirror>/<repo>/resolve/<commit>/<file>`, as Hugging Face has it), for
-/// labs without the network.
+/// Where `f` of `model` (a model file or its hotword vocabulary, each at its own commit) is
+/// downloaded from: Hugging Face, or in debug builds a mirror at `TF_DICTATION_MIRROR`
+/// (`<mirror>/<repo>/resolve/<commit>/<file>`, as Hugging Face has it), for labs without the
+/// network.
 fn source(model: &Model, f: &File) -> String {
+    let commit = model.vocab.as_ref().filter(|v| v.file.name == f.name).map_or(model.commit, |v| v.commit);
     #[cfg(debug_assertions)]
     if let Some(mirror) = std::env::var_os("TF_DICTATION_MIRROR") {
-        return format!("{}/{}/resolve/{}/{}", mirror.to_string_lossy().trim_end_matches('/'), model.repo, model.commit, f.name);
+        return format!("{}/{}/resolve/{}/{}", mirror.to_string_lossy().trim_end_matches('/'), model.repo, commit, f.name);
     }
-    model.url(f)
+    format!("https://huggingface.co/{}/resolve/{commit}/{}", model.repo, f.name)
 }
 
 fn part_path(dir: &Path, f: &File) -> PathBuf {
@@ -509,6 +547,7 @@ mod tests {
         accuracy: 1,
         notes: "",
         recommended: &[],
+        vocab: None,
     };
 
     /// Progress goes to the UI as an event each time: a slow download reports at most four times
@@ -536,7 +575,16 @@ mod tests {
     }
 
     static TEST_MODEL_FILES: &[File] = &[File { name: "a.onnx", size: 3, sha256: "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad" }];
-    static TEST_MODEL: Model = Model {
+    static TEST_MODEL: Model = TEST_MODEL_FIELDS;
+    /// `abc` as its one file, `xyz` as its hotword vocabulary.
+    static VOCAB_MODEL: Model = Model {
+        vocab: Some(crate::catalog::Vocab {
+            file: File { name: "bpe.vocab", size: 3, sha256: "3608bca1e44ea6c4d268eb6db02260269892c0b42b86bbf1e77a6fa16c3c9282" },
+            commit: "c2",
+        }),
+        ..TEST_MODEL_FIELDS
+    };
+    const TEST_MODEL_FIELDS: Model = Model {
         id: "parakeet-tdt-0.6b-v3",
         name: "t",
         summary: "",
@@ -552,7 +600,42 @@ mod tests {
         accuracy: 1,
         notes: "",
         recommended: &[DeviceClass::Desktop],
+        vocab: None,
     };
+
+    /// A model installed before the catalog listed its hotword vocabulary stays installed and gets
+    /// the vocabulary when asked, from the vocabulary's own commit.
+    #[test]
+    fn an_installed_model_gets_its_vocabulary_later() {
+        let (url, _) = serve(b"xyz".to_vec(), None, true);
+        let dir = tempfile::tempdir().unwrap();
+        let store = Store::new(dir.path());
+        let mdir = store.model_dir(&VOCAB_MODEL);
+        fs::create_dir_all(&mdir).unwrap();
+        fs::write(mdir.join("a.onnx"), b"abc").unwrap();
+        fs::write(mdir.join(MARKER), "c1").unwrap();
+        assert!(store.installed(&VOCAB_MODEL), "installed without the vocabulary");
+        assert_eq!(store.vocab_path(&VOCAB_MODEL), None);
+        let asked = Mutex::new(Vec::new());
+        let got = store
+            .fetch_vocab_from(
+                &VOCAB_MODEL,
+                &|f| {
+                    asked.lock().unwrap().push(source(&VOCAB_MODEL, f));
+                    url.clone()
+                },
+                &Downloader::new("t").unwrap(),
+                &AtomicBool::new(false),
+            )
+            .unwrap();
+        assert!(got);
+        assert_eq!(asked.into_inner().unwrap(), ["https://huggingface.co/r/resolve/c2/bpe.vocab"]);
+        assert_eq!(store.vocab_path(&VOCAB_MODEL), Some(mdir.join("bpe.vocab")));
+        assert!(store.installed(&VOCAB_MODEL));
+        // A model that isn't installed gets nothing.
+        let other = tempfile::tempdir().unwrap();
+        assert!(!Store::new(other.path()).fetch_vocab_from(&VOCAB_MODEL, &|_| url.clone(), &Downloader::new("t").unwrap(), &AtomicBool::new(false)).unwrap());
+    }
 
     #[test]
     fn installed_needs_every_file_and_the_current_commit() {
@@ -597,10 +680,17 @@ mod tests {
         fs::write(store.model_dir(cur).join("stray.onnx"), b"x").unwrap();
         fs::create_dir_all(store.model_dir(old)).unwrap();
         fs::write(store.model_dir(old).join(MARKER), "0123").unwrap();
+        // A hotword vocabulary (and one being downloaded) is the model's own.
+        let parakeet = catalog::find("parakeet-tdt-0.6b-v3").unwrap();
+        fs::create_dir_all(store.model_dir(parakeet)).unwrap();
+        fs::write(store.model_dir(parakeet).join(MARKER), parakeet.commit).unwrap();
+        fs::write(store.model_dir(parakeet).join("bpe.vocab"), b"x").unwrap();
+        fs::write(store.model_dir(parakeet).join("bpe.vocab.part"), b"x").unwrap();
         store.sweep();
         assert!(!models.join("retired-model").exists());
         assert!(!store.model_dir(old).exists());
         assert!(store.model_dir(cur).join("tokens.txt.part").exists());
         assert!(!store.model_dir(cur).join("stray.onnx").exists());
+        assert!(store.model_dir(parakeet).join("bpe.vocab").exists() && store.model_dir(parakeet).join("bpe.vocab.part").exists());
     }
 }

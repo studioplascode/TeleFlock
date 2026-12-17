@@ -1,4 +1,4 @@
-import type { ChangedFile, Column, ModelInfo, ModelRef, RoleBinding, ThinkingLevel, TodoPhase } from "@/core/gen";
+import type { ChangedFile, Column, Forge, ModelInfo, ModelRef, RoleBinding, ThinkingLevel, TodoPhase } from "@/core/gen";
 
 import { docFile } from "./docs";
 import { demoMediaFile } from "./media";
@@ -43,6 +43,24 @@ export interface RepoDef {
   remote: string;
   files: string[];
   branches: string[];
+}
+
+/** `remote` as `host` and `path` (`git@gitlab.com:demo/tools/omp-plugins.git` → gitlab.com, demo/tools/omp-plugins). */
+function remoteParts(repo: RepoDef): { host: string; path: string } {
+  const m = /^(?:[a-z]+:\/\/)?(?:[^@/]+@)?([^/:]+)[:/](.+?)(?:\.git)?$/i.exec(repo.remote);
+  return { host: (m?.[1] ?? "").toLowerCase(), path: m?.[2] ?? repo.name };
+}
+
+/** Where the repository is hosted, as tf-hostd tells it (`RepoInfo.forge`, hosts ≥ 0.10.0): omp-plugins is on GitLab. */
+export function repoForge(repo: RepoDef): Forge | undefined {
+  const { host } = remoteParts(repo);
+  return host === "github.com" ? "github" : host === "gitlab.com" ? "gitlab" : undefined;
+}
+
+/** A pull request's page, or a GitLab merge request's (`https://gitlab.com/demo/tools/omp-plugins/-/merge_requests/23`). */
+export function prUrlOf(repo: RepoDef, n: number): string {
+  const { host, path } = remoteParts(repo);
+  return repoForge(repo) === "gitlab" ? `https://${host}/${path}/-/merge_requests/${n}` : `https://${host}/${path}/pull/${n}`;
 }
 
 export const REPOS: RepoDef[] = [
@@ -98,11 +116,12 @@ export const REPOS: RepoDef[] = [
     files: ["package.json", "src/index.ts", "README.md"],
   },
   {
+    // The demo's one GitLab repository, in a subgroup: linear's merge request (!23) runs its pipeline in Review.
     name: "omp-plugins",
     root: `${HOME}/code/omp-plugins`,
-    remote: "git@github.com:demo/omp-plugins.git",
-    branches: ["main", "feat/linear"],
-    files: ["package.json", "src/linear.ts", "src/jira.ts", "README.md"],
+    remote: "git@gitlab.com:demo/tools/omp-plugins.git",
+    branches: ["main", "feat/linear", "feat/jira-sync"],
+    files: ["package.json", "src/linear.ts", "src/linear.test.ts", "src/jira.ts", "README.md", ".gitlab-ci.yml"],
   },
   {
     // Cloned from someone else: git reports dubious ownership until the user trusts it.
@@ -161,6 +180,8 @@ export const WORKSPACES: WorkspaceDef[] = [
   { id: "w14", repo: "marketing-site", branch: "chore/deps", worktree: true, order: 8.5, shellOnly: true },
   { id: "w10", repo: "infra", branch: "main", worktree: false, order: 9 },
   { id: "w11", repo: "infra", branch: "ci/bun-cache", worktree: true, order: 10 },
+  // linear's: a linked worktree of omp-plugins (GitLab) whose merge request !23 is open, its pipeline running.
+  { id: "w18", repo: "omp-plugins", branch: "feat/linear", worktree: true, order: 10.5 },
   { id: "w12", cwd: `${HOME}/scratch`, worktree: false, order: 11 },
   // Shells nobody has used for a day or more, each its workspace's only pane (`./idleShells` seeds how long).
   { id: "w15", cwd: `${HOME}/code/dotfiles`, worktree: false, order: 12, shellOnly: true },
@@ -234,7 +255,8 @@ export const AGENTS: AgentDef[] = [
     // omp is waiting out a 429 (`OmpInfo.retry`): Running, not Needs you, and never "quiet".
     id: "quota", kind: "omp", workspace: "w2", column: "running", model: "opus-5", thinking: "high", since: 540, age: 1500, ctxPct: 29, cost: 0.94,
     title: "Backfill tenant usage totals from the billing export",
-    files: [f("scripts/backfill_usage.go", 92, 0, "added"), f("internal/billing/export.go", 41, 7)],
+    // middleware.go: pool changes it too, in other lines (the collision radar's same-file pair, ./radar)
+    files: [f("scripts/backfill_usage.go", 92, 0, "added"), f("internal/billing/export.go", 41, 7), f("internal/http/middleware.go", 6, 2)],
     todos: [phase("Backfill", [["Parse the billing export", "completed"], ["Write per-tenant totals", "inProgress"], ["Verify totals against invoices", "pending"]])],
   },
   {
@@ -288,6 +310,14 @@ export const AGENTS: AgentDef[] = [
     todos: [phase("Hero", [["Illustration as SVG paths", "completed"], ["Flock drift animation", "completed"], ["Reduced motion", "completed"], ["Lighthouse ≥ 95", "completed"], ["Preview screenshot", "completed"]])],
   },
   {
+    // On GitLab (omp-plugins): its work is committed and pushed, and merge request !23's pipeline runs (host.ts).
+    id: "linear", kind: "omp", workspace: "w18", column: "review", model: "sonnet-5", thinking: "medium", since: 840, age: 2700, ctxPct: 31, cost: 1.08,
+    title: "Linear tool: sync issue states from the agent's todos",
+    line: "✓ 31 tests passed · MR !23 (pipeline running)",
+    files: [f("src/linear.ts", 142, 18), f("src/linear.test.ts", 88, 0, "added"), f("README.md", 12, 3)],
+    todos: [phase("Linear sync", [["Map todo states to Linear workflow states", "completed"], ["Sync on todo change", "completed"], ["Tests", "completed"], ["Open the merge request", "completed"]])],
+  },
+  {
     id: "docs", kind: "omp", workspace: "w1", column: "done", model: "sonnet-5", thinking: "low", since: 7200, age: 9000, ctxPct: 33, cost: 0.94,
     title: "README and architecture overview", line: "merged #139 · 2h ago",
     recap: "README, the architecture overview and the migration notes are merged in #139. The Q3 revenue report is at version 2, with the regional breakdown; nothing else is open.",
@@ -299,7 +329,8 @@ export const AGENTS: AgentDef[] = [
     files: [],
   },
   {
-    id: "flaky", kind: "omp", workspace: "w2", column: "done", model: "luna", thinking: "low", since: 18000, age: 19800, ctxPct: 12, cost: 0.08,
+    // 138 %: luna really takes more than the 272K omp lists for it, so its meters show the token count (376K) instead of a share
+    id: "flaky", kind: "omp", workspace: "w2", column: "done", model: "luna", thinking: "low", since: 18000, age: 19800, ctxPct: 138, cost: 0.08,
     title: "Fix flaky auth token refresh test", line: "merged #87 · 5h ago", link: "notShared",
     files: [],
   },

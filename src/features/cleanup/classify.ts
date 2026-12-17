@@ -1,4 +1,5 @@
-import type { CleanupReport, CleanupWorktree } from "@/core/gen";
+import { glabUnavailable, prForge } from "@/core/forge";
+import type { CleanupRepo, CleanupReport, CleanupWorktree, Forge } from "@/core/gen";
 
 /*
  * What the Cleanup page makes of a worktree hostd reported (`cleanup.worktrees`): one word for what it
@@ -69,8 +70,8 @@ export function classify(w: CleanupWorktree, now: number, staleDays: number): Ve
   if (state === "MERGED") return verdict("merged", { shipped: true });
   if (state === "CLOSED") return verdict("closed", { shipped: true });
   if (state === "OPEN") return verdict("open");
-  // No pull request (or none known: gh missing, no GitHub remote): stale once untouched for long
-  // enough and nothing has it open.
+  // No pull request (or none known: gh or glab missing, no GitHub or GitLab remote): stale once untouched
+  // for long enough and nothing has it open.
   const idle = idleDays !== null && idleDays >= staleDays && !w.workspaceId && w.agents === 0;
   return idle ? verdict("stale", { stale: true }) : verdict("active");
 }
@@ -143,6 +144,14 @@ export function totals(report: CleanupReport | undefined, now: number, staleDays
     }
   }
   return t;
+}
+
+/**
+ * A repository's forge on the page: the board's (`board`: `RepoInfo.forge` of a workspace in it), else one of
+ * its rows' merge requests, else glab's failure to answer for it (only a GitLab repository asks glab).
+ */
+export function repoForge(repo: Pick<CleanupRepo, "worktrees" | "prError">, board?: Forge): Forge | undefined {
+  return board ?? repo.worktrees.map((w) => prForge(w.pr)).find((f) => f !== undefined) ?? (repo.prError && glabUnavailable(repo.prError) ? "gitlab" : undefined);
 }
 
 /** Worktrees whose kind sorts first: the ones a cleanup is about, then the ones in use. */

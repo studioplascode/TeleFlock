@@ -1,4 +1,5 @@
 import type { AppInfo, ConnStatus, HostProfile } from "@/core/gen";
+import { APP_TAILNET } from "./appTailnet";
 import { hostAuth, profileAddress } from "./kinds";
 
 /**
@@ -14,6 +15,7 @@ export function connDiagnostics({ profile, status, app }: { profile?: HostProfil
     `Host: ${profile ? `${profile.name} (${profile.kind}${how}, ${profileAddress(profile)})` : "unknown"}`,
     `State: ${status.phase} since ${new Date(status.since).toISOString()}${status.attempt ? `, attempt ${status.attempt}` : ""}`,
   ];
+  if (status.appTailnet) lines.push(`Route: ${APP_TAILNET}`);
   if (status.hostdVersion) lines.push(`tf-hostd on the host: ${status.hostdVersion}`);
   const err = status.error;
   if (err) {

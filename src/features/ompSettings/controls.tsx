@@ -38,6 +38,8 @@ export interface RowContext {
   /** Host OS from HostInfo (`linux`, `macos`, `windows`). */
   os?: string;
   save: (changes: OmpSettingChange[]) => void;
+  /** TeleFlock's recommendation for a setting, as its row shows it (`HostInfo.ompRecommendations`); null without one. */
+  recommendation?: (id: string) => ReactNode;
 }
 
 /**
@@ -479,6 +481,7 @@ export function SettingRow({ s, ctx, showPlace }: { s: OmpSetting; ctx: RowConte
             {s.id}
             {modified && defaultText && defaultText.length <= 48 && <span> · default {defaultText}</span>}
           </p>
+          {ctx.recommendation?.(s.id)}
         </div>
         {!wide && (
           <div className={cn("flex shrink-0 items-center gap-1.5", kind !== "switch" && "max-md:w-full max-md:[&>*:first-child]:flex-1")}>

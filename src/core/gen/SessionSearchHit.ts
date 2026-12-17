@@ -4,10 +4,19 @@ import type { SearchSnippet } from "./SearchSnippet";
 
 export type SessionSearchHit = { session: PastSession, 
 /**
- * Occurrences found (counting stops at 1000).
+ * Occurrences found (counting stops at 1000); `search.query`: matching transcript rows.
  */
 matches: number, 
 /**
- * The first matches (at most 3), oldest first.
+ * The first matches (at most 3), oldest first; `search.query`: the best ones, oldest first.
  */
-snippets: Array<SearchSnippet>, };
+snippets: Array<SearchSnippet>, 
+/**
+ * `search.query`: the hit's rank score (higher is better; comparable across hosts).
+ */
+score?: number, 
+/**
+ * omp archived the session (`omp gc`, a `.jsonl.gz` under `<agent dir>/archive/sessions`):
+ * readable, but omp must restore it before it can be resumed.
+ */
+archived?: boolean, };

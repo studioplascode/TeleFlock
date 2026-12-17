@@ -26,7 +26,7 @@ export function connWords(status: ConnStatus | undefined, now: number): string {
 }
 
 /** Big-tap sheet row: icon tile, label, hint, optional trailing mark. */
-function SheetRow({ icon, label, hint, trailing, selected, onClick }: { icon: ReactNode; label: string; hint?: string; trailing?: ReactNode; selected?: boolean; onClick: () => void }) {
+export function SheetRow({ icon, label, hint, trailing, selected, onClick }: { icon: ReactNode; label: string; hint?: string; trailing?: ReactNode; selected?: boolean; onClick: () => void }) {
   return (
     <button
       type="button"
@@ -210,8 +210,9 @@ export function HostChip() {
       aria-label={multi ? `Host filter: ${all ? "all hosts" : name}, ${detail}` : `${name}, ${detail}, open hosts`}
       onClick={() => (multi ? openSheet({ title: "Hosts", description: "Show agents from", content: <HostFilterList /> }) : navigate({ name: "hosts" }))}
       className={cn(
-        // relative: touch-hit's 48 px target must hug the chip, not cover the header beside it
-        "relative flex min-h-9 shrink-0 items-center gap-1.5 rounded-full glass px-3 py-1.5 text-xs font-bold text-ink pressable focus-ring touch-hit",
+        // relative: touch-hit's 48 px target must hug the chip, not cover the header beside it. min-w-0: on a
+        // narrow phone the host's name gives way (truncates) before the chips beside it lose their icons.
+        "relative flex min-h-9 min-w-0 items-center gap-1.5 rounded-full glass px-3 py-1.5 text-xs font-bold text-ink pressable focus-ring touch-hit",
         down && (bad ? "shadow-[inset_0_0_0_1px_color-mix(in_srgb,var(--color-error)_45%,transparent)]" : "shadow-[inset_0_0_0_1px_color-mix(in_srgb,var(--color-warn)_40%,transparent)]"),
       )}
     >
@@ -220,9 +221,9 @@ export function HostChip() {
       ) : (
         <StatusOrb status={orb} size={7} label={null} />
       )}
-      {all ? "All hosts" : name}
-      <span className={cn("tabular", !down ? "text-mute" : bad ? "text-error-ink" : "text-warn")}>{detail}</span>
-      {multi && <ChevronDown className="size-3.5 text-mute" aria-hidden />}
+      <span className="min-w-0 truncate">{all ? "All hosts" : name}</span>
+      <span className={cn("shrink-0 tabular", !down ? "text-mute" : bad ? "text-error-ink" : "text-warn")}>{detail}</span>
+      {multi && <ChevronDown className="size-3.5 shrink-0 text-mute" aria-hidden />}
     </button>
   );
 }
@@ -276,7 +277,8 @@ export function RepoChip() {
       aria-haspopup="dialog"
       aria-label={`Repo filter: ${repo ?? "all repos"}`}
       onClick={() => openSheet({ title: "Repos", description: "Show agents from", content: <RepoFilterList /> })}
-      className="relative flex min-h-9 min-w-0 items-center gap-1.5 rounded-full glass px-3 py-1.5 text-xs font-bold text-ink pressable focus-ring touch-hit"
+      // min-w-16: the name truncates away, the icon and chevron stay
+      className="relative flex min-h-9 min-w-16 items-center gap-1.5 rounded-full glass px-3 py-1.5 text-xs font-bold text-ink pressable focus-ring touch-hit"
     >
       <FolderGit2 className={cn("size-3.5 shrink-0", repo === null && "text-mute")} style={repo !== null ? { color: repoAccent(repo) } : undefined} aria-hidden />
       <span className="min-w-0 truncate">{repo ?? "Repos"}</span>
@@ -319,7 +321,8 @@ export function SortChip() {
       aria-haspopup="dialog"
       aria-label={`Sort: ${SORTS.find((o) => o.value === sort)?.label ?? "Lane order"}`}
       onClick={() => openSheet({ title: "Sort", description: "Order the agents in each section by", content: <SortList /> })}
-      className="relative flex min-h-9 min-w-0 items-center gap-1.5 rounded-full glass px-3 py-1.5 text-xs font-bold text-ink pressable focus-ring touch-hit"
+      // min-w-[38px]: the label truncates away, the icon stays
+      className="relative flex min-h-9 min-w-[38px] items-center gap-1.5 rounded-full glass px-3 py-1.5 text-xs font-bold text-ink pressable focus-ring touch-hit"
     >
       <ArrowDownUp className={cn("size-3.5 shrink-0", !label && "text-mute")} aria-hidden />
       {label && <span className="min-w-0 truncate">{label}</span>}

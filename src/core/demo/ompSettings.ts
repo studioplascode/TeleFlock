@@ -6,6 +6,7 @@
 import type { OmpSetting, OmpSettingChange, OmpSettings, OmpSettingValues, RoleBinding } from "../gen";
 import { apiError } from "../errors";
 import { HOME, ROLES } from "./data";
+import { MAX_RECURSION_DEPTH } from "./ompRecommend";
 import { OMP_SETTINGS_FIXTURE, OMP_VERSION } from "./ompSettingsFixture";
 
 /** A few non-default values so the page shows modified settings. */
@@ -65,6 +66,8 @@ export class DemoOmpSettings {
       if (s.id === "searxng.token") return { ...s, redacted: true };
       return Object.hasOwn(DEMO_VALUES, s.id) ? { ...s, value: DEMO_VALUES[s.id] } : { ...s };
     });
+    // omp ≥ 19.4.8's subagent depth, the setting TeleFlock recommends another value for (./ompRecommend).
+    this.settings.splice(this.settings.findIndex((s) => s.id === "task.enableEffort") + 1, 0, { ...MAX_RECURSION_DEPTH });
   }
 
   get(): OmpSettings {

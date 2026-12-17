@@ -21,8 +21,8 @@ import {
 import { ACTIONS, isFresh } from "@/features/shell/vocab";
 import { archiveWithUndo, canReview, deleteWorktree, markDoneAndRemove, openAgent, openAnswerHud, openTerminal, promptAgent, resumeParked, setArchived, setMuted, stopAgent, useMuted } from "./agentActions";
 import { useRenameAgain } from "./renameAgain";
-import { cancelAutoResume, resumeNow } from "@/features/session/resume/actions";
-import { ticketActions } from "@/features/session/resume/words";
+import { cancelAutoResume, resumeNow, retryTurn } from "@/features/session/resume/actions";
+import { f5Offer, ticketActions } from "@/features/session/resume/words";
 import { useBoard } from "./boardStore";
 import { useCanMove } from "@/features/move/hosts";
 import { openMoveDialog } from "@/features/move/store";
@@ -74,6 +74,12 @@ function useItems(agentKey: string, lane: Column, mobile: boolean): Item[] {
   if (ticket) {
     items.push({ id: "resumeNow", label: ticket.resume, description: ticket.resumeHint, icon: <RotateCw />, run: () => void resumeNow(agentKey) });
     items.push({ id: "noAutoResume", label: ticket.cancel, description: ticket.cancelHint, icon: ticket.dismiss ? <X /> : <TimerOff />, run: () => void cancelAutoResume(agentKey, ticket.dismiss) });
+  }
+  // omp's F5 without opening the session: its stopped turn, or a request that sends nothing
+  const f5 = f5Offer(agent, Date.now());
+  if (f5) {
+    const def = f5 === "resume" ? ACTIONS.resumeTurn : ACTIONS.restartRequest;
+    items.push({ id: "resumeTurn", label: def.label, description: def.description, shortcut: mobile ? undefined : def.shortcut, icon: <RotateCw />, run: () => void retryTurn(agentKey) });
   }
   items.push({
     id: "term",

@@ -177,7 +177,20 @@ describe("demo decide for me", () => {
 
     await expect(r.call("host.autoAnswerReview", {})).rejects.toMatchObject({ code: "invalid_params" });
     await expect(r.call("host.autoAnswerReview", { ids: "d-1" })).rejects.toMatchObject({ code: "invalid_params" });
-    expect((await r.call<AutoAnswerReviewed>("host.autoAnswerReview", { all: true })).reviewed).toHaveLength(3);
+    // Mark all reviewed takes the declines too (two seeded on forge).
+    expect(r.state.hosts.forge?.state.info.declines?.map((d) => [d.agentId, d.declined])).toEqual([
+      ["push", true],
+      ["limits", true],
+    ]);
+    expect((await r.call<AutoAnswerReviewed>("host.autoAnswerReview", { all: true })).reviewed).toHaveLength(5);
     expect(r.state.hosts.forge?.state.info.decisions).toBeUndefined();
+    expect(r.state.hosts.forge?.state.info.declines).toBeUndefined();
+  });
+
+  test("a request it cannot answer stands while an app is connected, apart from the asks' countdowns", () => {
+    const r = rig();
+    const limits = r.state.agents[key("limits")];
+    expect(limits?.autoAnswer?.countdown).toBeUndefined();
+    expect(limits?.autoAnswer?.decline).toMatchObject({ requestId: limits?.needs?.requestId, status: "waitingForNoApp", remainingMs: 20 * MIN, decline: true, picks: [] });
   });
 });

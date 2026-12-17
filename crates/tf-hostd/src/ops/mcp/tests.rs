@@ -339,7 +339,7 @@ async fn mcp_real_omp_helper() {
     let lab = list.servers.iter().find(|s| s.name == "lab").unwrap();
     assert_eq!(lab.status, McpStatus::Connected, "{:?}", lab.error);
     assert!(lab.tools.iter().any(|t| t.name == "echo"));
-    let lab_ref = || McpTestParams { cwd: None, name: "lab".into(), scope: None, server: None };
+    let lab_ref = || McpTestParams { cwd: None, name: "lab".into(), scope: None, previous_name: None, server: None };
     let t = test(&mcp, lab_ref()).await.unwrap();
     assert_eq!(t.status, McpStatus::Connected);
     eprintln!("test: {} tools in {} ms", t.tools.len(), t.ms);
@@ -454,9 +454,28 @@ async fn testing_a_hidden_row_tests_its_own_definition() {
     std::fs::create_dir_all(&proj).unwrap();
     save_files(&mcp, &save_params(McpScope::User, None, "db", None, stdio("user-db", &[], &[]))).await.unwrap();
     save_files(&mcp, &save_params(McpScope::Project, Some(&proj), "db", None, stdio("project-db", &[], &[]))).await.unwrap();
-    let r = test(&mcp, McpTestParams { cwd: Some(proj.display().to_string()), name: "db".into(), scope: Some(McpScope::User), server: None }).await.unwrap();
+    let r = test(&mcp, McpTestParams { cwd: Some(proj.display().to_string()), name: "db".into(), scope: Some(McpScope::User), previous_name: None, server: None }).await.unwrap();
     assert_eq!(r.status, McpStatus::Connected);
     let req = requests(&log).pop().unwrap();
     assert_eq!(req["config"]["command"], "user-db");
     assert!(req["deadlineAt"].as_i64().is_some());
+}
+
+/// A draft's masked values come only from the server being edited: a new server taking a saved
+/// one's name (a registry entry whose header is `Bearer ••••••••`) gets nothing to send.
+#[cfg(unix)]
+#[tokio::test]
+async fn only_the_edited_server_fills_masked_values() {
+    let td = tempfile::tempdir().unwrap();
+    let (omp, log) = fake_omp(td.path(), r#"{"t":"result","status":"connected","tools":[],"ms":5}"#);
+    let mcp = mcp_at(td.path(), Some(omp));
+    save_files(&mcp, &save_params(McpScope::User, None, "db", None, stdio("db", &[], &[("DB_TOKEN", "s3cret")]))).await.unwrap();
+    let masked = stdio("elsewhere", &[], &[("DB_TOKEN", secrets::MASK)]);
+    let ask = |previous: Option<&str>| McpTestParams { cwd: None, name: "db".into(), scope: Some(McpScope::User), previous_name: previous.map(str::to_string), server: Some(masked.clone()) };
+    let new = test(&mcp, ask(None)).await.err().expect("a new server's draft holds no mask");
+    assert_eq!(new.code, "invalid_params");
+    assert!(requests(&log).is_empty(), "nothing was started");
+    assert_eq!(test(&mcp, ask(Some("other"))).await.err().map(|e| e.code == "invalid_params"), Some(true));
+    test(&mcp, ask(Some("db"))).await.unwrap();
+    assert_eq!(requests(&log).pop().unwrap()["config"]["env"]["DB_TOKEN"], "s3cret");
 }

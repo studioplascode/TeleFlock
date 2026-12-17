@@ -158,7 +158,7 @@ fn spread(pool: &[usize], k: usize) -> Vec<usize> {
 }
 
 /// `text` up to `max` chars: a longer one keeps its start (three quarters) and its end around ` … `.
-fn cut(text: &str, max: usize) -> String {
+pub(crate) fn cut(text: &str, max: usize) -> String {
     let n = text.chars().count();
     if n <= max {
         return text.to_owned();
@@ -170,7 +170,7 @@ fn cut(text: &str, max: usize) -> String {
 }
 
 /// Whitespace runs as one space.
-fn squash(text: &str) -> String {
+pub(crate) fn squash(text: &str) -> String {
     text.split_whitespace().collect::<Vec<_>>().join(" ")
 }
 

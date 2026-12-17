@@ -14,7 +14,7 @@
 mod auth;
 mod known_hosts;
 
-use std::net::SocketAddr;
+use std::net::{IpAddr, SocketAddr};
 use std::pin::Pin;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, Weak};
@@ -100,7 +100,7 @@ struct ClientHandler {
     known_hosts: KnownHosts,
     host_pattern: String,
     /// Resolved peer address of the TCP connection.
-    peer: std::net::IpAddr,
+    peer: IpAddr,
     policy: HostKeyPolicy,
     banners: Arc<Mutex<Vec<String>>>,
 }
@@ -230,7 +230,25 @@ fn connect_error(addr: &str, port: u16, e: &std::io::Error, tailscale: bool) -> 
     TransportError::Connect { addr: format!("{addr}:{port}"), detail: e.to_string(), hint: Some(hint) }
 }
 
-async fn dial(addr: &str, port: u16, opts: &ConnectOptions, tailscale: bool) -> Result<TcpStream, TransportError> {
+/// The TCP stream to the SSH server and the peer address the host-key policy judges.
+async fn dial(addr: &str, port: u16, opts: &ConnectOptions, tailscale: bool) -> Result<(BoxedStream, IpAddr), TransportError> {
+    if let Some(tailnet) = &opts.tailnet {
+        let s = tailnet.dial(addr, port, opts.connect_timeout).await?;
+        return Ok((s.stream, unmap(s.peer)));
+    }
+    let tcp = dial_os(addr, port, opts, tailscale).await?;
+    let peer = tcp.peer_addr().map_err(TransportError::io)?.ip();
+    Ok((Box::new(tcp), unmap(peer)))
+}
+
+fn unmap(ip: IpAddr) -> IpAddr {
+    match ip {
+        IpAddr::V6(v6) => v6.to_ipv4_mapped().map_or(ip, IpAddr::V4),
+        v4 => v4,
+    }
+}
+
+async fn dial_os(addr: &str, port: u16, opts: &ConnectOptions, tailscale: bool) -> Result<TcpStream, TransportError> {
     let resolve_err = |detail: String| TransportError::Resolve { host: addr.to_owned(), detail };
     let mut addrs: Vec<SocketAddr> = tokio::time::timeout(opts.resolve_timeout, tokio::net::lookup_host((addr, port)))
         .await
@@ -283,8 +301,13 @@ impl SshTransport {
             None => return Err(TransportError::Config(format!("{} sign-in needs a user name", auth::method_name(method)))),
         };
 
-        let _ = events.send(TransportEvent::Phase(ConnPhase::Connecting, Some(format!("Connecting to {addr}…")))).await;
-        let tcp = dial(addr, port, opts, tailscale).await?;
+        let connecting = if opts.tailnet.is_some() {
+            format!("Connecting to {addr} through Tailscale in TeleFlock…")
+        } else {
+            format!("Connecting to {addr}…")
+        };
+        let _ = events.send(TransportEvent::Phase(ConnPhase::Connecting, Some(connecting))).await;
+        let (stream, peer) = dial(addr, port, opts, tailscale).await?;
 
         let shared = Arc::new(Shared {
             events: events.clone(),
@@ -295,11 +318,6 @@ impl SshTransport {
             stop: watch::Sender::new(false),
         });
         let banners = Arc::new(Mutex::new(Vec::new()));
-        let peer = tcp.peer_addr().map_err(TransportError::io)?.ip();
-        let peer = match peer {
-            std::net::IpAddr::V6(v6) => v6.to_ipv4_mapped().map_or(peer, std::net::IpAddr::V4),
-            v4 => v4,
-        };
         let handler = ClientHandler {
             shared: shared.clone(),
             known_hosts: KnownHosts::new(&opts.known_hosts),
@@ -317,7 +335,7 @@ impl SshTransport {
             ..Default::default()
         });
         let secs = opts.handshake_timeout.as_secs();
-        let mut handle = tokio::time::timeout(opts.handshake_timeout, client::connect_stream(config, tcp, handler))
+        let mut handle = tokio::time::timeout(opts.handshake_timeout, client::connect_stream(config, stream, handler))
             .await
             .map_err(|_| TransportError::Timeout { what: format!("SSH handshake with {addr}"), secs })?
             .map_err(|e| match e {

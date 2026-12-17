@@ -27,7 +27,10 @@ export interface SkillRowProps {
 const GROUP_ICON: Record<SkillGroupId, typeof Package> = { registry: Package, omp: Sparkles, plugins: Puzzle, other: Boxes };
 const LEVEL: Record<string, string> = { user: "Every project (user level)", project: "This project", native: "omp's own (built in)" };
 
-/** One skill: what it is, where it comes from, its switch; a registry install also its version, update and ⋯ (Update, Remove). */
+/**
+ * One skill: what it is, where it comes from, its switch; a registry install also its version,
+ * update and ⋯ (Update, Remove); one installed from an archive ⋯ Remove (its folder).
+ */
 export const SkillRow = memo(function SkillRow({ item, enabled, busy, expanded, flash, home, onToggle, onAction, onEnabled }: SkillRowProps) {
   const mobile = useIsMobile();
   const calm = useCalmMotion();
@@ -41,6 +44,7 @@ export const SkillRow = memo(function SkillRow({ item, enabled, busy, expanded, 
   const source = skill ? skillSource(skill) : null;
   const project = reg ? reg.scope === "project" : skill?.level === "project";
   const off = !!skill && !enabled;
+  const uploaded = reg ? undefined : skill?.uploaded;
 
   useEffect(() => {
     if (flash) tile.current?.scrollIntoView({ block: "center", behavior: calm ? "auto" : "smooth" });
@@ -70,6 +74,20 @@ export const SkillRow = memo(function SkillRow({ item, enabled, busy, expanded, 
     <Button size="sm" variant="secondary" icon={<RotateCw />} onClick={() => onAction("restore", item)} className="shrink-0">
       Restore
     </Button>
+  );
+  const uploadedMenu = uploaded && skill && (
+    <DropdownMenu>
+      <DropdownMenuTrigger asChild>
+        <IconButton label={`More for ${skill.name}`} size={mobile ? "md" : "sm"} disabled={!!busy}>
+          <MoreHorizontal />
+        </IconButton>
+      </DropdownMenuTrigger>
+      <DropdownMenuContent align="end">
+        <DropdownMenuItem icon={<Trash2 />} danger onSelect={() => onAction("remove", item)}>
+          Remove
+        </DropdownMenuItem>
+      </DropdownMenuContent>
+    </DropdownMenu>
   );
   const menu = reg && (
     <DropdownMenu>
@@ -132,6 +150,7 @@ export const SkillRow = memo(function SkillRow({ item, enabled, busy, expanded, 
           <span className="w-[34px] shrink-0" aria-hidden />
         )}
         {menu}
+        {uploadedMenu}
         {!mobile && <ChevronDown className={cn("size-4 shrink-0 text-mute-2 transition-transform", expanded && "rotate-180")} aria-hidden onClick={() => onToggle(item.key)} />}
       </div>
       {mobile && restore && <div className="mt-2.5 flex pl-12">{restore}</div>}
@@ -159,6 +178,12 @@ export const SkillRow = memo(function SkillRow({ item, enabled, busy, expanded, 
               </Fact>
             )}
             {skill && <Fact label="Level">{LEVEL[skill.level] ?? skill.level}</Fact>}
+            {uploaded && (
+              <Fact label="Uploaded">
+                <span className="font-mono text-2xs">{uploaded.archive}</span>
+                {` · ${new Date(uploaded.installedAt).toLocaleDateString(undefined, { day: "numeric", month: "short", year: "numeric" })}`}
+              </Fact>
+            )}
             {reg && (
               <Fact label="Package">
                 <code className="font-mono text-2xs">{reg.id}</code>
@@ -173,6 +198,13 @@ export const SkillRow = memo(function SkillRow({ item, enabled, busy, expanded, 
             {reg?.latest && <Fact label="Latest">{outside ? `${reg.latest}: outside ${reg.range ?? "its range"}, so Update stays below it` : reg.latest}</Fact>}
             {reg && <Fact label="Where">{reg.scope === "project" ? "This project's skills.json" : "Your skills.json (every project)"}</Fact>}
           </Facts>
+          {uploaded && (
+            <div className="flex flex-wrap items-center gap-2">
+              <Button size="sm" variant="ghost" icon={<Trash2 />} loading={!!busy} disabled={!!busy} onClick={() => onAction("remove", item)}>
+                Remove
+              </Button>
+            </div>
+          )}
           {reg && (
             <div className="flex flex-wrap items-center gap-2">
               <Button size="sm" variant="secondary" icon={need === "restore" ? <RotateCw /> : <ArrowUpCircle />} loading={!!busy} disabled={!!busy} onClick={() => onAction(need === "restore" ? "restore" : "update", item)}>

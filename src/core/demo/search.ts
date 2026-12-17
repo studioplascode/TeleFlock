@@ -1,4 +1,17 @@
-import type { FindHit, PastSession, SearchPage, SearchSnippet, SessionFindResult, SessionRows, SessionSearchHit, SnippetKind, ToolItem, TranscriptItem } from "@/core/gen";
+import type {
+  FindHit,
+  PastSession,
+  SearchPage,
+  SearchResults,
+  SearchSnippet,
+  SessionFindResult,
+  SessionIndexStatus,
+  SessionRows,
+  SessionSearchHit,
+  SnippetKind,
+  ToolItem,
+  TranscriptItem,
+} from "@/core/gen";
 import { apiError } from "../errors";
 import { type RepoDef, repoForPath } from "./data";
 import { hash, Rng } from "./rng";
@@ -9,9 +22,14 @@ import { hash, Rng } from "./rng";
  * case-insensitive matcher over the same row fields as the client's Find (`session/find/rowText.ts`).
  * Row ids are the ones `search.read` returns, so a snippet's `rowId` opens the right row in the
  * preview, and a live agent's are its transcript ids, so `openFind` lands on them.
+ *
+ * `search.query` plays the host's session index (tf-hostd ≥ 0.10.0): words match the beginnings of
+ * words, all of them in one row (or in the title and folder), ranked like tf-hostd ranks them. Every
+ * third seeded session has a subagent transcript ("Explore", read by `search.read` too). The index
+ * "builds" for `INDEX_BUILD_MS` after the first query, newest sessions first, so its progress shows.
  */
 
-const METHODS: Record<string, true> = { "search.start": true, "search.poll": true, "search.cancel": true, "search.read": true, "session.find": true };
+const METHODS: Record<string, true> = { "search.start": true, "search.poll": true, "search.cancel": true, "search.read": true, "search.query": true, "session.find": true };
 
 /** Sessions one request "reads": the page grows by this many files per answer, so progress shows. */
 const FILES_PER_PAGE = 3;
@@ -19,6 +37,15 @@ const SNIPPETS = 3;
 const CONTEXT = 48;
 const MATCH_CAP = 1000;
 const READ_LIMIT = 120;
+/** How long the demo index takes to read every session after the first query, and the share it has read by then. */
+const INDEX_BUILD_MS = 40_000;
+const INDEX_AT_FIRST = 0.55;
+const QUERY_LIMIT = 20;
+/** tf-hostd's weights of a matching row by kind (`find/index/docs.rs`). */
+const KIND_WEIGHT: Record<SnippetKind, number> = { user: 8, summary: 6, assistant: 5, thinking: 3, toolCall: 3, other: 2, toolOutput: 1 };
+/** A subagent transcript's rows weigh less than the session's own (an advisor's would weigh half). */
+const SUBAGENT_FACTOR = 0.75;
+const DAY = 86_400_000;
 
 /** What the search demo needs from its DemoHost (closures over the host's state). */
 export interface SearchHost {
@@ -43,10 +70,19 @@ interface Run {
   elapsedMs: number;
 }
 
+/** One transcript of a session: its own, or a subagent's. */
+interface Transcript {
+  file: string;
+  label?: string;
+  rows: readonly TranscriptItem[];
+}
+
 export class DemoSearch {
   private run?: Run;
   private seq = 0;
   private readonly synth = new Map<string, TranscriptItem[]>();
+  /** When the demo index started reading (the first `search.query`). */
+  private indexFrom?: number;
 
   constructor(private readonly host: SearchHost) {}
 
@@ -63,9 +99,78 @@ export class DemoSearch {
         return {};
       case "search.read":
         return this.read(p);
+      case "search.query":
+        return this.query(p);
       default:
         return this.find(p);
     }
+  }
+
+  /** The session index: ranked hits from the sessions it has read so far, and how far it is. */
+  private query(p: Record<string, unknown>): SearchResults {
+    const query = typeof p.query === "string" ? p.query : "";
+    if (!query.trim()) throw apiError("invalid_params", "nothing to search for");
+    const cwd = typeof p.cwd === "string" && p.cwd.trim() ? p.cwd : undefined;
+    const limit = Math.max(1, Math.min(200, typeof p.limit === "number" ? p.limit : QUERY_LIMIT));
+    const now = this.host.now();
+    this.indexFrom ??= now;
+    const all = this.host.sessions().filter((s) => s.file);
+    const share = Math.min(1, INDEX_AT_FIRST + ((now - this.indexFrom) / INDEX_BUILD_MS) * (1 - INDEX_AT_FIRST));
+    const read = all.slice(0, Math.round(all.length * share));
+    const words = wordsOf(query);
+    const ranked: { score: number; hit: SessionSearchHit }[] = [];
+    for (const s of words.length ? read : []) {
+      if (cwd && s.cwd !== cwd) continue;
+      let weight = 0;
+      let rows = 0;
+      const best: { w: number; at: number; sn: SearchSnippet }[] = [];
+      for (const t of this.transcripts(s)) {
+        for (const row of t.rows) {
+          for (const part of rowParts(row)) {
+            if (!hasAll(part.text, words)) continue;
+            const w = KIND_WEIGHT[part.kind] * (t.label ? SUBAGENT_FACTOR : 1);
+            rows++;
+            weight += w;
+            best.push({ w, at: row.at, sn: { ...marked(part, query), ...(row.kind === "tool" && (part.kind === "toolCall" || part.kind === "toolOutput") ? { tool: row.tool } : {}), rowId: row.id, at: row.at, ...(t.label ? { transcript: t.label, file: t.file } : {}) } });
+            break;
+          }
+        }
+      }
+      const meta = `${s.title ?? ""} ${s.cwd ?? ""}`;
+      const title = s.title ?? "";
+      const bonus = hasAll(title, words) ? 30 : hasAll(meta, words) ? 12 : words.some((w) => hasAll(title, [w])) && rows ? 6 : 0;
+      if (!rows && !bonus) continue;
+      const score = 8 * Math.log(1 + weight) + bonus + 12 * 0.5 ** (Math.max(0, now - s.updatedAt) / DAY / 30);
+      best.sort((a, b) => b.w - a.w || b.at - a.at);
+      const snippets = best.slice(0, SNIPPETS).sort((a, b) => a.at - b.at).map((b) => b.sn);
+      ranked.push({ score, hit: { session: s, matches: rows, snippets, score: Math.round(score * 1000) / 1000 } });
+    }
+    ranked.sort((a, b) => b.score - a.score || b.hit.session.updatedAt - a.hit.session.updatedAt);
+    const files = (list: readonly PastSession[]) => list.reduce((n, s) => n + this.transcripts(s).length, 0);
+    const index: SessionIndexStatus = {
+      sessions: read.length,
+      sessionsTotal: all.length,
+      files: files(read),
+      filesTotal: files(all),
+      building: share < 1,
+      bytes: 18_400_000 + read.length * 410_000,
+      budget: 512 * 1024 * 1024,
+      leftOut: 0,
+    };
+    return { hits: ranked.slice(0, limit).map((r) => r.hit), total: ranked.length, partial: false, elapsedMs: 4, index };
+  }
+
+  /** A session's transcripts: its own, and for every third seeded one a subagent's ("Explore"). */
+  private transcripts(s: PastSession): Transcript[] {
+    const own: Transcript = { file: s.file, rows: this.rowsOf(s) };
+    if (s.live || hash(s.file) % 3 !== 0) return [own];
+    const file = subagentFile(s);
+    let rows = this.synth.get(file);
+    if (!rows) {
+      rows = exploreRows(s);
+      this.synth.set(file, rows);
+    }
+    return [own, { file, label: "Explore", rows }];
   }
 
   private start(p: Record<string, unknown>): SearchPage {
@@ -117,9 +222,13 @@ export class DemoSearch {
 
   private read(p: Record<string, unknown>): SessionRows {
     const file = typeof p.file === "string" ? p.file : "";
-    const session = this.host.sessions().find((s) => s.file === file);
-    if (!session) throw apiError("not_found", `session file ${file} not found`);
-    const rows = this.rowsOf(session);
+    const transcript = this.host
+      .sessions()
+      .filter((s) => s.file === file || subagentFile(s) === file)
+      .flatMap((s) => this.transcripts(s))
+      .find((t) => t.file === file);
+    if (!transcript) throw apiError("not_found", `session file ${file} not found`);
+    const rows = transcript.rows;
     const limit = Math.max(1, Math.min(1000, typeof p.limit === "number" ? p.limit : READ_LIMIT));
     const indexOf = (id: string) => rows.findIndex((r) => r.id === id);
     let start: number;
@@ -179,6 +288,41 @@ export class DemoSearch {
     }
     return rows;
   }
+}
+
+/** Where a seeded session's subagent keeps its transcript (omp: in the session's artifacts dir). */
+function subagentFile(s: PastSession): string {
+  return `${s.file.replace(/\.jsonl$/, "")}/Explore.jsonl`;
+}
+
+/** A text's words, lowercased (the index's tokenizer, roughly). */
+function wordsOf(text: string): string[] {
+  return text.toLowerCase().split(/[^\p{L}\p{N}]+/u).filter(Boolean);
+}
+
+/** Every query word begins a word of `text` (one letter: is one). */
+function hasAll(text: string, words: readonly string[]): boolean {
+  const have = wordsOf(text);
+  return words.every((w) => have.some((h) => (w.length > 1 ? h.startsWith(w) : h === w)));
+}
+
+/** A part's text as a snippet with the query (else its longest word) marked, like tf-hostd marks it. */
+function marked(part: Part, query: string): Pick<SearchSnippet, "kind" | "before" | "hit" | "after"> {
+  const tries = [query.trim(), ...query.split(/[^\p{L}\p{N}]+/u).filter(Boolean).sort((a, b) => b.length - a.length)];
+  for (const t of tries) {
+    const at = part.text.toLowerCase().indexOf(t.toLowerCase());
+    if (at < 0) continue;
+    const from = Math.max(0, at - CONTEXT);
+    const to = Math.min(part.text.length, at + t.length + CONTEXT);
+    return {
+      kind: part.kind,
+      before: (from > 0 ? "…" : "") + part.text.slice(from, at).replace(/\s+/g, " ").trimStart(),
+      hit: part.text.slice(at, at + t.length),
+      after: part.text.slice(at + t.length, to).replace(/\s+/g, " ").trimEnd() + (to < part.text.length ? "…" : ""),
+    };
+  }
+  const start = part.text.replace(/\s+/g, " ").trim();
+  return { kind: part.kind, before: "", hit: "", after: start.length > 120 ? `${start.slice(0, 120)}…` : start };
 }
 
 /** Index of the row nearest to `at` (rows are in time order). */
@@ -360,6 +504,31 @@ const COMMANDS: [string, string[]][] = [
   ["cargo test -p tf-client", ["running 28 tests", "test reconnect::backoff_resets ... ok", "test result: ok. 28 passed; 0 failed"]],
   ["rg -n timeout src", ["src/net/client.ts:42:  const timeout = opts.timeout ?? 5000;", "src/net/retry.ts:17:  // timeout doubles per attempt"]],
 ];
+
+const EXPLORE: readonly string[] = [
+  "Survey every call site of {title} in {repo} and report what each one expects.",
+  "Mapped the entry points: the client calls it on reconnect, the relay on every handshake, and the tests only through the fake.",
+  "Three call sites pass a stale session id; the fourth builds a fresh one, which explains the flaky reconnect.",
+];
+
+/** A seeded session's subagent ("Explore"): a short survey of call sites, ids stable per session. */
+function exploreRows(s: PastSession): TranscriptItem[] {
+  const repoName = (s.cwd ? repoForPath(s.cwd) : undefined)?.name ?? "the project";
+  const fill = (t: string) => t.replaceAll("{title}", s.title ?? "this change").replaceAll("{repo}", repoName);
+  const at = (i: number) => s.updatedAt - 600_000 + i * 45_000;
+  const command = `rg -n "reconnect|handshake" src`;
+  const output = "src/net/client.ts:88:  reconnect(sessionId)\nsrc/relay/handshake.ts:31:  open(sessionId ?? fresh())\ntest/fake.ts:12:  reconnect(STALE)";
+  return [
+    { kind: "user", id: "Explore-0", at: at(0), text: fill(EXPLORE[0] as string), images: [], steering: false, synthetic: false },
+    { kind: "thinking", id: "Explore-1", at: at(1), text: "Grep for the entry points first, then read each call site.", streaming: false, redacted: false },
+    {
+      kind: "tool", id: "Explore-2", at: at(2), callId: "Explore-2", tool: "bash", title: command, args: { command }, status: "ok", truncated: false, output,
+      view: { type: "bash", command, cwd: s.cwd, output, exitCode: 0, background: false, timedOut: false },
+    },
+    { kind: "assistant", id: "Explore-3", at: at(3), text: fill(EXPLORE[1] as string), streaming: false },
+    { kind: "assistant", id: "Explore-4", at: at(4), text: fill(EXPLORE[2] as string), streaming: false },
+  ];
+}
 
 /** A believable transcript for a seeded old session: `messages` rows, oldest first, ids stable per file. */
 function synthRows(s: PastSession): TranscriptItem[] {

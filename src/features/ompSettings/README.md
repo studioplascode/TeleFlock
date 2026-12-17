@@ -12,6 +12,11 @@ and choices (architecture §3.10). Entry points: Settings → omp on your hosts 
 | `FallbackChainsSetting.tsx` | `retry.fallbackChains` (Retry & Fallback group): a local draft in the shared `FallbackChainsEditor` (`features/agentRoles`), Save / Revert once valid, "Edit as JSON" (the JSON control), a line on when omp walks the chains from the sibling `retry.*` settings (a warning with "Turn fallback on" while `retry.modelFallback` is off), and `RefusalFallbackLink` (`features/refusal`): refusals no chain takes over are Settings → Refusal fallback's, with this host's rule count and a button that opens it |
 | `model.ts` | Pure helpers: omp's tab/group order (`OMP_TABS`, from pi-tui `settings-defs`), `buildTabs`, search, `editorFor`, number/JSON parsing, conditions, role selectors (`keepThinking`), `applyLocal` (tested in `model.test.ts`) |
 | `useOmpSettings.ts` | `omp.settings` per host + queued `omp.settingsSet` writes (optimistic; the host's answer is applied once the queue drains; a failure toasts and reloads) |
+| `recommend.ts` | TeleFlock's recommended omp settings (`HostInfo.ompRecommendations`, architecture §3.10 "Recommendations"): open ones, the one for a key, values in omp's words (`Single (1) → Unlimited (-1)`), which button leads (Apply for omp's default; Keep my setting for the user's own value) (tested in `recommend.test.ts`) |
+| `recommendActions.ts` | `omp.recommendApply` / `omp.recommendDecline` with their toasts (omp's validation message on a refusal), and `showSetting`: Details opens this page at the setting |
+| `RecommendNotice.tsx` | Board notice (`noticeRank("recommend")`, once per host while one is open): "TeleFlock recommends 1 omp setting on forge", Apply, Keep omp's default / Keep my setting, Details |
+| `RecommendMarker.tsx` | "Recommended by TeleFlock" on the setting's row: open (why, Apply, keep), declined (what was kept, Apply), in place (a check, why on hover) |
+| `RecommendedSettings.tsx` | Host setup: one card per open recommendation (why, the change, Apply, keep, Details) under the checklist rows |
 
 ## Editors
 
@@ -31,6 +36,9 @@ and choices (architecture §3.10). Entry points: Settings → omp on your hosts 
 Settings without `ui` (≈ 140 in omp 18.12) are on the **Other** tab, grouped by key prefix, so every
 key is editable. Conditions (`macOS`, `vimModeEnabled`, …) never hide a row: they show as a hint and
 dim the row when they don't hold for the current values / host OS.
+
+Recommendations: the page lists the open ones atop the settings (a button per setting jumps to its row) and
+marks every recommended row; hosts that don't send `ompRecommendations` (older tf-hostd) show nothing.
 
 Demo: `src/core/demo/ompSettings.ts` (+ `ompSettingsFixture.ts`, a trimmed real schema dump with
 omp 18.13's Retry & Fallback group), validated like `omp config set`; `host.models` roles follow

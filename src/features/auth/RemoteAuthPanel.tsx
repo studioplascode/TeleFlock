@@ -21,6 +21,8 @@ export interface RemoteAuthPanelProps {
   doneDetail?: ReactNode;
   /** Under the step while the sign-in runs (e.g. another way to sign in). */
   aside?: ReactNode;
+  /** What the host prepares before it says anything (default: omp's sign-in page). */
+  preparing?: ReactNode;
   className?: string;
 }
 
@@ -314,6 +316,8 @@ function Running({ auth, name, host }: { auth: RemoteAuth; name: string; host: s
             <Step n={2} last active={auth.opened} title={callback ? "Come back here" : "Approve it there"}>
               <span>{callback ? `TeleFlock hands the answer to ${host} by itself, then this finishes.` : `This finishes by itself once you approved it.`}</span>
               {callback && <TunnelChip tunnel={tunnel} host={host} />}
+              {/* glab's advice for a self-managed GitLab whose OAuth application doesn't fit: GitLab shows an error and never comes back. */}
+              {callback && flow.kind === "glab" && flow.instructions && <span className="text-mute-2">{flow.instructions}</span>}
             </Step>
           </ol>
           {auth.opened && <Progress text={message || "Waiting for you to finish in the browser…"} />}
@@ -519,7 +523,7 @@ function Final({ auth, name, icon, host, onClose, doneLabel, doneDetail }: { aut
  * with its same-port tunnel, device code, pasted code or landed address, a question), progress,
  * success and failure with retry. The container (sheet, dialog) supplies only the frame and title.
  */
-export function RemoteAuthPanel({ auth, name, icon, onClose, doneLabel = "Done", doneDetail, aside, className }: RemoteAuthPanelProps) {
+export function RemoteAuthPanel({ auth, name, icon, onClose, doneLabel = "Done", doneDetail, aside, preparing = "omp prepares the sign-in page.", className }: RemoteAuthPanelProps) {
   const host = useHosts((s) => s.profiles.find((p) => p.id === auth.hostId)?.name ?? auth.hostId);
   const mobile = useIsMobile();
   const label = name ?? auth.flow?.title ?? "the service";
@@ -563,7 +567,7 @@ export function RemoteAuthPanel({ auth, name, icon, onClose, doneLabel = "Done",
               </div>
               <div>
                 <p className="text-sm font-bold text-ink">Starting the sign-in on {host}…</p>
-                <p className="mt-0.5 text-xs text-mute">{auth.flow?.message ?? "omp prepares the sign-in page."}</p>
+                <p className="mt-0.5 text-xs text-mute">{auth.flow?.message ?? preparing}</p>
               </div>
             </div>
           ) : (

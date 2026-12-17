@@ -1,19 +1,21 @@
-import { Blocks, CircleAlert, FolderGit2, Globe2, Plus, RefreshCw, RotateCw, Server } from "lucide-react";
+import { Blocks, CircleAlert, FolderGit2, Globe2, Plus, RefreshCw, RotateCw, Server, Store } from "lucide-react";
 import { type ReactNode, useCallback, useEffect, useMemo, useState } from "react";
 import { core, navigate, toApiError, useHostIds, useHosts, useHostState } from "@/core";
 import type { McpServer } from "@/core/gen";
-import { Button, cn, EmptyState, formatAge, IconButton, PageHeader, Select, type SelectOption, Skeleton, Spinner, toast, useIsMobile, useNow } from "@/design";
+import { Button, cn, EmptyState, formatAge, IconButton, PageHeader, SegmentedControl, Select, type SelectOption, Skeleton, Spinner, toast, useIsMobile, useNow } from "@/design";
 import { MobileHeader } from "@/features/shell/MobileHeader";
 import { OmpAreaFrame } from "@/features/shell/OmpArea";
 import { VIEWS } from "@/features/shell/vocab";
 import { confirmAction } from "@/features/workspace/shared/overlays";
 import { basename, tildify } from "@/features/workspace/shared/paths";
+import { Browse } from "./Browse";
 import { groupServers, lastGoodCheck, plural, projectFolders, type RowTest, scopeOf, serverKey, shadowedBy } from "./model";
 import { Banner, OutdatedHost } from "./parts";
 import { type EditorTab, ServerEditor } from "./ServerEditor";
 import { type RowAction, ServerRow } from "./ServerRow";
 import { SignInSheet, type SignInTarget } from "./SignIn";
-import { useMcpPrefs } from "./store";
+import { type McpSection, useMcpPrefs } from "./store";
+import type { McpTemplate } from "./templates";
 import { useMcp } from "./useMcp";
 
 const ALL = "__all__";
@@ -81,6 +83,8 @@ export function McpView({ hostId: routeHost }: { hostId?: string }) {
   const picked = useMcpPrefs((s) => (hostId ? s.folders[hostId] : undefined));
   const setFolder = useMcpPrefs((s) => s.setFolder);
   const forgetFolder = useMcpPrefs((s) => s.forgetFolder);
+  const section = useMcpPrefs((s) => s.section);
+  const setSection = useMcpPrefs((s) => s.setSection);
   const folders = useMemo(() => {
     const list = projectFolders(workspaces ?? [], home);
     // A folder picked earlier stays offered while its workspace is closed.
@@ -110,7 +114,7 @@ export function McpView({ hostId: routeHost }: { hostId?: string }) {
   const [tests, setTests] = useState<Record<string, RowTest>>({});
   /** The row just shown (saved, or opened from the add sheet): it scrolls into view and lights up. */
   const [flash, setFlash] = useState<{ key: string; n: number } | null>(null);
-  const [editor, setEditor] = useState<{ n: number; server?: McpServer; tab?: EditorTab; open: boolean } | null>(null);
+  const [editor, setEditor] = useState<{ n: number; server?: McpServer; tab?: EditorTab; template?: McpTemplate; open: boolean } | null>(null);
   const [signIn, setSignIn] = useState<{ n: number; target: SignInTarget; open: boolean } | null>(null);
   if (shownKey !== viewKey) {
     setShownKey(viewKey);
@@ -121,7 +125,7 @@ export function McpView({ hostId: routeHost }: { hostId?: string }) {
     setSignIn(null);
   }
 
-  const openEditor = useCallback((server?: McpServer, tab?: EditorTab) => setEditor((e) => ({ n: (e?.n ?? 0) + 1, server, tab, open: true })), []);
+  const openEditor = useCallback((server?: McpServer, tab?: EditorTab, template?: McpTemplate) => setEditor((e) => ({ n: (e?.n ?? 0) + 1, server, tab, template, open: true })), []);
   const toggle = useCallback(
     (key: string) =>
       setExpanded((s) => {
@@ -131,10 +135,14 @@ export function McpView({ hostId: routeHost }: { hostId?: string }) {
       }),
     [],
   );
-  const reveal = useCallback((key: string) => {
-    setExpanded((x) => (x.has(key) ? x : new Set(x).add(key)));
-    setFlash((f) => ({ key, n: (f?.n ?? 0) + 1 }));
-  }, []);
+  const reveal = useCallback(
+    (key: string) => {
+      setSection("servers");
+      setExpanded((x) => (x.has(key) ? x : new Set(x).add(key)));
+      setFlash((f) => ({ key, n: (f?.n ?? 0) + 1 }));
+    },
+    [setSection],
+  );
   const { mutate, setEnabled, reload } = q;
 
   const onAction = useCallback(
@@ -252,6 +260,8 @@ export function McpView({ hostId: routeHost }: { hostId?: string }) {
     );
   } else if (q.outdated) {
     body = <OutdatedHost onRetry={reload} />;
+  } else if (section === "browse") {
+    body = <Browse hostId={hostId} hostName={hostName} home={home} servers={data?.servers ?? []} onTemplate={(t) => openEditor(undefined, undefined, t)} onOpen={(s) => reveal(serverKey(s))} />;
   } else if (q.error && !data) {
     body = (
       <div className="flex flex-col gap-3">
@@ -288,9 +298,14 @@ export function McpView({ hostId: routeHost }: { hostId?: string }) {
   } else {
     const intro = "MCP servers give omp extra tools — GitHub, docs, databases, your own scripts.";
     const addButton = (
-      <Button variant="primary" icon={<Plus />} onClick={() => openEditor(undefined, "popular")}>
-        Add a server
-      </Button>
+      <div className="flex flex-wrap justify-center gap-2">
+        <Button variant="primary" icon={<Plus />} onClick={() => openEditor(undefined, "popular")}>
+          Add a server
+        </Button>
+        <Button variant="secondary" icon={<Store />} onClick={() => setSection("browse")}>
+          Browse the registry
+        </Button>
+      </div>
     );
     const row = (s: McpServer) => {
       const k = serverKey(s);
@@ -368,10 +383,23 @@ export function McpView({ hostId: routeHost }: { hostId?: string }) {
     </div>
   );
 
-  const toolbar = data && online && !q.outdated && (scopePicker || data.servers.length > 0) && (
+  const sections = hostId && online && !q.outdated && (
+    <SegmentedControl<McpSection>
+      value={section}
+      onValueChange={setSection}
+      options={[
+        { value: "servers", label: data ? `Servers · ${data.servers.length}` : "Servers", icon: <Blocks /> },
+        { value: "browse", label: "Browse", icon: <Store /> },
+      ]}
+      fill={mobile}
+      aria-label="Section"
+      className={mobile ? undefined : "self-start"}
+    />
+  );
+  const toolbar = data && online && !q.outdated && (scopePicker || (data.servers.length > 0 && section === "servers")) && (
     <div className={cn("flex items-center gap-3", mobile && "flex-col items-stretch gap-2")}>
       {scopePicker}
-      {data.servers.length > 0 && (
+      {data.servers.length > 0 && section === "servers" && (
         <div className={cn("flex min-w-0 items-center gap-2", !mobile && "ml-auto")}>
           <CheckLine
             running={checking}
@@ -398,6 +426,11 @@ export function McpView({ hostId: routeHost }: { hostId?: string }) {
           list={data}
           server={editor.server}
           tab={editor.tab}
+          template={editor.template}
+          onBrowse={() => {
+            setEditor((e) => e && { ...e, open: false });
+            setSection("browse");
+          }}
           open={editor.open}
           onOpenChange={(open) => setEditor((e) => e && { ...e, open })}
           mutate={mutate}
@@ -442,8 +475,9 @@ export function McpView({ hostId: routeHost }: { hostId?: string }) {
         />
         <OmpAreaFrame current="mcp" hostId={hostId} mobile>
           {hostPicker}
+          {sections}
           {toolbar}
-          {banners}
+          {section === "servers" && banners}
           {body}
         </OmpAreaFrame>
         {sheets}
@@ -473,8 +507,9 @@ export function McpView({ hostId: routeHost }: { hostId?: string }) {
           </div>
         }
       />
+      {sections}
       {toolbar}
-      {banners}
+      {section === "servers" && banners}
       {body}
       {sheets}
     </OmpAreaFrame>

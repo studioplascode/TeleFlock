@@ -1,15 +1,18 @@
 import { CircleAlert, RefreshCw, Search, Server, X } from "lucide-react";
-import { type ReactNode, useMemo, useRef, useState } from "react";
+import { type ReactNode, useEffect, useMemo, useRef, useState } from "react";
 import { create } from "zustand";
 import { persist } from "zustand/middleware";
 import { navigate, useHostIds, useHosts, useHostState } from "@/core";
 import type { OmpSetting } from "@/core/gen";
-import { Button, cn, EmptyState, IconButton, Input, PageHeader, Select, Skeleton, Tile, useIsMobile } from "@/design";
+import { Button, cn, EmptyState, IconButton, Input, LogoMark, PageHeader, Select, Skeleton, Tile, useCalmMotion, useIsMobile } from "@/design";
 import { MobileHeader } from "@/features/shell/MobileHeader";
 import { OmpAreaFrame } from "@/features/shell/OmpArea";
 import { VIEWS } from "@/features/shell/vocab";
 import { type RowContext, SettingRow } from "./controls";
 import { buildTabs, MODEL_ROLES_KEY, matchesQuery, OMP_TABS, OTHER_TAB, type SettingTab } from "./model";
+import { openRecommendations, recommendationFor, recommendsText } from "./recommend";
+import { declineRecommendations, useOmpFocus } from "./recommendActions";
+import { RecommendMarker } from "./RecommendMarker";
 import { useOmpSettings } from "./useOmpSettings";
 
 /** The host the page showed last (device-local). */
@@ -83,11 +86,47 @@ export function OmpSettingsView({ hostId: routeHost }: { hostId?: string }) {
   const topRef = useRef<HTMLDivElement>(null);
 
   const tabs = useMemo(() => (data ? buildTabs(data.settings) : []), [data]);
+  const hostName = options.find((o) => o.value === hostId)?.label ?? hostId ?? "";
+  const recs = info?.ompRecommendations;
+  const openRecs = useMemo(() => openRecommendations(recs), [recs]);
+  /** The setting Details opened the page at: its row scrolls into view once, its recommendation glows. */
+  const [focused, setFocused] = useState<{ key: string; at: number; scrolled: boolean }>();
   const ctx = useMemo<RowContext | undefined>(() => {
     if (!hostId || !data) return undefined;
     const values = new Map(data.settings.map((s) => [s.id, s.value]));
-    return { hostId, get: (id) => values.get(id), os: info?.os, save: (changes) => void save(changes) };
-  }, [hostId, data, info?.os, save]);
+    const recommendation = (id: string) => {
+      const rec = recommendationFor(recs, id);
+      if (!rec) return null;
+      return (
+        <RecommendMarker
+          rec={rec}
+          flash={focused?.key === id ? focused.at : undefined}
+          onApply={() => void save([{ key: rec.key, value: rec.recommended }])}
+          onKeep={() => declineRecommendations(hostId, hostName, [rec])}
+        />
+      );
+    };
+    return { hostId, get: (id) => values.get(id), os: info?.os, save: (changes) => void save(changes), recommendation };
+  }, [hostId, hostName, data, info?.os, save, recs, focused]);
+
+  // Details on the board or in Host setup (or this page's own list): the setting's tab, its row in view.
+  const focus = useOmpFocus();
+  const calm = useCalmMotion();
+  useEffect(() => {
+    if (!focus.key || focus.hostId !== hostId || tabs.length === 0) return;
+    const key = focus.key;
+    focus.done();
+    const target = tabs.find((t) => t.sections.some((sec) => sec.settings.some((s) => s.id === key)));
+    if (!target) return;
+    setQuery("");
+    setTabId(target.id);
+    setFocused({ key, at: Date.now(), scrolled: false });
+  }, [focus, hostId, tabs]);
+  useEffect(() => {
+    if (!focused || focused.scrolled) return;
+    document.getElementById(`omp-setting-${focused.key}`)?.scrollIntoView({ block: "center", behavior: calm ? "auto" : "smooth" });
+    setFocused({ ...focused, scrolled: true });
+  }, [focused, calm]);
   const roles = data?.settings.find((s) => s.id === MODEL_ROLES_KEY);
   const tab = tabs.find((t) => t.id === tabId) ?? tabs[0];
   const q = query.trim();
@@ -227,6 +266,17 @@ export function OmpSettingsView({ hostId: routeHost }: { hostId?: string }) {
     );
     body = (
       <div className="flex flex-col gap-3">
+        {openRecs.length > 0 && !q && (
+          <div className="flex flex-wrap items-center gap-x-3 gap-y-1.5 rounded-md bg-accent/8 px-3 py-2 text-xs shadow-[inset_0_0_0_1px_color-mix(in_srgb,var(--color-accent)_30%,transparent)]">
+            <LogoMark size={15} title="TeleFlock" />
+            <span className="min-w-0 flex-1 font-semibold text-ink-2">{recommendsText(openRecs.length, hostName)}</span>
+            {openRecs.map((r) => (
+              <Button key={r.key} size="sm" variant="secondary" onClick={() => focus.focus(hostId, r.key)}>
+                {r.label ?? r.key}
+              </Button>
+            ))}
+          </div>
+        )}
         {data.source === "cli" && (
           <p className="flex items-start gap-2 rounded-md bg-warn/10 px-3 py-2 text-xs text-warn">
             <CircleAlert className="mt-px size-3.5 shrink-0" />

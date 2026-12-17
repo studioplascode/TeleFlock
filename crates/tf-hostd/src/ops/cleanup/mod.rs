@@ -1,10 +1,12 @@
 //! `cleanup.*` (architecture §3.17): the Cleanup page. Linked worktrees with what deciding whether
 //! to delete them takes (`scan`), kept fresh by the host in the background (`schedule`) and worked
 //! out again only where something changed (`signals`, `tree`), their removal checked on the
-//! worktree itself right before (`remove`), omp's storage maintenance limited to what is not a
-//! session (`storage`), and shells nobody uses (`shells`: listed, and closed by themselves unless
-//! switched off). Sessions are never archived or deleted here.
+//! worktree itself right before (`remove`), a group's "Delete all" whatever their state as the user
+//! confirmed it (`discard`), omp's storage maintenance limited to what is not a session
+//! (`storage`), and shells nobody uses (`shells`: listed, and closed by themselves unless switched
+//! off). Sessions are never archived or deleted here.
 
+pub mod discard;
 pub mod remove;
 pub mod scan;
 pub mod schedule;
@@ -24,10 +26,11 @@ use tf_proto::{ApiError, HostMethod};
 use crate::clients::ClientHandle;
 use crate::ops::{Ctx, to_value};
 
-pub async fn handle(ctx: &Ctx, req: HostMethod, _client: &ClientHandle) -> Result<Value, ApiError> {
+pub async fn handle(ctx: &Ctx, req: HostMethod, client: &ClientHandle) -> Result<Value, ApiError> {
     match req {
         HostMethod::CleanupWorktrees(p) => to_value(scan::report(ctx, &p).await),
-        HostMethod::CleanupRemove(p) => to_value(remove::remove(ctx, &p).await?),
+        HostMethod::CleanupRemove(p) => to_value(remove::remove(ctx, &p, client).await?),
+        HostMethod::CleanupPlanReq(p) => to_value(discard::plan(ctx, &p).await?),
         HostMethod::CleanupStorageReq(p) => to_value(storage::status(p.wait_ms).await),
         HostMethod::CleanupStorageRun(p) => to_value(storage::run(&p).await?),
         HostMethod::CleanupIdleShellsSet(p) => to_value(shells::set(ctx, &p)?),

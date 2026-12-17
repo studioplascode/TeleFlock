@@ -40,6 +40,17 @@ Demo (`?demo`, `src/core/demo/autoAnswer.ts`): forge's default is on (20 min), s
 ★ question counts down from 12:40, flags (its own 30 min, only with no app) stands at 25:00 left;
 the director leaves questions you cancelled or postponed to you.
 
+Nobody there (§3.23 "Unreachable", hosts ≥ 0.10.0): every other request (an approval, a confirmation, a browser or
+secret request, an input, an ask without ★) has a countdown that declines it once no app was connected for the wait,
+`Agent.autoAnswer.decline` (`AutoAnswerCountdown.decline`; `currentCountdown` reads it after `countdown`). Its clock runs
+only with no app connected, so an app sees it stand: "declines it when no app is connected · 20:00 left", chip "declines
+with no app · 20:00", cancelled "Won't decline this request" (`declineState` in `format.ts`; the strip's Cancel says
+"Don't decline it"). "Decide for me…" is offered for these requests too (`canDecideFor`: not for a plan review, a
+terminal-only wait or an error). A declined request is in `HostInfo.declines`; the Inbox lists it with the decisions
+(`collectDecisions`): "Declined while nobody was connected", "no app connected for 20 min · host default", Looks good and
+Open, no Change answer (the agent hears when an app connects). Demo: limits' bash approval stands at 20:00; forge's
+declines are push's request for NTFY_TOKEN and an earlier bash approval of limits.
+
 Review (§3.23 "Review"): every answer decide for me sent stays in `HostInfo.decisions` (hosts ≥ 0.9.0) until someone
 marks it reviewed on any device. The Inbox shows them between Needs you and Updates while there is one: "Decided for
 you · N · oldest first", Mark all reviewed. A row: agent (an "Ended" badge when it left the board or is parked) and host
@@ -55,3 +66,8 @@ subtitle says "2 waiting · 3 decided for you · 1 update". The "decided for you
 toast adds "decided N questions for you" (`activity/awayDigest.ts`) with Review when nothing needs you.
 Demo: forge seeds relay's (ended; its past session is listed), hero's earlier answer and pool's ★ pick; push's live pick
 adds one with its notification's id; `host.autoAnswerReview` reads their notifications through the demo's `NotifySync`.
+
+Away until (§3.23 "Away", hosts ≥ 0.10.0; set from Before you go, `src/features/beforeYouGo`): while a host's
+`HostInfo.away.window` holds, no app counts there, so both clocks run with the phone connected; a countdown that
+counts only because of it has `away` (the decline tooltip says "You are away: …"), and what was answered or
+declined in it has `AutoDecision.away` ("Declined while you were away", `decisionMeta` "you were away · waited 20 min").

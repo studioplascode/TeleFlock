@@ -7,14 +7,16 @@ import { Button, Chip, Spinner, Tile, Tooltip, cn, formatAge } from "@/design";
 import { GROUP_PAGE, KIND_WORDS } from "./AgentSection";
 import { HOLD_WORDS } from "./actions";
 import { classify } from "./classify";
+import { DeleteAllButton } from "./DeleteAllDialogs";
 import type { AutomationGroup } from "./groups";
 import { WorktreeRow } from "./WorktreeRow";
 
 /**
  * The worktrees one automation made (`groupByAutomation`): a header with its name, how many worktrees, their size and
- * last use, the Automations page, and Delete for all of them but the ones a bulk action leaves alone (the existing
- * bulk safety; its own worktree that every run still works in included: that one goes by its row's Delete). Its own
- * worktree comes first, marked "reused by every run"; each row names the run's agent. Collapsible, its rows paged.
+ * last use, the Automations page, Delete for all of them but the ones a bulk action leaves alone (the existing
+ * bulk safety; its own worktree that every run still works in included: that one goes by its row's Delete), and
+ * "Delete all" for every one whatever its state (hosts ≥ 0.10.0). Its own worktree comes first, marked "reused by
+ * every run"; each row names the run's agent. Collapsible, its rows paged.
  */
 export function AutomationSection({
   hostId,
@@ -30,6 +32,9 @@ export function AutomationSection({
   onDelete,
   onClean,
   progress,
+  onDeleteAll,
+  allProgress,
+  allOff,
   disabled,
   wait,
   forgetOff,
@@ -50,6 +55,12 @@ export function AutomationSection({
   onClean(): void;
   /** Its bulk removal's progress ("Removing 2/5…"). */
   progress: string | null;
+  /** "Delete all": every worktree of the automation, whatever its state. */
+  onDeleteAll(): void;
+  /** Its progress ("Checking…", "Removing 2/5…"). */
+  allProgress: string | null;
+  /** Why "Delete all" is off: the host's tf-hostd predates it. */
+  allOff?: string;
   /** Another bulk removal runs, the report is not the host's current one yet, or an older host scans. */
   disabled: boolean;
   /** Why its rows' Delete waits. */
@@ -101,7 +112,7 @@ export function AutomationSection({
               </span>
             </span>
           </button>
-          <div className="flex shrink-0 items-center gap-2 max-md:w-full max-md:justify-end max-md:px-3.5 max-md:pb-3">
+          <div className="flex shrink-0 flex-wrap items-center justify-end gap-2 max-md:w-full max-md:px-3.5 max-md:pb-3">
             <Button size="sm" variant="ghost" icon={<SquareArrowOutUpRight />} onClick={() => navigate({ name: "automations", hostId })}>
               Automations
             </Button>
@@ -114,6 +125,7 @@ export function AutomationSection({
                 </span>
               </Tooltip>
             )}
+            {n > 0 && <DeleteAllButton count={n} progress={allProgress} disabled={disabled} off={allOff} onRun={onDeleteAll} />}
           </div>
         </div>
         {open && n > 0 && (

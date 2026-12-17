@@ -6090,6 +6090,7 @@ name = "tf-client"
 version = "0.9.10"
 dependencies = [
  "async-compression",
+ "async-trait",
  "base64 0.22.1",
  "bytes",
  "chrono",
@@ -6100,6 +6101,7 @@ dependencies = [
  "log",
  "rand 0.9.5",
  "reqwest",
+ "ring",
  "russh",
  "rustls",
  "serde",
@@ -6204,10 +6206,12 @@ dependencies = [
  "chrono",
  "clap",
  "curve25519-dalek",
+ "flate2",
  "futures",
  "getrandom 0.3.4",
  "hkdf",
  "hmac",
+ "icu_normalizer",
  "jiff",
  "libc",
  "memchr",
@@ -6230,6 +6234,7 @@ dependencies = [
  "twox-hash",
  "windows-sys 0.61.2",
  "zeroize",
+ "zip",
 ]
 
 [[package]]
@@ -6248,12 +6253,16 @@ version = "0.9.10"
 dependencies = [
  "async-trait",
  "bytes",
+ "libc",
  "log",
  "russh",
+ "serde",
+ "serde_json",
  "tf-hostd",
  "tf-proto",
  "thiserror 2.0.21",
  "tokio",
+ "zeroize",
 ]
 
 [[package]]

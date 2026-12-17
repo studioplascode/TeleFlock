@@ -1,6 +1,8 @@
 //! Host-OS integration supplied by the embedder (Tauri shell, devserver).
 
-use tf_proto::{ApiError, HostProfile, Notification};
+use std::sync::Arc;
+
+use tf_proto::{ApiError, HostProfile, Notification, PowerState};
 
 /// How a notification should be presented (derived from settings + quiet hours).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -15,8 +17,7 @@ pub struct NotifyStyle {
     pub reply: bool,
 }
 
-/// Aggregate counts across all connected hosts (tray badge, taskbar overlay,
-/// Android foreground-service text "3 running · 2 need you").
+/// Aggregate counts across all connected hosts (tray badge, taskbar overlay).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub struct BadgeState {
     /// Agents in the Needs-you column (the badge number).
@@ -36,6 +37,11 @@ pub struct SystemPresence {
     pub locked: Option<bool>,
 }
 
+/// Called by the platform (from any thread) whenever this device's power source, battery or
+/// battery saver may have changed ([`Platform::watch_power`]); the engine reads
+/// [`Platform::power`] again.
+pub type PowerChanged = Arc<dyn Fn() + Send + Sync>;
+
 /// Implemented by the embedder. All methods are called from tokio tasks and must not block
 /// for long (dispatch to the UI thread internally if needed).
 pub trait Platform: Send + Sync + 'static {
@@ -52,9 +58,16 @@ pub trait Platform: Send + Sync + 'static {
     fn retract(&self, _host_id: &str, _n: &Notification) {}
     /// Open a URL in the system browser (Tailscale auth URLs, previews).
     fn open_external(&self, url: &str) -> Result<(), ApiError>;
-    /// Android: hold the foreground service while `on`. Called when
-    /// `settings.keepAlive && any host is connecting/online` changes.
-    fn set_keep_alive(&self, on: bool);
+    /// Android: Keep me posted (`settings.keepPosted`): hold the process in the background (a
+    /// foreground service with a silent, minimized notification) while `on`. Called at start and
+    /// whenever it changes. Elsewhere the process outlives its window anyway.
+    fn set_keep_posted(&self, _on: bool) {}
+    /// Tailscale in TeleFlock: the library of the app's own Tailscale node (Android:
+    /// `libtf_tailnet.so`, opened on first use; needs tf-client's `tailnet` feature). `None`: no
+    /// node; hosts always use the device's network (desktop, devserver).
+    fn tailnet_library(&self) -> Option<String> {
+        None
+    }
     /// Called whenever the aggregate counts change.
     fn set_badge(&self, badge: BadgeState);
     /// Default device name (used when `settings.deviceName` is empty).
@@ -69,5 +82,24 @@ pub trait Platform: Send + Sync + 'static {
     /// Default: unknown, and presence then rests on what the UI reports.
     fn system_presence(&self) -> SystemPresence {
         SystemPresence::default()
+    }
+    /// This device's power source for the animation level that follows it (architecture §6.3):
+    /// battery present, on battery, battery saver (Windows `GetSystemPowerStatus`, macOS IOKit
+    /// power sources and Low Power Mode, Linux UPower or `/sys/class/power_supply`). `None`: this
+    /// platform cannot tell, now or ever (the default; the devserver, whose page may run on
+    /// another device). A platform that can always answers, `has_battery: false` when it finds
+    /// none. Called off the async runtime (`spawn_blocking`) at start, after each change
+    /// [`Platform::watch_power`] reports, when the UI comes into view, and every 30 s while it is
+    /// in view on a platform without change events; a read must stay cheap (a few D-Bus calls).
+    fn power(&self) -> Option<PowerState> {
+        None
+    }
+    /// Starts the system's power notifications: `changed` is called (from any thread) whenever
+    /// the power source, the battery or the battery saver may have changed, for as long as the
+    /// process runs. Returns false when this platform has none (the default): the engine then
+    /// reads [`Platform::power`] every 30 s while the UI is in view. Called once, off the async
+    /// runtime.
+    fn watch_power(&self, _changed: PowerChanged) -> bool {
+        false
     }
 }

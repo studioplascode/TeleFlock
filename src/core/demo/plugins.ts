@@ -13,6 +13,10 @@
  *   whose id, scope and version are unchanged (hostd's cache).
  * - `skills.install` / `skills.update` of a version that ships scripts answer `scripts_need_consent`
  *   (omp's listing of the files) until `allowScripts`. `skills.search` searches a fixture registry.
+ * - Skills from an uploaded archive (`skills.inspectArchive` / `installArchive` / `removeUploaded`):
+ *   the demo reads no bytes, so an archive holds what its name says: one skill named after it, or
+ *   (a name with "skills", "pack" or "bundle") four, one replacing the hand-made `release-notes`,
+ *   one shipping scripts, one omp would refuse. `brand-voice` was uploaded three days ago.
  * - Plugins: npm, git and linked packages, marketplace plugins (one with an update in the cached
  *   catalog, one installed for ~/code/teleflock too, which shadows the user install there), two
  *   marketplaces with catalogs; refreshing them publishes one more update. Installs take seconds.
@@ -25,6 +29,9 @@
  */
 import type {
   Agent,
+  ArchiveConflict,
+  ArchiveScript,
+  ArchiveSkill,
   CatalogPlugin,
   InstallScope,
   Marketplace,
@@ -35,6 +42,7 @@ import type {
   PluginList,
   PluginsChanged,
   RegistrySkill,
+  SkillArchive,
   SkillInfo,
   SkillList,
   SkillSearchHit,
@@ -56,6 +64,8 @@ export interface PluginsHostEnv {
   knob?: "empty" | "error" | null;
   /** Whether a folder exists on the host (absent: every one does); hostd answers `not_found` for one that doesn't. */
   folderExists?(path: string): boolean;
+  /** A finished upload (`upload.*`): what `skills.inspectArchive` reads. */
+  upload?(uploadId: string): { path: string; size: number } | undefined;
 }
 
 const REGISTRY_URL = "https://skills.omp.sh";
@@ -79,6 +89,8 @@ const MS = {
   folderInstall: 800,
   pluginRemove: 900,
   pluginSwitch: 500,
+  archiveInspect: 700,
+  archiveInstall: 1100,
   upgrade: 2400,
   marketplaceAdd: 2400,
   marketplaceUpdate: 1600,
@@ -256,6 +268,33 @@ function newestIn(pkg: RegistryPackage, range: string): string | undefined {
 
 function scriptsListing(pkg: RegistryPackage, version: string): string {
   return [`${pkg.id}@${version} ships scripts:`, ...(pkg.scripts ?? []).map((f) => `  ${f}`)].join("\n");
+}
+
+// ---------------------------------------------------------------- archives
+
+/** What a demo archive holds: decided by its file name (the demo keeps no bytes). */
+function demoArchive(file: string): { skills: Omit<ArchiveSkill, "conflicts">[]; leftOut: string[] } {
+  const stem = file.replace(/\.(zip|skill)$/i, "") || "skill";
+  if (/skills|pack|bundle/i.test(stem)) {
+    const skill = (name: string, description: string, files: number, bytes: number, scripts: ArchiveScript[] = [], problem?: string) => ({ root: `${stem}/${name}`, name, description, files, bytes, scripts, problem });
+    return {
+      skills: [
+        skill("release-notes", "Draft release notes from the merged pull requests, in the team's voice", 4, 21_400),
+        skill("pdf-forms", "Fill in and flatten PDF forms; pull their tables out as CSV", 9, 412_000, [
+          { path: "scripts/fill_form.py", executable: true },
+          { path: "scripts/extract_tables.py", executable: true },
+        ]),
+        skill("api-review", "Check OpenAPI changes for breaking changes before they merge", 5, 38_200),
+        skill("Draft Emails", "Write customer emails", 2, 3_100, [], "its name “Draft Emails” has spaces: a skill's name is words joined by hyphens, like pdf-forms"),
+      ],
+      leftOut: ["README.md", "LICENSE"],
+    };
+  }
+  const name = stem.toLowerCase().replace(/[^\p{L}\p{N}]+/gu, "-").replace(/^-+|-+$/g, "") || "skill";
+  return {
+    skills: [{ root: stem, name, description: `${name.replace(/-/g, " ")}: the steps, the references and a checker script`, files: 6, bytes: 148_000, scripts: [{ path: "scripts/check.py", executable: true }] }],
+    leftOut: [],
+  };
 }
 
 // ---------------------------------------------------------------- marketplaces
@@ -462,6 +501,12 @@ export class DemoPlugins {
         return this.skillRemove(p);
       case "skills.setEnabled":
         return this.skillSwitch(p);
+      case "skills.inspectArchive":
+        return this.archiveInspect(p);
+      case "skills.installArchive":
+        return this.archiveInstall(p);
+      case "skills.removeUploaded":
+        return this.removeUploaded(p);
       case "plugins.list": {
         const cwd = this.cwdOf(p);
         return this.later(MS.pluginsList, () => this.pluginsList(cwd), this.listFailure("plugins"));
@@ -501,6 +546,9 @@ export class DemoPlugins {
     this.authored.push(
       skill("release-notes", "Draft release notes from the merged pull requests since the last tag", `${h}/.omp/agent/skills/release-notes/SKILL.md`, "native", "OMP", "user"),
       skill("commit-style", "How this team writes commit messages (conventional commits, imperative mood)", `${h}/.omp/agent/skills/commit-style/SKILL.md`, "native", "OMP", "user", { hidden: true }),
+      skill("brand-voice", "Write product copy in the brand's voice: tone, words to use and avoid, examples", `${h}/.omp/agent/skills/brand-voice/SKILL.md`, "native", "OMP", "user", {
+        uploaded: { archive: "brand-voice.skill", installedAt: this.env.clock.now() - 3 * DAY },
+      }),
       skill("tf-proto", "Add a wire type to tf-proto and regenerate the TypeScript bindings", `${repo}/.omp/skills/tf-proto/SKILL.md`, "native", "OMP", "project", {}, repo),
       skill("flaky-tests", "What was learned about the flaky reconnect tests and how to rerun them", `${h}/.omp/agent/managed-skills/flaky-tests/SKILL.md`, "omp-managed", "Managed Skills (auto-learn)", "user"),
       skill("pdf", "Extract text and tables from PDF files, fill in forms", `${h}/.claude/skills/pdf/SKILL.md`, "claude", "Claude Code", "user"),
@@ -738,6 +786,7 @@ export class DemoPlugins {
       cwd,
       updatesCheckedAt: this.checks.get(this.folderKey(cwd))?.at,
       ompVersion: this.env.ompVersion(),
+      archives: true,
     };
   }
 
@@ -864,6 +913,119 @@ export class DemoPlugins {
       if (enabled) this.disabledSkills.delete(name);
       else this.disabledSkills.add(name);
       return { list: this.skillListOf(cwd), reload: DemoPlugins.none(), changes: [`${enabled ? "Enabled" : "Disabled"} skill:${name}`], note: SKILL_SWITCH_NOTE };
+    });
+  }
+
+  // ---------------------------------------------------------------- skills from an archive
+
+  /** omp's skills folder of a scope (`project`: the folder's `.omp/skills`). */
+  private skillsDir(scope: InstallScope, cwd: string | undefined): string {
+    return scope === "project" && cwd ? `${cwd}/.omp/skills` : `${this.env.home}/.omp/agent/skills`;
+  }
+
+  /** Skills in omp's own folders of a scope that a skill named `name` would replace (by folder or name, up to case). */
+  private archiveConflicts(name: string, scope: InstallScope, cwd: string | undefined): ArchiveConflict[] {
+    const dir = this.skillsDir(scope, cwd);
+    const key = name.toLowerCase();
+    return this.authored
+      .filter((a) => a.info.provider === "native" && a.info.path.startsWith(`${dir}/`))
+      .filter((a) => a.info.name.toLowerCase() === key || a.info.path.slice(dir.length + 1).split("/")[0]?.toLowerCase() === key)
+      .map((a) => ({ scope, path: a.info.path.replace(/\/SKILL\.md$/, ""), name: a.info.name, uploaded: !!a.info.uploaded }));
+  }
+
+  /** The archive behind an upload id, as `demoArchive` reads it, with the conflicts of every scope `cwd` offers. */
+  private archiveOf(p: Record<string, unknown>, cwd: string | undefined): SkillArchive {
+    const id = this.str(p, "uploadId");
+    const up = this.env.upload?.(id);
+    if (!up) throw apiError("not_found", `upload ${id} is gone`, { hint: "Upload the archive again." });
+    const archive = up.path.split("/").pop() ?? "archive.zip";
+    const found = demoArchive(archive);
+    const scopes: InstallScope[] = cwd ? ["user", "project"] : ["user"];
+    const skills = found.skills.map((s) => ({ ...s, conflicts: s.problem ? [] : scopes.flatMap((scope) => this.archiveConflicts(s.name, scope, cwd)) }));
+    return { archive, size: up.size, unpacked: skills.reduce((n, s) => n + s.bytes, 0), skills, leftOut: found.leftOut };
+  }
+
+  private archiveInspect(p: Record<string, unknown>): Promise<SkillArchive> {
+    const cwd = this.cwdOf(p);
+    const archive = this.archiveOf(p, cwd);
+    return this.later(MS.archiveInspect, () => archive);
+  }
+
+  private archiveInstall(p: Record<string, unknown>): Promise<SkillsChanged> {
+    const cwd = this.cwdOf(p);
+    const scope = this.scopeOf(p, cwd, true) as InstallScope;
+    const archive = this.archiveOf(p, cwd);
+    const asked = Array.isArray(p.names) ? p.names.filter((n): n is string => typeof n === "string") : undefined;
+    const picked = asked
+      ? asked.map((n) => {
+          const s = archive.skills.find((x) => x.name.toLowerCase() === n.trim().toLowerCase());
+          if (!s) throw apiError("invalid_params", `names: ${archive.archive} has no skill named “${n}”`);
+          return s;
+        })
+      : archive.skills.filter((s) => !s.problem);
+    if (picked.length === 0) throw apiError("invalid_params", "names: pick a skill to install");
+    const invalid = picked.find((s) => s.problem);
+    if (invalid) throw apiError("skill_invalid", `“${invalid.name}” can't be installed: ${invalid.problem}`);
+    const scripted = picked.filter((s) => s.scripts.length > 0);
+    if (scripted.length > 0 && p.allowScripts !== true) {
+      throw apiError("scripts_need_consent", scripted.flatMap((s) => [`${s.name} ships scripts:`, ...s.scripts.map((f) => `  ${f.path}${f.executable ? " (executable)" : ""}`)]).join("\n"));
+    }
+    const taken = picked.map((s) => this.archiveConflicts(s.name, scope, cwd));
+    const first = taken.findIndex((c) => c.length > 0);
+    if (first >= 0 && p.replace !== true) {
+      throw apiError("skill_exists", `A skill named “${picked[first]?.name}” is already in ${taken[first]?.[0]?.path}`, { hint: "Replace it, or remove it first." });
+    }
+    if (p.replace === true) {
+      // Only the folders the review showed are replaced (archive.rs `unreviewed`).
+      const reviewed = p.replacing && typeof p.replacing === "object" ? Object.entries(p.replacing) : [];
+      picked.forEach((s, i) => {
+        const found = (taken[i] ?? []).map((c) => c.path);
+        const paths = reviewed.find(([name]) => name.toLowerCase() === s.name.toLowerCase())?.[1];
+        const shown = Array.isArray(paths) ? paths.filter((x): x is string => typeof x === "string") : [];
+        const extra = found.find((x) => !shown.includes(x));
+        const gone = shown.find((x) => !found.includes(x));
+        if (extra || gone) {
+          const why = extra ? `${extra} holds a skill of that name, and the review didn't show it` : `${gone} is no longer there`;
+          throw apiError("skill_exists", `“${s.name}”: ${why}`, { hint: "Look at the archive again: what it replaces changed since." });
+        }
+      });
+    }
+    const dir = this.skillsDir(scope, cwd);
+    return this.later(MS.archiveInstall, () => {
+      const changes: string[] = [];
+      picked.forEach((s, i) => {
+        const gone = new Set((taken[i] ?? []).map((c) => `${c.path}/SKILL.md`));
+        for (let at = this.authored.length - 1; at >= 0; at--) if (gone.has(this.authored[at]?.info.path ?? "")) this.authored.splice(at, 1);
+        this.authored.push({
+          info: {
+            name: s.name,
+            description: s.description,
+            path: `${dir}/${s.name}/SKILL.md`,
+            provider: "native",
+            providerName: "OMP",
+            level: scope,
+            hidden: false,
+            uploaded: { archive: archive.archive, installedAt: this.env.clock.now() },
+          },
+          project: scope === "project" ? cwd : undefined,
+        });
+        const files = `${s.files} file${s.files === 1 ? "" : "s"}`;
+        changes.push(gone.size > 0 ? `${s.name}: replaced (${files})` : `+ ${s.name} (${files})`);
+      });
+      return this.skillsChanged(cwd, scope === "project" ? cwd : undefined, changes);
+    });
+  }
+
+  private removeUploaded(p: Record<string, unknown>): Promise<SkillsChanged> {
+    const cwd = this.cwdOf(p);
+    const path = this.str(p, "path");
+    const file = path.endsWith("/SKILL.md") ? path : `${path}/SKILL.md`;
+    const a = this.authored.find((x) => x.info.path === file);
+    if (!a) throw apiError("not_found", `${path} does not exist`);
+    if (!a.info.uploaded) throw apiError("invalid_params", `${file.replace(/\/SKILL\.md$/, "")}: this skill wasn't installed from an archive`, { hint: "TeleFlock removes only the skill folders it unpacked from an archive." });
+    return this.later(MS.skillRemove, () => {
+      this.authored.splice(this.authored.indexOf(a), 1);
+      return this.skillsChanged(cwd, a.project, [`- ${a.info.name}`]);
     });
   }
 

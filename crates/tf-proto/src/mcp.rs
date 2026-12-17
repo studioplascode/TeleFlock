@@ -16,6 +16,8 @@
 //! them for `user`, the folder's for `project`) through the companion extension, at once when idle,
 //! else when their turn ends. Sessions it can't reach pick the change up when they restart.
 
+use std::collections::BTreeMap;
+
 use crate::Millis;
 
 /// Stands in for a stored secret in answers; sent back unchanged in a draft, it keeps the stored value.
@@ -280,9 +282,12 @@ wire_struct! {
     pub struct McpTestParams {
         pub cwd: Option<String>,
         pub name: String,
-        /// Which saved definition (`server` absent) or whose stored secrets fill masked values of
-        /// `server`.
+        /// Which saved definition (`server` absent), or the scope of `previous_name`.
         pub scope: Option<McpScope>,
+        /// Editing: the saved server (its name in `scope` before this edit) whose stored secrets
+        /// fill masked values of `server`. Absent: a new server, whose draft may hold no masked
+        /// value (hosts ≥ 0.10.0; older ones filled them from the server named `name`).
+        pub previous_name: Option<String>,
         /// An unsaved definition to try (absent: the saved one).
         pub server: Option<McpServerDraft>,
     }
@@ -298,6 +303,259 @@ wire_struct! {
         pub server_info: Option<McpServerInfo>,
         /// Time to connect and list tools.
         pub ms: u32,
+    }
+}
+
+// ───────────────────────────── catalog (`mcp.catalog`) ─────────────────────────────
+//
+// Servers published in the official MCP Registry (registry.modelcontextprotocol.io), from the
+// host's own copy of it (`<home>/cache/mcp-registry`): tf-hostd copies the registry's listing once
+// and then asks for what changed at most hourly while the page is used, so searching never waits
+// on the network and works offline. Until the first copy is whole, the registry's own name search
+// answers too (`live`). Adding one still goes through `mcp.save`: the app maps an entry to a draft
+// the user reviews first.
+
+wire_enum! {
+    /// `remote`: omp connects to it over HTTP; `local`: omp starts its package on the host.
+    pub enum McpCatalogKind { Remote, Local }
+}
+
+wire_enum! {
+    /// `relevance`: best match first (without words: servers from verified domains with the most
+    /// complete entries first); `recent`: newest changes first; `name`: A–Z by title.
+    pub enum McpCatalogSort { Relevance, Recent, Name }
+}
+
+wire_enum! {
+    /// How the registry knows who published a server (its name's namespace, checked at publish
+    /// time): `domain`: the publisher proved control of the domain by DNS or HTTP
+    /// (`com.notion/…` → notion.com); `github`: the publisher signed in to the registry as that
+    /// GitHub user or organization (`io.github.netdata/…` → netdata).
+    pub enum McpPublisherKind { Domain, Github }
+}
+
+wire_struct! {
+    pub struct McpPublisher {
+        pub kind: McpPublisherKind,
+        /// The domain (`notion.com`) or the GitHub account (`netdata`).
+        pub id: String,
+    }
+}
+
+wire_enum! {
+    /// A package argument: `positional` (inserted as it is) or `named` (a flag, then its value).
+    pub enum McpArgKind { Positional, Named }
+}
+
+wire_struct! {
+    /// A value a registry server asks for, or a fixed one (`server.json`'s `Input`).
+    pub struct McpRegistryInput {
+        pub description: Option<String>,
+        /// Fixed value (not for the user to change).
+        pub value: Option<String>,
+        pub default: Option<String>,
+        pub placeholder: Option<String>,
+        /// The only values allowed.
+        #[serde(default)]
+        pub choices: Vec<String>,
+        /// `string` (default), `number`, `boolean` or `filepath` (a path on the host).
+        pub format: Option<String>,
+        #[serde(default)]
+        pub is_required: bool,
+        /// A password, key or token.
+        #[serde(default)]
+        pub is_secret: bool,
+    }
+}
+
+wire_struct! {
+    /// An argument, env variable or header of a registry server (`server.json`'s `Argument` /
+    /// `KeyValueInput`): a fixed `value` (`{name}` placeholders filled from `variables`), or a value
+    /// to ask for.
+    pub struct McpRegistryField {
+        /// Arguments only: `positional` or `named`.
+        pub arg: Option<McpArgKind>,
+        /// The env variable or header name; a named argument's flag with its dashes (`--port`).
+        pub name: Option<String>,
+        /// A positional argument's label (`allowed_directory`; not on the command line).
+        pub value_hint: Option<String>,
+        pub value: Option<String>,
+        pub description: Option<String>,
+        pub default: Option<String>,
+        pub placeholder: Option<String>,
+        #[serde(default)]
+        pub choices: Vec<String>,
+        /// `string`, `number`, `boolean` or `filepath`.
+        pub format: Option<String>,
+        #[serde(default)]
+        pub is_required: bool,
+        #[serde(default)]
+        pub is_secret: bool,
+        /// The argument may be given several times.
+        #[serde(default)]
+        pub is_repeated: bool,
+        #[serde(default)]
+        pub variables: BTreeMap<String, McpRegistryInput>,
+    }
+}
+
+wire_struct! {
+    /// A package of a registry server: what omp would start on the host.
+    pub struct McpRegistryPackage {
+        /// `npm`, `pypi`, `oci`, `nuget`, `mcpb`, …
+        pub registry_type: String,
+        /// The package name, image reference (`ghcr.io/x/y:1.0`) or download URL (`mcpb`).
+        pub identifier: String,
+        pub version: Option<String>,
+        /// A package registry other than the type's usual one.
+        pub registry_base_url: Option<String>,
+        /// The runner the publisher suggests (`npx`, `uvx`, `docker`, `dnx`).
+        pub runtime_hint: Option<String>,
+        /// How the started package talks: `stdio`, `streamable-http` or `sse`.
+        pub transport: String,
+        /// `streamable-http` / `sse`: the address it serves on (a template).
+        pub url: Option<String>,
+        /// For the runner (`docker run … <image>`).
+        #[serde(default)]
+        pub runtime_arguments: Vec<McpRegistryField>,
+        /// For the package itself.
+        #[serde(default)]
+        pub package_arguments: Vec<McpRegistryField>,
+        #[serde(default)]
+        pub environment_variables: Vec<McpRegistryField>,
+        /// `mcpb`: the bundle's checksum.
+        pub file_sha256: Option<String>,
+    }
+}
+
+wire_struct! {
+    /// A server endpoint a registry server runs for everyone.
+    pub struct McpRegistryRemote {
+        /// `streamable-http` or `sse`.
+        pub transport: String,
+        /// A template: `{name}` placeholders filled from `variables`.
+        pub url: String,
+        #[serde(default)]
+        pub headers: Vec<McpRegistryField>,
+        #[serde(default)]
+        pub variables: BTreeMap<String, McpRegistryInput>,
+    }
+}
+
+wire_struct! {
+    /// A server as published in the MCP Registry (`server.json`: the parts TeleFlock uses).
+    pub struct McpRegistryServer {
+        /// Unique, reverse-DNS: `<namespace>/<name>` (`io.github.user/weather`).
+        pub name: String,
+        pub title: Option<String>,
+        pub description: String,
+        /// The version this entry describes (the registry's latest).
+        pub version: String,
+        pub website_url: Option<String>,
+        pub repository_url: Option<String>,
+        /// Where in the repository its code is (a monorepo folder).
+        pub repository_subfolder: Option<String>,
+        #[serde(default)]
+        pub packages: Vec<McpRegistryPackage>,
+        #[serde(default)]
+        pub remotes: Vec<McpRegistryRemote>,
+    }
+}
+
+wire_struct! {
+    /// One catalog server, with what the registry says about it and what hostd derived.
+    pub struct McpCatalogEntry {
+        pub server: McpRegistryServer,
+        pub publisher: McpPublisher,
+        /// The registry marks it deprecated (`statusMessage`: why, what to use instead).
+        #[serde(default)]
+        pub deprecated: bool,
+        pub status_message: Option<String>,
+        pub published_at: Option<Millis>,
+        pub updated_at: Option<Millis>,
+        /// A remote of it runs on the publisher's verified domain, or (a GitHub publisher) its
+        /// repository is in that account.
+        #[serde(default)]
+        pub own: bool,
+        /// Every way to set it up asks for a secret (key, token, password).
+        #[serde(default)]
+        pub needs_key: bool,
+    }
+}
+
+wire_struct! {
+    /// How many of the query's matches each filter keeps (each filter alone).
+    pub struct McpCatalogCounts {
+        pub all: u32,
+        pub remote: u32,
+        pub local: u32,
+        pub no_key: u32,
+        pub verified_domain: u32,
+        pub runnable: u32,
+    }
+}
+
+wire_struct! {
+    /// The host's copy of the registry.
+    pub struct McpCatalogSync {
+        /// Servers in it.
+        pub servers: u32,
+        /// The registry's listing was copied once through to its end.
+        pub complete: bool,
+        /// The host is copying or updating it now.
+        pub running: bool,
+        /// When it was last brought up to date (a copy or an update that ended well).
+        pub synced_at: Option<Millis>,
+        /// Why the last copy or update failed (the copy stays usable).
+        pub error: Option<String>,
+        /// While a whole copy runs: the server name its A–Z walk reached.
+        pub at: Option<String>,
+    }
+}
+
+wire_struct! {
+    pub struct McpCatalogParams {
+        /// Words to find in names, titles, descriptions, publishers and packages (absent or blank:
+        /// browse).
+        pub query: Option<String>,
+        pub kind: Option<McpCatalogKind>,
+        /// Only servers that can be set up without a secret.
+        pub no_key: Option<bool>,
+        /// Only publishers who proved a domain to the registry.
+        pub verified_domain: Option<bool>,
+        /// Only servers this host can run now: remote ones, and packages whose runner is on its PATH.
+        pub runnable: Option<bool>,
+        pub sort: Option<McpCatalogSort>,
+        /// A previous answer's `nextCursor` (same query, filters and sort).
+        pub cursor: Option<String>,
+        /// Page size (default 30, at most 100).
+        pub limit: Option<u32>,
+        /// Ask the registry for changes now (otherwise when the copy is an hour old).
+        pub refresh: Option<bool>,
+        /// While the copy is updated, wait up to this many ms (≤ 20 000) for that to end.
+        pub wait_ms: Option<u32>,
+    }
+}
+
+wire_struct! {
+    pub struct McpCatalog {
+        /// The registry the copy comes from.
+        pub registry_url: String,
+        pub items: Vec<McpCatalogEntry>,
+        /// Matches with the filters.
+        pub total: u32,
+        /// More matches: pass as `cursor`.
+        pub next_cursor: Option<String>,
+        pub counts: McpCatalogCounts,
+        /// Matches left out because omp has its own tool for them (Exa search, browser automation).
+        pub left_out: u32,
+        pub sync: McpCatalogSync,
+        /// Runners on the host's PATH: `npx`, `bunx`, `uvx`, `docker`, `podman`, `dnx`.
+        #[serde(default)]
+        pub runtimes: Vec<String>,
+        /// The registry's own name search was asked too (the copy is not whole yet).
+        #[serde(default)]
+        pub live: bool,
     }
 }
 
@@ -326,6 +584,37 @@ mod tests {
         assert_eq!(p.server.headers[0].value, SECRET_MASK);
         assert!(p.server.args.is_empty() && p.server.env.is_empty(), "lists default to empty");
         assert_eq!(p.server.oauth.unwrap().callback_port, Some(4100));
+    }
+
+    #[test]
+    fn catalog_request_parses_with_wire_names() {
+        let req = HostMethod::parse(
+            "mcp.catalog",
+            serde_json::json!({ "query": "notion", "kind": "remote", "noKey": true, "verifiedDomain": true, "sort": "recent", "cursor": "30", "waitMs": 5000 }),
+        )
+        .unwrap();
+        let HostMethod::McpCatalogReq(p) = req else { panic!() };
+        assert_eq!((p.query.as_deref(), p.kind, p.no_key, p.verified_domain), (Some("notion"), Some(McpCatalogKind::Remote), Some(true), Some(true)));
+        assert_eq!((p.sort, p.cursor.as_deref(), p.wait_ms, p.runnable), (Some(McpCatalogSort::Recent), Some("30"), Some(5000), None));
+        let field = McpRegistryField {
+            arg: Some(McpArgKind::Named),
+            name: Some("--port".into()),
+            value_hint: None,
+            value: None,
+            description: None,
+            default: Some("3000".into()),
+            placeholder: None,
+            choices: vec![],
+            format: Some("number".into()),
+            is_required: false,
+            is_secret: false,
+            is_repeated: false,
+            variables: BTreeMap::new(),
+        };
+        let v = serde_json::to_value(&field).unwrap();
+        assert_eq!(v["arg"], "named");
+        assert_eq!(v["isRequired"], false);
+        assert!(v.get("valueHint").is_none(), "absent options are omitted");
     }
 
     #[test]

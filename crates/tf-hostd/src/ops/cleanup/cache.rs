@@ -258,6 +258,7 @@ mod tests {
             state: state.into(),
             draft: false,
             closed_at: Some(5),
+            forge: None,
         }
     }
 
@@ -293,7 +294,7 @@ mod tests {
         let size = SizeMemo { bytes: 1 << 40, files: 9, partial: false, fingerprint: fp, measured_at: 1_000, at: 2_000, tree: Some(tree) };
         let record = crate::ops::git::WorktreeRecord { path: "/wt/b".into(), head: Some("f".repeat(40)), branch: Some("feat".into()), ..Default::default() };
         let signals = super::super::signals::Signals { head: record.head.clone(), branch: record.branch.clone(), ..Default::default() };
-        let report = CleanupReport { scanned_at: Some(4_000), scanning: false, repos: Vec::new(), gh_error: None, owners: Some(Vec::new()), sessions_pending: None, background: None, stats: None };
+        let report = CleanupReport { scanned_at: Some(4_000), scanning: false, repos: Vec::new(), gh_error: None, owners: Some(Vec::new()), sessions_pending: None, background: None, stats: None, delete_all: false };
         let facts = Facts {
             sizes: [("/wt/b".to_string(), size)].into(),
             prs: [

@@ -14,6 +14,8 @@ export interface ToastInput {
   status?: Status;
   /** One action button, e.g. { label: "Open", onClick }. */
   action?: { label: string; onClick: () => void };
+  /** A quieter second button beside it, e.g. Mark done's "Keep 3 as drafts" next to Undo. */
+  secondary?: { label: string; onClick: () => void };
   /** ms; default 5000, needs-you default Infinity. */
   duration?: number;
 }
@@ -156,6 +158,21 @@ export function Toaster() {
             </button>
           </RadixToast.Action>
         );
+        // Desktop: beside the action; phones: under the text, the action keeps the thumb's corner.
+        const secondary = t.secondary && (
+          <RadixToast.Action altText={t.secondary.label} asChild>
+            <button
+              type="button"
+              onClick={t.secondary.onClick}
+              className={cn(
+                "relative inline-flex max-w-full items-center font-bold text-ink-2 pressable touch-hit focus-ring hover:text-ink",
+                mobile ? "mt-1 h-7 rounded-md px-0 text-[12.5px] underline decoration-ink/30 underline-offset-2" : "mt-2.5 h-8 rounded-sm px-3 text-xs hover:bg-ink/6",
+              )}
+            >
+              <span className="truncate">{t.secondary.label}</span>
+            </button>
+          </RadixToast.Action>
+        );
         return (
           <RadixToast.Root
             key={t.id}
@@ -184,7 +201,8 @@ export function Toaster() {
             <div className="min-w-0 flex-1">
               <RadixToast.Title className={cn("font-extrabold text-ink", mobile ? "line-clamp-2 text-[13.5px] leading-snug" : "text-sm")}>{t.title}</RadixToast.Title>
               {t.description && <RadixToast.Description className={cn("mt-0.5 text-xs text-mute", mobile && "line-clamp-2")}>{t.description}</RadixToast.Description>}
-              {!mobile && action}
+              {!mobile && (secondary ? <div className="flex flex-wrap gap-1.5">{action}{secondary}</div> : action)}
+              {mobile && secondary}
             </div>
             {mobile && action}
             {(!mobile || !t.action) && (

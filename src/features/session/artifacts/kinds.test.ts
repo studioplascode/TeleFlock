@@ -1,6 +1,6 @@
 import { describe, expect, test } from "bun:test";
 import type { ArtifactFile, PresentKind } from "@/core/gen";
-import { artifactRows } from "./artifacts";
+import { artifactRows, COLLAPSED_SECTIONS, isLog, logsSummary } from "./artifacts";
 import { isImageName, isPresentedAsset, kindForName, mimeFor, parseCsv, presentedAssetsDir, presentedName, presentedVersions } from "./kinds";
 import { type DocRef, docFileName, docKind, opensAsIs, otherVersion } from "./load";
 
@@ -123,5 +123,41 @@ describe("the inspector's list", () => {
       ["Migration notes", "presented/migration-notes-v1.md", 1],
     ]);
     expect(presentedVersions(files, "q3-report").map((v) => v.version)).toEqual([1, 2]);
+  });
+
+  test("omp's spill logs and other .log files are their own group after the rest; reports stay on top", () => {
+    const files = [
+      file("13.log", 90, { size: 2048 }),
+      file("reports/findings.md", 80, { title: "Findings" }),
+      file("12.log", 70, { size: 1024 }),
+      file("scratch/run.LOG", 60, { size: 512 }),
+      { kind: "agent", name: "0-Explore.md", url: "agent://0-Explore", size: 10, mtime: 50 },
+      file("0.log", 40, { size: 100 }),
+      { kind: "handoff", name: "handoff-1.md", size: 10, mtime: 30 },
+      file("scratch/notes.txt", 20),
+    ] satisfies ArtifactFile[];
+    const groups = artifactRows(files, undefined);
+    expect(groups.map((g) => g.section)).toEqual(["notes", "outputs", "handoffs", "logs"]);
+    expect(groups[0]!.rows.map((r) => r.file?.name)).toEqual(["reports/findings.md", "scratch/notes.txt"]);
+    const logs = groups[3]!;
+    expect(logs.rows.map((r) => r.file?.name)).toEqual(["13.log", "12.log", "scratch/run.LOG", "0.log"]);
+    expect(logs.bytes).toBe(2048 + 1024 + 512 + 100);
+    // only local files are logs: a subagent output or a handoff is never one, whatever its name
+    expect(isLog({ kind: "agent", name: "x.log", size: 1, mtime: 1 })).toBe(false);
+    expect(isLog(file("a.log.md", 1))).toBe(false);
+  });
+
+  test("the Logs header says how many of the older logs the host left out", () => {
+    const logs = Array.from({ length: 100 }, (_, n) => file(`${n}.log`, 1000 - n, { size: 10 }));
+    const [g] = artifactRows(logs, undefined, 1953);
+    expect(g).toMatchObject({ section: "logs", omitted: 1953 });
+    expect(logsSummary(g!)).toBe("100 newest of 2,053");
+    expect(logsSummary(artifactRows(logs.slice(0, 3), undefined)[0]!)).toBe("3 · 30 B");
+    // omitted logs never attach to another group
+    expect(artifactRows([file("a.md", 1)], undefined, 5).map((x) => x.omitted)).toEqual([0]);
+  });
+
+  test("logs and subagent outputs start collapsed; nothing else does", () => {
+    expect([...COLLAPSED_SECTIONS].sort()).toEqual(["logs", "outputs"]);
   });
 });

@@ -6,7 +6,7 @@ The home of the app: the "is everything alive?" surface.
 
 ```ts
 // src/features/board/BoardView.tsx — desktop home (#/board, #/). Mounts <WhileAwayToast/> itself.
-// Toolbar: repo filter (each repo with its accent icon), search, Status|Repo; the host filter is the title-bar pill and "New task" (D → Dispatch) is the sidebar's primary button.
+// Toolbar: repo filter (each repo with its accent icon), search, Status|Repo; the host filter is the title-bar pill (its menu is the one place for hosts) and "New task" (D → Dispatch) is the sidebar's primary button.
 // Below it <BoardNotices/> (Notices.tsx): hosts not online, omp without an account, low disk space, setup gaps, the demo.
 // Bento row: [First steps] · Stats (today's spend, tokens, lane bar, tightest subscription window → Usage) ·
 // Hosts (one row per host: orb, name + hostAccent swatch, latency/phase, cpu, ram bar, load → Hosts) · live terminal.
@@ -90,7 +90,7 @@ export function PhoneNotices(): JSX.Element; // phone: NoticeTray, the most urge
 
 // src/features/board/LiveBits.tsx — card parts shared with the phone rows
 // AgentOrb, AgentHeartbeat ("last event 4s ago"), useQuiet, QuietChip, ToolChip, LiveLine, TpsSparkline ("tok/s"),
-// ContextMeter ("ctx 61%", neutral until 80 %), SubagentsDone ("subs 59%"), ConnectLinkButton (not-shared → /collab)
+// ContextMeter ("ctx 61%", neutral until 80 %; "ctx 376K" with no bar when the tokens exceed omp's window for the model, `design/lib/context.ts`), SubagentsDone ("subs 59%"), ConnectLinkButton (not-shared → /collab)
 
 // src/features/board/ProgressChip.tsx — the main agent's own estimate of its turn (`OmpInfo.progress`, bridge ≥ 2.6.0)
 // ProgressChip (card meter and phone row fact: ring, "64% done · ~7m left"; its step and the pace in the tooltip; its own
@@ -180,7 +180,10 @@ while the window is hidden), cached per host + worktree path + branch. Answers h
 (open), 10 min (no PR); a card still on screen asks again when its answer expires. Failures never toast: timeouts
 and offline hosts keep the last answer and retry in 1 min; gh missing or signed out (or a host without
 `gh.prStatus`) means no button and no further asks to that host for an hour; other gh errors (no GitHub remote)
-hide the button for that worktree for an hour.
+hide the button for that worktree for an hour. A GitLab repository's merge request comes the same way (hosts ≥ 0.10.0
+ask glab; "MR !96 is merged"): the hour's quiet is per host and forge (the card knows its repository's forge from its
+workspace's `RepoInfo.forge`, a parked card's from a workspace of the same repository, else from its last answer), so
+glab missing or signed out (`glab_error`) never stops the host's GitHub cards, nor gh its GitLab ones.
 
 **Parked agents** (Mark done closed their pane, `Agent.parked`): a quiet "closed" chip (`ParkedChip`, "resuming…"
 while it resumes) on the card and the phone row; the ⋯ menu offers Open, Resume, Terminal (resumes first),
@@ -246,6 +249,13 @@ without the field (older hosts, approvals, plan reviews) they show nothing. Expa
 ## Board keyboard (desktop, only while the board is mounted and focus is not in a text field)
 `J`/`K` (or arrows) move selection (`useUi().select`), `H`/`L` jump lanes, `Enter` open session, `A` answer (opens the
 HUD at the selected card), `T` terminal split, `X` select, `/` focus search, `Esc` clear selection.
+
+## Multi-selection (`boardStore.ts` `picked`/`anchor`, pure transitions in `selection.ts`)
+One selection of agent keys shared by the board's cards (Ctrl/⌘-click toggles, Shift-click adds the range in the visible card
+order), the floating `SelectionBar` and the desktop sidebar's agent rows (Ctrl/⌘-click, Shift-click replaces with the range in the
+sidebar's order, Ctrl/⌘+Shift-click adds it, plain click clears; right-click on a selected row opens a bulk menu: Mark N done
+with Undo, Reopen, Stop turn, Mute/Unmute, Clear; see shell README). `pickRange(key, {order, additive})` takes the order of
+whichever surface was clicked; `togglePicked`/`pickRangeTo` are the pure functions (`selection.test.ts`).
 
 ## Queue a message for all running agents (`QueueAllDialog.tsx`, pure `queueAll.ts`)
 

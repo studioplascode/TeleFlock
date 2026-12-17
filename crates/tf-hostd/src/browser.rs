@@ -12,9 +12,11 @@
 //!
 //! The bridge tool `use_user_browser` asks the user: the request sits on the agent's bridge session
 //! ([`crate::bridge::BridgeSession::browser_request`]) and on its card (`Agent.browser`, a
-//! needs-you question). With no app that has the browser connected to this session the tool is
-//! told at once that none is available. An attach answers it as allowed; `agent.browserAnswer`
-//! and `agent.answer` (any app, choice `deny`) deny it.
+//! needs-you question). When the apps connected to this session have no browser (a phone) the
+//! tool is told at once that none is available; with no app connected at all it waits like any
+//! request, for an app that connects in time or for decide for me to decline it once nobody could
+//! be reached ([`Browsers::decline_unreachable`], §3.23). An attach answers it as allowed;
+//! `agent.browserAnswer` and `agent.answer` (any app, choice `deny`) deny it.
 
 use std::collections::HashMap;
 use std::net::Ipv4Addr;
@@ -76,17 +78,11 @@ fn cdp_url(port: u16) -> String {
 
 /// What the agent hears when the user says no.
 fn denied() -> BrowserVerdict {
-    BrowserVerdict { allow: false, scope: None, cdp_url: None, unavailable: false, message: None }
+    BrowserVerdict::default()
 }
 
 fn unavailable() -> BrowserVerdict {
-    BrowserVerdict {
-        allow: false,
-        scope: None,
-        cdp_url: None,
-        unavailable: true,
-        message: Some("No TeleFlock app with a browser is connected to this host right now.".into()),
-    }
+    BrowserVerdict { unavailable: true, message: Some("No TeleFlock app with a browser is connected to this host right now.".into()), ..BrowserVerdict::default() }
 }
 
 /// `127.0.0.1:<port>`, else a free port (absent, 0 or taken).
@@ -212,7 +208,7 @@ impl Browsers {
         self.inner.state.set_browser_lent(&p.agent_id, Some(BrowserLent { device: client.info().device.clone(), since, scope }));
         // A pending request is answered by this attach: the agent may go on.
         if let Some(req) = self.inner.bridge.by_session(&sid).and_then(|s| s.browser_request) {
-            let verdict = BrowserVerdict { allow: true, scope: Some(scope), cdp_url: Some(url.clone()), unavailable: false, message: None };
+            let verdict = BrowserVerdict { allow: true, scope: Some(scope), cdp_url: Some(url.clone()), ..BrowserVerdict::default() };
             match self.inner.bridge.browser_answer(&sid, &req.id, &verdict).await {
                 Ok(()) => state.record_activity(&p.agent_id, ActivityKind::Approved, format!("Browser allowed {}", scope_words(scope)), Some(req.reason)),
                 Err(e) => warn!(agent = %p.agent_id, "answering the browser request: {e}"),
@@ -252,7 +248,7 @@ impl Browsers {
             let a = st.get(&agent_id).filter(|a| a.client.id() == client.id()).ok_or_else(|| {
                 ApiError::new("invalid_params", "this app has not lent the agent its browser").with_hint("Attach it (agent.browserAttach) to allow the request")
             })?;
-            BrowserVerdict { allow: true, scope: Some(a.scope), cdp_url: Some(cdp_url(a.port)), unavailable: false, message: None }
+            BrowserVerdict { allow: true, scope: Some(a.scope), cdp_url: Some(cdp_url(a.port)), ..BrowserVerdict::default() }
         } else {
             denied()
         };
@@ -271,6 +267,21 @@ impl Browsers {
         }
         self.inner.bridge.browser_answer(sid, request_id, &denied()).await?;
         self.inner.state.record_activity(agent_id, ActivityKind::Denied, "Browser denied".into(), Some(reason.to_string()));
+        Ok(())
+    }
+
+    /// Decide for me declines the agent's pending request `request_id`: no app was connected for
+    /// its whole wait (§3.23). The tool is told so in `text` (`unavailable`, `unreachable`), never
+    /// that the user said no; the caller records it.
+    pub async fn decline_unreachable(&self, agent_id: &str, request_id: &str, text: &str) -> Result<(), ApiError> {
+        let sid = crate::ops::agent::bridge_session(&self.inner.state, &self.inner.bridge, agent_id)
+            .ok_or_else(|| ApiError::new("not_connected", "the agent's TeleFlock bridge went away").retryable())?;
+        let pending = self.inner.bridge.by_session(&sid).and_then(|s| s.browser_request).is_some_and(|r| r.id == request_id);
+        if !pending {
+            return Err(ApiError::new("gone", format!("no pending browser request {request_id}")));
+        }
+        let verdict = BrowserVerdict { unavailable: true, unreachable: true, message: Some(text.to_string()), ..BrowserVerdict::default() };
+        self.inner.bridge.browser_answer(&sid, request_id, &verdict).await?;
         Ok(())
     }
 
@@ -299,8 +310,10 @@ impl Browsers {
                 if self.inner.state.agent_of_session(session_id).is_none() {
                     return;
                 }
-                // Nobody here could answer it: the agent hears so at once.
-                if !self.inner.state.has_browser_client() {
+                // The apps here cannot answer it (a phone): the agent hears so at once. With no app
+                // connected at all it waits: a computer may connect in time, else decide for me
+                // declines it once nobody could be reached (§3.23).
+                if self.inner.state.has_clients() && !self.inner.state.has_browser_client() {
                     info!(session = %session_id, "browser request: no app with a browser is connected");
                     let (bridge, sid, id) = (self.inner.bridge.clone(), session_id.clone(), request.id.clone());
                     tokio::spawn(async move {
@@ -692,20 +705,24 @@ mod tests {
         assert_eq!(lab.browsers.port_of(AGENT), None);
     }
 
-    /// `use_user_browser`: with no app that has the browser the agent hears so at once; else the
-    /// request is the agent's needs-you card until an attach allows it or an app denies it.
+    /// `use_user_browser`: the request is the agent's needs-you card until an attach allows it or an
+    /// app denies it. With no app connected at all it waits too (a computer may connect in time),
+    /// until decide for me declines it once nobody could be reached: the agent reads why.
     #[tokio::test(flavor = "multi_thread")]
     async fn a_request_waits_for_an_attach_or_a_deny() {
         let mut lab = Lab::new().await;
         let (a, b) = (app("a", true), app("b", true));
 
-        // No app with the browser is connected: unavailable at once.
+        // No app connected: nothing answers it at once; the card asks.
         lab.request("r1", "to read my invoices").await;
+        assert_eq!(lab.card().needs.and_then(|n| n.request_id).as_deref(), Some("r1"));
+        let (bb, why) = (lab.browsers.clone(), "TeleFlock declined your request to use the user's browser: nobody could be reached.");
+        let call = tokio::spawn(async move { bb.decline_unreachable(AGENT, "r1", why).await });
         let req = lab.serve(&["browserAnswer"]).await.remove(0);
-        assert_eq!(req["params"]["id"], "r1");
-        assert_eq!((&req["params"]["allow"], &req["params"]["unavailable"]), (&json!(false), &json!(true)));
-        assert!(req["params"]["message"].as_str().unwrap().contains("No TeleFlock app with a browser"));
+        call.await.unwrap().unwrap();
+        assert_eq!(req["params"], json!({ "id": "r1", "allow": false, "unavailable": true, "unreachable": true, "message": why }), "the first answer it got");
         lab.request_end("r1").await;
+        assert_eq!(lab.browsers.decline_unreachable(AGENT, "r1", why).await.unwrap_err().code, "gone");
 
         // An app with the browser is connected: the card asks.
         lab.state.attach_client(&a);

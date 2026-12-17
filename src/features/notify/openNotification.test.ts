@@ -149,3 +149,27 @@ describe("a presented document's notification", () => {
     });
   });
 });
+
+describe("a pull requests notification", () => {
+  test("opens the set it announced, else every set; older apps' pages stay as they were", () => {
+    expect(notificationPage({ actions: [action("open:pulls")] })).toBe("pulls");
+    const realWindow = globalThis.window;
+    const realApp = core.app;
+    core.app = (() => Promise.resolve({})) as never;
+    const sets = [{ id: "ps1", agentId: "reconnect", agentName: "reconnect", title: "Reliable reconnects", repo: "demo/teleflock", status: "review", version: 1, numbers: [158], reviewed: 0, createdAt: 1, updatedAt: 1, notificationId: "n7" }];
+    try {
+      globalThis.window = { location: { hash: "" } } as never;
+      coreStore.setState({ hosts: { forge: { state: { info: { pulls: { rev: 1, sets } } } } } as never });
+      const note = (id: string): HostNotification => ({ id, at: 1, kind: "info", agentId: "reconnect", title: "reconnect wants you to review 1 pull request", body: "", actions: [action("open:pulls")], hostId: "forge", read: false });
+      openNotification(note("n7"));
+      expect(getRoute()).toEqual({ name: "pulls", hostId: "forge", setId: "ps1" });
+      openNotification(note("n-gone"));
+      expect(getRoute()).toEqual({ name: "pulls" });
+    } finally {
+      core.app = realApp;
+      if (realWindow === undefined) Reflect.deleteProperty(globalThis, "window");
+      else globalThis.window = realWindow;
+      coreStore.setState({ hosts: {} });
+    }
+  });
+});

@@ -39,10 +39,12 @@ export function cardsLeaveSentence(cards: readonly { id: string; name: string; k
 
 // @/features/worktree/FanOutDialog       kind "fanOut" { hostId?, cwd?, prompt?, handoff?: { draftKey, text } }
 export function FanOutDialog(): JSX.Element | null;   // N worktrees fanout/<slug>/<variant>, agents <slug>-<variant>; finishes on the board with q = slug
-// "Use the best of these" (hosts with HostInfo.bestOf, ≥ 0.9.11; remembered per host with the judge's model and thinking, draft
+// "Use the best of these" (hosts with HostInfo.bestOf, ≥ 0.10.0; remembered per host with the judge's model and thinking, draft
 // "fanOut.bestOf"): once every variant runs, `fanout.bestOf` with their branches, folders, agents and models; tf-hostd waits for
-// them, then starts the judge <slug>-best in fanout/<slug>/best. With variants failed it waits for a retry, "Compare N" or any
-// way out of the dialog (board button, Esc, ✕, backdrop), which all register it over the variants running (a refusal: a toast).
+// them, then starts the judge in fanout/<slug>/best (named by worktree/bestOf.ts judgeName, tf-hostd's rule). With variants failed
+// it waits for a retry, "Compare N" or any way out of the dialog (board button, Esc, ✕, backdrop), which all register it over the
+// variants running (a refusal: a toast); variants retried after Compare join it once they run. Its row shows tf-hostd's answer
+// (waiting with Cancel, a judge that already started, failed, cancelled) and names variants that ran too late to be judged.
 // `handoff` (Dispatch's Fan out button): that draft's text is cleared once a variant got the task, if it still holds `text`.
 export function parseFanOutBranch(branch?: string): { slug: string; variant: string } | null;
 
@@ -78,7 +80,9 @@ export function parseFanOutBranch(branch?: string): { slug: string; variant: str
 //   New agent: suggestAgentName placeholder, used on Start (≤ 2 s wait); Fan out: suggestBranch for the untouched slug;
 //   Rename workspace / session: "✨ Suggest" → suggestTitle; Save as template: name prefilled by suggestTemplateName.
 //   promptText({ suggest?, prefill? }) in shared/overlays.tsx carries the last two.
-// Review shows a "Compare" sibling switcher (review/FanOutSiblings.tsx) for fanout/* branches.
+// Review shows a "Compare" sibling switcher (review/FanOutSiblings.tsx) for fanout/* branches, with the fan-out's best of
+// (worktree/BestOfChip.tsx: useBestOfs lists them, again every 10 s while one waits; Cancel while it waits; the trophy only on a
+// worktree tf-hostd made for a judge).
 
 // @/features/review/ReviewView           route #/review/:hostId/:workspaceId[?file=<path>]
 export function ReviewView(props: { hostId: string; workspaceId: string; file?: string }): JSX.Element;
@@ -98,6 +102,10 @@ export function FolderBrowser(props: { hostId: string; mode: "repo" | "folder"; 
 - Worktree failures map to fixes (`shared/errors.ts`, tf-hostd codes `untrusted_repo`, `branch_in_use`,
   `branch_exists`, `path_exists`, `dirty_worktree`, `group_close_required`, plus raw herdr/git messages):
   trust-repository confirm, "use existing branch", "branch off it instead", another path, open the existing checkout.
+- One Close (`runClose`, `closeShell`/`closePane`, `closeTab`, `closeWorkspace`; architecture §3.5 "Closing"): `*.closeOrAsk` closes
+  at once when nothing runs, else one plain confirm naming what runs ("npm run dev is running here" / "Stop it and close
+  bash?"), then `stop`. A main checkout closes alone; its worktrees stay. Hosts before 0.10.0 (`unknown_method`) get the
+  older confirm-then-close; their group refusal says it needs TeleFlock 0.10.0 or newer on the host.
 - Base of a new worktree branch (`worktree/base.tsx`, New worktree + Fan out): the untouched Base select shows the
   host's `defaultBase` (`origin/main`) and sends no `base` (hostd fetches it, forks, drops the upstream); the preview
   shows the fetch and `--base`. Explicit picks (local `main`, HEAD, any branch) are sent. Older hosts without

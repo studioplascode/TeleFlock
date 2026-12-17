@@ -2,7 +2,8 @@ import { useEffect, useRef } from "react";
 import { create } from "zustand";
 import { type CoreState, core, toApiError, useCore, useHosts } from "@/core";
 import { isChat } from "@/core/chats";
-import type { ApiError, PrStatusResult } from "@/core/gen";
+import { forgeWords, glabUnavailable } from "@/core/forge";
+import type { ApiError, Forge, PrStatusResult } from "@/core/gen";
 import { useInView } from "@/design";
 import { useShipMemo } from "./shipMemo";
 
@@ -11,7 +12,9 @@ import { useShipMemo } from "./shipMemo";
  * "Delete worktree". Review's memo (`useShipMemo`) only knows worktrees Review has shown, so visible cards
  * ask `gh.prStatus` themselves: lazily (after a moment on screen), queued per host, cached per worktree and
  * branch, re-asked only when an answer expires. Never toasts: a host whose gh is missing or signed out just
- * gets no button (and is left alone for a while).
+ * gets no button (and is left alone for a while). A GitLab repository's merge request comes the same way
+ * (the host asks glab, hosts ≥ 0.10.0): the quiet period is per host and forge, so a missing glab never stops
+ * the GitHub cards of that host, nor a missing gh its GitLab ones.
  */
 
 const MIN = 60_000;
@@ -20,19 +23,19 @@ const MIN = 60_000;
 export const PR_TTL = {
   /** Merged or closed: as good as final. */
   shipped: 30 * MIN,
-  /** Open: it may be merged on GitHub any time. */
+  /** Open: it may be merged on GitHub (or GitLab) any time. */
   open: 5 * MIN,
   /** No pull request yet. */
   none: 10 * MIN,
   /** Timeouts, a host still connecting. */
   retry: MIN,
-  /** No GitHub remote, gh missing or signed out, …: nothing to offer for a while. */
+  /** No GitHub remote, gh (or glab) missing or signed out, …: nothing to offer for a while. */
   never: 60 * MIN,
 } as const;
 
 /** On screen this long before a card asks: scrolling past cards asks nothing. */
 const DWELL_MS = 600;
-/** `gh` runs in flight per host. */
+/** `gh` (or glab) runs in flight per host. */
 const PER_HOST = 2;
 /** `gh.prStatus` answers this stage of Review's memo: merged (see `shipState`). */
 const MERGED_STAGE = 4;
@@ -42,6 +45,8 @@ export interface WorktreePr {
   /** `OPEN` | `MERGED` | `CLOSED`; null = no pull request, or gh can't tell. */
   state: string | null;
   number?: number;
+  /** The forge that answered (`gitlab`: a merge request, `number` its iid); absent: GitHub, or not known. */
+  forge?: Forge;
   /** Ask again after this (epoch ms). */
   until: number;
 }
@@ -49,32 +54,42 @@ export interface WorktreePr {
 export interface ShippedPr {
   state: "MERGED" | "CLOSED";
   number?: number;
+  /** `gitlab`: a merge request. Absent: GitHub. */
+  forge?: Forge;
 }
 
 export function prFromResult(r: PrStatusResult, now: number): WorktreePr {
-  if (!r.pr) return { state: null, until: now + PR_TTL.none };
-  return { state: r.pr.state, number: r.pr.number, until: now + (r.pr.state === "OPEN" ? PR_TTL.open : PR_TTL.shipped) };
+  if (!r.pr) return { state: null, forge: r.forge, until: now + PR_TTL.none };
+  return { state: r.pr.state, number: r.pr.number, forge: r.pr.forge ?? r.forge, until: now + (r.pr.state === "OPEN" ? PR_TTL.open : PR_TTL.shipped) };
 }
 
-/** gh is missing or signed out on the host (or the host predates `gh.prStatus`): don't ask it again for a while. */
-export function ghUnavailable(e: ApiError): boolean {
-  if (e.code === "unknown_method") return true;
-  return e.code === "gh_error" && /not installed|not authenticated|gh auth login/i.test(`${e.message} ${e.hint ?? ""}`);
+/**
+ * The forges whose CLI can't answer on the host for a while, by a failed `gh.prStatus`: gh missing or signed
+ * out (`gh_error`), glab missing or signed out (`glab_error`, hosts ≥ 0.10.0), or a host before `gh.prStatus`
+ * (neither). Those aren't asked again there for a while; anything else is one worktree's failure.
+ */
+export function unavailableFor(e: ApiError): Forge[] {
+  if (e.code === "unknown_method") return ["github", "gitlab"];
+  if (e.code === "gh_error" && /not installed|not authenticated|gh auth login/i.test(`${e.message} ${e.hint ?? ""}`)) return ["github"];
+  if (e.code === "glab_error" && glabUnavailable(e.message)) return ["gitlab"];
+  return [];
 }
 
 /** A failed check: transient failures keep what was known and retry soon; anything else hides the button for a while. */
 export function prFromError(e: ApiError, prev: WorktreePr | undefined, now: number): WorktreePr {
-  if (e.retryable || e.code === "timeout" || e.code === "not_connected") return { state: prev?.state ?? null, number: prev?.number, until: now + PR_TTL.retry };
-  return { state: null, until: now + PR_TTL.never };
+  if (e.retryable || e.code === "timeout" || e.code === "not_connected") return { state: prev?.state ?? null, number: prev?.number, forge: prev?.forge, until: now + PR_TTL.retry };
+  // glab answers for GitLab repositories only: the worktree's forge is known from now on
+  return { state: null, forge: e.code === "glab_error" ? "gitlab" : e.code === "gh_error" ? "github" : prev?.forge, until: now + PR_TTL.never };
 }
 
 export function isShipped(pr: WorktreePr | undefined): pr is WorktreePr & { state: ShippedPr["state"] } {
   return pr?.state === "MERGED" || pr?.state === "CLOSED";
 }
 
-/** "PR #96 is merged", "PR #12 was closed". */
+/** "PR #96 is merged", "PR #12 was closed"; on GitLab "MR !96 is merged". */
 export function shippedWords(pr: ShippedPr): string {
-  return `${pr.number !== undefined ? `PR #${pr.number}` : "Its pull request"} ${pr.state === "MERGED" ? "is merged" : "was closed"}`;
+  const w = forgeWords(pr.forge);
+  return `${pr.number !== undefined ? `${w.short} ${w.ref(pr.number)}` : `Its ${w.noun}`} ${pr.state === "MERGED" ? "is merged" : "was closed"}`;
 }
 
 const usePrCache = create<{ byKey: Record<string, WorktreePr> }>()(() => ({ byKey: {} }));
@@ -86,30 +101,36 @@ interface Target {
   workspaceId: string;
   /** Worktree root (`gh.prStatus` cwd). */
   path: string;
+  /** Its repository's forge, as the board knows it before asking (`RepoInfo.forge`, hosts ≥ 0.10.0). */
+  forge?: Forge;
   /** Cache key: host, path and branch (a checkout of another branch asks again). */
   key: string;
 }
 
 /**
  * The agent's linked worktree as one primitive (a stable selector result), or null: its live workspace's,
- * else the checkout a parked agent's card remembers (Mark done closed its workspace; hosts ≥ 0.5.2). A chat
- * has none, so its card never asks gh.
+ * else the checkout a parked agent's card remembers (Mark done closed its workspace; hosts ≥ 0.5.2), with
+ * the forge of its repository (a parked one's: any workspace of the same repository). A chat has none, so
+ * its card never asks gh.
  */
 function selectTarget(s: CoreState, agentKey: string): string | null {
   const a = s.agents[agentKey];
   if (!a || isChat(a)) return null;
-  const ws = s.hosts[a.hostId]?.state.workspaces.find((w) => w.id === a.workspaceId);
-  if (ws?.worktree) return [a.hostId, ws.id, ws.worktree.path, ws.worktree.branch ?? ws.repo?.branch ?? ""].join(SEP);
+  const workspaces = s.hosts[a.hostId]?.state.workspaces ?? [];
+  const ws = workspaces.find((w) => w.id === a.workspaceId);
+  if (ws?.worktree) return [a.hostId, ws.id, ws.worktree.path, ws.worktree.branch ?? ws.repo?.branch ?? "", ws.repo?.forge ?? ""].join(SEP);
   const parked = a.parked?.worktree;
-  return parked ? [a.hostId, "", parked.path, a.branch ?? ""].join(SEP) : null;
+  if (!parked) return null;
+  const forge = workspaces.find((w) => w.repo?.forge && w.repo.root === parked.repoRoot)?.repo?.forge;
+  return [a.hostId, "", parked.path, a.branch ?? "", forge ?? ""].join(SEP);
 }
 
 function parseTarget(t: string): Target {
-  const [hostId = "", workspaceId = "", path = "", branch = ""] = t.split(SEP);
-  return { hostId, workspaceId, path, key: [hostId, path, branch].join(SEP) };
+  const [hostId = "", workspaceId = "", path = "", branch = "", forge = ""] = t.split(SEP);
+  return { hostId, workspaceId, path, forge: forge === "github" || forge === "gitlab" ? forge : undefined, key: [hostId, path, branch].join(SEP) };
 }
 
-/* ───────────── the queue: a few `gh` runs per host at a time, none while the window is hidden ───────────── */
+/* ───────────── the queue: a few `gh` (or glab) runs per host at a time, none while the window is hidden ───────────── */
 
 interface Job {
   hostId: string;
@@ -120,9 +141,17 @@ interface Job {
 const queue: Job[] = [];
 const queued = new Set<string>();
 const running = new Map<string, number>();
-/** Hosts not asked again before the time (gh missing or signed out there). */
+/** Host and forge pairs not asked again before the time (that forge's CLI is missing or signed out there). */
 const quietUntil = new Map<string, number>();
 let waitingForVisible = false;
+
+const FORGES: readonly Forge[] = ["github", "gitlab"];
+
+/** The host's CLI for `forge` is quiet now; a worktree whose forge isn't known yet waits only while both are. */
+function quiet(hostId: string, forge: Forge | undefined, now: number): boolean {
+  const until = (f: Forge) => quietUntil.get(`${hostId}${SEP}${f}`) ?? 0;
+  return forge ? until(forge) > now : FORGES.every((f) => until(f) > now);
+}
 
 function pump(): void {
   if (typeof document !== "undefined" && document.hidden) {
@@ -161,14 +190,15 @@ async function ask(job: Job): Promise<void> {
     next = prFromResult(await core.host(job.hostId).call("gh.prStatus", { cwd: job.cwd }), Date.now());
   } catch (err) {
     const e = toApiError(err);
-    if (ghUnavailable(e)) quietUntil.set(job.hostId, Date.now() + PR_TTL.never);
-    next = prFromError(e, usePrCache.getState().byKey[job.key], Date.now());
+    const now = Date.now();
+    for (const f of unavailableFor(e)) quietUntil.set(`${job.hostId}${SEP}${f}`, now + PR_TTL.never);
+    next = prFromError(e, usePrCache.getState().byKey[job.key], now);
   }
   usePrCache.setState((s) => ({ byKey: { ...s.byKey, [job.key]: next } }));
 }
 
 function request(t: Target): void {
-  if (queued.has(t.key) || (quietUntil.get(t.hostId) ?? 0) > Date.now()) return;
+  if (queued.has(t.key) || quiet(t.hostId, t.forge ?? usePrCache.getState().byKey[t.key]?.forge, Date.now())) return;
   queued.add(t.key);
   queue.push({ hostId: t.hostId, key: t.key, cwd: t.path });
   pump();
@@ -188,14 +218,14 @@ export function useShippedPr(agentKey: string, enabled = true): ShippedPr | null
   const memo = useShipMemo((s) => (t ? s.byWorkspace[`${t.hostId}/${t.workspaceId}`] : undefined));
   const pr = usePrCache((s) => (t ? s.byKey[t.key] : undefined));
   if (!t || !online) return null;
-  if (isShipped(pr)) return { state: pr.state, number: pr.number };
-  if (memo?.stage === MERGED_STAGE) return { state: "MERGED", number: memo.pr };
+  if (isShipped(pr)) return { state: pr.state, number: pr.number, forge: pr.forge ?? t.forge };
+  if (memo?.stage === MERGED_STAGE) return { state: "MERGED", number: memo.pr, forge: t.forge };
   return null;
 }
 
 /**
  * Invisible probe for a Review/Done card (mount inside its positioned surface): once the card has been
- * on screen for a moment, asks whether its linked worktree's PR is merged or closed. Renders nothing
+ * on screen for a moment, asks whether its linked worktree's PR (or GitLab MR) is merged or closed. Renders nothing
  * without a linked worktree, while the host isn't online, or once Review already saw the PR merged.
  */
 export function PrProbe({ agentKey }: { agentKey: string }) {

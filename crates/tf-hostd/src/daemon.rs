@@ -303,6 +303,8 @@ async fn async_main(paths: Paths, relay_port: u16, bound: crate::ipc::Bound) -> 
     crate::model_access::init(persist.clone(), shutdown.child_token());
     // TeleFlock, the SSH server and Tailscale above the agents' work (§3.36): now and every 5 min.
     crate::priority::start(&paths, shutdown.child_token());
+    // The session index (§3.27): built below the agents, from a few minutes after the start.
+    crate::find::index::start(&paths, shutdown.child_token());
     let notify = crate::notify::Notifier::load(&paths.home, shutdown.child_token());
     let forward = crate::forward::Forwarder::start(&paths, shutdown.child_token());
     let mut listener = Listener::start(bound, &paths).with_context(|| format!("bind {}", paths.endpoint()))?;
@@ -329,6 +331,10 @@ async fn async_main(paths: Paths, relay_port: u16, bound: crate::ipc::Bound) -> 
     crate::agent_tools::start(&daemon);
     // Fan-out best-ofs: their judges start when the variants are done, with no app connected (§3.39).
     crate::bestof::start(&daemon);
+    // Collision radar: worktrees whose changes meet, read while an app looks (§3.44).
+    crate::radar::start(&daemon);
+    // PR feedback: outside feedback on agents' pull requests finds its agent, while it is on (§3.46).
+    crate::prfeedback::start(&daemon);
     // Auto-resume tickets (limits, restarts): due ones resume with no app connected.
     crate::recovery::start(&daemon);
     // Limit stops reported by 2.1.0 bridges, their `context` guard (§3.22).

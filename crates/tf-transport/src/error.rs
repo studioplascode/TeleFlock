@@ -3,6 +3,8 @@
 
 use tf_proto::ApiError;
 
+use crate::NodeState;
+
 #[derive(Debug, Clone, thiserror::Error)]
 pub enum TransportError {
     /// The host name could not be resolved (MagicDNS off, typo, Tailscale down).
@@ -88,7 +90,25 @@ pub enum TransportError {
     /// The connection is closed. `None` = closed by the app, `Some` = lost (reason).
     #[error("connection closed{}", .0.as_deref().map(|r| format!(": {r}")).unwrap_or_default())]
     Closed(Option<String>),
+    /// The embedded Tailscale node is not connected to the tailnet yet (`state`).
+    #[error("Tailscale in TeleFlock is {state}")]
+    TailnetNotReady { state: NodeState },
+    /// No device of the tailnet the embedded node is in has this name or address.
+    #[error("no device {host} in {}", tailnet.as_deref().map(|t| format!("tailnet {t}")).unwrap_or_else(|| "the tailnet".into()))]
+    TailnetUnknownHost { host: String, tailnet: Option<String> },
+    /// The tailnet connect to `addr` (`<tailnet IP>:<port>`) failed. `detail` starts with
+    /// [`TAILNET_REFUSED`] or [`TAILNET_TIMED_OUT`] for those two failures.
+    #[error("could not connect to {addr} through the tailnet: {detail}")]
+    TailnetDial { addr: String, detail: String },
+    /// The embedded Tailscale node cannot run here (library missing or broken, state unusable).
+    #[error("Tailscale in TeleFlock is unavailable: {0}")]
+    TailnetUnavailable(String),
 }
+
+/// `TailnetDial::detail` of a connect the host refused (nothing listens on the port).
+pub const TAILNET_REFUSED: &str = "connection refused";
+/// `TailnetDial::detail` of a connect that got no answer in time.
+pub const TAILNET_TIMED_OUT: &str = "timed out";
 
 impl TransportError {
     /// Stable machine code (`transport.<kind>`), used as `ApiError::code`.
@@ -121,6 +141,10 @@ impl TransportError {
             Self::Unsupported(_) => "transport.unsupported",
             Self::Config(_) => "transport.config",
             Self::Closed(_) => "transport.closed",
+            Self::TailnetNotReady { .. } => "transport.tailnetNotReady",
+            Self::TailnetUnknownHost { .. } => "transport.tailnetUnknownHost",
+            Self::TailnetDial { .. } => "transport.tailnetDial",
+            Self::TailnetUnavailable(_) => "transport.tailnetUnavailable",
         }
     }
 
@@ -169,6 +193,29 @@ impl TransportError {
             }
             Self::Wsl(_) => "Check that WSL is installed and the distro exists (`wsl -l -v`).".into(),
             Self::Spawn { .. } => "Check that the program is installed and on PATH.".into(),
+            Self::TailnetNotReady { state: NodeState::NeedsLogin } => {
+                "Sign in to Tailscale in TeleFlock, or sign it out to connect through the Tailscale app.".into()
+            }
+            Self::TailnetNotReady { state: NodeState::NeedsMachineAuth } => {
+                "Approve this device in the Tailscale admin console (Machines), then reconnect.".into()
+            }
+            Self::TailnetNotReady { .. } => "Tailscale in TeleFlock is still connecting. TeleFlock retries on its own.".into(),
+            Self::TailnetUnknownHost { .. } => {
+                "Use the host's MagicDNS name or Tailscale IP as `tailscale status` shows it. The host must be in the tailnet TeleFlock is signed in to, or shared with it.".into()
+            }
+            Self::TailnetDial { addr, detail } => {
+                let port = addr.rsplit_once(':').map_or("22", |(_, p)| p);
+                if detail.starts_with(TAILNET_REFUSED) {
+                    format!("Nothing accepts connections on port {port}. Enable Tailscale SSH on the host (`tailscale set --ssh`).")
+                } else if detail.starts_with(TAILNET_TIMED_OUT) {
+                    format!(
+                        "The host may be offline, or the tailnet policy may not let this device reach it on port {port}. A device signed in with a tagged auth key acts as its tags, not as you."
+                    )
+                } else {
+                    "Check that the host is online in the tailnet (`tailscale status`).".into()
+                }
+            }
+            Self::TailnetUnavailable(_) => "Sign Tailscale in TeleFlock out to connect through the Tailscale app instead.".into(),
             _ => return None,
         })
     }
@@ -189,6 +236,8 @@ impl TransportError {
                     | Self::Io(_)
                     | Self::Closed(_)
                     | Self::ForwardFailed { .. }
+                    | Self::TailnetNotReady { .. }
+                    | Self::TailnetDial { .. }
             ),
         }
     }

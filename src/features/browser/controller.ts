@@ -1,7 +1,10 @@
 /**
  * The TeleFlock Browser as the panel sees it: one CDP connection to this device's browser (the
  * browser target's WebSocket from `BrowserStatus.wsUrl`), a flat session per tab, the tab list,
- * the shown tab's screencast, forwarded input, dialogs, file choosers, downloads and favicons.
+ * the shown tab's screencast, forwarded input, dialogs, file choosers, downloads and favicons; an
+ * extension's popup over the page (its own page target, cast and driven like a tab, never one);
+ * the Chrome Web Store's own "Add to Chrome" (routed to the panel's Add dialog); and which tab was
+ * shown, remembered on this device so a relaunched browser shows it again.
  * One controller per window, created on first use; it connects while a browser surface is mounted
  * or an observer is registered, and disconnects a little after the last one goes.
  */
@@ -13,7 +16,8 @@ import type { BrowserStatus, BrowserTabOwner } from "@/core/gen";
 import { isWindowActive, isWindowVisible, onWindowActive, onWindowVisible } from "@/design";
 import { CdpConnection, CdpError, type SocketFactory } from "./cdp/connection";
 import type { CdpCommands, DialogType, DownloadState, KeyEventParams, MouseEventParams, ScreencastFrameMetadata, StackTrace, TargetInfo } from "./cdp/protocol";
-import { FAVICON_SCRIPT, SELECTION_SCRIPT, cursorScript, elementScript, measureScript } from "./cdp/scripts";
+import { FAVICON_SCRIPT, SELECTION_SCRIPT, STORE_BINDING, STORE_HOOK_SCRIPT, cursorScript, elementScript, measureScript } from "./cdp/scripts";
+import { extensionPage, isStoreUrl, storeInstallId } from "./extensionModel";
 import { decodeBase64, encodeBase64 } from "./frames";
 import { FreshFrames } from "./fresh";
 import {
@@ -31,7 +35,7 @@ import {
   setMeasureImpl,
 } from "./observe";
 import { ownerOf, type TabOwner, userDrives } from "./owners";
-import { EMPTY_TABS, type TabAction, type TabsState, cycleTab, isTabTarget, popClosed, reduceTabs } from "./tabs";
+import { EMPTY_TABS, type TabAction, type TabsState, cycleTab, isTabTarget, nthOfUrl, popClosed, reduceTabs, shownAgain } from "./tabs";
 
 export type ConnPhase = "idle" | "connecting" | "open" | "lost";
 
@@ -64,6 +68,21 @@ export interface DownloadItem {
   at: number;
 }
 
+/** An extension's popup over the page: its toolbar button was clicked for the shown tab. */
+export interface ExtensionPopup {
+  extensionId: string;
+  name: string;
+  /** Its popup page's path (`popup.html`). */
+  page: string;
+  /** The tab it acts on: the one shown when it opened. */
+  tabId: string;
+  /** Its page target, once the browser opened it. */
+  targetId: string | null;
+  /** Its size, CSS px (its frames'): the browser sizes a popup to its content. */
+  size: { width: number; height: number } | null;
+  at: number;
+}
+
 export interface BrowserUiState {
   phase: ConnPhase;
   /** Why the last connection attempt failed or the connection dropped. */
@@ -76,12 +95,16 @@ export interface BrowserUiState {
   downloads: DownloadItem[];
   /** Page zoom by tab (1 = 100 %). */
   zoom: Record<string, number>;
-  /** CSS cursor over the shown page. */
+  /** CSS cursor over the page of `cursorTab` (the shown tab or the popup). */
   cursor: string;
+  cursorTab: string | null;
   /** Bumped to put focus in the address bar (Ctrl+L, a new tab). */
   addressFocus: number;
   /** The shown tab whose picture is from before its page changed and no new frame came yet: the panel shows the loading state. */
   staleFrame: string | null;
+  popup: ExtensionPopup | null;
+  /** The Chrome Web Store's own "Add to Chrome" in one of the user's tabs: the panel offers its Add dialog for that extension. */
+  storeInstall: { id: string; tabId: string; at: number } | null;
 }
 
 /** One screencast frame of the shown tab; `ack` lets the browser send the next one. */
@@ -106,7 +129,7 @@ export interface Surface {
   release(): void;
 }
 
-const INITIAL: BrowserUiState = { phase: "idle", error: null, tabs: EMPTY_TABS, dialogs: {}, chooser: null, downloads: [], zoom: {}, cursor: "default", addressFocus: 0, staleFrame: null };
+const INITIAL: BrowserUiState = { phase: "idle", error: null, tabs: EMPTY_TABS, dialogs: {}, chooser: null, downloads: [], zoom: {}, cursor: "default", cursorTab: null, addressFocus: 0, staleFrame: null, popup: null, storeInstall: null };
 
 /** Screencast budget: at most this many pixels per frame (a 4K fullscreen panel is scaled down). */
 const MAX_FRAME_PIXELS = 2560 * 1600;
@@ -122,6 +145,43 @@ const STALE_FRAME_MS = 700;
 const FAVICON_MAX_BYTES = 256 * 1024;
 const WORLD = "teleflock";
 const DOWNLOADS_KEPT = 20;
+/** An extension's popup the browser has not opened this long after its button was clicked does not come (its button only clicks). */
+const POPUP_WAIT_MS = 5000;
+/** A click on the toolbar button this soon after a click outside closed its popup is that click: it stays closed. */
+const POPUP_TOGGLE_MS = 400;
+/** A tab that opens this soon after a click in a popup, opened by no page, is the popup's doing (`chrome.tabs.create`): it is shown, as Chrome shows it. */
+const POPUP_OPENS_MS = 2000;
+/** After the browser relaunched, the tab shown before is looked for this long among the tabs it brings back. */
+const SHOWN_WAIT_MS = 20_000;
+/** The tab the panel showed (`ShownTab`), on this device. */
+const SHOWN_KEY = "tf.browser.shownTab";
+
+/** The tab the panel showed: in that browser (`ws`) by its id; in a relaunched one by its address, the `nth` tab showing it. */
+interface ShownTab {
+  ws: string;
+  id: string;
+  url: string;
+  nth: number;
+}
+
+function readShown(): ShownTab | null {
+  try {
+    const v: unknown = JSON.parse(globalThis.localStorage?.getItem(SHOWN_KEY) ?? "null");
+    if (!v || typeof v !== "object" || !("ws" in v) || !("id" in v) || !("url" in v) || !("nth" in v)) return null;
+    const { ws, id, url, nth } = v;
+    return typeof ws === "string" && typeof id === "string" && typeof url === "string" && typeof nth === "number" ? { ws, id, url, nth } : null;
+  } catch {
+    return null;
+  }
+}
+
+function writeShown(s: ShownTab): void {
+  try {
+    globalThis.localStorage?.setItem(SHOWN_KEY, JSON.stringify(s));
+  } catch {
+    // storage full or unavailable: the next relaunch shows the first tab
+  }
+}
 
 const MIME_BY_EXT: Record<string, string> = { ico: "image/x-icon", png: "image/png", svg: "image/svg+xml", gif: "image/gif", jpg: "image/jpeg", jpeg: "image/jpeg", webp: "image/webp" };
 
@@ -211,7 +271,8 @@ export class BrowserController {
   private lastSize: SurfaceSize | null = null;
   private resizeTimer: ReturnType<typeof setTimeout> | undefined;
 
-  private readonly frameListeners = new Set<(f: Frame) => void>();
+  /** Who draws frames: each wants the frames of one tab (or the popup), the one `tabId` names now. */
+  private readonly frameListeners = new Set<{ tabId: () => string | null; cb: (f: Frame) => void }>();
   private lastFrame: Frame | null = null;
   private titleTimer: ReturnType<typeof setInterval> | undefined;
   private readonly fresh = new FreshFrames(
@@ -235,6 +296,19 @@ export class BrowserController {
   private cursorAt: { tabId: string; x: number; y: number } | null = null;
   private readonly lanes = new Map<string, InputLane>();
   private demoDrive: ReturnType<typeof setInterval> | undefined;
+  /** Targets first reported as something other than a page: an extension's popup starts so, and an extension's page that did is never a tab. */
+  private readonly notTabs = new Set<string>();
+  private popupTimer: ReturnType<typeof setTimeout> | undefined;
+  private popupCast: { targetId: string; sessionId: string } | null = null;
+  private lastPopupFrame: Frame | null = null;
+  /** The popup closed last (by a click outside, Esc): a click on its button right after is the same gesture and keeps it closed. */
+  private popupClosed = { id: "", at: 0 };
+  /** The user's last click in the popup: a tab opened by no page right after is the popup's doing. */
+  private popupClickAt = 0;
+  /** The user's tabs on the Chrome Web Store whose "Add to Chrome" comes to the panel (`STORE_HOOK_SCRIPT`). */
+  private readonly storeHooked = new Set<string>();
+  /** After the browser relaunched: the tab the panel showed before, looked for until it is back or the user shows another. */
+  private wantShown: { url: string; nth: number; until: number } | null = null;
 
   constructor() {
     onBrowserStatus((s) => this.setStatus(s));
@@ -335,6 +409,10 @@ export class BrowserController {
       }
       this.conn = conn;
       this.listen(conn);
+      // The tab shown before: in this browser by its id; in a relaunched one by its address.
+      const shown = readShown();
+      if (shown?.ws === url) this.preferActive ??= shown.id;
+      else if (shown) this.wantShown = { url: shown.url, nth: shown.nth, until: Date.now() + SHOWN_WAIT_MS };
       await conn.send("Target.setDiscoverTargets", { discover: true });
       const dir = this.status?.downloadDir;
       if (dir) await conn.send("Browser.setDownloadBehavior", { behavior: "allow", downloadPath: dir, eventsEnabled: true }).catch(() => {});
@@ -398,9 +476,14 @@ export class BrowserController {
     this.cast = null;
     this.castActivated = null;
     this.lastFrame = null;
+    this.notTabs.clear();
+    this.storeHooked.clear();
+    this.popupCast = null;
+    this.lastPopupFrame = null;
+    clearTimeout(this.popupTimer);
     clearInterval(this.titleTimer);
     this.fresh.reset();
-    this.set({ tabs: EMPTY_TABS, dialogs: {}, chooser: null, staleFrame: null });
+    this.set({ tabs: EMPTY_TABS, dialogs: {}, chooser: null, staleFrame: null, popup: null, storeInstall: null });
   }
 
   private listen(conn: CdpConnection): void {
@@ -481,16 +564,18 @@ export class BrowserController {
         }),
       }));
     });
+    conn.on("Runtime.bindingCalled", (p, sid) => this.storeBinding(p.name, p.payload, sid));
     conn.on("Runtime.consoleAPICalled", (p, sid) => {
       const tabId = this.tab(sid);
-      if (!tabId || !(p.type === "error" || p.type === "warning" || p.type === "assert")) return;
+      // A store tab's runtime runs for its hook: its console is observed only when asked.
+      if (!tabId || !this.domains.get(tabId)?.console || !(p.type === "error" || p.type === "warning" || p.type === "assert")) return;
       const text = p.args.map((a) => (typeof a.value === "string" ? a.value : a.description ?? (a.value === undefined ? a.type : JSON.stringify(a.value)))).join(" ");
       const top = p.stackTrace?.callFrames[0];
       emitBrowserEvent({ at: Date.now(), tabId, type: "console", level: p.type === "warning" ? "warning" : "error", text, source: top ? `${top.url}:${top.lineNumber + 1}` : undefined, stack: stackLines(p.stackTrace) });
     });
     conn.on("Runtime.exceptionThrown", ({ exceptionDetails: d }, sid) => {
       const tabId = this.tab(sid);
-      if (!tabId) return;
+      if (!tabId || !this.domains.get(tabId)?.console) return;
       emitBrowserEvent({ at: Date.now(), tabId, type: "exception", text: d.exception?.description ?? d.text, source: d.url ? `${d.url}:${d.lineNumber + 1}` : undefined, stack: stackLines(d.stackTrace) });
     });
     conn.on("Log.entryAdded", ({ entry }, sid) => {
@@ -551,27 +636,32 @@ export class BrowserController {
   // ---------------------------------------------------------------- targets
 
   private targetCreated(info: TargetInfo): void {
-    if (!isTabTarget(info)) return;
+    if (info.type === "other") this.notTabs.add(info.targetId);
+    if (!isTabTarget(info) || this.notTab(info) || this.adoptPopup(info)) return;
     const s = this.state.tabs;
-    const recentClick = Date.now() - this.lastClick.at < 2000;
+    const now = Date.now();
+    const recentClick = now - this.lastClick.at < 2000;
     const active = s.active;
     const activeOwner = active ? this.ownerOf(active) : null;
     // A popup the user's click opened, the tab a watched agent opened from its shown tab, a tab the
-    // user asked for, or the tab that was shown before a reconnect.
+    // user asked for, the tab that was shown before a reconnect, or a tab an extension's popup
+    // opened (`chrome.tabs.create`, no opener) right after the user clicked in it.
     const activate =
       this.activateOnCreate.delete(info.targetId) ||
       info.targetId === this.preferActive ||
-      (!!active && info.openerId === active && ((recentClick && !this.lastClick.background) || activeOwner?.kind === "agent"));
+      (!!active && info.openerId === active && ((recentClick && !this.lastClick.background) || activeOwner?.kind === "agent")) ||
+      (!info.openerId && now - this.popupClickAt < POPUP_OPENS_MS);
     this.reduce({ type: "created", info, activate });
     const tab = this.state.tabs.byId[info.targetId];
     if (tab) emitBrowserEvent({ at: Date.now(), tabId: tab.id, type: "tab", change: "opened", url: tab.url, title: tab.title, openerId: tab.openerId, owner: observedOwner(this.ownerOf(tab.id)) });
+    this.findShown();
     void this.attach(info.targetId);
   }
 
   private targetChanged(info: TargetInfo): void {
     const before = this.state.tabs.byId[info.targetId];
     if (!before) {
-      if (isTabTarget(info)) this.targetCreated(info);
+      if (!this.adoptPopup(info) && isTabTarget(info)) this.targetCreated(info);
       return;
     }
     this.reduce({ type: "changed", info });
@@ -579,9 +669,63 @@ export class BrowserController {
     if (after && after !== before && (after.url !== before.url || after.title !== before.title)) {
       emitBrowserEvent({ at: Date.now(), tabId: after.id, type: "tab", change: "updated", url: after.url, title: after.title, owner: observedOwner(this.ownerOf(after.id)) });
     }
+    if (after && after.url !== before.url) {
+      if (isStoreUrl(after.url)) void this.hookStore(after.id);
+      this.findShown();
+      if (after.id === this.state.tabs.active) this.saveShown();
+    }
+  }
+
+  /** An extension's page that was first reported as something else than a page (a popup the panel did not open: the browser's own window shows it): never a tab. */
+  private notTab(info: TargetInfo): boolean {
+    return this.notTabs.has(info.targetId) && extensionPage(info.url) != null && this.state.popup?.targetId !== info.targetId;
+  }
+
+  /**
+   * The popup the panel waits for: a new page of its extension that was first reported as
+   * something else than a page (the browser opens a popup so), or at its popup's address. It is
+   * attached and cast, never a tab. True for it, and for its later reports.
+   */
+  private adoptPopup(info: TargetInfo): boolean {
+    const p = this.state.popup;
+    if (!p || info.type !== "page") return false;
+    if (p.targetId === info.targetId) return true;
+    const page = extensionPage(info.url);
+    if (p.targetId || page?.id !== p.extensionId || this.state.tabs.byId[info.targetId]) return false;
+    if (!this.notTabs.has(info.targetId) && page.path !== p.page) return false;
+    clearTimeout(this.popupTimer);
+    this.set({ popup: { ...p, targetId: info.targetId } });
+    void this.attachPopup(info.targetId);
+    return true;
+  }
+
+  private async attachPopup(targetId: string): Promise<void> {
+    const conn = this.conn;
+    if (!conn) return;
+    try {
+      const { sessionId } = await conn.send("Target.attachToTarget", { targetId, flatten: true });
+      if (conn !== this.conn || this.state.popup?.targetId !== targetId) {
+        void conn.send("Target.detachFromTarget", { sessionId }).catch(() => {});
+        return;
+      }
+      this.sessions.set(targetId, sessionId);
+      this.tabOf.set(sessionId, targetId);
+      await conn.send("Page.enable", {}, sessionId);
+      this.syncScreencast();
+    } catch (e) {
+      if (!(e instanceof CdpError) || e.code !== "closed") console.warn("[browser] attaching the extension's popup failed", errorText(e));
+    }
   }
 
   private targetDestroyed(targetId: string): void {
+    this.notTabs.delete(targetId);
+    this.storeHooked.delete(targetId);
+    if (this.state.popup?.targetId === targetId) {
+      // The popup closed itself (`window.close()`, its tab changed): its button opens it again at once.
+      this.popupCast = null;
+      this.lastPopupFrame = null;
+      this.set({ popup: null });
+    }
     const tab = this.state.tabs.byId[targetId];
     const sid = this.sessions.get(targetId);
     if (sid) this.tabOf.delete(sid);
@@ -613,7 +757,9 @@ export class BrowserController {
     this.worlds.delete(tabId);
     this.emulated.delete(tabId);
     this.domains.delete(tabId);
+    this.storeHooked.delete(tabId);
     if (this.cast?.sessionId === sessionId) this.cast = null;
+    if (this.popupCast?.sessionId === sessionId) this.popupCast = null;
     // The tab is still there (its renderer was swapped): attach again.
     if (this.state.tabs.byId[tabId]) setTimeout(() => void this.attach(tabId), 100);
   }
@@ -633,6 +779,7 @@ export class BrowserController {
       await conn.send("Page.enable", {}, sessionId);
       // Headless has no file dialog of its own; the app's picker stands in. A window of its own keeps Chrome's.
       if (!this.headed) await conn.send("Page.setInterceptFileChooserDialog", { enabled: true }, sessionId).catch(() => {});
+      if (isStoreUrl(this.state.tabs.byId[targetId]?.url ?? "")) await this.hookStore(targetId);
       await this.refreshHistory(targetId, false);
       void this.fetchFavicon(targetId);
       this.syncDomains();
@@ -699,21 +846,127 @@ export class BrowserController {
   private activeChanged(prev: string | null): void {
     const active = this.state.tabs.active;
     this.lastFrame = null;
-    this.set({ cursor: "default", staleFrame: null });
+    this.set({ cursor: "default", cursorTab: null, staleFrame: null });
+    // Another tab shown: the popup that acted on the one before closes, as in Chrome.
+    if (this.state.popup && this.state.popup.tabId !== active) this.closePopup();
     if (active && active !== prev) this.fresh.expect(active);
     if (active) {
       const tab = this.state.tabs.byId[active];
       if (tab) emitBrowserEvent({ at: Date.now(), tabId: active, type: "tab", change: "activated", url: tab.url, title: tab.title, owner: observedOwner(this.ownerOf(active)) });
       void this.syncEmulation(active);
     }
+    this.saveShown();
     if (prev !== active) this.syncScreencast();
   }
 
   /** Shows a tab (the strip, Ctrl+Tab). */
   activate(tabId: string, user = true): void {
     if (!this.state.tabs.byId[tabId]) return;
-    if (user) emitBrowserEvent({ at: Date.now(), tabId, type: "ui", action: "switchTab" });
+    if (user) {
+      this.wantShown = null;
+      emitBrowserEvent({ at: Date.now(), tabId, type: "ui", action: "switchTab" });
+    }
     this.reduce({ type: "activate", id: tabId });
+  }
+
+  /** After a relaunch: shows the tab the panel showed before once the browser brought it back. */
+  private findShown(): void {
+    const want = this.wantShown;
+    if (!want) return;
+    if (Date.now() > want.until) {
+      this.wantShown = null;
+      return;
+    }
+    const id = shownAgain(this.state.tabs, want);
+    if (!id) return;
+    this.wantShown = null;
+    if (id !== this.state.tabs.active) this.activate(id, false);
+    else this.saveShown();
+  }
+
+  /** Remembers the shown tab on this device (not while the one shown before a relaunch is still awaited). */
+  private saveShown(): void {
+    const id = this.state.tabs.active;
+    const url = id ? this.state.tabs.byId[id]?.url : undefined;
+    if (!id || !url || !this.connUrl || this.wantShown) return;
+    writeShown({ ws: this.connUrl, id, url, nth: nthOfUrl(this.state.tabs, id) });
+  }
+
+  // ---------------------------------------------------------------- extensions
+
+  /**
+   * An extension's toolbar button was clicked for `tabId` (the shown tab): its popup is awaited
+   * (true). A second click on the button of the open popup, or right after a click outside closed
+   * it, closes it (false), as in Chrome.
+   */
+  expectPopup(ext: { id: string; name: string; page: string }, tabId: string): boolean {
+    const cur = this.state.popup;
+    if (cur?.extensionId === ext.id || (this.popupClosed.id === ext.id && Date.now() - this.popupClosed.at < POPUP_TOGGLE_MS)) {
+      this.closePopup();
+      return false;
+    }
+    if (cur) this.closePopup();
+    const at = Date.now();
+    this.set({ popup: { extensionId: ext.id, name: ext.name, page: ext.page, tabId, targetId: null, size: null, at } });
+    clearTimeout(this.popupTimer);
+    this.popupTimer = setTimeout(() => {
+      if (this.state.popup?.at === at && !this.state.popup.targetId) this.set({ popup: null });
+    }, POPUP_WAIT_MS);
+    return true;
+  }
+
+  /** The click on its button failed (the core said why): no popup comes. */
+  popupFailed(extensionId: string): void {
+    const p = this.state.popup;
+    if (p?.extensionId === extensionId && !p.targetId) this.set({ popup: null });
+  }
+
+  /** Closes the extension's popup (Esc, a click outside it, another tab shown). */
+  closePopup(): void {
+    const p = this.state.popup;
+    if (!p) return;
+    clearTimeout(this.popupTimer);
+    this.popupClosed = { id: p.extensionId, at: Date.now() };
+    this.set({ popup: null });
+    const cast = this.popupCast;
+    this.popupCast = null;
+    this.lastPopupFrame = null;
+    if (cast) void this.conn?.send("Page.stopScreencast", {}, cast.sessionId).catch(() => {});
+    if (p.targetId) void this.conn?.send("Target.closeTarget", { targetId: p.targetId }).catch(() => {});
+  }
+
+  /** The panel took the store's "Add to Chrome" up (its Add dialog shows it). */
+  takeStoreInstall(): void {
+    if (this.state.storeInstall) this.set({ storeInstall: null });
+  }
+
+  /**
+   * A tab of the user's on the Chrome Web Store: its "Add to Chrome" comes to the panel. The store
+   * asks the browser's install prompt, which a headless browser never shows; the hook (in the
+   * page's main world, this tab only) reports the extension through a binding instead.
+   */
+  private async hookStore(tabId: string): Promise<void> {
+    const conn = this.conn;
+    const sid = this.sessions.get(tabId);
+    if (!conn || !sid || this.storeHooked.has(tabId)) return;
+    this.storeHooked.add(tabId);
+    try {
+      await conn.send("Runtime.enable", {}, sid);
+      await conn.send("Runtime.addBinding", { name: STORE_BINDING }, sid);
+      await conn.send("Page.addScriptToEvaluateOnNewDocument", { source: STORE_HOOK_SCRIPT, runImmediately: true }, sid);
+    } catch (e) {
+      this.storeHooked.delete(tabId);
+      if (!(e instanceof CdpError) || e.code !== "closed") console.warn("[browser] the store's Add to Chrome stays the store's", errorText(e));
+    }
+  }
+
+  /** The store hook reported an "Add to Chrome": in one of the user's tabs on the store, for a valid id. */
+  private storeBinding(name: string, payload: string, sessionId: string | undefined): void {
+    const tabId = this.tab(sessionId);
+    const tab = tabId ? this.state.tabs.byId[tabId] : undefined;
+    if (name !== STORE_BINDING || !tab || !isStoreUrl(tab.url) || !userDrives(this.ownerOf(tab.id))) return;
+    const id = storeInstallId(payload);
+    if (id) this.set({ storeInstall: { id, tabId: tab.id, at: Date.now() } });
   }
 
   cycle(step: 1 | -1): void {
@@ -777,11 +1030,15 @@ export class BrowserController {
     return false;
   }
 
-  onFrame(cb: (f: Frame) => void): () => void {
-    this.frameListeners.add(cb);
-    if (this.lastFrame && this.lastFrame.tabId === this.state.tabs.active) cb(this.lastFrame);
+  /** Frames of the tab (or popup) `tabId` names, whenever it is asked; the last one at once when there is one. */
+  onFrame(tabId: () => string | null, cb: (f: Frame) => void): () => void {
+    const l = { tabId, cb };
+    this.frameListeners.add(l);
+    const want = tabId();
+    const last = want === this.state.tabs.active ? this.lastFrame : this.lastPopupFrame;
+    if (last && last.tabId === want) cb(last);
     return () => {
-      this.frameListeners.delete(cb);
+      this.frameListeners.delete(l);
     };
   }
 
@@ -795,28 +1052,44 @@ export class BrowserController {
       acked = true;
       void conn.send("Page.screencastFrameAck", { sessionId: frameNumber }, sessionId).catch(() => {});
     };
+    const at = meta.timestamp ? Math.round(meta.timestamp * 1000) : Date.now();
+    const frame: Frame = { tabId, data, meta, at, ack };
+    const popup = this.state.popup;
+    if (popup?.targetId === tabId) {
+      // The popup's size is its content's: the panel sizes its box by the frames.
+      const width = Math.round(meta.deviceWidth);
+      const height = Math.round(meta.deviceHeight);
+      if (popup.size?.width !== width || popup.size.height !== height) this.set({ popup: { ...popup, size: { width, height } } });
+      this.lastPopupFrame = frame;
+      this.deliver(frame);
+      return;
+    }
     if (tabId !== this.state.tabs.active) {
       ack();
       return;
     }
-    const at = meta.timestamp ? Math.round(meta.timestamp * 1000) : Date.now();
-    const frame: Frame = { tabId, data, meta, at, ack };
     this.lastFrame = frame;
     this.fresh.frame(tabId);
     if (browserObservers().some((o) => o.frame)) {
       const size = jpegSize(data);
       emitBrowserFrame({ at, tabId, owner: observedOwner(this.ownerOf(tabId)), data, width: size?.width ?? Math.round(meta.deviceWidth), height: size?.height ?? Math.round(meta.deviceHeight), viewport: { width: meta.deviceWidth, height: meta.deviceHeight }, scroll: { x: meta.scrollOffsetX, y: meta.scrollOffsetY } });
     }
-    if (this.frameListeners.size === 0) {
-      ack();
+    this.deliver(frame);
+  }
+
+  /** A frame to whoever draws its tab; acknowledged at once when no one does. */
+  private deliver(frame: Frame): void {
+    const takers = [...this.frameListeners].filter((l) => l.tabId() === frame.tabId);
+    if (takers.length === 0) {
+      frame.ack();
       return;
     }
-    for (const l of [...this.frameListeners]) {
+    for (const l of takers) {
       try {
-        l(frame);
+        l.cb(frame);
       } catch (e) {
         console.error("[browser] frame listener failed", e);
-        ack();
+        frame.ack();
       }
     }
   }
@@ -841,6 +1114,7 @@ export class BrowserController {
       const active = isWindowActive();
       next = { tabId, sessionId, maxWidth: w, maxHeight: h, quality: active ? 80 : 70, nth: active ? 1 : 3 };
     }
+    this.syncPopupCast();
     const cur = this.cast;
     if (cur && next && cur.sessionId === next.sessionId && cur.maxWidth === next.maxWidth && cur.maxHeight === next.maxHeight && cur.quality === next.quality && cur.nth === next.nth) return;
     if (cur && conn) void conn.send("Page.stopScreencast", {}, cur.sessionId).catch(() => {});
@@ -860,6 +1134,25 @@ export class BrowserController {
         if (!(e instanceof CdpError) || (e.code !== "closed" && e.code !== "detached")) console.warn("[browser] screencast failed", errorText(e));
       }
     })();
+  }
+
+  /** The popup's screencast, while it is open and a surface shows the browser. A popup lays out at its content's size; frames come at most this big. */
+  private syncPopupCast(): void {
+    const conn = this.conn;
+    const targetId = this.state.popup?.targetId;
+    const sessionId = targetId ? this.sessions.get(targetId) : undefined;
+    const want = !!conn && this.state.phase === "open" && !!targetId && !!sessionId && isWindowVisible() && this.surfaceVisible();
+    const cur = this.popupCast;
+    if (want && cur?.sessionId === sessionId) return;
+    if (cur && conn) void conn.send("Page.stopScreencast", {}, cur.sessionId).catch(() => {});
+    this.popupCast = null;
+    if (!want || !conn || !targetId || !sessionId) return;
+    const cast = { targetId, sessionId };
+    this.popupCast = cast;
+    void conn.send("Page.startScreencast", { format: "jpeg", quality: 85, maxWidth: 1600, maxHeight: 1200 }, sessionId).catch((e: unknown) => {
+      if (this.popupCast === cast) this.popupCast = null;
+      if (!(e instanceof CdpError) || (e.code !== "closed" && e.code !== "detached")) console.warn("[browser] the popup's screencast failed", errorText(e));
+    });
   }
 
   /** Stops the screencast and starts it again: Chrome sends a frame as it starts (and a tab it left hidden is shown again). */
@@ -922,12 +1215,13 @@ export class BrowserController {
     const wantConsole = observersWant("console");
     const wantNetwork = observersWant("network");
     for (const [tabId, sid] of this.sessions) {
-      // Recording records the user's own tabs only.
-      const mine = this.ownerOf(tabId).kind === "user";
+      // Recording records the user's own tabs only, not an extension's popup.
+      const mine = this.ownerOf(tabId).kind === "user" && tabId !== this.state.popup?.targetId;
       const cur = this.domains.get(tabId) ?? { console: false, network: false };
       const next = { console: wantConsole && mine, network: wantNetwork && mine };
       if (cur.console !== next.console) {
-        void conn.send(next.console ? "Runtime.enable" : "Runtime.disable", {}, sid).catch(() => {});
+        // A store tab's runtime stays on for its hook (`hookStore`).
+        if (!this.storeHooked.has(tabId)) void conn.send(next.console ? "Runtime.enable" : "Runtime.disable", {}, sid).catch(() => {});
         void conn.send(next.console ? "Log.enable" : "Log.disable", {}, sid).catch(() => {});
       }
       if (cur.network !== next.network) {
@@ -1081,6 +1375,11 @@ export class BrowserController {
       });
   }
 
+  /** Input to the extension's popup is the popup's own: observers (a recording) never see it. */
+  private observed(tabId: string, o: Observed): Observed | undefined {
+    return tabId === this.state.popup?.targetId ? undefined : o;
+  }
+
   mouse(tabId: string, params: MouseEventParams): void {
     if (!userDrives(this.ownerOf(tabId))) return;
     const at = Date.now();
@@ -1088,12 +1387,13 @@ export class BrowserController {
     const button = params.button === "none" ? "left" : params.button;
     switch (params.type) {
       case "mousePressed":
-        this.lastClick = { at, background: params.button === "middle" || (modifiers & (2 | 4)) !== 0 };
-        return this.input(tabId, "Input.dispatchMouseEvent", params, { lookup: { x, y }, event: (element) => ({ at, tabId, type: "pointer", action: "down", x, y, button, clickCount, modifiers, element }) });
+        if (tabId === this.state.popup?.targetId) this.popupClickAt = at;
+        else this.lastClick = { at, background: params.button === "middle" || (modifiers & (2 | 4)) !== 0 };
+        return this.input(tabId, "Input.dispatchMouseEvent", params, this.observed(tabId, { lookup: { x, y }, event: (element) => ({ at, tabId, type: "pointer", action: "down", x, y, button, clickCount, modifiers, element }) }));
       case "mouseReleased":
-        return this.input(tabId, "Input.dispatchMouseEvent", params, { event: () => ({ at, tabId, type: "pointer", action: "up", x, y, button, clickCount, modifiers }) });
+        return this.input(tabId, "Input.dispatchMouseEvent", params, this.observed(tabId, { event: () => ({ at, tabId, type: "pointer", action: "up", x, y, button, clickCount, modifiers }) }));
       case "mouseWheel":
-        return this.input(tabId, "Input.dispatchMouseEvent", params, { event: () => ({ at, tabId, type: "wheel", x, y, deltaX: params.deltaX ?? 0, deltaY: params.deltaY ?? 0 }) });
+        return this.input(tabId, "Input.dispatchMouseEvent", params, this.observed(tabId, { event: () => ({ at, tabId, type: "wheel", x, y, deltaX: params.deltaX ?? 0, deltaY: params.deltaY ?? 0 }) }));
       case "mouseMoved":
         this.input(tabId, "Input.dispatchMouseEvent", params);
         return this.trackCursor(tabId, x, y);
@@ -1104,13 +1404,13 @@ export class BrowserController {
     if (!userDrives(this.ownerOf(tabId))) return;
     const at = Date.now();
     const down = params.type === "keyDown" || params.type === "rawKeyDown";
-    this.input(tabId, "Input.dispatchKeyEvent", params, down ? { lookup: "focus", event: (element) => ({ at, tabId, type: "key", key: params.key, code: params.code, modifiers: params.modifiers, text: params.text, element }) } : undefined);
+    this.input(tabId, "Input.dispatchKeyEvent", params, down ? this.observed(tabId, { lookup: "focus", event: (element) => ({ at, tabId, type: "key", key: params.key, code: params.code, modifiers: params.modifiers, text: params.text, element }) }) : undefined);
   }
 
   insertText(tabId: string, text: string, via: "paste" | "ime" | "insert"): void {
     if (!text || !userDrives(this.ownerOf(tabId))) return;
     const at = Date.now();
-    this.input(tabId, "Input.insertText", { text }, { lookup: "focus", event: (element) => ({ at, tabId, type: "text", text, via, element }) });
+    this.input(tabId, "Input.insertText", { text }, this.observed(tabId, { lookup: "focus", event: (element) => ({ at, tabId, type: "text", text, via, element }) }));
   }
 
   compose(tabId: string, text: string, selectionStart: number, selectionEnd: number): void {
@@ -1138,9 +1438,10 @@ export class BrowserController {
     this.cursorTimer = setTimeout(() => {
       this.cursorTimer = undefined;
       const at = this.cursorAt;
-      if (!at || at.tabId !== this.state.tabs.active) return;
+      const shown = (id: string) => id === this.state.tabs.active || id === this.state.popup?.targetId;
+      if (!at || !shown(at.tabId)) return;
       void this.evaluate<string>(at.tabId, cursorScript(at.x, at.y)).then((cursor) => {
-        if (cursor && at.tabId === this.state.tabs.active && cursor !== this.state.cursor) this.set({ cursor });
+        if (cursor && shown(at.tabId) && (cursor !== this.state.cursor || at.tabId !== this.state.cursorTab)) this.set({ cursor, cursorTab: at.tabId });
       });
     }, 90);
   }
@@ -1186,6 +1487,7 @@ export class BrowserController {
     const conn = this.conn;
     if (!conn) return;
     emitBrowserEvent({ at: Date.now(), tabId: this.state.tabs.active ?? "", type: "ui", action: "newTab", url });
+    this.wantShown = null;
     const { tabs } = this.state;
     const mine = tabs.recent.find((id) => this.ownerOf(id).kind === "user");
     try {

@@ -61,6 +61,17 @@ impl Ending {
     pub(crate) fn failed(&self) -> bool {
         self.error.is_some()
     }
+
+    /// omp's retry (F5, `AgentSession.retry()`) can run the turn that ended this way again: it
+    /// failed or was stopped, quietly or not, and is no provider refusal (omp drops a refused turn
+    /// from its context, so nothing is left to retry).
+    pub(crate) fn retryable(&self) -> bool {
+        match self.stop.as_deref() {
+            Some("aborted") => true,
+            Some("error") => self.refusal.is_none(),
+            _ => false,
+        }
+    }
 }
 
 /// `text` as is, or cut to `max` chars (with `…`) when longer.

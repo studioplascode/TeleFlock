@@ -1,8 +1,9 @@
 import {
   Archive,
   ArchiveRestore,
+  Bell,
+  BellOff,
   Bot,
-  Check,
   ChevronRight,
   Columns2,
   FolderGit2,
@@ -17,12 +18,16 @@ import {
   PanelLeftClose,
   PanelLeftOpen,
   Plus,
+  RotateCw,
   Sparkles,
+  Square,
   SquareTerminal,
   SquareX,
+  X,
 } from "lucide-react";
 import { AnimatePresence, motion } from "motion/react";
-import { type PointerEvent as ReactPointerEvent, type ReactNode, useEffect, useState } from "react";
+import { type MouseEvent as ReactMouseEvent, type PointerEvent as ReactPointerEvent, type ReactNode, useEffect, useState } from "react";
+import { useShallow } from "zustand/react/shallow";
 import {
   Badge,
   Button,
@@ -30,6 +35,7 @@ import {
   ContextMenu,
   ContextMenuContent,
   ContextMenuItem,
+  ContextMenuLabel,
   ContextMenuSeparator,
   ContextMenuTrigger,
   CountBadge,
@@ -38,7 +44,6 @@ import {
   Kbd,
   ScrollArea,
   Shimmer,
-  Sparkline,
   spring,
   type Status,
   StatusOrb,
@@ -52,12 +57,14 @@ import {
   type Route,
   useAgent,
   useAgentKeys,
+  useCore,
   useHostIds,
   useHosts,
   useHostStale,
   useInbox,
   useNotifications,
   useRoute,
+  useSettings,
   useUi,
   useWorkspaces,
 } from "@/core";
@@ -65,17 +72,21 @@ import { routeKey } from "@/app/routes";
 import type { HerdrState, PaneInfo, Workspace } from "@/core/gen";
 import { useDecisions } from "@/features/autoAnswer/hooks";
 import { inboxBadge } from "@/features/autoAnswer/review";
-import { archiveWithUndo, openAnswerHud, setArchived } from "@/features/board/agentActions";
+import { archiveWithUndo, openAnswerHud, setArchived, setMuted, stopAgent } from "@/features/board/agentActions";
+import { useBoard } from "@/features/board/boardStore";
+import { typing } from "@/features/board/useBoardKeys";
 import { useRenameAgain } from "@/features/board/renameAgain";
 import { useBrowserLendItem } from "@/features/browser/agentMenu";
-import { connAction } from "@/features/hosts/ConnStatusCard";
-import { hostAccent } from "@/features/hosts/kinds";
+import { usePullsNav } from "@/features/pulls/SetRow";
+import { PeekLayer } from "@/features/peek/PeekLayer";
+import { usePeekRow } from "@/features/peek/store";
+import { retryTurn } from "@/features/session/resume/actions";
+import { f5Offer } from "@/features/session/resume/words";
 import { openNewAgent } from "@/features/workspace/NewAgentDialog";
 import { closePane, WorkspaceActionsMenu } from "@/features/workspace/workspaceActions";
 import { paneDetail, paneName } from "@/features/terminal/panes";
-import { useHealthHistory } from "./healthHistory";
 import { foldedPaneLabel, soleRow } from "./sidebarTree";
-import { agentTier, COLUMN_STATUS, connSummary, PHASE_STATUS } from "./status";
+import { agentTier, COLUMN_STATUS } from "./status";
 import { SIDEBAR_DEFAULT_W, SIDEBAR_LABELS_W, SIDEBAR_RAIL_QUERY, toggleSidebar, useSidebarPeek, useSidebarWidth } from "./sidebarState";
 import { ACTIONS, type ActionDef, agentStateId, STATE_SHORT, type ViewDef, VIEWS } from "./vocab";
 
@@ -103,7 +114,7 @@ function ActionTip({ def }: { def: ActionDef }) {
  * Monitoring views in the nav; Hosts and Settings live in the HOSTS header and the footer, Flock Wrapped in Usage (which
  * stays lit while it is open). The browser runs on a computer only.
  */
-const NAV = ["board", "inbox", "activity", "usage", "automations", "wall", "browser"] as const;
+const NAV = ["board", "inbox", "pulls", "activity", "usage", "automations", "wall", "browser"] as const;
 
 /** `badge`: a count (sunset: something needs you; `calm`: only decided-for-you questions to review). */
 function NavItem({ id, collapsed, active, badge, calm = false, unread }: { id: (typeof NAV)[number]; collapsed: boolean; active: boolean; badge?: number; calm?: boolean; unread?: number }) {
@@ -161,10 +172,10 @@ function rowIndent(depth: number, fold?: Fold): number {
 }
 
 /** The pane's own context menu; folded, the workspace menu with the pane's items on top (long-press on touch alike). */
-function PaneMenu({ fold, paneId, items, children }: { fold?: Fold; paneId: string; items: ReactNode; children: ReactNode }) {
+function PaneMenu({ fold, paneId, items, bulk = false, children }: { fold?: Fold; paneId: string; items: ReactNode; bulk?: boolean; children: ReactNode }) {
   if (fold)
     return (
-      <WorkspaceActionsMenu hostId={fold.hostId} workspace={fold.ws} mode="context" leading={items} leadingPanes={[paneId]}>
+      <WorkspaceActionsMenu hostId={fold.hostId} workspace={fold.ws} mode="context" leading={items} leadingPanes={[paneId]} leadingOnly={bulk}>
         {children}
       </WorkspaceActionsMenu>
     );
@@ -197,6 +208,9 @@ function AgentMenuItems({ a, open }: { a: AgentView; open: () => void }) {
   const { setSplit } = useUi();
   const rename = useRenameAgain(a.key);
   const browser = useBrowserLendItem(a);
+  // omp's F5 without opening the session: its stopped turn, or a request that sends nothing
+  const f5 = f5Offer(a, Date.now());
+  const f5Def = f5 === "restart" ? ACTIONS.restartRequest : ACTIONS.resumeTurn;
   return (
     <>
       <ContextMenuItem icon={<Bot />} shortcut={ACTIONS.openSession.shortcut} onSelect={open}>
@@ -205,6 +219,11 @@ function AgentMenuItems({ a, open }: { a: AgentView; open: () => void }) {
       {a.column === "needs" && (
         <ContextMenuItem icon={<MessageSquareReply />} onSelect={() => openAnswerHud(a.key)}>
           {ACTIONS.answer.label}
+        </ContextMenuItem>
+      )}
+      {f5 && (
+        <ContextMenuItem icon={<RotateCw />} shortcut={f5Def.shortcut} title={f5Def.description} onSelect={() => void retryTurn(a.key)}>
+          {f5Def.label}
         </ContextMenuItem>
       )}
       <ContextMenuItem icon={<SquareTerminal />} onSelect={() => navigate({ name: "terminal", hostId: a.hostId, agentId: a.id })}>
@@ -240,30 +259,142 @@ function AgentMenuItems({ a, open }: { a: AgentView; open: () => void }) {
   );
 }
 
+/** The sidebar's agent rows in the order they show (collapsed repos and folded-away rows are not in the DOM). */
+function visibleAgentKeys(): string[] {
+  return Array.from(document.querySelectorAll<HTMLElement>("[data-sidebar-agent]"), (el) => el.dataset.sidebarAgent ?? "");
+}
+
+/**
+ * Right-click menu over a multi-selection (`useBoard.picked`, shared with the board): the same bulk actions as the board's
+ * SelectionBar, on the selected rows that are on screen. A split shows one session, so there is no "open in split" here.
+ */
+function BulkMenuItems() {
+  const picked = useBoard((s) => s.picked);
+  const shown = new Set(visibleAgentKeys());
+  const keys = picked.filter((k) => shown.has(k));
+  const agents = useCore(useShallow((s) => keys.map((k) => s.agents[k])));
+  const muted = useSettings((s) => s.mutedAgents);
+  const clear = () => useBoard.getState().clearPicked();
+  const live = agents.filter((a) => a !== undefined);
+  const active = live.filter((a) => !a.archived).map((a) => a.key);
+  const done = live.filter((a) => a.archived).map((a) => a.key);
+  const running = live.filter((a) => a.column === "running").map((a) => a.key);
+  const resumable = live.filter((a) => f5Offer(a, Date.now()) === "resume").map((a) => a.key);
+  const allMuted = keys.length > 0 && keys.every((k) => (muted ?? []).includes(k));
+  return (
+    <>
+      <ContextMenuLabel>{keys.length} agents selected</ContextMenuLabel>
+      {active.length > 0 && (
+        <ContextMenuItem
+          icon={<Archive />}
+          title={ACTIONS.markDone.description}
+          onSelect={() => {
+            void archiveWithUndo(active);
+            clear();
+          }}
+        >
+          Mark {active.length} done
+        </ContextMenuItem>
+      )}
+      {done.length > 0 && (
+        <ContextMenuItem
+          icon={<ArchiveRestore />}
+          title={ACTIONS.reopen.description}
+          onSelect={() => {
+            done.forEach((k) => void setArchived(k, false).catch(() => {}));
+            clear();
+          }}
+        >
+          Reopen {done.length}
+        </ContextMenuItem>
+      )}
+      {resumable.length > 0 && (
+        <ContextMenuItem icon={<RotateCw />} title={ACTIONS.resumeTurn.description} onSelect={() => resumable.forEach((k) => void retryTurn(k))}>
+          Resume {resumable.length}
+        </ContextMenuItem>
+      )}
+      {running.length > 0 && (
+        <ContextMenuItem icon={<Square />} title={ACTIONS.stopTurn.description} onSelect={() => running.forEach((k) => void stopAgent(k))}>
+          Stop {running.length === 1 ? "1 turn" : `${running.length} turns`}
+        </ContextMenuItem>
+      )}
+      <ContextMenuItem
+        icon={allMuted ? <Bell /> : <BellOff />}
+        title={allMuted ? ACTIONS.unmute.description : ACTIONS.mute.description}
+        onSelect={() => void setMuted(keys, !allMuted)}
+      >
+        {allMuted ? "Unmute" : "Mute"} {keys.length}
+      </ContextMenuItem>
+      <ContextMenuSeparator />
+      <ContextMenuItem icon={<X />} shortcut="Esc" onSelect={clear}>
+        Clear selection
+      </ContextMenuItem>
+    </>
+  );
+}
+
+/**
+ * Ctrl/⌘-click toggles a row in the selection, Shift-click selects the range from the anchor to it in the sidebar's order
+ * (with Ctrl/⌘ it adds the range); a plain click clears the selection and opens the agent. Returns whether the click was
+ * a selection gesture (so the row does not open).
+ */
+function selectByClick(e: Pick<ReactMouseEvent, "ctrlKey" | "metaKey" | "shiftKey">, key: string): boolean {
+  const board = useBoard.getState();
+  const mod = e.ctrlKey || e.metaKey;
+  if (e.shiftKey) board.pickRange(key, { order: visibleAgentKeys(), additive: mod });
+  else if (mod) board.togglePick(key);
+  else {
+    board.clickAnchor(key);
+    return false;
+  }
+  return true;
+}
+
 /** `index` is the row's place in its workspace: the only thing that moves it, so the only thing that makes it measure its layout. */
 function AgentRow({ agentKey: key, depth, index, fold }: { agentKey: string; depth: number; index: number; fold?: Fold }) {
   const a = useAgent(key);
   const route = useRoute();
+  const selected = useBoard((s) => s.picked.includes(key));
+  const bulk = useBoard((s) => s.picked.length > 1 && s.picked.includes(key));
+  // its hover card (desktop): everything about the agent and omp's tiny model's summary of what it does
+  const peek = usePeekRow({ kind: "agent", key }, "right");
   if (!a) return null;
   const active = route.name === "agent" && route.hostId === a.hostId && route.agentId === a.id;
   const status = COLUMN_STATUS[a.column];
   const open = () => navigate({ name: "agent", hostId: a.hostId, agentId: a.id });
   return (
-    <PaneMenu fold={fold} paneId={a.paneId} items={<AgentMenuItems a={a} open={open} />}>
+    <PaneMenu fold={fold} paneId={a.paneId} bulk={bulk} items={bulk ? <BulkMenuItems /> : <AgentMenuItems a={a} open={open} />}>
       <motion.button
         layout="position"
         layoutDependency={index}
         type="button"
-        onClick={open}
+        data-sidebar-agent={key}
+        onClick={(e) => {
+          if (!selectByClick(e, key)) open();
+        }}
+        onMouseDown={(e) => {
+          // Shift-click must not start a text selection across rows
+          if (e.shiftKey) e.preventDefault();
+        }}
+        onContextMenu={() => {
+          // Right-click outside the selection replaces it with that row (OS convention); inside it, the bulk menu opens.
+          const board = useBoard.getState();
+          if (board.picked.length > 0 && !board.picked.includes(key)) board.pickOnly(key);
+        }}
+        {...peek}
+        aria-selected={selected}
         aria-current={active ? "page" : undefined}
-        title={[fold && `${fold.branch} · ${fold.ws.cwd}`, a.name, a.live.line ?? a.title].filter(Boolean).join("\n")}
+        // the hover card says all of it where there is one
+        title={peek ? undefined : [fold && `${fold.branch} · ${fold.ws.cwd}`, a.name, a.live.line ?? a.title].filter(Boolean).join("\n")}
         className={cn(
           "group relative flex h-7 w-full items-center gap-2 rounded-sm pr-1.5 text-left text-xs font-semibold transition-colors focus-ring",
-          active
-            ? "bg-accent/14 text-ink shadow-[inset_0_0_0_1px_color-mix(in_srgb,var(--color-accent)_35%,transparent)]"
-            : fold?.reviewActive
-              ? "bg-ink/7 text-ink"
-              : "text-ink-2 hover:bg-ink/4",
+          selected
+            ? "bg-accent/22 text-ink shadow-[inset_0_0_0_1px_color-mix(in_srgb,var(--color-accent)_55%,transparent)]"
+            : active
+              ? "bg-accent/14 text-ink shadow-[inset_0_0_0_1px_color-mix(in_srgb,var(--color-accent)_35%,transparent)]"
+              : fold?.reviewActive
+                ? "bg-ink/7 text-ink"
+                : "text-ink-2 hover:bg-ink/4",
         )}
         style={{ paddingLeft: rowIndent(depth, fold) }}
       >
@@ -293,7 +424,7 @@ function ShellMenuItems({ hostId, pane, open }: { hostId: string; pane: PaneInfo
       </ContextMenuItem>
       <ContextMenuSeparator />
       <ContextMenuItem icon={<SquareX />} danger onSelect={() => void closePane(hostId, pane)}>
-        Close shell…
+        Close
       </ContextMenuItem>
     </>
   );
@@ -306,8 +437,10 @@ function ShellRow({ hostId, pane, tabLabel, depth, fold }: { hostId: string; pan
   const open = () => navigate({ name: "terminal", hostId, paneId: pane.id });
   const name = paneName(pane);
   const detail = paneDetail(pane);
+  // One Close (§3.5 "Closing"): asks only when something runs there; a main checkout's worktrees stay open.
   return (
     <PaneMenu fold={fold} paneId={pane.id} items={<ShellMenuItems hostId={hostId} pane={pane} open={open} />}>
+      <div className="group/shell relative">
       <button
         type="button"
         onClick={open}
@@ -315,7 +448,7 @@ function ShellRow({ hostId, pane, tabLabel, depth, fold }: { hostId: string; pan
         aria-label={`Shell ${name}`}
         title={[fold && `${fold.branch} · ${fold.ws.cwd}`, name, `tab ${tabLabel}`, detail].filter(Boolean).join(" · ")}
         className={cn(
-          "flex w-full items-center gap-2 rounded-sm pr-1.5 text-left font-semibold transition-colors focus-ring",
+          "flex w-full items-center gap-2 rounded-sm pr-1.5 text-left font-semibold transition-colors focus-ring group-hover/shell:pr-7 group-focus-within/shell:pr-7",
           fold ? "h-7 text-xs" : "h-6 text-[11px]",
           active
             ? "bg-accent/14 text-ink shadow-[inset_0_0_0_1px_color-mix(in_srgb,var(--color-accent)_35%,transparent)]"
@@ -328,6 +461,16 @@ function ShellRow({ hostId, pane, tabLabel, depth, fold }: { hostId: string; pan
         <SquareTerminal className={cn("size-3 shrink-0", active ? "text-accent-hi" : "text-mute-2")} />
         {fold ? <FoldedName fold={fold} paneLabel={name} /> : <span className="min-w-0 flex-1 truncate font-mono">{name}</span>}
       </button>
+      <button
+        type="button"
+        aria-label={`Close ${name}`}
+        title={`Close ${name}`}
+        onClick={() => void closePane(hostId, pane)}
+        className="absolute top-1/2 right-1 grid size-5 -translate-y-1/2 place-items-center rounded-sm text-mute-2 opacity-0 transition-opacity focus-ring group-hover/shell:opacity-100 group-focus-within/shell:opacity-100 hover:bg-ink/8 hover:text-ink [@media(hover:none)]:opacity-100"
+      >
+        <X className="size-3" />
+      </button>
+      </div>
     </PaneMenu>
   );
 }
@@ -503,89 +646,6 @@ function HostTree({ hostId, showHeader }: { hostId: string; showHeader: boolean 
   );
 }
 
-/** CPU sparkline and RAM bar for an online host (the old health footer, now on the host's own row). */
-function HostHealth({ hostId, name }: { hostId: string; name: string }) {
-  const { health, cpu } = useHealthHistory(hostId);
-  if (!health) return null;
-  const cpuPct = Math.round(health.cpuPct);
-  const mem = health.memTotal ? Math.round((health.memUsed / health.memTotal) * 100) : 0;
-  return (
-    <span className="flex items-center gap-1.5 text-[10px] font-semibold text-mute-2" title={`${name}: CPU ${cpuPct}% · RAM ${mem}% · load ${health.load1.toFixed(2)}`}>
-      <span>cpu</span>
-      <Sparkline values={cpu.length > 1 ? cpu : [health.cpuPct, health.cpuPct]} height={12} status="idle" live={false} className="min-w-0 flex-1" aria-label={`${name} CPU`} />
-      <span className="w-7 text-right font-mono tabular">{cpuPct}%</span>
-      <span className="ml-1">ram</span>
-      <span className="relative h-1 w-8 shrink-0 overflow-hidden rounded-full bg-ink/8" aria-hidden>
-        <span className={cn("tf-glide-width absolute inset-y-0 left-0 rounded-full", mem >= 90 ? "bg-warn" : "bg-ink/47")} style={{ width: `${mem}%` }} />
-      </span>
-      <span className="w-7 text-right font-mono tabular">{mem}%</span>
-    </span>
-  );
-}
-
-/** One host: the row filters the flock to it (✓ when selected); a separate verb button when it isn't online. */
-function HostRow({ id, collapsed }: { id: string; collapsed: boolean }) {
-  const profile = useHosts((h) => h.profiles.find((p) => p.id === id));
-  const status = useHosts((h) => h.status[id]);
-  const { filter, setFilter } = useHosts();
-  if (!profile) return null;
-  const phase = status?.phase ?? "idle";
-  const online = phase === "online" || phase === "reconnecting";
-  const selected = filter === id;
-  const summary = connSummary(status);
-  const action = connAction(status, id);
-  const filterTo = selected ? "all" : id;
-  const orb = <StatusOrb status={PHASE_STATUS[phase]} size={9} label={null} />;
-  if (collapsed) {
-    // Rail: an online host's orb filters (as the row does); a host that isn't online offers its one verb.
-    const tip = action ? `${action.label} ${profile.name} · ${summary}` : `${profile.name} · ${summary}${selected ? " · filtered" : ""}`;
-    return (
-      <Tooltip content={tip} side="right">
-        <button
-          type="button"
-          onClick={action ? action.run : () => setFilter(filterTo)}
-          aria-pressed={action ? undefined : selected}
-          className={cn("grid size-9 place-items-center rounded-md focus-ring hover:bg-ink/5", selected && "bg-ink/7")}
-          aria-label={action ? `${action.label} ${profile.name}: ${summary}` : `${profile.name}: ${summary}`}
-        >
-          {orb}
-        </button>
-      </Tooltip>
-    );
-  }
-  return (
-    <div className={cn("flex items-center gap-1 rounded-md transition-colors", selected ? "bg-ink/7 shadow-[inset_0_0_0_1px_var(--color-line-2)]" : "hover:bg-ink/4")}>
-      <button
-        type="button"
-        onClick={() => setFilter(filterTo)}
-        aria-pressed={selected}
-        className="flex min-w-0 flex-1 flex-col gap-0.5 rounded-md py-1.5 pr-1 pl-2.5 text-left focus-ring"
-        title={`${profile.name} · ${selected ? "show all hosts" : "show only this host"}`}
-      >
-        <span className="flex w-full items-center gap-2 text-sm">
-          {orb}
-          <span className="size-2 shrink-0 rounded-[2px]" style={{ background: hostAccent(profile.color) }} aria-hidden />
-          <span className="min-w-0 truncate font-bold text-ink-2">{profile.name}</span>
-          {selected && <Check className="size-3.5 shrink-0 text-accent-hi" aria-label="Filtered to this host" />}
-          {online && <span className="ml-auto shrink-0 font-mono text-2xs text-mute tabular">{summary}</span>}
-        </span>
-        <span className="pl-[17px]">
-          {online ? (
-            <HostHealth hostId={id} name={profile.name} />
-          ) : (
-            <span className={cn("block truncate font-mono text-2xs", phase === "error" ? "text-error" : phase === "authRequired" || phase === "hostKey" ? "text-sun-2" : "text-mute-2")}>{summary}</span>
-          )}
-        </span>
-      </button>
-      {action && (
-        <Button size="sm" variant="secondary" className="mr-1 h-6 shrink-0 px-2 text-2xs" onClick={action.run}>
-          {action.label}
-        </Button>
-      )}
-    </div>
-  );
-}
-
 /** One start-work launcher: icon + label (wrapping row) from 240 px, icon only below; tooltip = label, key, description. */
 function Launcher({ def, icon: Icon, onClick, collapsed, labelled }: { def: ActionDef; icon: LucideIcon; onClick: () => void; collapsed: boolean; labelled: boolean }) {
   return (
@@ -659,11 +719,33 @@ export function Sidebar() {
   const ids = useHostIds();
   const { filter, status } = useHosts();
   const inbox = inboxBadge(useInbox().length, useDecisions().length);
+  /** Sets waiting for review; `undefined` hides Pull requests (no connected host has it). */
+  const pulls = usePullsNav();
   const unread = useNotifications((s) => s.unread);
   const onlineIds = ids.filter((id) => status[id]?.phase === "online" || status[id]?.phase === "reconnecting");
   const treeIds = filter === "all" ? ids : ids.filter((id) => id === filter);
   const host = filter === "all" ? onlineIds[0] : filter;
   const labelled = !collapsed && width >= SIDEBAR_LABELS_W;
+
+  // The multi-selection: Esc clears it (before the session's stop-turn Esc), agents that vanished leave it.
+  const selecting = useBoard((s) => s.picked.length > 0);
+  const gone = useCore(useShallow((s) => useBoard.getState().picked.filter((k) => !s.agents[k])));
+  useEffect(() => {
+    if (gone.length > 0) useBoard.setState((s) => ({ picked: s.picked.filter((k) => !gone.includes(k)) }));
+  }, [gone]);
+  useEffect(() => {
+    if (!selecting) return;
+    const onKey = (e: KeyboardEvent) => {
+      if (e.key !== "Escape" || e.defaultPrevented || e.ctrlKey || e.metaKey || e.altKey || e.shiftKey || typing(e.target)) return;
+      const ui = useUi.getState();
+      if (ui.focusMode || ui.paletteOpen || ui.answerNextOpen || ui.dialog) return;
+      if (document.querySelector('[role="dialog"][data-state="open"], [role="menu"][data-state="open"], [cmdk-root]')) return;
+      e.preventDefault();
+      useBoard.getState().clearPicked();
+    };
+    window.addEventListener("keydown", onKey, true);
+    return () => window.removeEventListener("keydown", onKey, true);
+  }, [selecting]);
 
   // The peek overlay closes on navigation, Escape, or when the window grows out of rail mode.
   const routeId = routeKey(route);
@@ -744,56 +826,17 @@ export function Sidebar() {
       </div>
 
       <div className={cn("flex flex-col gap-0.5 border-t border-line p-2", collapsed && "items-center")}>
-        {NAV.filter((id) => id !== "browser" || !isAndroid).map((id) => (
+        {NAV.filter((id) => (id !== "browser" || !isAndroid) && (id !== "pulls" || pulls !== undefined)).map((id) => (
           <NavItem
             key={id}
             id={id}
             collapsed={collapsed}
             active={route.name === id || parentRoute(route)?.name === id}
-            badge={id === "inbox" ? inbox.count : undefined}
+            badge={id === "inbox" ? inbox.count : id === "pulls" ? pulls : undefined}
             calm={id === "inbox" && inbox.calm}
             unread={id === "inbox" ? unread : undefined}
           />
         ))}
-      </div>
-
-      <div className={cn("border-t border-line px-2 py-2", collapsed && "flex flex-col items-center")}>
-        {collapsed ? (
-          <Tooltip content={VIEWS.hosts.label} shortcut={VIEWS.hosts.shortcut} side="right">
-            <button
-              type="button"
-              onClick={() => navigate({ name: "hosts" })}
-              aria-current={route.name === "hosts" ? "page" : undefined}
-              aria-label={VIEWS.hosts.label}
-              className={cn("grid size-9 place-items-center rounded-md transition-colors focus-ring", route.name === "hosts" ? "bg-ink/7 text-ink" : "text-mute hover:bg-ink/6 hover:text-ink")}
-            >
-              <VIEWS.hosts.icon className="size-4" />
-            </button>
-          </Tooltip>
-        ) : (
-          <div className="flex items-center gap-1 pb-1 pl-2">
-            <span className="kicker flex-1">Hosts</span>
-            <Tooltip content={<ActionTip def={VIEWS.hosts} />} shortcut={VIEWS.hosts.shortcut}>
-              <button
-                type="button"
-                onClick={() => navigate({ name: "hosts" })}
-                aria-current={route.name === "hosts" ? "page" : undefined}
-                className={cn("flex h-6 items-center gap-0.5 rounded-sm px-1.5 text-2xs font-bold transition-colors focus-ring", route.name === "hosts" ? "bg-ink/7 text-ink" : "text-mute hover:bg-ink/6 hover:text-ink")}
-              >
-                Manage
-                <ChevronRight className="size-3" />
-              </button>
-            </Tooltip>
-            <IconButton label="Add host" size="sm" className="size-6" onClick={() => openDialog({ kind: "hostEditor" })}>
-              <Plus />
-            </IconButton>
-          </div>
-        )}
-        <div className={cn("flex flex-col gap-0.5", collapsed && "items-center")}>
-          {ids.map((id) => (
-            <HostRow key={id} id={id} collapsed={collapsed} />
-          ))}
-        </div>
       </div>
 
       {collapsed ? (
@@ -834,6 +877,7 @@ export function Sidebar() {
         </IconButton>
       </div>
       {!collapsed && !rail && <ResizeHandle width={width} onDragging={setDragging} />}
+      <PeekLayer />
     </motion.aside>
     </div>
   );

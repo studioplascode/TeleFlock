@@ -9,25 +9,31 @@ import { useHerdrDown, useHostName } from "@/features/hosts/HerdrControls";
 import { herdrNotRunning } from "@/features/hosts/herdrHealth";
 import { PHASE_TEXT } from "@/features/shell/status";
 import { openTerminal } from "@/features/board/agentActions";
-import { cn, formatUsd, GlowBorder, IconButton, Kbd, Lightbox, LightboxTrigger, Spinner, spring, Textarea, toast } from "@/design";
+import { cn, contextLabel, contextPct, formatUsd, GlowBorder, IconButton, Kbd, Lightbox, LightboxTrigger, Spinner, spring, Textarea, toast } from "@/design";
 import { useFirstUse } from "@/features/shell/hints";
 import { errorText, hostCall, usePending } from "../api";
 import { composerDraftKey, useSessionUi } from "../state";
 import { todoCounts } from "../tools/TodoList";
 import { usePendingQueue, userRowsWithText } from "./queue";
 import { QueueStrip } from "./QueueStrip";
+import { FeedbackStrip } from "@/features/prFeedback/FeedbackStrip";
 import { quickCommand } from "@/core/quickCommand";
 import { quickUnavailable, runRowsOf, usePendingRuns } from "./quick";
 import { QuickCue } from "./QuickCue";
 import { RunStrip } from "./RunStrip";
+import { FreshStrip } from "./FreshStrip";
 import { isSlashDraft, runSlash, type SlashContext } from "./slash";
 import { ComposerPopup, useSlashPalette } from "./SlashPalette";
 import { useRamblerDictation } from "@/features/dictation/useRamblerDictation";
+import { rememberTerms } from "@/features/dictation/vocabulary";
 import { PasteChips, PasteMenu } from "./PasteChips";
 import { hostKeepsSecrets } from "../secrets/secrets";
 import { usePasteAttach } from "./usePasteAttach";
 import { useUndoHistory } from "./useUndoHistory";
 import { UploadChips } from "./UploadChips";
+import { ReplyStrip, replyKey } from "@/features/replies/ReplyStrip";
+import { useComposerRefs } from "@/features/refs/ComposerRefs";
+import { useAgentRefScope } from "@/features/refs/scope";
 
 /**
  * First-use caption while the agent works (mounted only then, so idle sessions don't use up its
@@ -54,17 +60,18 @@ function StatusPill({ agentKey }: { agentKey: string }) {
   const ctx = meta?.context ?? agent?.omp?.context;
   const cost = meta?.cost ?? agent?.omp?.cost;
   const todos = meta?.todos.length ? todoCounts(meta.todos) : agent?.omp?.todos;
+  const pct = ctx && contextPct(ctx);
   return (
     <button
       type="button"
       onClick={() => useSessionUi.getState().setSheet(agentKey, true)}
-      aria-label={`Inspector: context ${ctx ? `${Math.round(ctx.pct)}% used` : "unknown"}${cost ? `, ${formatUsd(cost.usd)} spent` : ""}${todos?.total ? `, ${todos.done} of ${todos.total} todos done` : ""}`}
+      aria-label={`Inspector: context ${ctx ? (pct != null ? `${Math.round(pct)}% used` : `${contextLabel(ctx)} tokens`) : "unknown"}${cost ? `, ${formatUsd(cost.usd)} spent` : ""}${todos?.total ? `, ${todos.done} of ${todos.total} todos done` : ""}`}
       className="pressable focus-ring block h-8 min-w-0 overflow-hidden rounded-full text-left text-[11px] leading-8 font-bold whitespace-normal text-ink-2 tabular"
     >
       {/* py: Manrope's 15px content area at 11px + 2 × 8.5px = the 32px row */}
       <span className="box-decoration-clone rounded-full bg-ink/[0.05] px-2.5 py-[8.5px] shadow-hairline">
-        <span data-status={ctx && ctx.pct >= 85 ? "error" : ctx && ctx.pct >= 65 ? "needs-you" : undefined} className={cn("whitespace-nowrap", ctx && ctx.pct >= 65 && "st-text")}>
-          ctx {ctx ? `${Math.round(ctx.pct)}%` : "—"}
+        <span data-status={pct != null && pct >= 85 ? "error" : pct != null && pct >= 65 ? "needs-you" : undefined} className={cn("whitespace-nowrap", pct != null && pct >= 65 && "st-text")}>
+          ctx {ctx ? contextLabel(ctx) : "—"}
         </span>
         {todos?.total ? (
           <>
@@ -121,6 +128,8 @@ export function Composer({ agentKey, mobile = false, className, autoFocus = fals
   const [viewing, setViewing] = useState<number | null>(null);
   const [sel, setSel] = useState(0);
   const [dragging, setDragging] = useState(false);
+  /** The text box has focus: `1`–`9` send a suggested reply while it is empty (their badges show). */
+  const [focused, setFocused] = useState(false);
   const [sending, run] = usePending();
   /** A send waiting for its files to finish uploading. */
   const [waitingUploads, setWaitingUploads] = useState(false);
@@ -184,7 +193,9 @@ export function Composer({ agentKey, mobile = false, className, autoFocus = fals
       ? resuming
         ? "Resuming…"
         : null
-      : agent.omp?.link !== "live"
+      : agent.omp?.fresh?.restartingSince !== undefined
+        ? "Wait until it is back"
+        : agent.omp?.link !== "live"
         ? "Not connected to this session"
         : !caps
           ? "Loading session…"
@@ -200,6 +211,8 @@ export function Composer({ agentKey, mobile = false, className, autoFocus = fals
   const ramble = useRamblerDictation({
     hostId,
     about: [agent?.repo && `Repository: ${agent.repo}`, agent?.title && `Agent task: ${agent.title}`].filter(Boolean).join("\n"),
+    // Its flock vocabulary biases the speech recognizer and goes to Rambler (agent, files, identifiers, its work).
+    target: { hostId, agentId },
     text,
     setText,
     field: ta,
@@ -250,9 +263,16 @@ export function Composer({ agentKey, mobile = false, className, autoFocus = fals
     run: (command) => void run(runSlash(slashCtx, command)),
     unavailable: (c) => c.mode === "native" && c.cap != null && meta != null && !meta.caps[c.cap],
   });
+  // What the text box shows: the draft, and what dictation hears meanwhile.
+  const shownText = dictation.listening && dictation.interim ? `${text}${text && !text.endsWith(" ") ? " " : ""}${dictation.interim}` : text;
+  // `#12` / `!7` in the agent's repository: chips under the text, their cards, and the `#` picker (features/refs).
+  const refScope = useAgentRefScope(agentKey);
+  const refs = useComposerRefs({ scope: refScope, text: shownText, ta, setText, mobile, message: true });
 
   const updatePopup = (value: string, caret: number) => {
-    if (palette.update(value, caret)) {
+    const slash = palette.update(value, caret);
+    if (slash) refs.picker.close();
+    if (slash || refs.picker.update(value, caret)) {
       searchSeq.current++;
       setPopup(null);
       return;
@@ -418,6 +438,8 @@ export function Composer({ agentKey, mobile = false, className, autoFocus = fals
       if (agent?.parked) markResuming(agentKey, true);
       // Only what was sent: anything typed or attached while sending stays in the draft.
       takeSent();
+      // Its identifiers join the dictation vocabulary of this device (Rambler's "typed lately").
+      rememberTerms(prompt);
       setImages((cur) => cur.filter((i) => !sentImages.includes(i)));
       // Sent: off the draft, their files stay on the host for the agent.
       detachDraftUploads(draftKey, sentUploads);
@@ -452,6 +474,7 @@ export function Composer({ agentKey, mobile = false, className, autoFocus = fals
     if (undo.onKeyDown(e)) return;
     if (paste.onKeyDown(e)) return;
     if (palette.onKeyDown(e)) return;
+    if (refs.picker.onKeyDown(e)) return;
     const items = popup?.items ?? [];
     if (popup && items.length > 0) {
       if (e.key === "ArrowDown") {
@@ -470,6 +493,11 @@ export function Composer({ agentKey, mobile = false, className, autoFocus = fals
         if (p) pickMention(p);
         return;
       }
+    }
+    // An empty desktop composer: `1`–`9` send the agent's suggested replies (§6.31), nothing else types.
+    if (!mobile && !e.ctrlKey && !e.metaKey && !e.altKey && !e.shiftKey && !text && images.length === 0 && uploads.length === 0 && replyKey(agent, e.key)) {
+      e.preventDefault();
+      return;
     }
     if (e.key === "Escape") {
       if (popup) {
@@ -523,7 +551,13 @@ export function Composer({ agentKey, mobile = false, className, autoFocus = fals
     ? disabledReason
     : agent?.parked
       ? "Message it to resume the session"
-      : agent?.needs
+      : agent?.replies
+        ? agent.replies.ask.options.length === 0
+          ? "Answer its question…"
+          : mobile
+            ? "Tap a reply above, or write your own…"
+            : `Pick a reply above (${agent.replies.ask.options.length === 1 ? "1" : `1–${Math.min(agent.replies.ask.options.length, 9)}`}), or write your own…`
+        : agent?.needs
         ? "Answer above, or steer…"
         : working
           ? mobile
@@ -550,6 +584,7 @@ export function Composer({ agentKey, mobile = false, className, autoFocus = fals
       <AnimatePresence>
         {!paste.menu &&
           (palette.element ??
+            refs.picker.element ??
             (popup && (
               <ComposerPopup
                 key="mention"
@@ -610,7 +645,18 @@ export function Composer({ agentKey, mobile = false, className, autoFocus = fals
           requestAnimationFrame(() => ta.current?.focus());
         }}
       />
+      <FeedbackStrip
+        hostId={hostId}
+        agentId={agentId}
+        agentKey={agentKey}
+        onEdit={(t) => {
+          setText((cur) => (cur.trim() ? `${t}\n\n${cur}` : t));
+          requestAnimationFrame(() => ta.current?.focus());
+        }}
+      />
       <RunStrip agentKey={agentKey} />
+      <FreshStrip agentKey={agentKey} />
+      <ReplyStrip agentKey={agentKey} mobile={mobile} numbered={!mobile && focused && !text && images.length === 0 && uploads.length === 0} />
 
       {ramble.panel}
       {working && !disabledReason && !quick && <SteerHint doneRef={steerDone} />}
@@ -655,7 +701,25 @@ export function Composer({ agentKey, mobile = false, className, autoFocus = fals
         />
         <Textarea
           ref={ta}
-          value={dictation.listening && dictation.interim ? `${text}${text && !text.endsWith(" ") ? " " : ""}${dictation.interim}` : text}
+          value={shownText}
+          backdrop={
+            <>
+              {refs.backdrop}
+              {ramble.marks.backdrop}
+            </>
+          }
+          onPointerMove={(e) => {
+            refs.pointer.onPointerMove(e);
+            ramble.marks.pointer.onPointerMove(e);
+          }}
+          onPointerLeave={() => {
+            refs.pointer.onPointerLeave();
+            ramble.marks.pointer.onPointerLeave();
+          }}
+          onPointerUp={(e) => {
+            refs.pointer.onPointerUp(e);
+            ramble.marks.pointer.onPointerUp(e);
+          }}
           onChange={(e) => {
             const r = paste.change(e.target.value, e.target.selectionStart ?? e.target.value.length, (e.nativeEvent as InputEvent).isComposing === true);
             updatePopup(r.text, r.caret);
@@ -664,14 +728,17 @@ export function Composer({ agentKey, mobile = false, className, autoFocus = fals
             const el = e.currentTarget;
             undo.onSelect(el);
             paste.onSelect(el);
-            if (popup?.kind === "mention" || el.value.includes("@")) updatePopup(el.value, el.selectionStart ?? el.value.length);
+            if (popup?.kind === "mention" || refs.picker.open || el.value.includes("@") || el.value.includes("#")) updatePopup(el.value, el.selectionStart ?? el.value.length);
           }}
           onCopy={(e) => paste.onCopy(e)}
           onCut={(e) => paste.onCopy(e, true)}
+          onFocus={() => setFocused(true)}
           onBlur={() =>
             window.setTimeout(() => {
+              setFocused(document.activeElement === ta.current);
               setPopup(null);
               palette.close();
+              refs.picker.close();
               // Clicked elsewhere: omp's menu keeps the paste inline, a chip's menu closes.
               if (document.activeElement !== ta.current) paste.close();
             }, 120)

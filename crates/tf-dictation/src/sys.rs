@@ -268,6 +268,9 @@ unsafe extern "C" {
     pub fn SherpaOnnxCreateOfflineRecognizer(config: *const OfflineRecognizerConfig) -> *const OfflineRecognizer;
     pub fn SherpaOnnxDestroyOfflineRecognizer(recognizer: *const OfflineRecognizer);
     pub fn SherpaOnnxCreateOfflineStream(recognizer: *const OfflineRecognizer) -> *const OfflineStream;
+    /// `hotwords`: phrases separated by `/` (encoded with the recognizer's `modeling_unit` and
+    /// `bpe_vocab`); only for a recognizer created with `modified_beam_search` and both set.
+    pub fn SherpaOnnxCreateOfflineStreamWithHotwords(recognizer: *const OfflineRecognizer, hotwords: *const c_char) -> *const OfflineStream;
     pub fn SherpaOnnxDestroyOfflineStream(stream: *const OfflineStream);
     pub fn SherpaOnnxAcceptWaveformOffline(stream: *const OfflineStream, sample_rate: i32, samples: *const c_float, n: i32);
     pub fn SherpaOnnxOfflineStreamSetOption(stream: *const OfflineStream, key: *const c_char, value: *const c_char);

@@ -17,6 +17,7 @@
 pub mod audio;
 pub mod catalog;
 mod error;
+pub mod hotwords;
 pub mod mic;
 mod record;
 pub mod segment;
@@ -114,12 +115,22 @@ impl<K, V> OneLoaded<K, V> {
     }
 
     /// The value for `key`: the loaded one, else `load`'s once a load in progress ended.
+    #[cfg(test)]
     fn get<E>(&self, key: K, load: impl FnOnce() -> Result<V, E>) -> Result<Arc<V>, E>
     where
         K: PartialEq,
     {
+        self.get_or(key, |_, _| false, load)
+    }
+
+    /// [`Self::get`], or the loaded value when `serves(loaded, key)` says it does instead (a
+    /// recognizer that takes hotwords decodes without them too: loading another would cost seconds).
+    fn get_or<E>(&self, key: K, serves: impl Fn(&K, &K) -> bool, load: impl FnOnce() -> Result<V, E>) -> Result<Arc<V>, E>
+    where
+        K: PartialEq,
+    {
         let mut slot = self.settled();
-        if let Some(h) = slot.held.as_mut().filter(|h| h.key == key) {
+        if let Some(h) = slot.held.as_mut().filter(|h| h.key == key || serves(&h.key, &key)) {
             h.used = Instant::now();
             return Ok(Arc::clone(&h.value));
         }
@@ -161,20 +172,40 @@ impl<K, V> Drop for LoadEnded<'_, K, V> {
     }
 }
 
+/// The loaded recognizer's key: model, language, and whether it takes hotwords.
 #[cfg(feature = "engine")]
-static LOADED: OneLoaded<(String, Option<String>), engine::Recognizer> = OneLoaded::new();
+type Loaded = (String, Option<String>, bool);
 
-/// The recognizer for `model` and `language`, loaded once and shared.
 #[cfg(feature = "engine")]
-fn recognizer(store: &store::Store, model: &'static catalog::Model, language: Option<&str>) -> Result<Arc<engine::Recognizer>, VoiceError> {
-    let rec = LOADED.get((model.id.to_owned(), language.map(str::to_owned)), || {
+static LOADED: OneLoaded<Loaded, engine::Recognizer> = OneLoaded::new();
+
+/// How a recognizer that takes hotwords searches (Parakeet TDT 0.6B v3, measured:
+/// docs/architecture.md §6.16 "Hotwords").
+#[cfg(feature = "engine")]
+const HOTWORD_SEARCH: engine::Search = engine::Search::Hotwords { paths: 4, score: 1.5 };
+
+/// The recognizer for `model` and `language`, loaded once and shared. `hotwords`: one that takes
+/// them (the model's vocabulary is installed); without, the loaded one for the model and language
+/// whichever it is (its beam search costs ~15 % more than greedy search, a reload seconds), else
+/// a greedy one.
+#[cfg(feature = "engine")]
+fn recognizer(store: &store::Store, model: &'static catalog::Model, language: Option<&str>, hotwords: bool) -> Result<Arc<engine::Recognizer>, VoiceError> {
+    let hotwords = hotwords && store.vocab_path(model).is_some();
+    let rec = LOADED.get_or((model.id.to_owned(), language.map(str::to_owned), hotwords), serves, || {
         let t0 = Instant::now();
-        let rec = engine::Recognizer::load(model, &store.model_dir(model), language, threads())?;
-        log::info!("tf-dictation: loaded {} ({language:?}) in {} ms", model.id, t0.elapsed().as_millis());
+        let search = if hotwords { HOTWORD_SEARCH } else { engine::Search::Greedy };
+        let rec = engine::Recognizer::load(model, &store.model_dir(model), language, threads(), search)?;
+        log::info!("tf-dictation: loaded {} ({language:?}, {search:?}) in {} ms", model.id, t0.elapsed().as_millis());
         Ok(rec)
     })?;
     start_janitor();
     Ok(rec)
+}
+
+/// A loaded recognizer that takes hotwords serves a decode without them.
+#[cfg(any(feature = "engine", test))]
+fn serves<M: PartialEq, L: PartialEq>(loaded: &(M, L, bool), wanted: &(M, L, bool)) -> bool {
+    loaded.0 == wanted.0 && loaded.1 == wanted.1 && loaded.2 && !wanted.2
 }
 
 /// Frees the loaded model once it has been unused for [`KEEP_LOADED`].
@@ -185,7 +216,7 @@ fn start_janitor() {
         let _ = std::thread::Builder::new().name("tf-dictation-janitor".into()).spawn(|| {
             loop {
                 std::thread::sleep(Duration::from_secs(30));
-                if let Some((id, _)) = LOADED.unload_unused(KEEP_LOADED) {
+                if let Some((id, _, _)) = LOADED.unload_unused(KEEP_LOADED) {
                     log::info!("tf-dictation: unloaded {id} (unused)");
                 }
             }
@@ -197,7 +228,7 @@ fn start_janitor() {
 /// progress.
 pub fn unload(model_id: &str) {
     #[cfg(feature = "engine")]
-    LOADED.unload(|(id, _)| id == model_id);
+    LOADED.unload(|(id, _, _)| id == model_id);
     #[cfg(not(feature = "engine"))]
     let _ = model_id;
 }
@@ -305,6 +336,30 @@ mod tests {
         assert!(canary.upgrade().is_none(), "freed before the other model loaded");
         assert_eq!(one.get("moonshine", || Err(VoiceError::Model("broken".into()))), Err(VoiceError::Model("broken".into())));
         assert_eq!(*ask(&one, &loads, "moonshine", None).join().unwrap().unwrap(), "moonshine");
+    }
+
+    /// A dictation with hotwords loads the recognizer that takes them in place of the greedy one;
+    /// a dictation or transcription without them then uses that one rather than loading the
+    /// model again (seconds, and a second copy in memory while the other is still held).
+    #[test]
+    fn a_recognizer_for_hotwords_serves_decodes_without_them() {
+        let one: OneLoaded<(&str, Option<&str>, bool), String> = OneLoaded::new();
+        let loads = AtomicUsize::new(0);
+        let get = |key: (&'static str, Option<&'static str>, bool)| {
+            one.get_or(key, serves, || {
+                loads.fetch_add(1, Ordering::SeqCst);
+                Ok::<_, VoiceError>(format!("{key:?}"))
+            })
+            .unwrap()
+        };
+        let greedy = get(("parakeet", None, false));
+        let biased = get(("parakeet", None, true));
+        assert_ne!(greedy, biased, "hotwords need the recognizer that takes them");
+        assert!(Arc::ptr_eq(&get(("parakeet", None, false)), &biased), "no reload without hotwords");
+        assert_eq!(loads.load(Ordering::SeqCst), 2);
+        // Another language or model is another recognizer.
+        assert_ne!(*get(("parakeet", Some("de"), false)), *biased);
+        assert_eq!(loads.load(Ordering::SeqCst), 3);
     }
 
     /// First uses of the voice activity model at the same time (a dictation start and a
