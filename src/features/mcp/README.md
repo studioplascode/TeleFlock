@@ -85,10 +85,42 @@ strip (`OmpAreaNav`), host card, palette, More, Settings (UxPolish).
   (tf-hostd doesn't list them either). Test sends `previousName` only when editing: hostd fills
   masked values from that saved server alone and refuses the mask in a new server's draft.
 
+## Fixing a failed call in the session (`FixStrip.tsx`, `fix.ts`, `fixStore.ts`)
+
+A failed MCP call's tool card (`ToolItem.mcp` / `ToolCommand.mcp`, hosts ≥ 0.10.0) shows one line,
+`github MCP · signed out`, and the fixes that apply: Sign in (this page's `SignInPanel` in a sheet),
+Test (`mcp.test`, outcome inline), Reload MCP in this session (`mcp.reloadSession`, labelled
+`keeps cache` / `may break cache`), Open server (this page at the session's folder, the row opened
+and lit through `useMcpPrefs.focusServer`; the folder's list is read again when the cards come
+back). The fixes show from the first frame, disabled while the folder's list is on its way, so the
+row keeps its height (`session/transcript/estimate.ts` sizes it the same way). After a fix, the
+newest card of the server in the session's own transcript offers "Tell the agent to retry" (one
+follow-up, `retryMessage`; `retryOffer` decides how): after a reload still waiting for the turn it
+goes with that reload (`mcp.reloadSession {followUp}`), a call that may already have run asks the
+agent to check first, and an omp older than 19.6 restarts onto the host's newer omp before it
+(it reads a sign-in only when it starts). A retry that goes with a waiting reload is held by
+tf-hostd: the composer's Queued strip shows it last, as "after reload", with a cancel
+(`agent.dequeue {afterReload}`), and Stop, Mark done, another message or 15 minutes drop it (the
+reload itself still runs). The card follows it (`heldRetry`): "retries after the reload" while it
+waits, "asked the agent to retry" once its row is in the transcript, the button again once it was
+dropped. Several failures of one server in one turn put their fixes on the newest card (a tool error
+joins none); a fix updates every card of that server in the session, and a sign-in or a connected
+Test also the host's other loaded sessions whose folders load the same definition (file, scope and
+definition, shadowing honoured; unknown folders keep their own fixes). A sign-in made elsewhere (the
+MCP page, another device) counts only when TeleFlock completed it: tf-hostd announces each one in
+`HostInfo.mcpSignIns` (server, file and scope, time), and it fixes the signed-out calls made before
+it in the sessions whose folders load that definition (`loadsSignedIn`). A server's `signedIn`
+turning true in a later list counts for nothing: an `auth` block written into the config says that.
+A bash call whose output omp kept only in part (`details.meta.truncation`, a spill) gets no class
+for its MCP commands: a plain tool error pointing at Raw error. omp's raw error stays under a fold.
+Architecture §3.15 "Failed calls", §6.38.
+
 ## Demo (`src/core/demo/mcp.ts`)
 
 forge: context7 (connected), github (OAuth app, sign-in needed), filesystem (14 tools), postgres
-(`spawn uvx ENOENT`), sentry (signed in), sequential-thinking (still starting on the first check),
+(`spawn uvx ENOENT`), sentry (signed in), figma (Figma's Dev Mode server on 127.0.0.1:3845,
+connected; the `pricing` agent's call failed while it was down, `src/core/demo/mcpFailures.ts`),
+sequential-thinking (still starting on the first check),
 a project server for `~/code/teleflock`, and imports from Claude Code (linear, off) and Cursor
 (playwright, skipped; context7, hidden by omp's). Validation, masking, rename, user-level lists,
 checks on the demo clock, reload counts from the live omp agents, scripted

@@ -1423,6 +1423,7 @@ fn empty_queue() -> QueueInfo {
     QueueInfo {
         steering: Vec::new(),
         follow_up: Vec::new(),
+        after_reload: None,
     }
 }
 

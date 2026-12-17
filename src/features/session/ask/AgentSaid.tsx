@@ -51,6 +51,8 @@ export function AgentSaid({ text, variant, sunset = false, lines, imageSrc, clas
     check();
     const ro = new ResizeObserver(check);
     ro.observe(el);
+    // The text grows in the capped box without resizing it (a text zoom, an image arriving).
+    if (el.firstElementChild) ro.observe(el.firstElementChild);
     return () => ro.disconnect();
   }, [open, text]);
   const sun = sunset || variant === "ask";
@@ -80,7 +82,7 @@ export function AgentSaid({ text, variant, sunset = false, lines, imageSrc, clas
           }}
           onPointerDown={(e) => e.stopPropagation()}
           onKeyDown={(e) => e.stopPropagation()}
-          className={cn("focus-ring mt-0.5 inline-flex items-center gap-1 rounded-xs text-[11px] font-bold", sun ? "text-ink hover:underline" : "text-accent-hi hover:text-ink")}
+          className={cn("focus-ring relative mt-0.5 inline-flex touch-hit items-center gap-1 rounded-xs text-[11px] font-bold", sun ? "text-ink hover:underline" : "text-accent-hi hover:text-ink")}
         >
           <ChevronDown className={cn("size-3 transition-transform", open && "rotate-180")} aria-hidden />
           {open ? "Show less" : "Show more"}

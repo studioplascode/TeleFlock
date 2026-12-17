@@ -8,7 +8,8 @@
 #      kept in dist-release/logs/<step>.log. Platforms whose packages can be reused (below) are
 #      not built.
 #   2. verifies every package: checksums, updater signatures against tauri.conf.json's key and
-#      this version, the APK's signing certificate and that arm64-v8a is its only ABI
+#      this version, the APK's signing certificate, that arm64-v8a is its only ABI and that it
+#      holds every native library (the app's, libtf_tailnet, the speech engine's two)
 #   3. writes dist-release/latest.json (Tauri static update manifest: Windows, AppImage, .deb)
 #   4. gh release create v<version> with every package, its .sig / .sha256, and latest.json
 # and prints the wall-clock time of every step when it exits.
@@ -304,12 +305,22 @@ CERTS="$("$APKSIGNER" verify --print-certs "$OUT/$APK")" || die "apksigner rejec
 [ "$(grep -c 'certificate SHA-256 digest' <<<"$CERTS")" = 1 ] &&
   grep -q "certificate SHA-256 digest: $APK_CERT_SHA256\$" <<<"$CERTS" ||
   die "$APK is not signed (only) by the release certificate $APK_CERT_SHA256: $(grep 'SHA-256' <<<"$CERTS")"
-# arm64 phones only: the app's library for arm64-v8a, nothing for another ABI.
+# arm64 phones only: every native library for arm64-v8a, nothing for another ABI. The speech
+# engine's two are opened at the first dictation with a speech model: an APK without them still
+# starts, so only this check would notice (keep in sync with scripts/build-android.sh).
 APK_LIBS="$(unzip -Z1 "$OUT/$APK" | grep '^lib/' || true)"
-grep -qx 'lib/arm64-v8a/libteleflock_lib.so' <<<"$APK_LIBS" && ! grep -qv '^lib/arm64-v8a/' <<<"$APK_LIBS" ||
-  die "$APK must hold lib/arm64-v8a/libteleflock_lib.so and no other ABI, it has: $(echo $APK_LIBS)"
-TOOK[verify]=$((SECONDS - VERIFY_STARTED)) NOTE[verify]="checksums, updater signatures, APK certificate + ABI"
-log "verified: checksums, updater signatures (key + version $VERSION), APK certificate, APK ABI arm64-v8a"
+for lib in libteleflock_lib.so libtf_tailnet.so libsherpa-onnx-c-api.so libonnxruntime.so; do
+  grep -qx "lib/arm64-v8a/$lib" <<<"$APK_LIBS" || die "$APK must hold lib/arm64-v8a/$lib, it has: $(echo $APK_LIBS)"
+done
+! grep -qv '^lib/arm64-v8a/' <<<"$APK_LIBS" || die "$APK must hold no ABI but arm64-v8a, it has: $(echo $APK_LIBS)"
+# The speech engine's libraries are the pinned build (crates/tf-dictation/android-engine.sha256).
+ENGINE_LIBS="$(mktemp -d)"
+unzip -q "$OUT/$APK" 'lib/arm64-v8a/libsherpa-onnx-c-api.so' 'lib/arm64-v8a/libonnxruntime.so' -d "$ENGINE_LIBS"
+(cd "$ENGINE_LIBS/lib/arm64-v8a" && sha256sum --quiet -c "$ROOT/crates/tf-dictation/android-engine.sha256") ||
+  { rm -rf "$ENGINE_LIBS"; die "$APK's speech engine libraries are not the pinned build (crates/tf-dictation/android-engine.sha256)"; }
+rm -rf "$ENGINE_LIBS"
+TOOK[verify]=$((SECONDS - VERIFY_STARTED)) NOTE[verify]="checksums, updater signatures, APK certificate, ABI + libraries"
+log "verified: checksums, updater signatures (key + version $VERSION), APK certificate, APK ABI arm64-v8a with its four libraries, the engine's pinned"
 
 # ── latest.json (read by tauri-plugin-updater on Windows and Linux) ────────────────────────────
 NOTES="TeleFlock $TAG"

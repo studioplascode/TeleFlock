@@ -90,8 +90,8 @@ export function HostBadge({ hostId, className }: { hostId: string; className?: s
           }}
           className={cn(
             "focus-ring relative inline-flex max-w-full min-w-0 shrink-0 items-center gap-1 rounded-xs bg-ink/6 py-px pr-1.5 pl-1 text-2xs font-bold text-ink-2 hover:bg-ink/10",
-            // a 24 px tap target around the 18 px chip, without growing the header
-            "before:absolute before:-inset-x-1 before:-inset-y-1.5 before:content-['']",
+            // a 24 px tap target around the 18 px chip, without growing the header; 32 px on touch screens
+            "before:absolute before:-inset-x-1 before:-inset-y-1.5 before:content-[''] touch-hit-tight",
             className,
           )}
         >

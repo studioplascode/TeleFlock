@@ -63,7 +63,7 @@ export function MoreView() {
         <motion.section {...fadeRise} aria-label="Hosts">
           <div className="flex items-center justify-between gap-1 px-1 pb-1">
             <h2 className="kicker">Hosts</h2>
-            <span className="flex items-center gap-1">
+            <span className="flex touch-hit-cluster items-center gap-1">
               <IconButton label="Add host" size="sm" onClick={() => openDialog({ kind: "hostEditor" })}>
                 <Plus />
               </IconButton>

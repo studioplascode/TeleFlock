@@ -5,6 +5,7 @@ import { answerDraftKey, openSession, parseAgentKey, useAgent, useCore, useDraft
 import type { Answer, NeedsOption } from "@/core/gen";
 import { AnimatePresence, Kbd, Spinner, cn, popIn, spring } from "@/design";
 import { useRamblerDictation } from "@/features/dictation/useRamblerDictation";
+import { lessonFor } from "@/features/dictation/dictionaryLedger";
 import { FormActions, type OptionSkin, OptionTile, SkipButton, isTyping } from "@/features/inbox/AnswerParts";
 import { formControls, needsOptions, optionAnswer, otherAnswer, skipOffered, stepLabel } from "@/features/inbox/answers";
 import { useHostsBrowser } from "@/features/browser/RequestCard";
@@ -98,7 +99,8 @@ function QuickAnswerControls({
   // Per request (cards outlive their questions); null = untouched: the "Other…" field shows on its own when a typed answer is waiting
   const [otherState, setOtherState] = useState<{ requestId: string; open: boolean } | null>(null);
   const otherOpen = otherState?.requestId === requestId ? otherState.open : null;
-  const [otherText, setOtherText, clearOther] = useDraft(answerDraftKey(agentKey, requestId, "other"), earlier.length === 0 ? (step?.text ?? "") : "");
+  const otherKey = answerDraftKey(agentKey, requestId, "other");
+  const [otherText, setOtherText, clearOther] = useDraft(otherKey, earlier.length === 0 ? (step?.text ?? "") : "");
   const [pickState, setPickState] = useState<{ requestId: string; ids: string[] } | null>(null);
   const picked = pickState?.requestId === requestId ? pickState.ids : needs?.multi ? earlier : [];
   const otherRef = useRef<HTMLInputElement>(null);
@@ -113,6 +115,8 @@ function QuickAnswerControls({
     field: otherRef,
     mobile,
     ...(appearance === "hero" ? { tone: "sun" as const } : {}),
+    // What dictation puts in is remembered with the draft, so the answer learns the person's corrections (Your words).
+    box: otherKey,
   });
   const dictation = ramble.dictation;
   // a HUD card sliding out keeps its props; only the one on screen takes number keys
@@ -132,8 +136,9 @@ function QuickAnswerControls({
   const busy = pending !== null;
   const answered = sent !== null && sent.requestId === requestId;
 
-  const send = async (label: string, answer: Partial<Answer>) => {
-    if (!live || busy) return;
+  /** Answers the request; true once it was delivered. */
+  const send = async (label: string, answer: Partial<Answer>): Promise<boolean> => {
+    if (!live || busy) return false;
     setPending(label);
     try {
       await answerAgent(agentKey, requestId, { choices: [], cancel: false, chat: false, ...answer });
@@ -141,8 +146,10 @@ function QuickAnswerControls({
       clearOther();
       clearText();
       if (!answer.back) onAnswered?.();
+      return true;
     } catch {
       // answerAgent already toasted the error; keep the controls so the user can retry.
+      return false;
     } finally {
       setPending(null);
     }
@@ -269,7 +276,12 @@ function QuickAnswerControls({
   const submitOther = (e: FormEvent) => {
     e.preventDefault();
     const answer = otherAnswer(otherText);
-    if (answer.text) void send(answer.text, answer);
+    if (!answer.text) return;
+    // What the person corrected in dictated words joins their words (Your words) once the answer is delivered.
+    const lesson = lessonFor(otherKey, otherText);
+    void send(answer.text, answer).then((ok) => {
+      if (ok) lesson();
+    });
   };
 
   const otherTile = needs.allowOther && !showOther && (

@@ -1,28 +1,9 @@
-import { afterAll, beforeAll, beforeEach, describe, expect, test } from "bun:test";
-import type * as WhatsNew from "./releaseNotes";
+import { beforeEach, describe, expect, test } from "bun:test";
+import { memoryLocalStorage } from "@/core/test/memoryLocalStorage";
+import * as m from "./releaseNotes";
 
-// The record persists to `window.localStorage`, which bun doesn't provide: an in-memory stand-in,
-// installed before the store module loads (it hydrates at load).
-const mem: Record<string, string> = {};
-const globals = globalThis as unknown as { window?: unknown };
-let m: typeof WhatsNew;
-beforeAll(async () => {
-  const localStorage = {
-    getItem: (k: string) => mem[k] ?? null,
-    setItem: (k: string, v: string) => {
-      mem[k] = v;
-    },
-    removeItem: (k: string) => {
-      delete mem[k];
-    },
-  };
-  globals.window = { localStorage };
-  // Dynamic: the store hydrates from localStorage at module load, so it loads after the stub.
-  m = await import("./releaseNotes");
-});
-afterAll(() => {
-  delete globals.window;
-});
+// The record persists to localStorage (looked up at each call), which bun doesn't provide.
+const mem = memoryLocalStorage();
 
 const v = (s: string) => {
   const p = m.parseVersion(s);
@@ -31,7 +12,7 @@ const v = (s: string) => {
 };
 const sorted = (versions: string[]) => [...versions].sort((a, b) => m.compareVersions(v(a), v(b)));
 
-const note = (version: string, over: Partial<WhatsNew.ReleaseNote> = {}): WhatsNew.ReleaseNote => ({
+const note = (version: string, over: Partial<m.ReleaseNote> = {}): m.ReleaseNote => ({
   version,
   tag: `v${version}`,
   name: `TeleFlock ${version}`,
@@ -120,7 +101,7 @@ describe("the per-device record", () => {
   beforeEach(() => m.whatsNewTesting.reset());
 
   /** A fetcher that counts its requests and answers `releases` (or fails). */
-  const fetcher = (releases: WhatsNew.ReleaseNote[] | Error) => {
+  const fetcher = (releases: m.ReleaseNote[] | Error) => {
     const calls = { n: 0 };
     return {
       calls,
@@ -284,8 +265,8 @@ describe("the per-device record", () => {
   });
 
   test("closing while it loads stays closed", async () => {
-    let answer!: (r: WhatsNew.ReleaseNote[]) => void;
-    const slow = new Promise<WhatsNew.ReleaseNote[]>((r) => {
+    let answer!: (r: m.ReleaseNote[]) => void;
+    const slow = new Promise<m.ReleaseNote[]>((r) => {
       answer = r;
     });
     const open = m.openWhatsNew("0.9.0", () => slow);

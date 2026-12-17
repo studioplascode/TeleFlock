@@ -106,6 +106,12 @@ wire_enum! {
     pub enum PresentKind { Html, Markdown, Svg, Image, Code, Csv, Json, Text, Pdf, Audio, Video, Mermaid, File }
 }
 
+wire_enum! {
+    /// Who presented a document (`PresentedArtifact.presenter`): the session's agent, or one of its
+    /// subagents. A page's form answers say which (architecture §3.32 "Forms").
+    pub enum Presenter { Main, Subagent }
+}
+
 wire_struct! {
     /// A document the agent showed the user with the bridge's `present` tool (bridge ≥ 2.3.0,
     /// architecture §3.32): an immutable snapshot in the session's `local://` root,
@@ -131,6 +137,11 @@ wire_struct! {
         pub source: Option<String>,
         /// Files copied into `presented/<slug>-v<version>.files/`.
         pub assets: u32,
+        /// Who presented it, as the bridge recorded it when it did (bridge ≥ 2.10.0; absent from
+        /// older bridges and an omp that doesn't say).
+        pub presenter: Option<Presenter>,
+        /// The presenting subagent's agent id (as `Subagent.name` names it), with `presenter` `subagent`.
+        pub by: Option<String>,
     }
 }
 

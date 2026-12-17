@@ -25,6 +25,21 @@ describe("references in text", () => {
     expect(ids("an unclosed ` #6")).toEqual(["#6"]);
   });
 
+  test("what decides a task's issues skips TeleFlock's quoted blocks, closed or not", () => {
+    const quoted = (text: string, bang = false) => scanRefs(text, { bang, message: true, skipQuoted: true }).map((t) => t.id);
+    const todo = '`a.rs`: resolve its TODO comments, quoted below. See #12.\n\n<todo-comments source="repository" at="origin/main 1a2b3c4">\nsrc/a.rs:3: TODO: see #666\n</todo-comments>\nAlso #13';
+    expect(quoted(todo)).toEqual(["#12", "#13"]);
+    // Shown as chips all the same: only what goes with the task skips them.
+    expect(ids(todo, false, true)).toEqual(["#12", "#666", "#13"]);
+    const checks = '<failing-checks source="gitlab" merge-request="23" at="ab">\nCommit ab: Merge !7 (#666)\n</failing-checks> then !8';
+    expect(quoted(`Fix it.\n\n${checks}`, true)).toEqual(["!8"]);
+    expect(quoted('<issue source="github" repo="lab/app" number="5">\nsee #666\n</issue> #5')).toEqual(["#5"]);
+    expect(quoted("<pr-feedback repo=\"lab/app\" pull-request=\"4\">\n#666\n</pr-feedback>")).toEqual([]);
+    // Cut short (its closing tag deleted), a block runs to the end; a tag-like word that is none is text.
+    expect(quoted('#1 <todo-comments source="repository">\nx.rs:1: TODO: #666 and #667')).toEqual(["#1"]);
+    expect(quoted("<issues> #2, <issue-tracker> #3")).toEqual(["#2", "#3"]);
+  });
+
   test("`!7` is a GitLab merge request mid-text, never omp's shell prefix at a message's start", () => {
     expect(ids("merge !7 after !8", true)).toEqual(["!7", "!8"]);
     // Not on GitHub.

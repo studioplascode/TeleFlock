@@ -1,5 +1,6 @@
 import { create } from "zustand";
-import { persist } from "zustand/middleware";
+import { createJSONStorage, persist } from "zustand/middleware";
+import { deviceStorage } from "@/core/deviceStorage";
 import { hasErrors, inspectThemeCss, withThemeName } from "./css";
 import {
   type CustomTheme,
@@ -108,6 +109,7 @@ export const useThemeStore = create<ThemeStore>()(
     {
       name: THEME_STORAGE_KEY,
       version: 1,
+      storage: createJSONStorage(() => deviceStorage),
       partialize: ({ active, activeCss, custom }) => ({ active, activeCss, custom }),
       merge: (persisted, current) => ({ ...current, ...normalizeThemeData(persisted) }),
     },

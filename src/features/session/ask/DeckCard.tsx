@@ -152,7 +152,7 @@ export function DeckCard({ request, question, card, step, compact, hotkeys, disa
             </button>
           )}
           {step.canSkip && (
-            <button type="button" disabled={busy} onClick={onSkip} className="pressable focus-ring ml-auto inline-flex items-center gap-1.5 rounded-full px-2.5 py-1.5 text-white/85 hover:bg-black/20 hover:text-white disabled:opacity-50" title={hotkeys ? "Leave this card unanswered (S)" : "Leave this card unanswered"}>
+            <button type="button" disabled={busy} onClick={onSkip} className="pressable focus-ring relative touch-hit-tight ml-auto inline-flex items-center gap-1.5 rounded-full px-2.5 py-1.5 text-white/85 hover:bg-black/20 hover:text-white disabled:opacity-50" title={hotkeys ? "Leave this card unanswered (S)" : "Leave this card unanswered"}>
               <SkipForward className="size-3.5" aria-hidden />
               Skip card
             </button>

@@ -1,6 +1,5 @@
-//! On-device speech recognition for TeleFlock: the desktop apps and lab devservers, through the app
-//! core (tf-client feature `voice`; docs/architecture.md §6.16). The Android app keeps the system
-//! speech recognizer and doesn't build this crate.
+//! On-device speech recognition for TeleFlock: the desktop apps, the Android app and lab
+//! devservers, through the app core (tf-client feature `voice`; docs/architecture.md §6.16).
 //!
 //! - [`catalog`]: the models on offer, pinned by commit and sha256; [`store`]: the ones on this
 //!   device under `<data_dir>/dictation/`, downloads (resumable, verified) and the user's choice.
@@ -12,12 +11,17 @@
 //!   timed segments.
 //!
 //! The engine is sherpa-onnx (offline recognizers + Silero VAD) on onnxruntime, prebuilt and
-//! pinned by `build.rs` (feature `engine`).
+//! pinned by `build.rs` (feature `engine`): linked into the desktop apps; the Android app carries
+//! it as shared libraries and opens them at the first use ([`engine_ready`], `load`), so the app
+//! starts whether or not they load, and captures the microphone in Kotlin ([`mic::set_external`]).
 
 pub mod audio;
 pub mod catalog;
 mod error;
 pub mod hotwords;
+// The guard is the Android app's; elsewhere only its tests and `LoadError` are used.
+#[cfg_attr(not(all(feature = "engine", target_os = "android")), allow(dead_code))]
+mod load;
 pub mod mic;
 mod record;
 pub mod segment;
@@ -30,7 +34,6 @@ mod engine;
 #[cfg(feature = "engine")]
 mod sys;
 
-#[cfg(feature = "engine")]
 use std::path::Path;
 #[cfg(any(feature = "engine", test))]
 use std::{
@@ -39,6 +42,7 @@ use std::{
 };
 
 pub use error::VoiceError;
+pub use load::LoadError;
 pub use record::{MicRecorder, Recorded};
 pub use session::{Event, Session, SessionOpts};
 pub use transcribe::{Segment, TranscribeOpts, transcribe};
@@ -57,8 +61,43 @@ pub fn engine_version() -> String {
     String::from("none")
 }
 
+/// Makes sure the speech engine can run, before anything uses it. Desktops link it in. The Android
+/// app opens its libraries here the first time (never at start), behind the guard in
+/// `<store_root>/engine.json` (`load`): a load that failed, or ended the app twice, is not tried
+/// again by this installation of the app.
+pub fn engine_ready(store_root: &Path) -> Result<(), VoiceError> {
+    #[cfg(all(feature = "engine", target_os = "android"))]
+    let ready = load::ready(store_root).map_err(VoiceError::EngineUnavailable);
+    #[cfg(all(feature = "engine", not(target_os = "android")))]
+    let ready = {
+        let _ = store_root;
+        Ok(())
+    };
+    #[cfg(not(feature = "engine"))]
+    let ready = {
+        let _ = store_root;
+        Err(VoiceError::NoEngine)
+    };
+    ready
+}
+
+/// Why the engine can't run on this device although the build has it: a load that failed or
+/// ended the app (the Android app). `None` while it is linked in, loaded, or not tried yet; read
+/// without loading anything.
+pub fn engine_unavailable(store_root: &Path) -> Option<LoadError> {
+    #[cfg(all(feature = "engine", target_os = "android"))]
+    let why = load::unavailable(store_root);
+    #[cfg(not(all(feature = "engine", target_os = "android")))]
+    let why = {
+        let _ = store_root;
+        None
+    };
+    why
+}
+
 /// Threads a decode may use: half the cores (the UI and the rest of the app keep the others),
-/// at most 4 (more brought nothing measurable for these models).
+/// at most 4 (more brought nothing measurable for these models). On an 8-core phone that is its
+/// big cores' count (1+3+4, 4+4) or fewer (2+6), never the little ones alone.
 #[cfg(feature = "engine")]
 fn threads() -> usize {
     let cores = std::thread::available_parallelism().map(|n| n.get()).unwrap_or(2);
@@ -190,6 +229,7 @@ const HOTWORD_SEARCH: engine::Search = engine::Search::Hotwords { paths: 4, scor
 /// a greedy one.
 #[cfg(feature = "engine")]
 fn recognizer(store: &store::Store, model: &'static catalog::Model, language: Option<&str>, hotwords: bool) -> Result<Arc<engine::Recognizer>, VoiceError> {
+    engine_ready(store.root())?;
     let hotwords = hotwords && store.vocab_path(model).is_some();
     let rec = LOADED.get_or((model.id.to_owned(), language.map(str::to_owned), hotwords), serves, || {
         let t0 = Instant::now();
@@ -239,6 +279,7 @@ pub fn unload(model_id: &str) {
 #[cfg(feature = "engine")]
 fn vad_model(store: &store::Store) -> Result<std::path::PathBuf, VoiceError> {
     static WRITING: Mutex<()> = Mutex::new(());
+    engine_ready(store.root())?;
     let path = store.root().join("silero_vad.onnx");
     let whole = || std::fs::metadata(&path).is_ok_and(|m| m.len() == engine::SILERO_VAD.len() as u64);
     let _writing = WRITING.lock().unwrap_or_else(|e| e.into_inner());
@@ -259,11 +300,13 @@ fn vad_model(store: &store::Store) -> Result<std::path::PathBuf, VoiceError> {
     Ok(path)
 }
 
-/// The installed model the user chose, and the language to give it.
+/// The installed model the user chose, and the language to give it, once the engine can run
+/// (the Android app opens it here at the first use: before a session opens the microphone).
 #[cfg(feature = "engine")]
 fn chosen(data_dir: &Path, language: Option<&str>, locale: Option<&str>) -> Result<(store::Store, &'static catalog::Model, Option<&'static str>), VoiceError> {
     let store = store::Store::new(data_dir);
     let model = store.selected().ok_or(VoiceError::NoModel)?;
+    engine_ready(store.root())?;
     let prefs = store.prefs();
     let lang = model.language_for(language.unwrap_or(&prefs.language), locale);
     Ok((store, model, lang))

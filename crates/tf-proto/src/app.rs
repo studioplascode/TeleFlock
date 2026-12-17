@@ -26,6 +26,34 @@ wire_enum! {
     pub enum SshAuth { Tailscale, Key, Password }
 }
 
+wire_enum! {
+    /// How Dispatch's Auto mode treats a host of its group ([`HostProfile::preference`], apps ≥
+    /// 0.10.0). Auto keeps the group's hosts that can take a task (the repository, online, the
+    /// daemon's features), ranks them by workload with this as a bias of one and a half running
+    /// agents (`src/core/workload.ts`), and sends the task to the first: the preference decides
+    /// between hosts about as busy, the workload beyond that.
+    /// * `prefer`: gets the group's tasks first.
+    /// * `normal`: by workload alone (kept as absent).
+    /// * `lessOften`: gets tasks when the others are busy.
+    /// * `manualOnly`: never picked by Auto; still a host to pick by hand.
+    ///
+    /// Profiles carry it as [`HostPreferenceValue`], which keeps a value this build does not know.
+    pub enum HostPreference { Prefer, Normal, LessOften, ManualOnly }
+}
+
+/// [`HostProfile::preference`] as written. A value this build does not know (a newer app's: any
+/// JSON, a string or an object alike) is kept verbatim, so loading and saving profiles here never
+/// erases it or fails `hosts.json`, and Auto treats that host as `manualOnly`: it fails closed,
+/// since a newer preference may mean "leave this host alone".
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize, ts_rs::TS)]
+#[serde(untagged)]
+#[ts(export)]
+pub enum HostPreferenceValue {
+    Known(HostPreference),
+    #[ts(type = "unknown")]
+    Unknown(serde_json::Value),
+}
+
 wire_struct! {
     pub struct HostProfile {
         pub id: String,
@@ -55,6 +83,10 @@ wire_struct! {
         /// Host group label (trimmed, non-empty). Hosts sharing a group form a pool that
         /// Dispatch's Auto mode spreads tasks over by their current workload.
         pub group: Option<String>,
+        /// Dispatch's Auto mode and this host (apps ≥ 0.10.0). Absent = `normal`. A known value is
+        /// saved only with a `group`, the only way a host is ever Auto's; any other JSON value (a
+        /// newer app's) is kept as written, group or not ([`HostPreferenceValue`]).
+        pub preference: Option<HostPreferenceValue>,
     }
 }
 

@@ -548,4 +548,43 @@ mod tests {
             assert_eq!(loopback_target(Some(bad)).unwrap_err().code, "invalid_params", "{bad}");
         }
     }
+
+    /// A dev server on the host's IPv6 loopback only (Vite on `localhost` where that is `::1`) is
+    /// reached by a tunnel opened to `::1`; one to `127.0.0.1` reaches whatever answers that address
+    /// on the same port instead (another program, perhaps another user's), and is another tunnel.
+    #[tokio::test]
+    async fn a_tunnel_reaches_the_host_address_it_was_opened_to() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let Ok(v6) = tokio::net::TcpListener::bind(("::1", 0)).await else { return }; // no IPv6 here
+        let port = v6.local_addr().unwrap().port();
+        let Ok(v4) = tokio::net::TcpListener::bind(("127.0.0.1", port)).await else { return }; // taken already
+        for (listener, body) in [(v6, "the agent's dev server"), (v4, "another program")] {
+            tokio::spawn(async move {
+                while let Ok((mut s, _)) = listener.accept().await {
+                    let _ = s.write_all(body.as_bytes()).await;
+                }
+            });
+        }
+        let (rt, _cmd) = crate::conn::HostRt::new("lab".into(), None);
+        *rt.transport.lock().unwrap() = Some(Arc::new(tf_transport::LocalTransport::new(tokio::sync::mpsc::channel(4).0)));
+        let tunnels = Tunnels::default();
+        let open = |remote_host: Option<&str>| {
+            let p = tf_proto::TunnelOpenParams { host_id: "lab".into(), port, remote_host: remote_host.map(str::to_string), local_port: None };
+            tunnels.open(&rt, p, || {})
+        };
+        let read = |info: TunnelInfo| async move {
+            let mut c = tokio::net::TcpStream::connect(("127.0.0.1", info.local_port)).await.unwrap();
+            let mut body = String::new();
+            c.read_to_string(&mut body).await.unwrap();
+            body
+        };
+        let to_v6 = open(Some("[::1]")).await.unwrap();
+        assert_eq!(to_v6.remote_host, "::1");
+        assert_eq!(read(to_v6.clone()).await, "the agent's dev server");
+        let to_v4 = open(None).await.unwrap();
+        assert_eq!(to_v4.remote_host, "127.0.0.1");
+        assert_ne!(to_v4.tunnel_id, to_v6.tunnel_id);
+        assert_eq!(read(to_v4).await, "another program");
+        assert_eq!(open(Some("::1")).await.unwrap().tunnel_id, to_v6.tunnel_id, "the same address reuses its tunnel");
+    }
 }

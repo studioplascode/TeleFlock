@@ -22,7 +22,7 @@ function Chevron({ collapsed, name, bodyId, toggle, className }: { collapsed: bo
         e.stopPropagation();
         toggle();
       }}
-      className={cn("focus-ring grid size-5 shrink-0 place-items-center rounded-sm text-mute hover:text-ink [@media(pointer:coarse)]:size-7", className)}
+      className={cn("focus-ring relative grid size-5 shrink-0 touch-hit-tight place-items-center rounded-sm text-mute hover:text-ink [@media(pointer:coarse)]:size-7", className)}
     >
       <ChevronRight className={cn("size-3.5 transition-transform", !collapsed && "rotate-90")} aria-hidden />
     </button>

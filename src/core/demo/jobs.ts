@@ -3,7 +3,7 @@
  * a test suite in the background (omp's widget counts the tests) and a subagent task, then waits
  * for them; its dev server and omp's shared browser run under omp's daemon (`DemoServices`).
  */
-import type { Agent, Job, JobsSummary, JobsView } from "../gen";
+import type { Agent, DevServer, Job, JobsSummary, JobsView } from "../gen";
 import { apiError } from "../errors";
 import { DemoServices } from "./services";
 
@@ -15,6 +15,8 @@ interface Env {
   agents(): Agent[];
   /** Puts the summary on the agent's card (and marks it for the next patch). */
   setJobs(agentId: string, jobs: JobsSummary | undefined): void;
+  /** Puts the dev servers its session started that listen on its card (`OmpInfo.devServers`). */
+  setDevServers(agentId: string, servers: DevServer[] | undefined): void;
 }
 
 export class DemoJobs {
@@ -22,6 +24,7 @@ export class DemoJobs {
   private started = 0;
   private cancelled = new Map<string, number>();
   private last = "";
+  private lastServers = "";
   private readonly services: DemoServices;
 
   constructor(private readonly env: Env) {
@@ -36,6 +39,13 @@ export class DemoJobs {
       if (!a) return;
       this.agentId = a.id;
       this.started = now;
+    }
+    // Like tf-hostd's dev servers worker (§3.48): what its session started that listens, on its card.
+    const servers = this.services.devServers();
+    const serversKey = JSON.stringify(servers);
+    if (serversKey !== this.lastServers) {
+      this.lastServers = serversKey;
+      this.env.setDevServers(this.agentId, servers.length ? servers : undefined);
     }
     const view = this.view(new Set());
     // Like the bridge: the card counts background commands, not subagents (`task` jobs).

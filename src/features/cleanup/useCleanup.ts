@@ -1,11 +1,16 @@
-import { useCallback, useEffect, useState } from "react";
+import { useCallback, useEffect, useRef, useState } from "react";
 import { core, toApiError, useHosts } from "@/core";
-import type { ApiError, CleanupReport, CleanupStorage, CleanupWorktree, GcCategory } from "@/core/gen";
+import type { ApiError, CleanupPruneLeftover, CleanupPruneRun, CleanupPruneStatus, CleanupPruneTarget, CleanupReport, CleanupStorage, CleanupWorktree, GcCategory } from "@/core/gen";
 import { followsScan, revalidates } from "./background";
 import { keepReport, keepStorage, keptOf, useKept } from "./cache";
+import { NO_PRUNE, type PruneView, pruneAnswered, pruneGoing, pruneRetryIn, pruneUnanswered } from "./rebuild";
 
 /** A running scan or gc is followed with requests that wait this long for it on the host. */
 const FOLLOW_MS = 15_000;
+/** A running prune is asked about this often: its progress moves while folders go. */
+const PRUNE_POLL_MS = 500;
+/** Stop waits this long for the run to end on the host (checked between folders and every 64 entries), then follows it. */
+const STOP_WAIT_MS = 3_000;
 /** The first ask gives a quick scan this long to finish (no half-filled flash); a fresh report is answered at once. */
 const FIRST_WAIT_MS = 1_500;
 /**
@@ -208,5 +213,137 @@ export function useCleanupStorage(hostId: string | undefined): StorageQuery {
     starting: current && !!state.starting,
     check: () => run(false, []),
     apply: (categories) => run(true, categories),
+  };
+}
+
+export interface PruneQuery {
+  /**
+   * The prune run the page shows: the host's (the one running, else the last one since its tf-hostd started), else
+   * the last one seen during this visit.
+   */
+  run: CleanupPruneRun | undefined;
+  /**
+   * `run` stopped when the host's tf-hostd restarted mid-way (it answered without it): it never finished, the folder
+   * being deleted then may be partly deleted (`leftovers`).
+   */
+  interrupted: boolean;
+  /** `run` is still going as last seen (`seenAt`), but the host is offline or isn't answering: its progress is as last seen. */
+  stale: boolean;
+  /** When the host last answered with `run`. */
+  seenAt: number | undefined;
+  /** Folders prunes set aside and didn't finish deleting (stopped, or tf-hostd restarted), as the host lists them. */
+  leftovers: CleanupPruneLeftover[];
+  /** Stop was asked for and the run hasn't ended yet. */
+  stopping: boolean;
+  /** Counts the runs seen ending during this visit, interrupted ones too (the page then asks for the report again). */
+  ended: number;
+  /** Starts pruning `targets` (`cleanup.prune`); rejects with why not (another prune runs there). */
+  start(targets: CleanupPruneTarget[]): Promise<CleanupPruneRun | undefined>;
+  /** Stops the running prune (`cleanup.pruneCancel`), then follows it to its end; rejects with why not. */
+  stop(): Promise<void>;
+  /** Removes what prunes left (`cleanup.pruneLeftovers`, by `name`) as a run followed like a prune; rejects with why not. */
+  removeLeftovers(names: string[]): Promise<CleanupPruneRun | undefined>;
+}
+
+/**
+ * The host's prune run (`cleanup.pruneStatus`, tf-hostd ≥ 0.10.0: `enabled`): asked when the page opens (a prune
+ * started on another device, or before the app restarted, still shows), then every half second while one runs. The
+ * last run seen stays (`rebuild.ts` `pruneAnswered`): the host keeps runs in memory, so one it answers without after
+ * a restart is shown as interrupted, and one it can't be asked about as last seen, asked again 1 s, 2 s, … 15 s later.
+ */
+export function usePruneRun(hostId: string | undefined, enabled: boolean): PruneQuery {
+  const online = useHosts((h) => (hostId ? h.status[hostId]?.phase === "online" : false));
+  const [state, setState] = useState<{ hostId?: string; view: PruneView; stopAsked?: number }>({ view: NO_PRUNE });
+  const [follow, setFollow] = useState(0);
+  const view = state.hostId === hostId ? state.view : NO_PRUNE;
+  // What the asks below decide by (follow a run going, retry while one was going), as last rendered.
+  const shown = useRef(view);
+  useEffect(() => {
+    shown.current = view;
+  });
+
+  const answered = useCallback(
+    (status: CleanupPruneStatus) =>
+      setState((prev) => {
+        const mine = prev.hostId === hostId;
+        return { hostId, view: pruneAnswered(mine ? prev.view : NO_PRUNE, status, Date.now()), stopAsked: mine ? prev.stopAsked : undefined };
+      }),
+    [hostId],
+  );
+
+  useEffect(() => {
+    if (!hostId || !online || !enabled) return;
+    let live = true;
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    let failures = 0;
+    const ask = async () => {
+      try {
+        const status = await core.host(hostId).call("cleanup.pruneStatus", { waitMs: 0 });
+        if (!live) return;
+        failures = 0;
+        answered(status);
+        if (status.run && status.run.finishedAt === undefined) timer = setTimeout(() => void ask(), PRUNE_POLL_MS);
+      } catch {
+        if (!live) return;
+        // A run seen going is shown as last seen and asked about again, less and less often; otherwise the page's report
+        // says why the host can't be asked, and the next visit (or its coming back online) asks again.
+        if (!pruneGoing(shown.current)) return;
+        failures += 1;
+        setState((prev) => (prev.hostId === hostId ? { ...prev, view: pruneUnanswered(prev.view) } : prev));
+        timer = setTimeout(() => void ask(), pruneRetryIn(failures));
+      }
+    };
+    void ask();
+    return () => {
+      live = false;
+      clearTimeout(timer);
+    };
+  }, [hostId, online, enabled, follow, answered]);
+
+  const start = useCallback(
+    async (targets: CleanupPruneTarget[]) => {
+      if (!hostId) return undefined;
+      const status = await core.host(hostId).call("cleanup.prune", { worktrees: targets, waitMs: 0 });
+      answered(status);
+      setFollow((n) => n + 1);
+      return status.run;
+    },
+    [hostId, answered],
+  );
+  const stop = useCallback(async () => {
+    if (!hostId) return;
+    const startedAt = shown.current.run?.startedAt;
+    setState((prev) => (prev.hostId === hostId ? { ...prev, stopAsked: startedAt } : prev));
+    try {
+      answered(await core.host(hostId).call("cleanup.pruneCancel", { waitMs: STOP_WAIT_MS }));
+    } catch (e) {
+      setState((prev) => (prev.hostId === hostId ? { ...prev, stopAsked: undefined } : prev));
+      throw e;
+    } finally {
+      setFollow((n) => n + 1);
+    }
+  }, [hostId, answered]);
+  const removeLeftovers = useCallback(
+    async (names: string[]) => {
+      if (!hostId) return undefined;
+      const status = await core.host(hostId).call("cleanup.pruneLeftovers", { names, waitMs: 0 });
+      answered(status);
+      setFollow((n) => n + 1);
+      return status.run;
+    },
+    [hostId, answered],
+  );
+  const going = pruneGoing(view);
+  return {
+    run: view.run,
+    interrupted: !!view.interrupted,
+    stale: going && (!!view.stale || !online),
+    seenAt: view.seenAt,
+    leftovers: view.leftovers,
+    stopping: going && state.hostId === hostId && state.stopAsked !== undefined && state.stopAsked === view.run?.startedAt,
+    ended: view.ended,
+    start,
+    stop,
+    removeLeftovers,
   };
 }

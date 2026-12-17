@@ -1,4 +1,4 @@
-import type { SecretAsk, SecretInfo } from "@/core/gen";
+import type { ImageRef, QueueInfo, SecretAsk, SecretInfo } from "@/core/gen";
 import type {
   AgentChatInfo,
   Agent,
@@ -36,7 +36,8 @@ import { lastTurnRetryable } from "../retryable";
 import { chatTurn } from "./chats";
 import { fileDiff } from "./codegen";
 import { MODELS, type AgentDef } from "./data";
-import { boardReportSteps, PRESENT_KIND_WORD } from "./presented";
+import { parseFormAnswer } from "../formAnswer";
+import { boardReportSteps, formAnswerSteps, PRESENT_KIND_WORD } from "./presented";
 import { estimatePct, lastAsk, nextAsk, stageOf, stepMs } from "./progress";
 import { hash, type Rng } from "./rng";
 import { replyTurn, type Step, subagentRow, type TaskSub, taskSubs, think, type ToolSpec, type UiSpec } from "./scripts";
@@ -124,11 +125,15 @@ export class AgentSim {
   todos: TodoPhase[];
   subagents: Subagent[] = [];
   queueSteer: string[] = [];
+  /** The images sent with each queued steer and follow-up (Send what you see), by its text. */
+  private queuedImages = new Map<string, ImageRef[]>();
   /** Who sent each `queueSteer` entry (other devices' steers carry their name). */
   private steerAuthors: (string | undefined)[] = [];
   /** When the oldest queued steer was sent. */
   private steerSince = 0;
   queueFollow: string[] = [];
+  /** What tf-hostd holds for the session's MCP reload (`QueueInfo.afterReload`): sent once omp's queue is done, the first with its own turn. */
+  queueHeld: { text: string; steps?: Step[] }[] = [];
   model?: ModelRef;
   thinking?: ThinkingLevel;
   fast = false;
@@ -250,7 +255,7 @@ export class AgentSim {
         ? { done: tasks.filter((t) => t.status === "completed").length, total: tasks.length, current: tasks.find((t) => t.status === "inProgress")?.content }
         : undefined,
       subagents: this.subagents.length ? { live, total: this.subagents.length, completionPct: meanCompletion(this.subagents) } : undefined,
-      queue: { steering: [...this.queueSteer], followUp: [...this.queueFollow] },
+      queue: this.queueInfo(),
       // omp's F5 (tf-hostd ≥ 0.10.0): a stopped or failed turn to run again (not a refusal), a request in flight to restart
       retryable: this.retryable,
       requestRestart: this.caps.retry || undefined,
@@ -315,7 +320,7 @@ export class AgentSim {
       subagents: [...this.subagents],
       // Hosts before 0.9.0 also listed omp's own `local://` writes here; the inspector drops them.
       files: this.agent.id === "kanban" ? [...this.branchFiles(), { path: "local://PLAN.md", added: 38, removed: 0, status: "added" }, { path: "local://reports/scan.md", added: 64, removed: 0, status: "added" }] : [...this.branchFiles()],
-      queue: { steering: [...this.queueSteer], followUp: [...this.queueFollow] },
+      queue: this.queueInfo(),
       tree: this.tree(),
       caps: this.caps,
       startedAt: a.startedAt,
@@ -561,9 +566,11 @@ export class AgentSim {
   stopped = false;
 
   /** Starts a new turn: user row + scripted work. */
-  startTurn(text: string, opts: { author?: string; steps?: Step[] } = {}): void {
+  startTurn(text: string, opts: { author?: string; steps?: Step[]; images?: ImageRef[] } = {}): void {
     const now = this.host.now();
-    this.put({ kind: "user", id: this.id(), at: now, text, images: [], author: opts.author, steering: false, synthetic: false });
+    const images = opts.images ?? this.queuedImages.get(text) ?? [];
+    this.queuedImages.delete(text);
+    this.put({ kind: "user", id: this.id(), at: now, text, images, author: opts.author, steering: false, synthetic: false });
     this.termLine(`\r\n\x1b[1;35m❯\x1b[0m ${text}\r\n`);
     if (this.agent.archived) {
       this.agent.archived = false;
@@ -575,11 +582,15 @@ export class AgentSim {
     this.noInject = single || this.agent.chat === true;
     if (!single && (this.agent.title === "" || this.agent.title === this.agent.name)) this.agent.title = text.slice(0, 80);
     const { repo, files } = this.host.repoFiles(this.agent.id);
+    // A form the user answered in a presented page (§3.32 "Forms").
+    const answer = parseFormAnswer(text);
     this.queue =
       opts.steps ??
       (this.agent.chat
         ? chatTurn(text, this.host.rng)
-        : /\breport\b/i.test(text) && this.mode !== "plan"
+        : answer
+          ? formAnswerSteps(answer)
+          : /\breport\b/i.test(text) && this.mode !== "plan"
           ? [think("Writing the latest results up as a report you can open.", 2400), ...boardReportSteps(this.nextReportVersion())]
           : replyTurn(text, { repo, files, rng: this.host.rng, plan: this.mode === "plan", title: this.agent.title, branch: this.agent.branch, changed: this.files, secrets: `/home/demo/.teleflock/secrets/${this.agent.omp?.sessionId ?? this.agent.id}` }));
     this.cur = null;
@@ -679,7 +690,8 @@ export class AgentSim {
   }
 
   /** Queued like omp's steering queue: listed in `queue.steering` until the next step boundary. */
-  steer(text: string, author?: string): void {
+  steer(text: string, author?: string, images?: ImageRef[]): void {
+    if (images?.length) this.queuedImages.set(text, images);
     if (!this.queueSteer.length) this.steerSince = this.host.now();
     this.queueSteer.push(text);
     this.steerAuthors.push(author);
@@ -693,7 +705,11 @@ export class AgentSim {
     const steers = this.queueSteer.map((text, i) => ({ text, author: this.steerAuthors[i] }));
     this.queueSteer = [];
     this.steerAuthors = [];
-    for (const s of steers) this.put({ kind: "user", id: this.id(), at: now, text: s.text, images: [], author: s.author, steering: true, synthetic: false });
+    for (const s of steers) {
+      const images = this.queuedImages.get(s.text) ?? [];
+      this.queuedImages.delete(s.text);
+      this.put({ kind: "user", id: this.id(), at: now, text: s.text, images, author: s.author, steering: true, synthetic: false });
+    }
     const text = steers.map((s) => s.text).join(" / ");
     this.queue.unshift(
       { t: "think", ms: 1800, text: `The user wants me to adjust course: "${text}". Folding that in before continuing.` },
@@ -704,17 +720,43 @@ export class AgentSim {
     this.host.metaChanged(this.agent.id);
   }
 
-  followUp(text: string): void {
+  followUp(text: string, images?: ImageRef[]): void {
+    if (images?.length) this.queuedImages.set(text, images);
     this.queueFollow.push(text);
     this.refreshDerived();
     this.host.agentChanged(this.agent.id);
     this.host.metaChanged(this.agent.id);
   }
 
-  /** Alt+Up in omp: pull the last queued message back out (last steer first, then last follow-up). */
-  dequeue(): string | undefined {
-    const text = this.queueSteer.length ? this.queueSteer.pop() : this.queueFollow.pop();
-    if (this.steerAuthors.length > this.queueSteer.length) this.steerAuthors.pop();
+  private queueInfo(): QueueInfo {
+    return { steering: [...this.queueSteer], followUp: [...this.queueFollow], ...(this.queueHeld.length ? { afterReload: this.queueHeld.map((h) => h.text) } : {}) };
+  }
+
+  /** tf-hostd holds `text` until the session's MCP reload ran, after this turn (`mcp.reloadSession {followUp}`); `steps`: its turn. */
+  holdAfterReload(text: string, steps?: Step[]): void {
+    this.queueHeld.push({ text, steps });
+    this.refreshDerived();
+    this.host.agentChanged(this.agent.id);
+    this.host.metaChanged(this.agent.id);
+  }
+
+  /** Stop, Mark done and every new message drop what tf-hostd holds for the reload (the reload stays). */
+  dropHeld(): void {
+    if (!this.queueHeld.length) return;
+    this.queueHeld = [];
+    this.refreshDerived();
+    this.host.agentChanged(this.agent.id);
+    this.host.metaChanged(this.agent.id);
+  }
+
+  /**
+   * Alt+Up in omp: pull the last queued message back out (last steer first, then last follow-up). What tf-hostd
+   * holds for the reload goes after all of them, so it comes back first; `afterReload`: only that.
+   */
+  dequeue(afterReload = false): string | undefined {
+    const held = this.queueHeld.pop()?.text;
+    const text = held ?? (afterReload ? undefined : this.queueSteer.length ? this.queueSteer.pop() : this.queueFollow.pop());
+    if (held === undefined && this.steerAuthors.length > this.queueSteer.length) this.steerAuthors.pop();
     if (text === undefined) return undefined;
     this.refreshDerived();
     this.host.agentChanged(this.agent.id);
@@ -1071,6 +1113,8 @@ export class AgentSim {
     this.queue = [];
     this.queueSteer = [];
     this.steerAuthors = [];
+    // tf-hostd drops what it holds for the reload: a retry would start a turn right after the one stopped.
+    this.queueHeld = [];
     this.put({ kind: "notice", id: this.id(), at: now, level: "warn", text: reason, source: "omp" });
     this.host.activity(this.agent.id, "stopped", `${this.agent.name} stopped`, reason);
     this.stopped = true;
@@ -1097,6 +1141,15 @@ export class AgentSim {
     if (next !== undefined) {
       this.refreshDerived();
       this.startTurn(next);
+      return;
+    }
+    // omp's queue is done: tf-hostd's reload runs, then what it held (the first a turn of its own, the rest its follow-ups).
+    const [held, ...more] = this.queueHeld;
+    if (held) {
+      this.queueHeld = [];
+      this.queueFollow.push(...more.map((h) => h.text));
+      this.refreshDerived();
+      this.startTurn(held.text, { steps: held.steps });
     }
   }
 
@@ -1487,6 +1540,7 @@ export class AgentSim {
       view,
       error: spec.error,
       artifact: spec.artifact,
+      mcp: status === "error" ? spec.mcp : undefined,
     };
   }
 

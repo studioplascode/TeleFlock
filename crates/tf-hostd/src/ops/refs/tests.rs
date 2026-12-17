@@ -3,7 +3,7 @@ use std::time::{Duration, Instant};
 use serde_json::{Value, json};
 use tf_proto::{
     ApiError, ChecksSummary, Forge, ForgeItem, ForgeItemKind, ForgeItemState, ForgeItemsParams,
-    ForgeReview,
+    ForgeReview, ForgeRole,
 };
 
 use super::*;
@@ -214,14 +214,38 @@ fn the_pickers_search_on_github() {
 
 #[test]
 fn an_issue_with_its_comments_and_image_links() {
-    let issue = github::parse_issue(&gh_repo(), &fixture("gh-issue.json")["data"]).unwrap();
+    let mut issue = github::parse_issue(&gh_repo(), &fixture("gh-issue.json")["data"]).unwrap();
     assert_eq!(issue.item.id, "#42");
-    let authors: Vec<Option<&str>> = issue.comments.iter().map(|c| c.author.as_deref()).collect();
+    let authors = |issue: &tf_proto::ForgeIssue| -> Vec<(Option<String>, Option<ForgeRole>)> {
+        issue
+            .comments
+            .iter()
+            .map(|c| (c.author.clone(), c.role))
+            .collect()
+    };
     assert_eq!(
-        authors,
-        vec![Some("bob"), None, Some("alice")],
-        "oldest first, a deleted account as none"
+        authors(&issue),
+        vec![
+            (Some("bob".into()), Some(ForgeRole::MemberUnconfirmed)),
+            (None, Some(ForgeRole::None)),
+            (Some("alice".into()), Some(ForgeRole::Contributor))
+        ],
+        "oldest first, a deleted account as none, each with GitHub's association, a member's \
+         write access not confirmed yet"
     );
+    assert_eq!(issue.author_role, Some(ForgeRole::Contributor));
+    // Only the member's write access is asked; once GitHub says bob may push, bob is of the team.
+    assert_eq!(github::unconfirmed_logins(&issue), ["bob"]);
+    let mut unread = issue.clone();
+    github::confirm(&mut unread, &Default::default());
+    assert_eq!(unread.comments[0].role, Some(ForgeRole::MemberUnconfirmed), "no answer: unconfirmed");
+    github::confirm(&mut issue, &["bob".to_string()].into());
+    assert_eq!(
+        authors(&issue)[0],
+        (Some("bob".into()), Some(ForgeRole::Member))
+    );
+    assert!(ForgeRole::Member.team() && !ForgeRole::MemberUnconfirmed.team());
+    assert!(!ForgeRole::Contributor.team() && !ForgeRole::None.team());
     // Once each, the description's and the comments' together; a relative path is no address.
     assert_eq!(
         issue.images,
@@ -319,12 +343,54 @@ fn the_pickers_lists_on_gitlab() {
 
 #[test]
 fn gitlab_notes_come_oldest_first_without_system_notes() {
+    // `members/all` filtered to the authors: carol (18) a Developer; labuser (31) not among them.
+    let path = crate::forge::gitlab::members_path("lab%2Fsub%2Fapp", &[31, 18, 18]);
+    assert_eq!(
+        path,
+        "projects/lab%2Fsub%2Fapp/members/all?user_ids%5B%5D=18&user_ids%5B%5D=31&per_page=100"
+    );
+    let roles = crate::forge::gitlab::member_roles(&json!([
+        { "id": 18, "username": "carol", "access_level": 30, "membership_state": "active", "state": "active" },
+        { "id": 40, "username": "dan", "access_level": 40, "membership_state": "awaiting", "state": "active" },
+        { "id": 41, "username": "eva", "access_level": 40, "membership_state": "active", "state": "blocked" },
+        { "id": 42, "username": "finn", "access_level": 20, "membership_state": "active", "state": "active" }
+    ]));
+    assert_eq!(roles.get(&40), Some(&ForgeRole::None), "a membership not active yet");
+    assert_eq!(roles.get(&41), Some(&ForgeRole::None), "a blocked user");
+    assert_eq!(roles.get(&42), Some(&ForgeRole::Reporter));
+    assert!(!ForgeRole::Reporter.team() && ForgeRole::Developer.team(), "Developers and up push");
     let issue = gitlab::parse_issue(
         &gl_repo(),
         &fixture("glab-issues.json")[0],
         &fixture("glab-notes.json"),
+        Some(&roles),
     )
     .unwrap();
+    let roles_of: Vec<(&str, Option<ForgeRole>)> = issue
+        .comments
+        .iter()
+        .map(|c| (c.author.as_deref().unwrap_or(""), c.role))
+        .collect();
+    assert_eq!(
+        roles_of,
+        vec![
+            ("carol", Some(ForgeRole::Developer)),
+            ("labuser", Some(ForgeRole::None))
+        ],
+        "a member's role, no member's none"
+    );
+    assert_eq!(issue.author_role, Some(ForgeRole::Developer));
+    let unknown = gitlab::parse_issue(
+        &gl_repo(),
+        &fixture("glab-issues.json")[0],
+        &fixture("glab-notes.json"),
+        None,
+    )
+    .unwrap();
+    assert!(
+        unknown.author_role.is_none() && unknown.comments.iter().all(|c| c.role.is_none()),
+        "membership unread: roles unknown"
+    );
     let said: Vec<(&str, &str)> = issue
         .comments
         .iter()

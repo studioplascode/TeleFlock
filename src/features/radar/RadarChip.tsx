@@ -12,8 +12,8 @@ import { useAgentRadar } from "./store";
  * a bottom sheet on phones.
  */
 
-/** The chip's words, and what its tooltip says. */
-export function chipWords(radar: AgentRadar, otherName: string | undefined): { label: string; title: string; tone: "lines" | "files" | "upstream" } {
+/** The chip's words (its symbol first), and what its tooltip says. */
+export function chipWords(radar: AgentRadar, otherName: string | undefined): { symbol: string; label: string; title: string; tone: "lines" | "files" | "upstream" } {
   const c = radar.collisions[0];
   const up = radar.upstream;
   const moved = up ? `main moved under you: ${up.files.length + up.more} of your files changed upstream · Rebase now` : "";
@@ -22,13 +22,15 @@ export function chipWords(radar: AgentRadar, otherName: string | undefined): { l
     const file = c.files[0]?.path ?? "";
     const others = c.files.length - 1 + c.more;
     const where = `${file}${others > 0 ? ` and ${others} more file${others === 1 ? "" : "s"}` : ""}`;
+    const symbol = c.kind === "lines" ? "⚠" : "≈";
     return {
-      label: `${c.kind === "lines" ? "⚠" : "≈"} ${otherName}${more > 0 ? ` +${more}` : ""}${up ? " · ↓main" : ""}`,
+      symbol,
+      label: `${symbol} ${otherName}${more > 0 ? ` +${more}` : ""}${up ? " · ↓main" : ""}`,
       title: `${c.kind === "lines" ? `Changes the same lines as ${otherName}` : `Changes the same file as ${otherName}`}: ${where}${more > 0 ? `; ${more} more agent${more === 1 ? "" : "s"} too` : ""}${moved ? `. ${moved}` : ""}`,
       tone: c.kind,
     };
   }
-  return { label: "↓ main moved", title: moved, tone: "upstream" };
+  return { symbol: "↓", label: "↓ main moved", title: moved, tone: "upstream" };
 }
 
 const TONE = {
@@ -40,7 +42,8 @@ const TONE = {
 // The chip sits on cards that open their session on click and drag on press: its own clicks stay its own.
 const stop = (e: SyntheticEvent) => e.stopPropagation();
 
-export function RadarChip({ agentKey, className }: { agentKey: string; className?: string }) {
+/** `symbol`: the chip's symbol alone, for a row out of room (its words stay in its name and tooltip). */
+export function RadarChip({ agentKey, className, symbol = false }: { agentKey: string; className?: string; symbol?: boolean }) {
   const radar = useAgentRadar(agentKey);
   const other = radar?.collisions[0]?.other;
   const otherName = useCore((s) => (other ? sideName(s, other) : undefined));
@@ -61,9 +64,9 @@ export function RadarChip({ agentKey, className }: { agentKey: string; className
       }}
       onPointerDown={stop}
       onKeyDown={stop}
-      className={cn("focus-ring inline-flex max-w-[14rem] min-w-0 shrink items-center rounded-full px-1.5 py-px font-mono text-2xs font-bold whitespace-nowrap", TONE[words.tone], className)}
+      className={cn("focus-ring relative inline-flex max-w-[14rem] min-w-0 shrink touch-hit-tight items-center rounded-full px-1.5 py-px font-mono text-2xs font-bold whitespace-nowrap", TONE[words.tone], className)}
     >
-      <span className="truncate">{words.label}</span>
+      <span className="truncate">{symbol ? words.symbol : words.label}</span>
     </button>
   );
   const panel: ReactNode = (

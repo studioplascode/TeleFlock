@@ -184,7 +184,8 @@ export function ProjectsTile({ m, hostNames, className }: { m: MergedUsage; host
               <span className="min-w-0 truncate font-bold text-ink">{projectName(p)}</span>
               {multi && <span className="shrink-0 text-mute-2">{hostNames[p.hostId] ?? p.hostId}</span>}
               <span className="ml-auto shrink-0 text-mute tabular">{formatInt(p.stat.requests)} req</span>
-              <span className="w-14 shrink-0 text-right font-bold text-ink tabular">{usd(p.stat.costUsd, p.stat.unpriced)}</span>
+              {/* a column of at least 3.5rem: large text widens it rather than spilling out */}
+              <span className="min-w-14 shrink-0 text-right font-bold text-ink tabular">{usd(p.stat.costUsd, p.stat.unpriced)}</span>
             </div>
             <Meter value={p.stat.costUsd} max={max} />
           </li>

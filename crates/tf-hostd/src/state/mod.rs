@@ -146,6 +146,9 @@ struct Inner {
     /// agent id → its card as it was when TeleFlock stopped its omp to start it on a newer one, and
     /// what that brings: shown while herdr has no agent in its pane (`crate::restart::fresh`).
     restarting: HashMap<String, (Agent, tf_proto::FreshOmp)>,
+    /// omp session id → the dev servers it started that listen now (`OmpInfo.devServers`,
+    /// `crate::devservers`, §3.48).
+    dev_servers: HashMap<String, Vec<tf_proto::DevServer>>,
 }
 
 struct Store {
@@ -205,6 +208,7 @@ impl StateHandle {
                     browser_lent: HashMap::new(),
                     fresh: HashMap::new(),
                     restarting: HashMap::new(),
+                    dev_servers: HashMap::new(),
                 }),
                 dirty: Notify::new(),
                 resnap: Notify::new(),
@@ -394,6 +398,7 @@ impl StateHandle {
         info.replies = m.published.info.replies.clone();
         info.pr_feedback = m.published.info.pr_feedback.clone();
         info.radar = m.published.info.radar.clone();
+        info.mcp_sign_ins = m.published.info.mcp_sign_ins.clone();
         keep_newer_pulls(&mut info, &m.published.info);
         if m.published.info != info {
             m.published.info = info.clone();
@@ -420,6 +425,16 @@ impl StateHandle {
         let older = matches!((&m.published.info.pr_feedback, &feedback), (Some(have), Some(new)) if new.rev < have.rev);
         if !older && m.published.info.pr_feedback != feedback {
             m.published.info.pr_feedback = feedback;
+            let info = m.published.info.clone();
+            broadcast_patch(&mut m, vec![StatePatch::Info { info }]);
+        }
+    }
+
+    /// Publishes the MCP sign-ins TeleFlock completed on the host (`HostInfo.mcpSignIns`, `ops::mcp`).
+    pub fn set_mcp_sign_ins(&self, sign_ins: Vec<tf_proto::McpSignIn>) {
+        let mut m = self.lock();
+        if m.published.info.mcp_sign_ins != sign_ins {
+            m.published.info.mcp_sign_ins = sign_ins;
             let info = m.published.info.clone();
             broadcast_patch(&mut m, vec![StatePatch::Info { info }]);
         }
@@ -614,6 +629,19 @@ impl StateHandle {
                 return;
             }
             m.fresh = fresh;
+        }
+        self.mark_dirty();
+    }
+
+    /// The dev servers each omp session started that listen now (`OmpInfo.devServers`), as the
+    /// dev servers worker found them (`crate::devservers`): cards change only when they did.
+    pub fn set_dev_servers(&self, servers: &HashMap<String, Vec<tf_proto::DevServer>>) {
+        {
+            let mut m = self.lock();
+            if m.dev_servers == *servers {
+                return;
+            }
+            m.dev_servers.clone_from(servers);
         }
         self.mark_dirty();
     }
@@ -962,6 +990,8 @@ impl StateHandle {
             // What a restart onto a newer omp brings it, or is bringing it now (`crate::restart::fresh`).
             if let Some(o) = agent.omp.as_mut() {
                 o.fresh = m.restarting.get(&id).map(|(_, f)| f).or_else(|| m.fresh.get(&id)).cloned();
+                // The dev servers its omp session started that listen now (`crate::devservers`).
+                o.dev_servers = sid.as_ref().and_then(|s| m.dev_servers.get(s)).cloned();
             }
             agent.auto_answer = store.auto_answer.get().and_then(|aa| aa.observe(&agent, now, apps));
             // After decide for me looked: a suggested reply is never its question (§3.42).
@@ -1371,6 +1401,8 @@ fn initial_info(session: &str, relay_port: u16, relay: bool) -> HostInfo {
         pr_feedback: None,
         // `set_radar`, by `crate::radar`.
         radar: None,
+        // `set_mcp_sign_ins`, by `ops::mcp` (those of the daemon so far: a context made later shows them too).
+        mcp_sign_ins: crate::ops::mcp::sign_ins(),
     }
 }
 
@@ -2348,6 +2380,8 @@ mod tests {
             language: None,
             source: Some("reports/q3.html".into()),
             assets: 1,
+            presenter: None,
+            by: None,
         };
         h.on_signals("s1", &[Signal::Presented { artifact: doc(1) }]);
         h.on_signals("s1", &[Signal::Presented { artifact: doc(2) }]);

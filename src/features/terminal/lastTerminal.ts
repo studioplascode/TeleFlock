@@ -1,6 +1,7 @@
 import { create } from "zustand";
-import { persist } from "zustand/middleware";
+import { createJSONStorage, persist } from "zustand/middleware";
 import { agentKey, getAgentViews, getWorkspacesSnapshot, type Route, routeToHash, useRoute } from "@/core";
+import { deviceStorage } from "@/core/deviceStorage";
 
 /** A terminal target on one host: an agent's pane (preferred, survives pane restarts) or a bare pane. */
 export interface TermSpot {
@@ -48,7 +49,7 @@ export const useLastTerminal = create<LastTerminalState>()(
       setTabRoot: (tabRoot) => set((s) => (s.tabRoot === tabRoot ? s : { tabRoot })),
       setShell: (shell) => set({ shell }),
     }),
-    { name: "tf.terminal.last", partialize: (s) => ({ last: s.last, lastSession: s.lastSession }) },
+    { name: "tf.terminal.last", storage: createJSONStorage(() => deviceStorage), partialize: (s) => ({ last: s.last, lastSession: s.lastSession }) },
   ),
 );
 

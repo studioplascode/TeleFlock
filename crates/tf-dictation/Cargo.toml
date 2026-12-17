@@ -8,13 +8,15 @@ license.workspace = true
 authors.workspace = true
 publish = false
 build = "build.rs"
-# Dependents' build scripts get `DEP_TF_DICTATION_ENGINE_LIB_DIR` (the engine's library directory).
+# Dependents' build scripts get `DEP_TF_DICTATION_ENGINE_LIB_DIR` and `DEP_TF_DICTATION_ENGINE_LIBS`
+# (Android: the shared libraries an APK carries next to the app's own).
 links = "tf-dictation-engine"
 
 [features]
 default = ["engine"]
-# The speech engine: sherpa-onnx + onnxruntime, prebuilt and sha256-pinned (build.rs). Without it
-# the catalog, model store, capture and segmentation still build; recognition reports `NoEngine`.
+# The speech engine: sherpa-onnx + onnxruntime, prebuilt and sha256-pinned (build.rs): linked in on
+# desktops, opened at the first use on Android (src/load.rs). Without it the catalog, model store,
+# capture and segmentation still build; recognition reports `NoEngine`.
 engine = []
 
 [dependencies]
@@ -30,9 +32,17 @@ tokio = { version = "1", features = ["sync", "time", "fs", "io-util", "rt"] }
 reqwest = { version = "0.13", default-features = false, features = ["rustls-no-provider"] }
 rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12"] }
 webpki-roots = "1"
-# Microphone capture (ALSA, CoreAudio, WASAPI). Desktop only: the Android app keeps the system
-# speech recognizer and doesn't build this crate.
+
+# Microphone capture (ALSA, CoreAudio, WASAPI). Not on Android: cpal's AAudio needs Android 8 and
+# would link libaaudio.so, without which the app couldn't start on Android 7 (minSdk 24); the
+# Android app captures in Kotlin and feeds the audio in (src/mic.rs).
+[target.'cfg(not(target_os = "android"))'.dependencies]
 cpal = "0.18"
+
+# dlopen of the engine's libraries and dladdr for the load guard (src/sys.rs, src/load.rs). The
+# version the app already builds.
+[target.'cfg(target_os = "android")'.dependencies]
+libc = "0.2"
 
 # Whether the system lets the app use the microphone (src/mic/access.rs): Windows' AppCapability,
 # macOS' AVCaptureDevice. The versions cpal and tauri already build, so no new crate.

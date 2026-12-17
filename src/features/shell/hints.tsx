@@ -1,7 +1,8 @@
 import { type ReactNode, useEffect, useState } from "react";
 import { create } from "zustand";
-import { persist } from "zustand/middleware";
+import { createJSONStorage, persist } from "zustand/middleware";
 import { usePrefs } from "@/core";
+import { deviceStorage } from "@/core/deviceStorage";
 import { cn } from "@/design";
 
 /** How many times each first-use hint has been shown (or `Infinity` once its feature was used). */
@@ -12,7 +13,7 @@ const useHintCounts = create<{ counts: Record<string, number>; seen(id: string):
       seen: (id) => set((s) => ({ counts: { ...s.counts, [id]: (s.counts[id] ?? 0) + 1 } })),
       used: (id) => set((s) => ({ counts: { ...s.counts, [id]: Number.MAX_SAFE_INTEGER } })),
     }),
-    { name: "tf.firstUses", partialize: ({ counts }) => ({ counts }) },
+    { name: "tf.firstUses", storage: createJSONStorage(() => deviceStorage), partialize: ({ counts }) => ({ counts }) },
   ),
 );
 

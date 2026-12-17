@@ -16,14 +16,17 @@ card's Disk tile ("Clean up ›") and ⋯ menu, and the board's low-disk notice.
 export function CleanupView(props: { hostId?: string }): JSX.Element;
 // WorktreeRow.tsx — one worktree: kind chip, branch, path, last agent, PR, created/used, changes, size, Delete / Forget (Forget off on hosts before 0.9.6)
 // StorageSection.tsx — omp storage: sessions kept (measured only), Check (dry run), per-category picks, Apply, last apply
-// LowDiskNotice.tsx — board notice row (Notices.tsx, kind "disk"): host low on disk → Clean up…; hidden for a day or until worse
+// LowDiskNotice.tsx — board notice row (Notices.tsx, kind "disk"): host low on disk → Clean up…, and Prune N GB… for its biggest idle worktrees on hosts that prune (their report asked with `peek`, only of tf-hostd ≥ 0.10.0); hidden for a day or until worse
 // actions.tsx — removeOne (confirm, naming the cards that leave the board with it (`cardsLeaving`) → cleanup.remove, with `expect` / `forget` on hosts ≥ 0.9.6: a worktree that changed is confirmed again with its current row, a folder back is offered for Delete; force / trust asked separately), removeMany (confirm the exact list, one at a time, never force; a changed worktree is listed as not removed), deleteAll (a group's Delete all: cleanup.plan → confirm everything that goes, again when something is lost for good → cleanup.remove {discard} one at a time)
 // deleteAll.ts — deletesAll / lossesOf / planDeleteAll / totalsWords / discardOf / expectForAll / whyNot / outcomeTitle: Delete all's plan and summary (deleteAll.test.ts)
 // DeleteAllDialogs.tsx — DeleteAllButton (a group header's "Delete all N…"), DeleteAllList / GraveList (the two confirms' bodies), DeleteAllResults (each worktree's result)
 // background.ts — revalidates / followsScan / expectOf / backgroundNote: hosts that keep their report fresh by themselves (background.test.ts)
-// classify.ts — classify / holdOf / bulkSet / totals / sortForPage (classify.test.ts)
+// classify.ts — classify / holdOf / bulkSet / totals / sortForPage / ago (the page's ages: "just now", "12m ago") (classify.test.ts)
 // disk.ts — diskLevel / showDiskNotice (classify.test.ts)
-// useCleanup.ts — useCleanupReport (this device's last report at once, then the host's with `latest`; follows a scan it asked for with waitMs, never a background one; revalidates, reloadRow), useCleanupStorage (check / apply, follows a run)
+// rebuild.ts — prunes / peeksReport / idle / showsRebuildable / pruneAllSet / biggestSet / defaultUnticked / plannedOf / planTotals / pruneTargets / runTotals / runTitle / prunedLine / pruneAnswered / pruneUnanswered / pruneRetryIn: Prune's sets, preview, run and the run shown (rebuild.test.ts)
+// PruneDialog.tsx — the prune preview (cleanup.prunePlan, folders ticked but those with no build or lock file beside them, what stays and why, why not now, Retry) and its run (cleanup.prune, followed with cleanup.pruneStatus; Stop: cleanup.pruneCancel; stopped when the host restarted; what is left, Remove what is left: cleanup.pruneLeftovers)
+// pruneStore.ts — usePruneDialog: openPrune (a row's Prune…, Prune all idle…, the low-disk notice) / watchPrune (the Disk tile's Show) / closePrune
+// useCleanup.ts — useCleanupReport (this device's last report at once, then the host's with `latest`; follows a scan it asked for with waitMs, never a background one; revalidates, reloadRow), useCleanupStorage (check / apply, follows a run), usePruneRun (the host's prune run, followed every 500 ms while it runs, the last one seen kept: interrupted by a restart, as last seen while the host isn't answering, asked again 1 s … 15 s later; stop, removeLeftovers)
 // cache.ts — each host's last report and storage status on this device (memory + localStorage "tf.cleanup.cache", 1 MB, newest hosts first): settleReport, keepReport, keepStorage, useKept (cache.test.ts)
 // store.ts — useCleanupPrefs: last host, stale days, hidden low-disk notices (zustand persist, localStorage "tf.cleanup")
 ```
@@ -31,7 +34,11 @@ export function CleanupView(props: { hostId?: string }): JSX.Element;
 ## Host methods
 
 `cleanup.worktrees` (CleanupScanParams → CleanupReport), `cleanup.remove` (CleanupRemoveParams → Empty),
-`cleanup.plan` (CleanupPlanParams → CleanupPlan, hosts ≥ 0.10.0), `cleanup.storage` (CleanupStorageParams →
+`cleanup.plan` (CleanupPlanParams → CleanupPlan, hosts ≥ 0.10.0), `cleanup.prunePlan` (CleanupPrunePlanParams →
+CleanupPrunePlan), `cleanup.prune` (CleanupPruneParams → CleanupPruneStatus), `cleanup.pruneStatus` and
+`cleanup.pruneCancel` (CleanupPruneStatusParams → CleanupPruneStatus) and `cleanup.pruneLeftovers`
+(CleanupPruneLeftoversParams → CleanupPruneStatus) (hosts ≥ 0.10.0, as is `cleanup.worktrees {peek}`, which only the
+low-disk notice sends), `cleanup.storage` (CleanupStorageParams →
 CleanupStorage), `cleanup.storageRun` (CleanupStorageRunParams → CleanupStorage). Types in `@/core/gen` (`crates/tf-proto/src/cleanup.rs`). An `unknown_method` answer means
 the host's tf-hostd predates the page ("Update TeleFlock on <host>").
 
@@ -148,9 +155,37 @@ the host's tf-hostd predates the page ("Update TeleFlock on <host>").
   measures the session store (shown as kept). Apply runs only the ticked categories that have something to
   do, after a confirm naming them. Sessions are never archived or deleted here (omp's own `gc.archive` and
   `--stale` are never run: TeleFlock prefers removing worktrees to removing sessions).
+- **Prune** (hosts ≥ 0.10.0, `CleanupReport.prune`; `rebuild.ts`, `PruneDialog.tsx`, `pruneStore.ts`, `usePruneRun`):
+  an idle row (no agent in it) whose rebuildable folders take 100 MB or more shows "4.2 GB rebuildable" with
+  Prune… (off while a prune runs there: the host runs one at a time); the Disk tile hatches what idle worktrees could
+  free and offers "Prune all idle…" for the 50 biggest with 10 MB or more ("Prune the 50 biggest…" when more hold that
+  much); the low-disk notice offers "Prune 5.9 GB…" for the 5 biggest. Each opens one preview the host makes now
+  (`cleanup.prunePlan`): per worktree its folders (`target/`, `node_modules/`, `.venv/`, … that git ignores whole), each
+  ticked but a folder with no build or lock file beside it (`noManifest`: a virtualenv made by hand, release
+  artifacts), which starts unticked and says so, with its size (the last scan's when the plan ran out of time, "as the
+  last scan measured it, 3h ago"), what makes it again and what stays linked from a package store; what stays and why;
+  a worktree in use says why not now, one the plan ran out of time before (`timeout`) says to prune it again after
+  these, and one not looked at whole (`incomplete`) that a prune afterwards finds the rest. A preview that fails has
+  Retry. A worktree's checkbox ticks all its folders when some are unticked. Prune (`cleanup.prune`) deletes just the
+  ticked folders, the host checking each right before; the dialog follows the run (`cleanup.pruneStatus`, every 500 ms)
+  with freed of planned and each folder's state, and the Disk tile does when it is closed; both have Stop
+  (`cleanup.pruneCancel`: the folder being deleted stops there and is set aside, the ones not started stay; "Stopped ·
+  freed 1.2 GB of 4.0 GB"). The last run seen stays: the host keeps runs in memory, so after its tf-hostd restarted
+  mid-prune it answers without one, and the dialog says "Stopped when forge restarted" with how far it got as last seen
+  and the folder it was deleting then, never "Checking…" again; while the host is offline or its answers fail, the
+  progress shows "as last seen" and is asked for again after 1 s, 2 s, … 15 s. What prunes set aside and didn't finish
+  deleting (`leftovers`: renamed beside where they were, their old names free) is listed under the run and on the Disk
+  tile ("A stopped prune left a folder partly deleted", Show), with Remove what is left (`cleanup.pruneLeftovers`,
+  followed like a prune). A pruned row says "Pruned 1.3 GB just now · the next build or install makes target/ and
+  node_modules/ again (cargo build, bun install)" (`prunedLine`: nothing makes them by itself, a resume runs no
+  install), in two lines at most (phones give it the row's whole width), "12m ago" later; every age on the page reads
+  "just now" in its first seconds, never a bare "now". The worktree, its branch, its uncommitted changes and `.env`
+  always stay.
 - **Low disk** (`diskLevel` of `HostHealth`, home file system): critical under 2 GiB free; low under 10 GiB that
   is also under 15 % of the disk. The board notice (online hosts only) links to the page; hiding it lasts a
-  day unless the level gets worse. The page's disk tile uses the same tones.
+  day unless the level gets worse. The page's disk tile uses the same tones. For what pruning frees it asks the host's
+  report as it is (`peek`: no scan starts), only of hosts whose tf-hostd is 0.10.0 or later (`peeksReport`; the demo
+  host always): older ones ignore `peek` and may start a scan.
 
 ## Demo (`src/core/demo/cleanup.ts`)
 
@@ -170,6 +205,40 @@ a report over a minute old runs the 1.8 s scan. `cleanup.remove` keeps hostd's c
 are gone); `cleanup.plan` names what git ignores by repository, and `cleanup.remove {discard}` stops the agents in a
 worktree (`agent.stop`) and deletes it whatever its state, refusing what it was not confirmed on. The
 omp storage check finds 23 blobs and 6 MB of WAL (compression unsupported, as on Linux) and an apply empties
-what it was given. studio-pc's tf-hostd predates the page and its disk is nearly full, so the board's
-low-disk notice shows once it is online. Reloading the page shows the last report at once with
-"Updating…" until the demo host (a new one after each reload) answers from its own report.
+what it was given. Its rows carry what a build or an install makes again (`target/`, `node_modules/`, `.next/`, … per
+repository, part of `node_modules/` linked from a package store; marketing-site's tracked `build/` stays), so the
+rows and the Disk tile offer Prune; the IAM audit's hand-made `.venv/` has no build or lock file beside it, so its row
+doesn't count it and the preview lists it unticked. `cleanup.prunePlan` refuses a worktree an agent is in and the main
+checkouts, and a prune takes a moment per folder, gives its bytes back to forge's disk and leaves the row "Pruned …
+just now". Stop (`cleanup.pruneCancel`) sets the folder being deleted aside, partly deleted (`.teleflock-pruning.<name>.<hex>`),
+and keeps the ones not started; `cleanup.pruneStatus` lists what is set aside until Remove what is left
+(`cleanup.pruneLeftovers`) deletes the rest as a run; `cleanup.worktrees {peek}` answers the report as it is and starts
+no scan. Knobs: `?demo&prune=restart` restarts forge's tf-hostd midway through the first prune (its link drops for 2.5 s
+and comes back; the run is gone, the folder being deleted then is left set aside, the ones done stay pruned), and
+`?demo&prune=fail` fails the first preview (a timeout), so Retry has something to do.
+forge's disk has room (384 GB free), so the board shows no low-disk notice for it; `?demo&disk=low` runs it low
+(8.8 GB free): the notice offers "Prune 5.9 GB…" for its 5 biggest idle worktrees. studio-pc's tf-hostd predates
+the page and its disk is nearly full, so the board's low-disk notice (Clean up… alone) shows once it is online.
+Reloading the page shows the last report at once with "Updating…" until the demo host (a new one after each
+reload) answers from its own report.
+
+## Labs
+
+- `scripts/lab/cleanup` (`setup.sh`, `drive.ts`): background scans and their counters on a lab tf-hostd at a fast
+  pace; `deleteall.sh` and `deleteall.ts`: a group's Delete all on worktrees in every state (architecture §3.17).
+- `scripts/lab/prune` (`setup.sh`, then `scripts/lab/run prune -- bun scripts/lab/prune/drive.ts`; stop with
+  `scripts/lab/stop prune --purge`): real herdr, the lab's tf-hostd and omp on a mock model, a repository with an
+  idle worktree (a real `cargo build`, `node_modules/` partly hard-linked from a package store outside, a tracked
+  `build/`, `.env`, a symlink out, a `.venv/` holding a git clone with an uncommitted change in `src/pkg`, a `venv/`
+  holding a Mercurial checkout in `src/hgpkg`, uncommitted changes, one of them to the tracked
+  `.teleflock-pruning.notes/todo.md`), one with a live omp agent and one whose `target/` a process holds a file open
+  in. The driver plays this page's preview and Prune (`rebuild.ts`): only the allowlisted folders git ignores whole
+  go, each freeing what the preview planned and what `du` counted; `.venv/` and `venv/` stay, the preview saying each
+  holds a git or a Mercurial checkout, and one cloned into a folder after its preview stays whole at the prune;
+  everything else, the branch and the uncommitted changes stay, the row counting every one of them; both busy
+  worktrees are refused with why; the row says "Pruned … just now". On a slow worktree it presses Stop mid-folder
+  (stopped at once, the folder set aside at what is left of it, left out of Delete all's count of changes while a
+  folder only named like one is counted, Remove what is left), then kills the lab's tf-hostd mid-folder and starts it
+  again (the folder listed from its ledger, `pruneAnswered` saying the prune stopped when the host restarted, Remove
+  what is left). Last, Delete all of a worktree whose only change is under the tracked `.teleflock-pruning.notes/`:
+  counted and confirmed, refused after one more change, deleted once confirmed again.

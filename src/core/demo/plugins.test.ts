@@ -7,7 +7,7 @@ import { DemoPlugins, type PluginsHostEnv } from "./plugins";
 const HOME = "/home/demo";
 const REPO = `${HOME}/code/teleflock`;
 
-/** The host's agents as `/reload-plugins` sees them: only live omp sessions count. */
+/** The host's agents as the plugins reload sees them: only live omp sessions count. */
 function agent(id: string, cwd: string, state: string, link: string, extra: Record<string, unknown> = {}): Agent {
   return { id, name: id, kind: "omp", state, cwd, omp: { link }, ...extra } as unknown as Agent;
 }

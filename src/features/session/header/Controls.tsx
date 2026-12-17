@@ -399,10 +399,10 @@ export function ModelThinkingChip({ agentKey }: { agentKey: string }) {
       >
         {t.enabled && (
           <div className="mb-3 flex flex-col gap-1.5">
-            <span className="kicker">
-              <Term id="thinking" />
+            <span className="relative kicker">
+              <Term id="thinking" row />
             </span>
-            <div className="-mx-1 overflow-x-auto px-1 no-scrollbar">
+            <div className="-mx-1 px-1 scroll-row">
               <SegmentedControl
                 aria-label="Thinking level"
                 size="sm"
@@ -426,7 +426,17 @@ export function ModelThinkingChip({ agentKey }: { agentKey: string }) {
 
 // ---------- plan / fast / goal ----------
 
-export function PlanToggle({ agentKey, compact = false }: { agentKey: string; compact?: boolean }) {
+/**
+ * How much of a toggle chip shows: everything (its word and state; phones leave out the icon), `true`
+ * the icon and the state, `"icon"` the icon alone (the chip's tint and its label carry the state),
+ * for rows that step back to fit (`useStepFit`).
+ */
+export type ChipCompact = boolean | "icon";
+
+/** The square icon-only chip. */
+const iconChip = "w-8 justify-center px-0 max-md:px-0";
+
+export function PlanToggle({ agentKey, compact = false }: { agentKey: string; compact?: ChipCompact }) {
   const { hostId, agentId } = parseAgentKey(agentKey);
   const { meta } = useSession(agentKey);
   const [busy, run] = usePending();
@@ -440,10 +450,11 @@ export function PlanToggle({ agentKey, compact = false }: { agentKey: string; co
           aria-label="Precise mode on"
           disabled={!meta.caps.prompt || busy}
           onClick={() => void run(hostCall(hostId, "agent.slash", { agentId, command: "/precise" }, { success: "Precise mode off" }))}
+          className={cn(compact === "icon" && iconChip)}
         >
-          {busy ? <Spinner size={12} /> : <ListChecks className="size-3.5 max-md:hidden" />}
+          {busy ? <Spinner size={12} /> : <ListChecks className={cn("size-3.5", !compact && "max-md:hidden")} />}
           {!compact && "Precise"}
-          <StateTag on>on</StateTag>
+          {compact !== "icon" && <StateTag on>on</StateTag>}
         </ControlChip>
       </Tooltip>
     );
@@ -459,16 +470,17 @@ export function PlanToggle({ agentKey, compact = false }: { agentKey: string; co
         aria-label={`Plan mode ${state}`}
         disabled={!meta?.caps.plan || busy}
         onClick={() => void run(hostCall(hostId, "agent.setPlan", { agentId, on: !on }, { success: on ? "Plan mode off" : "Plan mode on" }))}
+        className={cn(compact === "icon" && iconChip)}
       >
-        {busy ? <Spinner size={12} /> : <ListChecks className="size-3.5 max-md:hidden" />}
+        {busy ? <Spinner size={12} /> : <ListChecks className={cn("size-3.5", !compact && "max-md:hidden")} />}
         {!compact && "Plan"}
-        <StateTag on={mode === "plan"}>{state}</StateTag>
+        {compact !== "icon" && <StateTag on={mode === "plan"}>{state}</StateTag>}
       </ControlChip>
     </Tooltip>
   );
 }
 
-export function FastToggle({ agentKey, compact = false }: { agentKey: string; compact?: boolean }) {
+export function FastToggle({ agentKey, compact = false }: { agentKey: string; compact?: ChipCompact }) {
   const { hostId, agentId } = parseAgentKey(agentKey);
   const { meta } = useSession(agentKey);
   const [busy, run] = usePending();
@@ -481,16 +493,17 @@ export function FastToggle({ agentKey, compact = false }: { agentKey: string; co
         aria-label={`Fast mode ${on ? "on" : "off"}`}
         disabled={!meta?.caps.fast || busy}
         onClick={() => void run(hostCall(hostId, "agent.setFast", { agentId, on: !on }, { success: on ? "Fast off" : "Fast on" }))}
+        className={cn(compact === "icon" && iconChip)}
       >
-        {busy ? <Spinner size={12} /> : <Zap className={cn("size-3.5 max-md:hidden", on && "fill-current text-warn")} />}
+        {busy ? <Spinner size={12} /> : <Zap className={cn("size-3.5", !compact && "max-md:hidden", on && "fill-current text-warn")} />}
         {!compact && "Fast"}
-        <StateTag on={on}>{on ? "on" : "off"}</StateTag>
+        {compact !== "icon" && <StateTag on={on}>{on ? "on" : "off"}</StateTag>}
       </ControlChip>
     </Tooltip>
   );
 }
 
-export function GoalChip({ agentKey, compact = false }: { agentKey: string; compact?: boolean }) {
+export function GoalChip({ agentKey, compact = false }: { agentKey: string; compact?: ChipCompact }) {
   const { meta } = useSession(agentKey);
   const goal = meta?.goal;
   const active = goal?.status === "active";
@@ -502,12 +515,12 @@ export function GoalChip({ agentKey, compact = false }: { agentKey: string; comp
         disabled={!meta?.caps.goal}
         onClick={() => useSessionUi.getState().openDialog(agentKey, "goal")}
         aria-label={goal ? `Goal: ${goal.objective}${goal.status === "paused" ? " (paused)" : ""}` : "Goal: none"}
-        className="relative overflow-hidden"
+        className={cn("relative overflow-hidden", compact === "icon" && iconChip)}
       >
-        <Target className={cn("size-3.5 max-md:hidden", active && "tf-loop animate-breathe text-accent-hi")} />
+        <Target className={cn("size-3.5", !compact && "max-md:hidden", active && "tf-loop animate-breathe text-accent-hi")} />
         {!compact && <span className={cn(goal && "text-mute")}>Goal</span>}
-        {goal ? !compact && <span className="max-w-[180px] truncate max-md:max-w-[88px]">{goal.objective}</span> : <StateTag on={false}>none</StateTag>}
-        {goal?.status === "paused" && <StateTag on={false}>paused</StateTag>}
+        {goal ? !compact && <span className="max-w-[180px] truncate max-md:max-w-[88px]">{goal.objective}</span> : compact !== "icon" && <StateTag on={false}>none</StateTag>}
+        {goal?.status === "paused" && compact !== "icon" && <StateTag on={false}>paused</StateTag>}
         {pct != null && <span className="absolute bottom-0 left-0 h-[2px] bg-omp" style={{ width: `${pct}%` }} aria-hidden />}
       </ControlChip>
     </Tooltip>

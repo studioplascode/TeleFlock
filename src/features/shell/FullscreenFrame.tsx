@@ -40,6 +40,8 @@ export function FullscreenFrame({ open, onClose, label, icon, title, actions, cl
             if (e.currentTarget instanceof HTMLElement) e.currentTarget.focus({ preventScroll: true });
           }}
           className="fixed inset-0 z-modal flex flex-col bg-bg pt-[env(safe-area-inset-top)] pb-[env(safe-area-inset-bottom)] outline-none"
+          // the whole screen: toasts stay in front, in their usual place (Toaster)
+          data-toasts="front"
         >
           <RadixDialog.Title className="sr-only">{label}</RadixDialog.Title>
           {title !== undefined && (

@@ -198,6 +198,8 @@ interface Session {
   bindings: Set<string>;
   /** `Page.addScriptToEvaluateOnNewDocument` sources by identifier: every new document of the tab runs them while the session lasts. */
   scripts: Map<string, string>;
+  /** `Fetch.enable`d: the tab's document requests wait for this session's `Fetch.continueRequest` or `Fetch.failRequest`. */
+  fetch: boolean;
 }
 
 type DialogAction = Extract<Action, { kind: "dialog" }>;
@@ -345,6 +347,8 @@ class FakeBrowser {
   private contextSeq = 0;
   private requestSeq = 0;
   private streamSeq = 0;
+  /** Document requests a `Fetch.enable`d session paused, by request id: its answer (true: go on). */
+  private readonly paused = new Map<string, { session: Session; answer: (go: boolean) => void }>();
   private disposed = false;
   /** A number per loaded document (its state): what its elements' refs start with. */
   private readonly documents = new WeakMap<PageState, number>();
@@ -510,7 +514,7 @@ class FakeBrowser {
         return { targetInfos: [...this.targets.values()].map((t) => this.info(t)) };
       case "Target.attachToTarget": {
         const t = this.target(q);
-        const s: Session = { id: this.id32(), target: t, client, cast: null, frames: 0, intercept: false, runtime: false, network: false, log: false, bindings: new Set(), scripts: new Map() };
+        const s: Session = { id: this.id32(), target: t, client, cast: null, frames: 0, intercept: false, runtime: false, network: false, log: false, bindings: new Set(), scripts: new Map(), fetch: false };
         client.sessions.set(s.id, s);
         t.sessions.add(s);
         return { sessionId: s.id };
@@ -590,6 +594,22 @@ class FakeBrowser {
       case "Page.setInterceptFileChooserDialog":
         s.intercept = q.enabled === true;
         return {};
+      case "Fetch.enable":
+        s.fetch = Array.isArray(q.patterns) && q.patterns.some((p: unknown) => typeof p === "object" && p !== null && (p as Record<string, unknown>).resourceType === "Document");
+        return {};
+      case "Fetch.disable":
+        s.fetch = false;
+        this.answerPaused(s, true);
+        return {};
+      case "Fetch.continueRequest":
+      case "Fetch.failRequest": {
+        const id = str(q, "requestId") ?? "";
+        const p = this.paused.get(id);
+        if (!p || p.session !== s) throw new Fail(-32602, "Invalid InterceptionId.");
+        this.paused.delete(id);
+        p.answer(method === "Fetch.continueRequest");
+        return {};
+      }
       case "Page.navigate": {
         const url = str(q, "url");
         if (!url) throw invalid("url");
@@ -796,6 +816,32 @@ class FakeBrowser {
     s.client.sessions.delete(s.id);
     s.target.sessions.delete(s);
     s.cast = null;
+    // A client that goes lets what it paused go on, as Chrome does.
+    this.answerPaused(s, true);
+  }
+
+  /** Answers every request `s` paused. */
+  private answerPaused(s: Session, go: boolean): void {
+    for (const [id, p] of [...this.paused]) {
+      if (p.session !== s) continue;
+      this.paused.delete(id);
+      p.answer(go);
+    }
+  }
+
+  /**
+   * A document request of `t` to `url` as each session pausing documents sees it (`Fetch.requestPaused`,
+   * before it leaves, in turn): true when every one lets it go on.
+   */
+  private async passes(t: Target, url: string, sessions: readonly Session[]): Promise<boolean> {
+    for (const s of sessions) {
+      const requestId = `demo-fetch-${++this.requestSeq}`;
+      // Executor form: tsconfig lib is ES2023, so Promise.withResolvers is not typed.
+      const go = new Promise<boolean>((answer) => this.paused.set(requestId, { session: s, answer }));
+      this.emit(s.client, "Fetch.requestPaused", { requestId, request: { url: withoutHash(url), method: "GET" }, frameId: t.id, resourceType: "Document" }, s.id);
+      if (!(await go)) return false;
+    }
+    return true;
   }
 
   private close(t: Target): void {
@@ -853,7 +899,26 @@ class FakeBrowser {
   private startLoad(t: Target, load: Load): void {
     t.loading?.();
     this.toSessions(t, "Page.frameStartedLoading", { frameId: t.id });
-    t.loading = this.after(LOAD_MS, () => this.commit(t, load));
+    const fetching = [...t.sessions].filter((s) => s.fetch);
+    if (fetching.length === 0 || !/^https?:/i.test(load.url)) {
+      t.loading = this.after(LOAD_MS, () => this.commit(t, load));
+      return;
+    }
+    // Sessions pausing documents decide first; a refused one (`Fetch.failRequest`) leaves the page as it was.
+    let live = true;
+    const stop = () => {
+      live = false;
+    };
+    t.loading = stop;
+    void this.passes(t, load.url, fetching).then((go) => {
+      if (!live || t.loading !== stop || this.disposed || !this.targets.has(t.id)) return;
+      if (go) {
+        t.loading = this.after(LOAD_MS, () => this.commit(t, load));
+        return;
+      }
+      t.loading = null;
+      this.toSessions(t, "Page.frameStoppedLoading", { frameId: t.id });
+    });
   }
 
   private commit(t: Target, load: Load): void {
@@ -1385,6 +1450,8 @@ class FakeBrowser {
         const hit = point ? hitAt(this.scene(t), point.x, point.y + s.scrollY) : this.focused(t);
         return hit ? { type: "object", value: this.elementInfo(t, hit) } : { type: "object", subtype: "null", value: null };
       }
+      case "view":
+        return { type: "object", value: { width: t.viewport.width, height: t.viewport.height, scrollX: 0, scrollY: s.scrollY, dpr: t.viewport.scale, href: t.url } };
       case "measure": {
         const list: unknown = JSON.parse(/\((\[[^\]]*\])\)\s*$/.exec(expression)?.[1] ?? "[]");
         const refs: unknown[] = Array.isArray(list) ? list : [];

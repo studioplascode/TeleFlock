@@ -1,5 +1,6 @@
 import { create } from "zustand";
-import { persist } from "zustand/middleware";
+import { createJSONStorage, persist } from "zustand/middleware";
+import { deviceStorage } from "@/core/deviceStorage";
 
 /** Device-local Rules page state: the host shown last, the project folder picked per host. */
 interface RulesPrefs {
@@ -29,6 +30,6 @@ export const useRulesPrefs = create<RulesPrefs>()(
           return { folders: rest };
         }),
     }),
-    { name: "tf.rules", partialize: ({ hostId, folders }) => ({ hostId, folders }) },
+    { name: "tf.rules", storage: createJSONStorage(() => deviceStorage), partialize: ({ hostId, folders }) => ({ hostId, folders }) },
   ),
 );

@@ -5,6 +5,7 @@ import type { AutoDecision } from "./AutoDecision";
 import type { AwayInfo } from "./AwayInfo";
 import type { HerdrHealth } from "./HerdrHealth";
 import type { IdleShells } from "./IdleShells";
+import type { McpSignIn } from "./McpSignIn";
 import type { OmpRecommendations } from "./OmpRecommendations";
 import type { PrFeedbackInfo } from "./PrFeedbackInfo";
 import type { PriorityStatus } from "./PriorityStatus";
@@ -121,4 +122,11 @@ prFeedback?: PrFeedbackInfo,
  * "main moved under you", the ignore list and the ignored pairs; `rev` says when to read
  * `radar.get` again. Absent from older daemons, so apps show no radar for their agents.
  */
-radar?: RadarInfo, };
+radar?: RadarInfo, 
+/**
+ * MCP sign-ins TeleFlock completed on this host since tf-hostd started (§3.15 "Failed
+ * calls", hosts ≥ 0.10.0): the newest per definition, oldest first (≤ 32). A failed
+ * MCP call's card counts a sign-in made elsewhere only from here. Carried in `HostInfo`
+ * so every device hears of it at once and older apps ignore it.
+ */
+mcpSignIns?: Array<McpSignIn>, };

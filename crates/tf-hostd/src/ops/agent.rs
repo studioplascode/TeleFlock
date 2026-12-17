@@ -108,7 +108,7 @@ pub async fn handle(ctx: &Ctx, req: HostMethod, client: &ClientHandle) -> Result
         M::AgentSlash(p) => unit(slash(ctx, p).await),
         M::AgentShell(p) => to_value(shell(ctx, p).await?),
         M::AgentCommands(p) => to_value(commands(ctx, &p.agent_id).await?),
-        M::AgentDequeue(p) => to_value(dequeue(ctx, &p.agent_id).await?),
+        M::AgentDequeue(p) => to_value(dequeue(ctx, &p.agent_id, p.after_reload == Some(true)).await?),
         M::AgentKeys(p) => unit(keys(ctx, p).await),
         M::AgentSubagent(p) => unit(subagent(ctx, p).await),
         M::AgentArchive(p) => unit(archive(ctx, p).await),
@@ -231,6 +231,7 @@ pub fn push_meta_overlay(ctx: &Ctx, session_id: &str) {
             data_plane: None,
             agent_chat: None,
             secrets: None,
+            after_reload: Vec::new(),
         },
         None => MetaOverlay::default(),
     };
@@ -369,14 +370,33 @@ pub(crate) async fn prompt(ctx: &Ctx, p: PromptParams, client: &ClientHandle) ->
     deliver(ctx, p, client).await
 }
 
+/// A message TeleFlock sends by itself (PR feedback's auto-send): only to a live omp agent the
+/// user isn't done with, looked at right before it goes; never resumes a parked agent, revives
+/// one marked done or restarts one (`parked` instead). Otherwise as [`prompt`].
+pub(crate) async fn prompt_live(ctx: &Ctx, p: PromptParams, client: &ClientHandle) -> Result<(), ApiError> {
+    if p.text.trim().is_empty() && p.images.is_empty() {
+        return Err(ApiError::new("invalid_params", "empty prompt"));
+    }
+    let a = ctx.state.agent(&p.agent_id).ok_or_else(|| ApiError::new("not_found", format!("no agent `{}`", p.agent_id)))?;
+    if a.parked.is_some() || a.archived {
+        return Err(ApiError::new("parked", format!("{} is done: nothing is sent to it by itself", a.name)));
+    }
+    crate::limit_resume::intervened(ctx, &p.agent_id, "prompted");
+    crate::restart::intervened(ctx, &p.agent_id);
+    crate::ops::mcp::reload::drop_held(ctx, &p.agent_id, "prompted");
+    deliver(ctx, p, client).await
+}
+
 /// What every prompt does first: an empty one is refused, a pending auto-resume or restart plan
-/// makes way for the user, and a parked agent resumes with it (`None`: the resume took it).
+/// makes way for the user, and so do the messages an MCP reload holds for the agent; a parked
+/// agent resumes with it (`None`: the resume took it).
 async fn before_prompt(ctx: &Ctx, p: PromptParams, client: &ClientHandle) -> Result<Option<PromptParams>, ApiError> {
     if p.text.trim().is_empty() && p.images.is_empty() {
         return Err(ApiError::new("invalid_params", "empty prompt"));
     }
     crate::limit_resume::intervened(ctx, &p.agent_id, "prompted");
     crate::restart::intervened(ctx, &p.agent_id);
+    crate::ops::mcp::reload::drop_held(ctx, &p.agent_id, "prompted");
     if parked_record(ctx, &p.agent_id).is_some() {
         // Prompting a parked agent resumes it; the launch path submits the prompt once linked.
         info!(agent = %p.agent_id, device = %client.info().device, "prompt resumes a parked agent");
@@ -405,13 +425,19 @@ pub(crate) async fn deliver(ctx: &Ctx, p: PromptParams, client: &ClientHandle) -
     if let Some(s) = &session {
         s.expect_prompt(&p.text, &client.info().device);
     }
+    // The bridge's data plane takes a follow-up as it is, images too: the bridge asks omp itself
+    // whether a turn runs, and the follow-up waits for that turn's end or starts one. herdr's state
+    // is no guide for that: it reports a turn some 0.2 s after omp started it, and a follow-up sent
+    // meanwhile (while a dialog the turn opened at once waited) reached the model as a steer.
+    if p.delivery == Delivery::FollowUp
+        && let Some(s) = session.as_ref().filter(|s| s.follow_up_prompts())
+    {
+        s.prompt_queued(&p.text, image_contents(p.images), Delivery::FollowUp).await?;
+        ctx.state.mark_dirty();
+        return Ok(());
+    }
     if p.delivery == Delivery::FollowUp && streaming {
-        // The bridge's data plane queues follow-ups with images; the v1 paths take text only.
-        if let Some(s) = session.as_ref().filter(|s| s.follow_up_prompts()) {
-            s.prompt_queued(&p.text, image_contents(p.images), Delivery::FollowUp).await?;
-            ctx.state.mark_dirty();
-            return Ok(());
-        }
+        // The v1 paths take text only.
         if !p.images.is_empty() {
             return Err(ApiError::new("unsupported", "follow-ups cannot carry images; send it as a steer or after the turn"));
         }
@@ -447,6 +473,7 @@ pub(crate) async fn deliver(ctx: &Ctx, p: PromptParams, client: &ClientHandle) -
                 }
             }
             let images = image_contents(images);
+            // A collab guest cannot queue a follow-up; herdr says omp idles, so it starts a turn.
             let delivery = if p.delivery == Delivery::FollowUp { Delivery::Auto } else { p.delivery };
             // omp queues a prompt sent mid-turn as a steer: listed until its row lands, as omp's
             // queue (what the bridge reads) may not hold it yet.
@@ -471,6 +498,8 @@ pub(crate) async fn deliver(ctx: &Ctx, p: PromptParams, client: &ClientHandle) -
 async fn abort(ctx: &Ctx, agent_id: &str) -> Result<(), ApiError> {
     let a = agent(ctx, agent_id)?;
     crate::limit_resume::intervened(ctx, agent_id, "stopped");
+    // A retry held for an MCP reload would start a turn right after the one stopped.
+    crate::ops::mcp::reload::drop_held(ctx, agent_id, "stopped");
     if a.kind == "omp" {
         if let Ok(s) = guest(ctx, agent_id) {
             return s.abort().await;
@@ -941,11 +970,17 @@ async fn commands(ctx: &Ctx, agent_id: &str) -> Result<CommandList, ApiError> {
 }
 
 /// Pulls the last queued message back out of the queue so the client can edit or drop it.
-/// The queue chips update through the bridge's `queue_update` event, and the prompts we listed
-/// ourselves drop the pulled-back text; when omp had nothing left to pull back, they all go:
-/// they reached the turn already.
-async fn dequeue(ctx: &Ctx, agent_id: &str) -> Result<Dequeued, ApiError> {
+/// A message an MCP reload holds goes after everything omp has queued, so it comes back first
+/// (`QueueInfo::after_reload`; with `after_reload` only such a message, so a chip that left the
+/// queue meanwhile never takes omp's). The queue chips update through the bridge's `queue_update`
+/// event, and the prompts we listed ourselves drop the pulled-back text; when omp had nothing left
+/// to pull back, they all go: they reached the turn already.
+async fn dequeue(ctx: &Ctx, agent_id: &str, after_reload: bool) -> Result<Dequeued, ApiError> {
     omp_agent(ctx, agent_id)?;
+    let held = crate::ops::mcp::reload::pull_back(ctx, agent_id);
+    if held.is_some() || after_reload {
+        return Ok(Dequeued { text: held });
+    }
     let sid = bridge_sid(ctx, agent_id).ok_or_else(|| needs_bridge("Pulling back queued messages"))?;
     let out = ctx.bridge.dequeue(&sid).await.map_err(bridge_err)?;
     if let Some(s) = ctx.omp.session(&sid) {
@@ -995,6 +1030,7 @@ async fn archive(ctx: &Ctx, p: ArchiveParams) -> Result<(), ApiError> {
     }
     if p.archived {
         crate::limit_resume::intervened(ctx, &p.agent_id, "marked done");
+        crate::ops::mcp::reload::drop_held(ctx, &p.agent_id, "marked done");
     }
     match (p.archived, p.close) {
         (true, Some(true)) => {
@@ -1159,6 +1195,8 @@ pub(crate) async fn resume_parked(
         fallback_chains: own.fallback_chains,
         // Its own decide-for-me policy comes along too.
         auto_answer: crate::autoanswer::own(ctx, agent_id).or_else(|| kept.and_then(|k| k.1)),
+        // The issues it started from follow it by its omp session (`prfeedback::origins`).
+        issues: Vec::new(),
     };
     info!(agent = %agent_id, %name, %file, "resuming parked agent");
     let session = SessionArg::Resume(&file);
@@ -1321,6 +1359,7 @@ async fn connect(ctx: &Ctx, agent_id: &str) -> Result<(), ApiError> {
 async fn stop(ctx: &Ctx, p: StopParams) -> Result<(), ApiError> {
     let a = agent(ctx, &p.agent_id)?;
     crate::limit_resume::intervened(ctx, &p.agent_id, "stopped");
+    crate::ops::mcp::reload::drop_held(ctx, &p.agent_id, "stopped");
     match p.mode {
         StopMode::Interrupt => abort(ctx, &p.agent_id).await?,
         StopMode::Exit => {
@@ -1615,6 +1654,10 @@ pub async fn start_agent(ctx: &Ctx, target: impl Into<LaunchPane>, spec: &AgentS
     }
     if let Some(p) = spec.auto_answer.as_ref().filter(|_| kind == "omp") {
         crate::autoanswer::bind(ctx, &agent_id, p);
+    }
+    // The issues it starts from: their later comments can reach it (PR feedback, §3.46).
+    if kind == "omp" && session.is_none() && !spec.issues.is_empty() {
+        crate::prfeedback::record_origins(ctx, &agent_id, &name, &spec.issues);
     }
     if let Some(k) = first_prompt {
         crate::restart::record_first_prompt(ctx, &agent_id, k);
@@ -2048,6 +2091,7 @@ mod tests {
             role_models: Default::default(),
             fallback_chains: Default::default(),
             auto_answer: None,
+            issues: Vec::new(),
         }
     }
 
@@ -2535,5 +2579,112 @@ mod tests {
         // No bridge for the session at all.
         assert_eq!(run_shell(&h, "s9", "lab", "!ls").await.unwrap_err().code, "not_connected");
         let _ = std::fs::remove_dir_all(dir);
+    }
+
+    /// "Send after the turn" right after a prompt started a turn, before herdr reports it (herdr
+    /// says `working` some 0.2 s after omp started the turn; the secrets lab sends a secret while
+    /// the turn's first call, `request_secret`, waits): the bridge gets the follow-up as it is,
+    /// and the queue lists it after the turn. It used to go out as a prompt the bridge steers into
+    /// the running turn, so the model read it before it answered that call.
+    #[cfg(unix)]
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_follow_up_waits_for_a_turn_herdr_does_not_report_yet() {
+        use crate::bridge::fake::{handle, FakeExt};
+        use serde_json::json;
+        use tf_herdr::{AgentInfo, AgentSession, AgentSessionKind, AgentStatus, Snapshot};
+
+        let sid = format!("s-after-{}", std::process::id());
+        let (bridge, bridge_dir) = handle();
+        let td = tempfile::tempdir().unwrap();
+        let registry_dir = td.path().join("collab-hosts");
+        std::fs::create_dir_all(&registry_dir).unwrap();
+        let registry = tf_collab::Registry::with_dir(registry_dir).omp_bin("/nonexistent/omp");
+        let persist = crate::state::persist::Persist::load(td.path().join("state.json"));
+        // Running: its feed serves the sessions bridges announce.
+        let running = CancellationToken::new();
+        let omp = crate::omp::OmpHandle::start_with(0, persist.clone(), running.clone(), bridge.clone(), registry).await;
+        let state = crate::state::StateHandle::new("lab", persist, omp.clone(), bridge.clone());
+
+        // A bridge whose data plane takes prompts; it serves the feed hostd subscribes to.
+        let mut ext = FakeExt::connect(&bridge).await;
+        ext.send(json!({
+            "t": "hello", "v": 2, "reason": "connect", "pid": std::process::id(), "sessionId": sid,
+            "sessionFile": td.path().join("session.jsonl"), "cwd": "/w", "ompVersion": "19.7.1", "bridgeVersion": "2.10.0",
+            "tui": true, "caps": { "live": 1, "dialogs": true, "prompt": true },
+            "state": { "fast": false, "mode": "normal", "idle": true, "queue": { "steering": [], "followUp": [] }, "attached": false }
+        }))
+        .await;
+        // hostd's feed can ask before the hello's `welcome` arrives.
+        let mut subscribe = None;
+        loop {
+            let line = ext.recv().await;
+            match line["t"].as_str() {
+                Some("welcome") => break,
+                Some("req") => subscribe = Some(line),
+                _ => {}
+            }
+        }
+        let subscribe = match subscribe {
+            Some(req) => req,
+            None => ext.recv_req().await,
+        };
+        assert_eq!(subscribe["op"], "liveSubscribe");
+        ext.send(json!({ "t": "resync", "seq": 1, "sessionId": sid, "leafId": null, "lastEntryId": null, "live": { "streaming": false, "frames": [
+            { "t": "state", "state": { "isStreaming": false, "queuedMessageCount": 0, "cwd": "/w", "participants": [] } },
+            { "t": "agents", "agents": [{ "id": "Main", "displayName": "main", "kind": "main", "status": "running" }] },
+        ] } }))
+        .await;
+        ext.ok(&subscribe, json!({})).await;
+        let s = {
+            let mut tries = 0;
+            loop {
+                if let Some(s) = omp.session(&sid).filter(|s| s.follow_up_prompts()) {
+                    break s;
+                }
+                tries += 1;
+                assert!(tries < 1000, "the bridge never served the session");
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        };
+        // omp starts the turn; herdr still says idle.
+        ext.send(json!({ "t": "live", "seq": 2, "f": { "t": "event", "event": { "type": "agent_start" } } })).await;
+        for tries in 0.. {
+            if s.is_streaming() {
+                break;
+            }
+            assert!(tries < 1000, "the turn never started");
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        let agent = AgentInfo {
+            pane_id: "w1:p1".into(),
+            terminal_id: "term_after".into(),
+            workspace_id: "w1".into(),
+            tab_id: "w1:t1".into(),
+            name: Some("after".into()),
+            agent: Some("omp".into()),
+            agent_status: AgentStatus::Idle,
+            agent_session: Some(AgentSession { kind: AgentSessionKind::Id, value: sid.clone(), ..Default::default() }),
+            cwd: Some("/w".into()),
+            ..Default::default()
+        };
+        state.rebuild_with(Some(Snapshot { agents: vec![agent], ..Default::default() }));
+        assert_eq!(state.agent("term_after").map(|a| a.state), Some(HerdrState::Idle));
+        let ctx = Ctx::for_test("lab", td.path(), state, omp.clone(), bridge).await;
+        let info = tf_proto::ClientInfo { app: "teleflock-android".into(), version: "0.10.0".into(), platform: "android".into(), device: "phone".into(), features: None };
+        let client = ClientHandle::new("c1".into(), info);
+
+        let prompt = PromptParams { agent_id: "term_after".into(), text: "and then deploy".into(), images: vec![], delivery: Delivery::FollowUp };
+        let sent = tokio::spawn({
+            let ctx = ctx.clone();
+            async move { deliver(&ctx, prompt, &client).await }
+        });
+        let req = ext.recv_req().await;
+        assert_eq!((req["op"].as_str(), req["params"]["text"].as_str(), req["params"]["delivery"].as_str()), (Some("prompt"), Some("and then deploy"), Some("followUp")), "{req}");
+        let queue = s.view(now_ms()).meta.queue;
+        assert_eq!((queue.steering, queue.follow_up), (Vec::<String>::new(), vec!["and then deploy".to_string()]), "listed after the turn");
+        ext.ok(&req, json!({ "queued": true })).await;
+        sent.await.unwrap().unwrap();
+        running.cancel();
+        let _ = std::fs::remove_dir_all(bridge_dir);
     }
 }

@@ -12,7 +12,8 @@ export type DictationMicrophoneAccess = {
  */
 access: MicrophoneAccess, 
 /**
- * The system that decides: `windows`, `macos` or `linux`.
+ * The system that decides: `windows`, `macos`, `linux` or `android` (the Android app asks
+ * its plugin instead: RECORD_AUDIO).
  */
 system: string, 
 /**

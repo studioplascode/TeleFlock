@@ -1,9 +1,9 @@
 import { AnimatePresence, motion } from "motion/react";
-import { Eraser, FolderGit2, FolderOpen, FolderSearch, MessagesSquare, MoreHorizontal, Send, Server, Shuffle, Split } from "lucide-react";
-import { type ReactNode, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
+import { Eraser, FolderGit2, FolderOpen, FolderSearch, Lightbulb, MessagesSquare, MoreHorizontal, Send, Server, Shuffle, Split } from "lucide-react";
+import { type ReactNode, useCallback, useEffect, useEffectEvent, useLayoutEffect, useMemo, useRef, useState } from "react";
 import { type DraftImage, drafts, navigate, useHostIds, useHostStates, useHosts, useSettings, useUi } from "@/core";
 import { CHAT_REPO, isChatRepo } from "@/core/chats";
-import { pickHost, rankHosts } from "@/core/workload";
+import { pickHost, pickReason, rankHosts } from "@/core/workload";
 import {
   Button,
   DropdownMenu,
@@ -41,9 +41,43 @@ import {
   threadKey,
   useDispatch,
 } from "./store";
-import { chatHostsOf, chatRefusal, dispatchBranches, dispatchDraftKey, dispatchOptions, dispatchTarget, dispatchedRepos, loadsOf, planSpread, sendTask, threadLaunch } from "./send";
+import {
+  autoRefusal,
+  chatHostsOf,
+  chatRefusal,
+  dispatchBranches,
+  dispatchDraftKey,
+  dispatchOptions,
+  dispatchTarget,
+  dispatchedRepos,
+  loadsOf,
+  manualOnly,
+  planSpread,
+  sendTask,
+  threadLaunch,
+} from "./send";
 import { type DispatchIssue, issueOfBranch } from "./issues";
 import { useAutoQuotas } from "./quota";
+import { SuggestPanel } from "./SuggestPanel";
+import {
+  busyBranches,
+  draftSent,
+  forgetTaken,
+  hostSuggests,
+  placeKey,
+  rememberSuggestHost,
+  showSuggestions,
+  type SuggestPlace,
+  suggestHost,
+  suggestionIssue,
+  suggestionRequests,
+  suggestionsWentOut,
+  takeSuggestion,
+  takenIn,
+  underWay,
+  useSuggest,
+} from "./suggest";
+import type { Suggestion } from "@/core/gen";
 import { CHAT_CHOICE, recentFolders, recentRepos, resolveAgent, threadBase } from "./thread";
 
 const EMPTY: DispatchEntry[] = [];
@@ -62,7 +96,7 @@ const AUTO_NO_FOLDERS = "Single hosts only: Auto needs a repository";
  * or folder itself, no worktree; or pick "No folder · chat" (`CHAT_REPO`), and every message starts
  * a chat (an omp agent in a folder its host makes for it). The thread shows each message with its
  * agent's live reply card. The target is one host, or a host group in Auto mode (each task goes to
- * its least busy host).
+ * the host Auto picks by load and the hosts' Auto preferences).
  */
 export function DispatchView() {
   const mobile = useIsMobile();
@@ -117,7 +151,10 @@ export function DispatchView() {
   const autoRepo = auto && repo && !chat ? findGroupRepo(pooled, repo) : undefined;
   // Auto chats go to the group's hosts that start chats.
   const chatHosts = useMemo(() => (auto ? chatHostsOf(states, members) : NO_HOSTS), [auto, states, members]);
-  const candidates = useMemo(() => (chat ? chatHosts : autoRepo ? members.filter((h) => autoRepo.roots[h]) : NO_HOSTS), [chat, chatHosts, autoRepo, members]);
+  // The group's hosts that could take the thread's tasks: with the repo (a chat: that start chats).
+  const pool = useMemo(() => (chat ? chatHosts : autoRepo ? members.filter((h) => autoRepo.roots[h]) : NO_HOSTS), [chat, chatHosts, autoRepo, members]);
+  // The ones Auto picks from: no Manual-only host.
+  const candidates = useMemo(() => pool.filter((h) => !manualOnly(profiles, h)), [pool, profiles]);
   const repoChoices = useMemo<RepoChoice[]>(
     () =>
       auto
@@ -140,13 +177,22 @@ export function DispatchView() {
 
   // Workload: each group's hosts for the picker; the repo's hosts for Auto sends (`preview` = the
   // host the next send would go to; its branches and naming stand in for the group's). The chosen
-  // model's quota window on each of the repo's hosts counts too (`quota.ts`).
+  // model's quota window on each of the repo's hosts counts too (`quota.ts`), and each host's Auto
+  // preference.
   const quotas = useAutoQuotas(candidates, options.model);
   const groupChoices = useMemo<GroupChoice[]>(
-    () => groups.map((g) => ({ group: g, loads: rankHosts(loadsOf(groupHosts(profiles, g).map((p) => p.id), states, status, threads, quotas)) })),
+    () => groups.map((g) => ({ group: g, loads: rankHosts(loadsOf(groupHosts(profiles, g).map((p) => p.id), { profiles, states, status, quotas }, threads)) })),
     [groups, profiles, states, status, threads, quotas],
   );
-  const preview = useMemo(() => (candidates.length ? pickHost(loadsOf(candidates, states, status, threads, quotas)) : null), [candidates, states, status, threads, quotas]);
+  const ranked = useMemo(() => rankHosts(loadsOf(candidates, { profiles, states, status, quotas }, threads)), [candidates, profiles, states, status, threads, quotas]);
+  const preview = pickHost(ranked);
+  // Why the next send goes where it goes ("preferred, about as busy as studio-pc"); before a repo is picked, among the group's hosts.
+  const next = useMemo(() => {
+    if (!auto) return null;
+    const pool = repo ? ranked : (groupChoices.find((g) => g.group === auto)?.loads ?? []).filter((l) => l.preference !== "manualOnly");
+    const pick = pickHost(pool);
+    return pick ? { hostId: pick.hostId, why: pickReason(pick, pool, nameOf) } : null;
+  }, [auto, repo, ranked, groupChoices, nameOf]);
   const workHost = hostId ?? preview?.hostId ?? candidates[0];
   const workRepo = chat ? undefined : hostId ? repo : workHost ? autoRepo?.roots[workHost] : undefined;
 
@@ -204,15 +250,31 @@ export function DispatchView() {
   const repoName = chat ? CHAT_CHOICE : repo ? ((auto ? autoRepo?.name : recents.find((r) => r.root === repo)?.name) ?? basename(repo)) : null;
 
   const composer = useRef<DispatchComposerHandle>(null);
-  const send = (prompt: string, images: readonly DraftImage[], uploads: readonly string[], command?: FirstCommand, issues?: DispatchIssue[]): boolean => {
-    if (!target || !repo || !key) return false;
+  /** One task into the thread: its entry, or null when it is refused (a toast says why). */
+  const dispatchOne = (prompt: string, images: readonly DraftImage[], uploads: readonly string[], command?: FirstCommand, issues?: DispatchIssue[]) => {
+    if (!target || !repo || !key) return null;
     // The view's branch list is the single host's (Auto's is the preview host's, the stand-in base).
     const sent = sendTask(
       { profiles, status, states, dispatch: useDispatch.getState(), quotas },
       { target, repo, prompt, images, uploads, command, options, branches: auto ? undefined : branches.data, baseHint: base, ...(issues?.length ? { issues } : {}) },
     );
-    if (!sent.ok) toast({ title: sent.title, description: sent.description, status: "error" });
-    return sent.ok;
+    if (!sent.ok) {
+      toast({ title: sent.title, description: sent.description, status: "error" });
+      return null;
+    }
+    // Suggest work's panel goes away on a send.
+    setSuggesting(null);
+    return sent.entry;
+  };
+  // The composer's send. A suggestion's task put in its draft goes out with it: no longer offered while under way,
+  // and an issue's with the issue while the text names it, its text and comments too before the composer resolved
+  // `#146` (or when it can't).
+  const send = (prompt: string, images: readonly DraftImage[], uploads: readonly string[], command?: FirstCommand, issues?: DispatchIssue[]): boolean => {
+    const taken = command ? {} : takenIn(draft, prompt);
+    const carried = taken.issue && !issues?.some((i) => i.number === taken.issue?.number) ? [...(issues ?? []), taken.issue] : issues;
+    const entry = dispatchOne(prompt, images, uploads, command, carried);
+    if (entry) draftSent(draft, taken.suggestion, entry.id);
+    return !!entry;
   };
 
   // Issues checked in the `#` picker: one task each, after a confirm step that says where each goes (Auto spreads them).
@@ -321,22 +383,129 @@ export function DispatchView() {
   }, [focusComposer]);
   const [browsing, setBrowsing] = useState(false);
 
-  const autoOnline = candidates.some((h) => online[h]);
+  // Suggest work (`suggest.ts`): a host scans the thread's repository when asked (its base, or the folder itself in
+  // place); the panel sits above the composer until a send or its close, and only for the thread it was opened in.
+  // Its place is fixed when it opens: the host the thread read on last while it can, else (Auto) the host the next
+  // send would go to when it can, else another online one with the repository; only the user's base or launch mode
+  // changes it while it shows.
+  const roots = useMemo<Record<string, string>>(() => (!repo || chat || folder ? {} : hostId ? { [hostId]: repo } : (autoRepo?.roots ?? {})), [repo, chat, folder, hostId, autoRepo]);
+  const lastSuggestHost = useSuggest((s) => (key ? s.hosts[key] : undefined));
+  const suggestOn = suggestHost(lastSuggestHost, hostId ? [hostId] : [preview?.hostId, ...candidates, ...pool], (h) => !!roots[h] && !!online[h] && hostSuggests(profiles.find((p) => p.id === h), states[h]));
+  // The base the user picked (untouched: each host's own default base).
+  const suggestBase = inPlace || base.untouched ? undefined : base.param;
+  const [suggesting, setSuggesting] = useState<{ thread: string; place: SuggestPlace } | null>(null);
+  const suggestAt = suggesting && suggesting.thread === key ? suggesting.place : null;
+  const listKey = suggestAt ? placeKey(suggestAt) : null;
+  useEffect(() => setSuggesting(null), [key]);
+  // The user picked another base or launch mode while it shows: the same host's list for them (a branch list loading
+  // never moves it).
+  const followChoice = useEffectEvent(() =>
+    setSuggesting((cur) =>
+      cur && (cur.place.inPlace !== inPlace || cur.place.base !== suggestBase)
+        ? { ...cur, place: { hostId: cur.place.hostId, cwd: cur.place.cwd, inPlace, ...(suggestBase ? { base: suggestBase } : {}) } }
+        : cur,
+    ),
+  );
+  useEffect(() => followChoice(), [inPlace, storedBase]);
+  // Each place it shows: its kept list, else a scan, told the work agents do now and the suggestions under way.
+  useEffect(() => {
+    if (!suggestAt || !key) return;
+    const { threads: all } = useDispatch.getState();
+    showSuggestions(suggestAt, busyBranches(statesRef.current, all), false, underWay(key, all, statesRef.current));
+  }, [suggestAt, key]);
+  const suggestBlocked = suggestOn
+    ? null
+    : hostId
+      ? online[hostId]
+        ? `Update ${nameOf(hostId)} to TeleFlock 0.10 first`
+        : `${nameOf(hostId)} is offline`
+      : pool.some((h) => online[h])
+        ? `Update a host of ${auto} with ${repoName} to TeleFlock 0.10 first`
+        : `No host of ${auto} with ${repoName} is online`;
+  // The composer's ⋯ and an empty thread both open it.
+  const openSuggest =
+    repo && !chat && !folder && repoName && key
+      ? () => {
+          if (!suggestOn) return;
+          rememberSuggestHost(key, suggestOn);
+          setSuggesting({ thread: key, place: { hostId: suggestOn, cwd: roots[suggestOn] ?? repo, inPlace, ...(suggestBase ? { base: suggestBase } : {}) } });
+        }
+      : null;
+  const closeSuggest = () => {
+    setSuggesting(null);
+    requestAnimationFrame(focusComposer);
+  };
+  // A suggestion's task into the composer (the draft it replaces comes back with Undo, or Ctrl+Z); it goes out with the
+  // draft's next send (`send`), an issue's with the issue.
+  const putSuggestion = (s: Suggestion, task: string) => {
+    if (!suggestAt || !listKey || !key) return;
+    const before = drafts.get(draft);
+    drafts.set(draft, task);
+    const issue = suggestionIssue(s, useSuggest.getState().lists[listKey]?.result?.repo, { hostId: suggestAt.hostId, cwd: suggestAt.cwd });
+    takeSuggestion(draft, { id: s.id, listKey, thread: key, task, ...(issue ? { issue } : {}) });
+    closeSuggest();
+    if (before.trim() && before.trim() !== task.trim()) {
+      toast({
+        title: "The suggestion replaced your draft",
+        action: {
+          label: "Undo",
+          onClick: () => {
+            drafts.set(draft, before);
+            forgetTaken(draft);
+          },
+        },
+      });
+    }
+  };
+  const suggestRequests = (list: readonly Suggestion[]) => {
+    if (!target || !repo || !suggestAt || !listKey) return [];
+    const kept = useSuggest.getState().lists[listKey];
+    return suggestionRequests(list, kept?.edits ?? {}, { target, repo, options, branches: auto ? undefined : branches.data, baseHint: base }, kept?.result?.repo, { hostId: suggestAt.hostId, cwd: suggestAt.cwd });
+  };
+  // Where ticked suggestions would go, as the sends will spread them (Auto: over the group's hosts).
+  const suggestSpread = (list: Suggestion[]): { ok: boolean; text: string } => {
+    const plans = planSpread({ profiles, status, states, dispatch: useDispatch.getState(), quotas }, suggestRequests(list));
+    const refused = plans.find((p) => !p.ok);
+    if (refused && !refused.ok) return { ok: false, text: refused.title };
+    const hosts = new Map<string, number>();
+    for (const p of plans) if (p.ok) hosts.set(p.hostId, (hosts.get(p.hostId) ?? 0) + 1);
+    // A task on an issue starts no goal (`dispatchTask`): said where it would.
+    const goalOff = options.goal && list.some((s) => s.issue !== undefined) ? " · a task on an issue starts without Goal mode" : "";
+    if (auto) return { ok: true, text: `Auto · ${auto}: ${[...hosts].map(([h, n]) => `${n} on ${nameOf(h)}`).join(" · ")}${goalOff}` };
+    const one = list.length === 1;
+    const where = inPlace ? `${one ? "An agent" : "Agents"} in ${repoName} itself on ${nameOf(hostId ?? "")}` : `${one ? "Its own worktree" : "Each in its own worktree"} on ${nameOf(hostId ?? "")}`;
+    return { ok: true, text: `${where}${goalOff}` };
+  };
+  // Each ticked suggestion is a Dispatch task of its own, sent one after another (Auto spreads them as it goes). All
+  // sent, the panel closes; a refusal keeps it open, those left still ticked.
+  const sendSuggestions = (list: Suggestion[]) => {
+    if (!listKey || !key) return;
+    const went: { id: string; entry: string }[] = [];
+    let refused: { title: string; description?: string } | null = null;
+    for (const s of list) {
+      const req = suggestRequests([s])[0];
+      if (!req) continue;
+      const r = sendTask({ profiles, status, states, dispatch: useDispatch.getState(), quotas }, req);
+      if (r.ok) went.push({ id: s.id, entry: r.entry.id });
+      else refused ??= r;
+    }
+    if (refused) toast({ title: refused.title, description: refused.description, status: "error" });
+    suggestionsWentOut(listKey, key, went);
+    if (went.length && !refused) setSuggesting(null);
+  };
+
   // Why the target can't start a chat (an older daemon, not known yet): the chip's choice says so.
   const chatBlock = target ? chatRefusal({ profiles, status, states }, target) : null;
   const chatChoice: ChatChoice = chatBlock ? { unavailable: chatBlock.title, hint: chatBlock.description } : {};
+  // Why Auto can't send now; when that is about Manual-only hosts, what to do goes where the hint goes.
+  const refusal = auto && repo ? autoRefusal({ profiles, status, states, dispatch: useDispatch.getState() }, auto, repo) : null;
+  const manualHint = refusal?.manual ? (refusal.description ?? null) : null;
   const disabledReason = !target
     ? "Add a host first"
     : !repo
       ? "Pick a repository first"
       : auto
-        ? chat
-          ? (chatBlock?.title ?? (autoOnline ? null : `No host of ${auto} that starts chats is online`))
-          : !autoRepo
-            ? `No host of ${auto} has ${repoName} now`
-            : autoOnline
-              ? null
-              : `No host of ${auto} with ${repoName} is online`
+        ? (refusal?.title ?? null)
         : hostId && !online[hostId]
           ? `${nameOf(hostId)} is offline`
           : chat
@@ -353,7 +522,14 @@ export function DispatchView() {
   const pickers = target && (
     <>
       {(hostIds.length > 1 || groups.length > 0) && (
-        <HostPicker target={target} hostIds={hostIds} groups={groupChoices} onChange={(t) => select(t)} className={mobile ? "max-w-[30%]" : undefined} />
+        <HostPicker
+          target={target}
+          hostIds={hostIds}
+          groups={groupChoices}
+          next={next ? `${nameOf(next.hostId)}: ${next.why}` : undefined}
+          onChange={(t) => select(t)}
+          className={mobile ? "max-w-[30%]" : undefined}
+        />
       )}
       <RepoPicker
         browseHostId={hostId}
@@ -419,23 +595,33 @@ export function DispatchView() {
     </DropdownMenu>
   );
 
-  // The thread before its first message: what each message will do.
+  // The thread before its first message: what each message will do, and (a repository) a way to find work in it.
+  const suggestAction = openSuggest ? (
+    <div className="flex flex-col items-center gap-1">
+      <Button size="sm" icon={<Lightbulb />} onClick={openSuggest} disabled={!!suggestBlocked}>
+        Suggest work
+      </Button>
+      <span className="text-[11px] font-semibold text-mute-2">{suggestBlocked ?? `TODOs, issues and failing checks in ${repoName}`}</span>
+    </div>
+  ) : undefined;
   const threadEmpty = chat
     ? {
         icon: <MessagesSquare />,
         title: "No chats here yet",
-        description: `Each message starts a chat${auto ? ` on the least busy host of ${auto} that starts chats` : hostId ? ` on ${nameOf(hostId)}` : ""}: an omp agent in a new folder of its own, no repository. Ask it anything; it has omp's tools.`,
+        description: `Each message starts a chat${auto ? ` on a host of ${auto} that starts chats` : hostId ? ` on ${nameOf(hostId)}` : ""}: an omp agent in a new folder of its own, no repository.${auto ? " Auto picks the host by load and your Auto preferences." : ""} Ask it anything; it has omp's tools.`,
       }
     : inPlace
       ? {
           icon: <FolderOpen />,
           title: `Nothing dispatched to ${repoName ?? ""} yet`,
-          description: `Each message starts an omp agent right in ${place ?? `each host's checkout of ${repoName}`}, no worktree or branch${folder ? "" : ": agents sent here share its files and see each other's changes"}.${auto ? " Auto sends each one to the least busy host that has the repository." : ""}`,
+          description: `Each message starts an omp agent right in ${place ?? `each host's checkout of ${repoName}`}, no worktree or branch${folder ? "" : ": agents sent here share its files and see each other's changes"}.${auto ? " Auto sends each one to a host with the repository, picked by load and your Auto preferences." : ""}`,
+          action: suggestAction,
         }
       : {
           icon: auto ? <Shuffle /> : <Send />,
           title: `Nothing dispatched to ${repoName ?? ""} yet`,
-          description: `Each message gets its own worktree on a new branch from ${base.shown}, named after the task, with an omp agent working on it.${auto ? " Auto sends each one to the least busy host that has the repository." : ""} To have agents work in the checkout itself, pick “In this folder” in the repository menu.`,
+          description: `Each message gets its own worktree on a new branch from ${base.shown}, named after the task, with an omp agent working on it.${auto ? " Auto sends each one to a host with the repository, picked by load and your Auto preferences." : ""} To have agents work in the checkout itself, pick “In this folder” in the repository menu.`,
+          action: suggestAction,
         };
 
   const thread = !target ? (
@@ -453,7 +639,7 @@ export function DispatchView() {
       title={auto ? `Fire tasks at ${auto}` : "Fire tasks at a repository"}
       description={`${
         auto
-          ? `Pick a repository. Each message goes to the least busy online host of ${auto} that has it, in a fresh worktree with its own omp agent.`
+          ? `Pick a repository. Each message goes to an online host of ${auto} that has it, picked by load and your Auto preferences, in a fresh worktree with its own omp agent.`
           : "Pick a repository. Every message you send here gets a fresh worktree with its own omp agent — send as many as you like, they run side by side. Browse… also takes any folder, for agents that work right in it."
       }${chatBlock ? "" : ` No repository needed? “${CHAT_CHOICE}” starts each message as an agent in a new folder of its own.`}`}
       action={
@@ -480,7 +666,7 @@ export function DispatchView() {
       }
     />
   ) : (
-    <Thread key={key} entries={entries} resolved={resolved} ctx={ctx} empty={threadEmpty} mobile={mobile} />
+    <Thread key={key} entries={entries} resolved={resolved} ctx={ctx} empty={{ ...threadEmpty, hidden: !!suggestAt }} mobile={mobile} />
   );
 
   // Fan out (beside Send; on phones under the composer, so the footer keeps its model pill readable): a repository
@@ -508,6 +694,27 @@ export function DispatchView() {
       onIssues={chat || folder ? undefined : (issues, note) => void startIssues(issues, note)}
       disabledReason={disabledReason}
       onFanOut={mobile ? undefined : fanOut}
+      suggest={openSuggest ? { open: openSuggest, about: `TODOs, issues and failing checks in ${repoName}`, blocked: suggestBlocked } : undefined}
+      overlay={
+        suggestAt && listKey && key ? (
+          <SuggestPanel
+            key="suggest"
+            listKey={listKey}
+            place={suggestAt}
+            repoName={repoName ?? ""}
+            hostName={nameOf(suggestAt.hostId)}
+            mobile={mobile}
+            onClose={closeSuggest}
+            onRefresh={() => {
+              const { threads: all } = useDispatch.getState();
+              showSuggestions(suggestAt, busyBranches(states, all), true, underWay(key, all, states));
+            }}
+            onUse={putSuggestion}
+            onSend={sendSuggestions}
+            spread={suggestSpread}
+          />
+        ) : undefined
+      }
       placeholder={
         chat
           ? "Ask anything: each message starts a new chat (/ for commands; paste or drop images and files)"
@@ -531,13 +738,15 @@ export function DispatchView() {
   );
 
   const chatsDir = single?.info.chats;
+  // "(next: forge)": why is the Auto chip's (its tooltip and menu) and the card's.
+  const nextHint = preview && <> (next: {nameOf(preview.hostId)})</>;
   const hint =
     repo &&
     (chat ? (
       auto ? (
         <>
-          Each message → a chat on the least busy of <span className="font-semibold text-mute">{candidates.map(nameOf).join(", ") || "no host"}</span>
-          {preview && <> (next: {nameOf(preview.hostId)})</>} · an omp agent in a new folder of its own, no repository
+          Each message → a chat on Auto's pick of <span className="font-semibold text-mute">{candidates.map(nameOf).join(", ") || "no host"}</span>
+          {nextHint} · an omp agent in a new folder of its own, no repository
         </>
       ) : (
         hostId && (
@@ -556,8 +765,8 @@ export function DispatchView() {
     ) : inPlace ? (
       auto ? (
         <>
-          Each message → the least busy of <span className="font-semibold text-mute">{candidates.map(nameOf).join(", ") || "no host"}</span>
-          {preview && <> (next: {nameOf(preview.hostId)})</>} · an omp agent in its own checkout, no worktree
+          Each message → Auto's pick of <span className="font-semibold text-mute">{candidates.map(nameOf).join(", ") || "no host"}</span>
+          {nextHint} · an omp agent in its own checkout, no worktree
         </>
       ) : (
         home && (
@@ -568,8 +777,8 @@ export function DispatchView() {
       )
     ) : auto ? (
       <>
-        Each message → the least busy of <span className="font-semibold text-mute">{candidates.map(nameOf).join(", ") || "no host"}</span>
-        {preview && <> (next: {nameOf(preview.hostId)})</>} · from <span className="font-mono">{base.shown}</span> + an omp agent
+        Each message → Auto's pick of <span className="font-semibold text-mute">{candidates.map(nameOf).join(", ") || "no host"}</span>
+        {nextHint} · from <span className="font-mono">{base.shown}</span> + an omp agent
       </>
     ) : (
       home && (
@@ -590,8 +799,9 @@ export function DispatchView() {
         {thread}
         {/* toasts (a persistent needs-you one included) sit above the composer, never over it */}
         <div data-toast-anchor="" className="shrink-0 px-2 pt-1 pb-2">
-          <DraftsStrip threadKey={key} draftKey={draft} onSend={(t) => send(t, [], [])} onEdited={focusComposer} disabled={!!disabledReason} mobile />
+          <DraftsStrip threadKey={key} draftKey={draft} onSend={(t) => !!dispatchOne(t, [], [])} onEdited={focusComposer} disabled={!!disabledReason} mobile />
           <PrefillBanner target={target} repo={repo} mobile />
+          {manualHint && <p className="px-2 pb-1.5 text-[11px] leading-snug font-semibold text-mute-2">{manualHint}</p>}
           {composerEl}
           {((entries.length === 0 && alternatives) || fanOut) && (
             <div className="mt-1 flex items-center gap-2 px-2">
@@ -649,8 +859,14 @@ export function DispatchView() {
       </header>
       <div className="flex min-h-0 w-full max-w-[920px] flex-1 flex-col overflow-hidden rounded-tile glass">{thread}</div>
       <div data-toast-anchor="" className="w-full max-w-[920px] shrink-0">
-        {hint && <p className="mb-1.5 truncate px-2 text-[11px] font-semibold text-mute-2 [@media(max-height:700px)]:hidden">{hint}</p>}
-        <DraftsStrip threadKey={key} draftKey={draft} onSend={(t) => send(t, [], [])} onEdited={focusComposer} disabled={!!disabledReason} mobile={false} />
+        {manualHint ? (
+          <p className="mb-1.5 truncate px-2 text-[11px] font-semibold text-mute-2" title={manualHint}>
+            {manualHint}
+          </p>
+        ) : (
+          hint && <p className="mb-1.5 truncate px-2 text-[11px] font-semibold text-mute-2 [@media(max-height:700px)]:hidden">{hint}</p>
+        )}
+        <DraftsStrip threadKey={key} draftKey={draft} onSend={(t) => !!dispatchOne(t, [], [])} onEdited={focusComposer} disabled={!!disabledReason} mobile={false} />
         <PrefillBanner target={target} repo={repo} mobile={false} />
         {composerEl}
         {alternatives}
@@ -670,8 +886,8 @@ function Thread({
   entries: readonly DispatchEntry[];
   resolved: Readonly<Record<string, string>>;
   ctx: ThreadContext;
-  /** What the thread says before its first message. */
-  empty: { icon: ReactNode; title: string; description: string };
+  /** What the thread says before its first message (`action`: Suggest work, for a repository; `hidden` while its panel covers the thread). */
+  empty: { icon: ReactNode; title: string; description: string; action?: ReactNode; hidden?: boolean };
   mobile: boolean;
 }) {
   const scroller = useRef<HTMLDivElement>(null);
@@ -721,7 +937,7 @@ function Thread({
       className={cn("min-h-0 flex-1 overflow-y-auto overscroll-contain", mobile ? "px-3 py-3" : "px-6 py-5")}
     >
       {count === 0 ? (
-        <EmptyState className="h-full" icon={empty.icon} title={empty.title} description={empty.description} />
+        <EmptyState className={cn("h-full", empty.hidden && "invisible")} icon={empty.icon} title={empty.title} description={empty.description} action={empty.action} />
       ) : (
         <ThreadCtx.Provider value={ctx}>
           {entries.length > visible.length && (

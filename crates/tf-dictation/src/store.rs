@@ -395,7 +395,7 @@ mod tests {
     };
 
     use super::*;
-    use crate::catalog::{DeviceClass, Kind};
+    use crate::catalog::Kind;
 
     fn sha(data: &[u8]) -> String {
         hex(&Sha256::digest(data))
@@ -546,7 +546,6 @@ mod tests {
         speed: 1,
         accuracy: 1,
         notes: "",
-        recommended: &[],
         vocab: None,
     };
 
@@ -599,7 +598,6 @@ mod tests {
         speed: 1,
         accuracy: 1,
         notes: "",
-        recommended: &[DeviceClass::Desktop],
         vocab: None,
     };
 

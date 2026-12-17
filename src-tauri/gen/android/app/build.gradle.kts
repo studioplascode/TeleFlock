@@ -87,6 +87,10 @@ android {
             // built by scripts/build-tailnet.sh into the repo's target/, next to the Rust library
             // Tauri links into src/main/jniLibs.
             jniLibs.srcDir("../../../../target/android-tailnet/jniLibs")
+            // The on-device speech engine (libsherpa-onnx-c-api.so, libonnxruntime.so), opened by
+            // the app at the first use: put there by src-tauri/build.rs while Rust builds, before
+            // Gradle merges the jniLibs (docs/build.md §10.5).
+            jniLibs.srcDir("../../../../target/android-dictation/jniLibs")
         }
     }
 }

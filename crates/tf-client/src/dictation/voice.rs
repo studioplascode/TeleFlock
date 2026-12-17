@@ -14,7 +14,7 @@ use std::{
 use serde_json::Value;
 use tf_dictation::{
     Event, Session, SessionOpts, VoiceError,
-    catalog::{self, DeviceClass, Model},
+    catalog::{self, Device, Model},
     mic,
     store::{ChosenMic, Downloader, Store},
 };
@@ -128,6 +128,8 @@ const SYSTEM: &str = if cfg!(windows) {
     "windows"
 } else if cfg!(target_os = "macos") {
     "macos"
+} else if cfg!(target_os = "android") {
+    "android"
 } else {
     "linux"
 };
@@ -152,6 +154,9 @@ fn start_error(e: VoiceError) -> ApiError {
             Some("Turn on Let desktop apps access your microphone, and TeleFlock where it is listed, in Settings → Privacy & security → Microphone.")
         }
         VoiceError::NoModel => Some("Download a speech model in Settings → Dictation."),
+        VoiceError::Background => Some("Tap the mic again."),
+        VoiceError::EngineUnavailable(_) if cfg!(target_os = "android") => Some("Tap the mic again: it uses Android's speech recognizer now."),
+        VoiceError::EngineUnavailable(_) => Some("Dictation uses the system's speech recognition instead."),
         _ => None,
     };
     let err = api_error(e);
@@ -204,7 +209,8 @@ impl Dictation {
     }
 
     pub(super) fn state(&self) -> DictationState {
-        let device = DeviceClass::current();
+        let device = Device::current();
+        let unavailable = tf_dictation::engine_unavailable(self.store.root()).map(|e| e.to_string());
         let downloads: HashMap<&'static str, u64> = lock(&self.downloads).iter().map(|(id, d)| (*id, d.bytes)).collect();
         let errors = lock(&self.errors).clone();
         let prefs = self.store.prefs();
@@ -233,6 +239,7 @@ impl Dictation {
                     accuracy: m.accuracy,
                     notes: m.notes.into(),
                     recommended: m.recommended_for(device),
+                    hotwords: m.vocab.is_some(),
                     phase,
                     downloaded,
                     error: errors.get(m.id).cloned(),
@@ -241,8 +248,9 @@ impl Dictation {
             .collect();
         let selected = prefs.selected.filter(|id| models.iter().any(|m| m.id == *id && m.phase == DictationModelPhase::Installed));
         DictationState {
-            supported: tf_dictation::ENGINE,
-            device: device.as_str().into(),
+            supported: tf_dictation::ENGINE && unavailable.is_none(),
+            unavailable,
+            device: device.class.as_str().into(),
             models,
             selected,
             language: prefs.language,
@@ -256,7 +264,7 @@ impl Dictation {
         let model = |id: &str| catalog::find(id).ok_or_else(|| ApiError::new("not_found", format!("no speech model `{id}`")));
         match m {
             AppMethod::DictationModels(_) => {}
-            AppMethod::DictationInstall(p) => self.install(model(&p.model_id)?),
+            AppMethod::DictationInstall(p) => self.install(model(&p.model_id)?)?,
             AppMethod::DictationCancelInstall(p) => {
                 if let Some(d) = lock(&self.downloads).get(model(&p.model_id)?.id) {
                     d.cancel.store(true, Ordering::Release);
@@ -318,15 +326,23 @@ impl Dictation {
     }
 
     /// Starts (or resumes) downloading `model` on a thread of its own; the first model installed
-    /// becomes the chosen one.
-    fn install(self: &Arc<Self>, model: &'static Model) {
+    /// becomes the chosen one. Refused when the engine can't run here: the Android app opens it
+    /// first (a model nothing can run is hundreds of megabytes for nothing), and a failure there
+    /// goes out with the state, so Settings says why.
+    fn install(self: &Arc<Self>, model: &'static Model) -> Result<(), ApiError> {
         if self.store.installed(model) || self.closed.load(Ordering::Acquire) {
-            return;
+            return Ok(());
+        }
+        if let Err(e) = tf_dictation::engine_ready(self.store.root()) {
+            self.changed();
+            // Nothing to tap again: the system's recognition simply stays.
+            let hint = if cfg!(target_os = "android") { "Dictation keeps using Android's speech recognizer." } else { "Dictation keeps using the system's speech recognition." };
+            return Err(api_error(e).with_hint(hint));
         }
         let cancel = {
             let mut downloads = lock(&self.downloads);
             if downloads.contains_key(model.id) {
-                return;
+                return Ok(());
             }
             let cancel = Arc::new(AtomicBool::new(false));
             downloads.insert(model.id, Download { cancel: Arc::clone(&cancel), bytes: self.store.partial_bytes(model) });
@@ -368,6 +384,7 @@ impl Dictation {
             lock(&self.errors).insert(model.id, format!("can't start the download: {e}"));
         }
         self.changed();
+        Ok(())
     }
 
     /// Deletes `model`. When it was the chosen one, its sessions end first and another installed
@@ -388,7 +405,7 @@ impl Dictation {
         let removed = self.store.remove(model).map_err(api_error);
         lock(&self.errors).remove(model.id);
         if chosen && removed.is_ok() {
-            let device = DeviceClass::current();
+            let device = Device::current();
             let installed: Vec<&Model> = catalog::CATALOG.iter().filter(|m| m.id != model.id && self.store.installed(m)).collect();
             if let Some(next) = installed.iter().find(|m| m.recommended_for(device)).or(installed.first()) {
                 self.store.update_prefs(|p| p.selected = Some(next.id.into())).map_err(api_error)?;
@@ -460,6 +477,12 @@ impl Dictation {
             Err(e) => {
                 if sessions.get(&p.session).is_some_and(|l| l.serial == serial) {
                     sessions.remove(&p.session);
+                }
+                drop(sessions);
+                // The engine turned out unable to run here (its first load, on Android): the state
+                // says so, and the mic goes back to the system's recognition.
+                if matches!(e, VoiceError::EngineUnavailable(_)) {
+                    self.changed();
                 }
                 Err(start_error(e))
             }

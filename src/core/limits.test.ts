@@ -1,7 +1,23 @@
 import { describe, expect, test } from "bun:test";
 import { demoLimits } from "./demo/limits";
 import type { AccountLimits, LimitSample, LimitWindow } from "./gen";
-import { describePace, formatSpan, LIMITS_EVERY_MS, LIMITS_USAGE_EVERY_MS, nextAskIn, PACE_SPAN_MS, paceBasis, paceFromSamples, paceLookbackMs, projectWindow, sessionLimits, STALE_MS, tightestWindow, windowsForModel } from "./limits";
+import {
+  describePace,
+  formatSpan,
+  LIMITS_EVERY_MS,
+  LIMITS_USAGE_EVERY_MS,
+  nextAskIn,
+  PACE_SPAN_MS,
+  paceBasis,
+  paceFromSamples,
+  paceLookbackMs,
+  projectWindow,
+  sessionLimits,
+  snapshot,
+  STALE_MS,
+  tightestWindow,
+  windowsForModel,
+} from "./limits";
 
 const MIN = 60_000;
 const HOUR = 60 * MIN;
@@ -265,5 +281,18 @@ describe("demo limits", () => {
     const agent = { omp: { sessionId: "s1", model: { provider: "openai-codex", id: "gpt-6-luna" } } } as never;
     const d = demoLimits("demo-1", NOW, [agent], false);
     expect(d.sessions[0]?.accountKey).toBe(d.accounts.find((a) => a.provider === "openai-codex")?.key);
+  });
+});
+
+describe("snapshot", () => {
+  // Two components mounted together that ask for different hosts read in turn: each must get its own object
+  // back while nothing changed, or React renders them again without end (Dispatch beside Away's forecast).
+  test("each set of hosts keeps its snapshot while another set is read in between", () => {
+    const one = snapshot(["forge"]);
+    const none = snapshot([]);
+    const both = snapshot(["forge", "studio-pc"]);
+    expect(snapshot(["forge"])).toBe(one);
+    expect(snapshot([])).toBe(none);
+    expect(snapshot(["forge", "studio-pc"])).toBe(both);
   });
 });

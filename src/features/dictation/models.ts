@@ -1,4 +1,5 @@
 import type { DictationModel, DictationState } from "@/core/gen";
+import { formatBytes } from "@/core/upload";
 
 /** Each utterance costs this model seconds on a CPU (`speed` 1–5): too slow for live dictation. */
 export function isSlow(m: DictationModel): boolean {
@@ -20,6 +21,32 @@ export function onDevicePick(state: DictationState): DictationModel | null {
 export function takeoverAfterRemoving(state: DictationState, id: string): DictationModel | null {
   if (state.selected !== id) return state.models.find((m) => m.id === state.selected) ?? null;
   return installedFirstRecommended(state, id)[0] ?? null;
+}
+
+/** The download button's words; on a phone with what it costs ("Download 639 MB", "Resume · 312 MB left"). */
+export function downloadLabel(m: DictationModel, phone: boolean): string {
+  if (m.error) return "Retry";
+  const done = m.downloaded ?? 0;
+  if (m.phase === "available" && done > 0) return phone ? `Resume · ${formatBytes(Math.max(0, m.size - done))} left` : "Resume";
+  return phone ? `Download ${formatBytes(m.size)}` : "Download";
+}
+
+/** What a phone is online through, as its webview says (`navigator.connection.type`). */
+export type Link = "wifi" | "cellular" | "unknown";
+
+/** `navigator.connection.type` as a [Link]: Wi-Fi and Ethernet cost no data; cellular does; the rest is unknown. */
+export function linkOf(type: string | undefined): Link {
+  if (type === "wifi" || type === "ethernet") return "wifi";
+  return type === "cellular" ? "cellular" : "unknown";
+}
+
+/** Downloads at least this big get a Wi-Fi hint on a phone: Parakeet (639 MB) and the large Whispers, not Canary (198 MB). */
+export const BIG_DOWNLOAD = 300 * 1024 * 1024;
+
+/** The hint beside a phone's Download or Resume of a big model; none on Wi-Fi, where it costs nothing. */
+export function wifiHint(m: DictationModel, link: Link): string | null {
+  if (link === "wifi" || m.size - (m.downloaded ?? 0) < BIG_DOWNLOAD) return null;
+  return link === "cellular" ? "You're on mobile data" : "Best over Wi-Fi";
 }
 
 /** How far a download got, 0–100 (downloading, or interrupted and resumable); null: none. */

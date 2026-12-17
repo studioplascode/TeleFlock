@@ -14,7 +14,7 @@ function agent(id: string, cwd: string, state: string, link: string, extra: Reco
   return { id, name: id, kind: "omp", state, cwd, omp: { link }, ...extra } as unknown as Agent;
 }
 
-/** The host's agents as `/reload-plugins` sees them: only live omp sessions count. */
+/** The host's agents as the plugins reload sees them: only live omp sessions count. */
 const AGENTS: Agent[] = [agent("in-repo", REPO, "idle", "live"), agent("in-repo-busy", `${REPO}/crates`, "working", "live"), agent("elsewhere-old", `${HOME}/code/other`, "idle", "stale"), agent("parked", REPO, "idle", "live", { parked: { at: 0 } })];
 const EVERY: McpReload = { reloaded: 1, queued: 1, restartNeeded: 1, errors: [] };
 const IN_REPO: McpReload = { reloaded: 1, queued: 1, restartNeeded: 0, errors: [] };

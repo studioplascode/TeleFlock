@@ -1,3 +1,4 @@
+import type { FormAnswer } from "@/core/formAnswer";
 import type { PresentKind, PresentedArtifact } from "@/core/gen";
 import { CARD_FLIGHT_WEBM, CHIMES_WAV, Q3_BOARD_PACK_ZIP, Q3_REPORT_PDF } from "./presentedMedia";
 import { written } from "./richContent";
@@ -477,6 +478,123 @@ const PIPELINE = `flowchart TB
   zip --> pack
 `;
 
+// ── round 2: the ideas to build, as a page with a form (§3.32 "Forms") ──
+
+interface Idea {
+  id: string;
+  title: string;
+  pitch: string;
+  size: string;
+  score: string;
+  where: string;
+}
+
+const IDEAS: Idea[] = [
+  { id: "I36", title: "Fix MCP failures where they happen", pitch: "A failed MCP call says signed out, unreachable or timed out, with Sign in, Test and Reload right on the tool card.", size: "M", score: "10", where: "app · hostd · Android" },
+  { id: "I33", title: "Send what you see", pitch: "From an agent's live preview, capture the page with a note and send it straight to that agent, phone included.", size: "M–L", score: "8", where: "app · hostd · Android" },
+  { id: "I21", title: "New issue comments reach the agent", pitch: "Later comments on the issue an agent works from arrive as Send · Edit · Dismiss chips, like PR feedback.", size: "M", score: "7.9", where: "hostd · app" },
+  { id: "I32", title: "Host preference for Auto", pitch: "Prefer, Normal, Less often or Manual only per host, so Auto places batches where you want them.", size: "S–M", score: "6.7", where: "app" },
+  { id: "I42", title: "Free disk, keep the worktree", pitch: "Cleanup shows how much of an idle worktree is rebuildable and prunes just target/ and node_modules/.", size: "M–L", score: "5.6", where: "app · hostd" },
+  { id: "I22", title: "Suggest work", pitch: "On request, Dispatch lists a handful of concrete, source-linked tasks for the repo, one tap each.", size: "M–L", score: "4.2", where: "app · hostd" },
+];
+
+/** The page: idea cards to tick, a notes field, one button; no script, so it works the same on a phone. */
+const IDEAS_PAGE = `<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Pick the round 2 ideas to build</title>
+<style>
+  :root { --bg: #f6f7fb; --card: #ffffff; --ink: #151a26; --mute: #5b6478; --line: #e1e5ee; --accent: #6a5cff; --soft: #f1efff; --ok: #15803d; }
+  @media (prefers-color-scheme: dark) { :root { --bg: #10131a; --card: #181d27; --ink: #e8ecf4; --mute: #9aa3b6; --line: #2a3142; --accent: #9086ff; --soft: #221f44; --ok: #4ade80; } }
+  * { box-sizing: border-box; }
+  body { margin: 0; padding: 28px 28px 40px; background: var(--bg); color: var(--ink); font: 15px/1.5 system-ui, -apple-system, "Segoe UI", Roboto, sans-serif; }
+  header, form { max-width: 900px; margin: 0 auto; }
+  header { margin-bottom: 18px; }
+  .kicker { font: 600 12px/1 system-ui, sans-serif; letter-spacing: .08em; text-transform: uppercase; color: var(--accent); }
+  h1 { margin: 6px 0 4px; font-size: 25px; letter-spacing: -.015em; }
+  .sub { margin: 0; color: var(--mute); max-width: 62ch; }
+  .grid { display: grid; grid-template-columns: repeat(auto-fill, minmax(262px, 1fr)); gap: 12px; }
+  .idea { position: relative; display: flex; flex-direction: column; gap: 6px; padding: 14px 16px 13px; border-radius: 16px; background: var(--card); border: 1px solid var(--line); cursor: pointer; transition: border-color .15s, box-shadow .15s, transform .15s; }
+  .idea:hover { border-color: color-mix(in srgb, var(--accent) 45%, var(--line)); }
+  .idea:has(input:checked) { border-color: var(--accent); background: linear-gradient(180deg, var(--soft), var(--card) 70%); box-shadow: 0 0 0 3px color-mix(in srgb, var(--accent) 20%, transparent); }
+  .idea input { position: absolute; top: 15px; right: 15px; width: 19px; height: 19px; margin: 0; accent-color: var(--accent); }
+  .idea h3 { margin: 0; padding-right: 30px; font-size: 15.5px; line-height: 1.35; }
+  .idea p { margin: 0; color: var(--mute); font-size: 13.5px; }
+  .meta { display: flex; flex-wrap: wrap; gap: 6px; margin-top: auto; padding-top: 6px; }
+  .chip { padding: 2px 8px; border-radius: 999px; font: 600 11.5px/1.6 system-ui, sans-serif; color: var(--mute); background: color-mix(in srgb, var(--ink) 6%, transparent); }
+  .chip.id { font-family: ui-monospace, SFMono-Regular, Menlo, monospace; }
+  .chip.score { color: var(--ok); background: color-mix(in srgb, var(--ok) 13%, transparent); }
+  .notes { display: block; margin: 20px 0 6px; font-weight: 650; }
+  textarea { width: 100%; min-height: 88px; padding: 10px 12px; border-radius: 12px; border: 1px solid var(--line); background: var(--card); color: var(--ink); font: inherit; resize: vertical; }
+  textarea:focus, .idea:focus-within { outline: none; border-color: var(--accent); }
+  .bar { display: flex; flex-wrap: wrap; align-items: center; gap: 10px 14px; margin-top: 14px; }
+  button { appearance: none; border: 0; border-radius: 999px; padding: 11px 20px; font: 650 14.5px/1 system-ui, sans-serif; color: #fff; background: var(--accent); cursor: pointer; box-shadow: 0 8px 22px -10px var(--accent); }
+  .hint { color: var(--mute); font-size: 13px; }
+  @media (max-width: 560px) { body { padding: 18px 14px 28px; } h1 { font-size: 21px; } .grid { grid-template-columns: 1fr; } }
+</style>
+</head>
+<body>
+<header>
+  <div class="kicker">TeleFlock 0.10.0 · round 2</div>
+  <h1>Pick the round 2 ideas to build</h1>
+  <p class="sub">Six ideas passed validation, best score first. Tick the ones to build and say in the notes what goes first; I'll plan them from your picks.</p>
+</header>
+<form name="ideas">
+  <div class="grid">
+${IDEAS.map(
+  (i) => `    <label class="idea"><input type="checkbox" name="ideas" value="${i.id}"><h3>${i.title}</h3><p>${i.pitch}</p><span class="meta"><span class="chip id">${i.id}</span><span class="chip score">${i.score}</span><span class="chip">${i.size}</span><span class="chip">${i.where}</span></span></label>`,
+).join("\n")}
+  </div>
+  <label class="notes" for="notes">Notes for the plan</label>
+  <textarea id="notes" name="notes" placeholder="What goes first, what to leave out…"></textarea>
+  <div class="bar"><button type="submit">Send my picks</button><span class="hint">Your picks reach me as a message; send again to change them.</span></div>
+</form>
+</body>
+</html>
+`;
+
+const IDEAS_DOC: PresentedDoc = { title: "Pick the round 2 ideas to build", kind: "html", version: 1, source: "docs/round-2/ideas.html", body: IDEAS_PAGE, assets: {} };
+
+/** The docs session lays the round 2 ideas out as a page to pick from (a form, answered whenever the user gets to it). */
+export function roundTwoSteps(): Step[] {
+  return [
+    { t: "user", text: "Round 2: put the validated ideas in a page where I can tick the ones to build." },
+    think("One page with a card per idea (pitch, size, score, where it lands) and a checkbox on each, a notes field for the order, one button. Plain HTML, so it works with scripts off on the phone too.", 3600),
+    written(IDEAS_DOC.source ?? "docs/round-2/ideas.html", IDEAS_PAGE, "html"),
+    presentStep(IDEAS_DOC),
+    say("The six ideas are in the card above, best score first. Tick the ones to build, put the order in the notes and press **Send my picks**: your picks reach me as a message, whenever you get to it."),
+  ];
+}
+
+/**
+ * The docs agent's turn when the user answers the ideas page: what it understood, and what it does
+ * next. The picks come in the order the notes name them (the rest after, best score first, as the
+ * page lists them); the notes are quoted as text, so their `_` or `*` stay as typed.
+ */
+export function formAnswerSteps(answer: FormAnswer): Step[] {
+  const picked = answer.fields.find((f) => f.name === "ideas")?.value;
+  const notesValue = answer.fields.find((f) => f.name === "notes")?.value;
+  const notes = typeof notesValue === "string" ? notesValue.trim().replace(/\s+/g, " ").slice(0, 200) : "";
+  const words: string[] = notes.toUpperCase().match(/\w+/g) ?? [];
+  /** Where the notes first name a pick (the ones they don't name come after). */
+  const place = (id: string) => {
+    const at = words.indexOf(id.toUpperCase());
+    return at < 0 ? words.length : at;
+  };
+  const ids = Array.isArray(picked) ? picked.toSorted((a, b) => place(a) - place(b)) : [];
+  const list = ids.map((id) => `**${id}** ${IDEAS.find((i) => i.id === id)?.title ?? ""}`.trim());
+  // Markdown's marks in the notes are escaped: the quote stays one italic run of what was typed.
+  const quoted = notes.replace(/[\\`*_~$[\]!<>=|]/g, "\\$&");
+  const note = notes ? `\n\nFrom your notes: _${quoted}_` : "";
+  const order = ids.length === 1 ? "I'll write the plan for it" : ids.some((id) => place(id) < words.length) ? "I'll write the plan for them in the order your notes give" : "I'll write the plan for them best score first";
+  const text = ids.length
+    ? `${answer.update ? "Updated picks" : "Got your picks"}: ${list.join(", ")}.${note}\n\n${order} and present it here.`
+    : `You sent the form with nothing ticked, so nothing from round 2 gets built for now.${note}`;
+  return [think(`The user answered "${answer.title}" (form ${answer.form}): ${ids.join(", ") || "nothing"} picked.`, 2400), say(text)];
+}
+
 // ── the table ──
 
 const NOTES_PATH = "docs/migration-notes.md";
@@ -499,7 +617,7 @@ const BOARD_PACK: PresentedDoc = { title: "Q3 board pack data", kind: "file", ve
 const PIPELINE_DOC: PresentedDoc = { title: "Board pack pipeline", kind: "mermaid", version: 1, body: PIPELINE, assets: {} };
 const CHIMES: PresentedDoc = { title: "Notification chimes", kind: "audio", version: 1, source: "docs/media/notification-chimes.wav", body: CHIMES_WAV, assets: {} };
 const CARD_FLIGHT: PresentedDoc = { title: "Card flight", kind: "video", version: 1, source: "docs/media/card-flight.webm", body: CARD_FLIGHT_WEBM, assets: {} };
-const PRESENTED = [NOTES_1, NOTES_2, REPORT_1, REPORT_2, REPORT_PDF, BOARD_PACK, PIPELINE_DOC, CHIMES, CARD_FLIGHT];
+const PRESENTED = [NOTES_1, NOTES_2, REPORT_1, REPORT_2, REPORT_PDF, BOARD_PACK, PIPELINE_DOC, CHIMES, CARD_FLIGHT, IDEAS_DOC];
 
 /** The kinds whose snapshot has an extension of its own; the others keep the source's (a file without a usable one: `bin`). */
 const KIND_EXT: Partial<Record<PresentKind, string>> = { html: "html", markdown: "md", mermaid: "mmd", pdf: "pdf" };
@@ -519,7 +637,8 @@ function presentStep(doc: PresentedDoc): Step {
   const { slug, name } = snapshotOf(doc);
   const assets = Object.values(doc.assets);
   const assetBytes = assets.reduce((n, body) => n + byteLength(body), 0);
-  const artifact: PresentedArtifact = { title: doc.title, kind: doc.kind, name, url: `local://${name}`, slug, version: doc.version, size: byteLength(doc.body), source: doc.source, assets: assets.length };
+  // Presented by the docs agent itself, as the bridge (≥ 2.10.0) records it.
+  const artifact: PresentedArtifact = { title: doc.title, kind: doc.kind, name, url: `local://${name}`, slug, version: doc.version, size: byteLength(doc.body), source: doc.source, assets: assets.length, presenter: "main" };
   const output = [`Presented "${doc.title}" (${doc.kind}, version ${doc.version}) to the user: ${artifact.url}`];
   if (assets.length) output.push(`Included ${assets.length} referenced file${assets.length === 1 ? "" : "s"} (${Math.ceil(assetBytes / 1024)} KB).`);
   // A file by its path, or text passed inline with its kind.

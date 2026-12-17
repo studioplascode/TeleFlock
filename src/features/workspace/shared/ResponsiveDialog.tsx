@@ -21,15 +21,17 @@ export interface ResponsiveDialogProps {
   className?: string;
   /** Desktop only: where focus goes on close (preventDefault to place it yourself). */
   onCloseAutoFocus?: (e: Event) => void;
+  /** Phone only: focus the sheet's first control when it opens (default true). */
+  autoFocus?: boolean;
   children: ReactNode;
 }
 
 /** Desktop: centered Dialog. Phone: drag-to-dismiss BottomSheet. Same content, same a11y wiring. */
-export function ResponsiveDialog({ open, onOpenChange, title, description, icon, footer, width, maxHeight, tall, className, onCloseAutoFocus, children }: ResponsiveDialogProps) {
+export function ResponsiveDialog({ open, onOpenChange, title, description, icon, footer, width, maxHeight, tall, className, onCloseAutoFocus, autoFocus, children }: ResponsiveDialogProps) {
   const mobile = useIsMobile();
   if (mobile) {
     return (
-      <BottomSheet open={open} onOpenChange={onOpenChange} title={title} description={description} footer={footer} maxHeight={maxHeight} className={cn(tall && "h-[94dvh]", className)}>
+      <BottomSheet open={open} onOpenChange={onOpenChange} title={title} description={description} footer={footer} maxHeight={maxHeight} className={cn(tall && "h-[94dvh]", className)} autoFocus={autoFocus}>
         {children}
       </BottomSheet>
     );

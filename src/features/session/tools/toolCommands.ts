@@ -40,6 +40,7 @@ export function commandItem(call: ToolItem, c: ToolCommand, index: number, count
     truncated: false,
     view: c.view,
     error: c.exitCode !== 0 ? `exit ${c.exitCode}` : undefined,
+    mcp: c.mcp,
   };
 }
 

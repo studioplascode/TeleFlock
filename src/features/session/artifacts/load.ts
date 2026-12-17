@@ -1,7 +1,7 @@
 import { useEffect, useState } from "react";
 import { create } from "zustand";
-import { apiError, core, parseAgentKey, toApiError } from "@/core";
-import type { ArtifactContent, ArtifactKind, ArtifactParams, PresentKind } from "@/core/gen";
+import { apiError, core, onAgentMoved, parseAgentKey, toApiError } from "@/core";
+import type { ArtifactContent, ArtifactKind, ArtifactParams, PresentKind, Presenter } from "@/core/gen";
 import { FIRST_READ, LOAD_MAX, mediaByPath, RANGELESS_MAX, type RangeReader, readMedia, readRest } from "@/features/review/diff/media";
 import { decodeBase64 } from "@/features/terminal/frames";
 import { languageFor } from "../lib/highlight";
@@ -10,7 +10,6 @@ import { formatBytes } from "./artifacts";
 import { extOf, isImageName, isMediaKind, kindForName, type MediaPresentKind, mimeFor, presentedAssetsDir, presentedName } from "./kinds";
 import {
   ASSET_LIMITS,
-  artifactDocument,
   assetKey,
   cssRefs,
   type InlineAsset,
@@ -18,7 +17,7 @@ import {
   keyDir,
   markdownRefs,
   markupRefs,
-  standaloneDocument,
+  pageMarkup,
 } from "./sandbox";
 
 /** A document the viewer shows: a file in the session's artifacts, or the pending plan review. */
@@ -34,6 +33,10 @@ export interface DocRef {
   title?: string;
   /** `code`: the language to highlight. */
   language?: string;
+  /** Who presented it (its forms' answers say so): the session's agent, or the subagent `by`; absent when not known. */
+  presenter?: Presenter;
+  /** The subagent that presented it. */
+  by?: string;
 }
 
 /**
@@ -50,10 +53,8 @@ export interface LoadedDoc {
   content: ArtifactContent;
   /** The document's text (text kinds). */
   text?: string;
-  /** `html`: the page the sandbox shows (references inlined, resource hints dropped, policy and prelude first). */
-  page?: string;
-  /** `html`: the self-contained copy for Save and Open in browser (the policy and guard first). */
-  standalone?: string;
+  /** `html`: the page's markup as the sandbox shows it (references inlined, resource hints dropped; `SandboxFrame` puts the policy and what runs first ahead of it, Save and Open in browser `savedDocument`). */
+  markup?: string;
   /** `svg`: what an `<img>` shows. */
   imageUrl?: string;
   /** `image`, `pdf`, `audio`, `video`: the file's bytes, typed by its extension (else its first bytes). */
@@ -118,7 +119,7 @@ function handedName(source: string | undefined): string | undefined {
 /**
  * The file name Save (`save`) and Open in browser (`open`) write a document as: its own name's stem
  * with an extension for what it is shown as, never one a default app would run or render outside
- * the sandbox. A page is `.html` (the copy with the policy first, `LoadedDoc.standalone`); a
+ * the sandbox. A page is `.html` (the copy in its sandboxed frames, `sandbox.ts` `savedDocument`); a
  * drawing or diagram `.svg` / `.mmd`, or for Open `.html` (a page that shows it as an image);
  * Markdown, JSON and text `.md`, `.json`, `.txt`; an image, a PDF, audio and video their own type;
  * code its source extension when a default app shows it as text, else `.txt` appended (`x.html`
@@ -277,7 +278,7 @@ export async function loadDoc(ref: DocRef, opts: LoadOptions = {}): Promise<Load
   const dir = ref.kind === "local" ? (presentedAssetsDir(ref.name) ?? keyDir(ref.name)) : undefined;
   const refs = dir === undefined ? [] : kind === "markdown" ? markdownRefs(text) : markupRefs(text);
   const { assets, missing } = dir !== undefined && refs.length ? await readAssets(ref, dir, refs) : { assets: new Map<string, InlineAsset>(), missing: 0 };
-  if (kind === "html") return { kind, content, text, page: artifactDocument(text, assets), standalone: standaloneDocument(text, assets), missing };
+  if (kind === "html") return { kind, content, text, markup: pageMarkup(text, assets), missing };
   if (kind === "svg") {
     const prepared = prepareSvg(inlineAssets(text, assets));
     return { kind, content, text, imageUrl: prepared ? svgDataUrl(prepared.svg) : undefined, missing };
@@ -314,6 +315,8 @@ interface Cached {
   /** Views showing it now. */
   users: number;
   settled: boolean;
+  /** The document, once loaded: a view that moves to it shows it at once. */
+  doc?: LoadedDoc;
   /** Bytes of a loaded file it holds (media). */
   bytes: number;
   /** No view wanted it before it finished: its read stops, and it leaves the cache. */
@@ -328,6 +331,18 @@ const MAX_CACHED_BYTES = 128 << 20;
 /** A document no view shows stops loading after this (a remount, a switch to full screen and back, keeps it going). */
 const DROP_AFTER_MS = 2000;
 const cache = new Map<string, Cached>();
+
+// A resumed agent's documents are the same files under its new key: they stay loaded, and a view
+// that follows the agent keeps showing them (a page keeps its frame, scroll and what was typed).
+onAgentMoved((from, to) => {
+  const prefix = `${from}|`;
+  for (const [id, c] of [...cache]) {
+    if (!id.startsWith(prefix)) continue;
+    cache.delete(id);
+    const next = `${to}|${id.slice(prefix.length)}`;
+    if (!cache.has(next)) cache.set(next, c);
+  }
+});
 
 export interface ReadProgress {
   received: number;
@@ -379,6 +394,7 @@ function acquire(ref: DocRef, mtime: number | undefined): { promise: Promise<Loa
       (doc) => {
         setProgress(id, undefined);
         c.settled = true;
+        c.doc = doc;
         c.bytes = doc.media?.size ?? 0;
         trim();
         return doc;
@@ -446,6 +462,8 @@ export function useLoadedDoc(ref: DocRef | null, mtime?: number): DocState & { l
     };
     // `id` covers everything in `ref` (and `mtime`) that changes what is read.
   }, [id]);
-  const current: DocState = state.id === id ? state : {};
+  // A document already loaded under this id (another view's, or this one's before its agent moved) shows at once.
+  const loaded = state.id === id ? undefined : cache.get(id)?.doc;
+  const current: DocState = state.id === id ? state : loaded ? { doc: loaded } : {};
   return { ...current, loading: !!ref && ref.kind !== "review" && !current.doc && !current.error, progress };
 }

@@ -1,4 +1,4 @@
-import type { Answer, ChangedFile, ImageRef, NeedsOption, PlanReview, PresentedArtifact, SecretAsk, ShellScript, Subagent, SwipeCard, ToolView, UiKind } from "@/core/gen";
+import type { Answer, ChangedFile, ImageRef, McpFailure, NeedsOption, PlanReview, PresentedArtifact, SecretAsk, ShellScript, Subagent, SwipeCard, ToolView, UiKind } from "@/core/gen";
 import { fileBody } from "./codegen";
 import type { Rng } from "./rng";
 import { lvWritesStep } from "./shellTrace";
@@ -19,6 +19,8 @@ export interface ToolSpec {
   error?: string;
   /** Files this call changes (edit/write). */
   files?: ChangedFile[];
+  /** A failed MCP call (`ToolItem.mcp`): its server and why it failed. */
+  mcp?: McpFailure;
   /** Task tool: subagents that run in parallel during `ms`. */
   subagents?: SubagentSpec[];
   /** omp's async task: the turn goes on while the call runs; its card stays live until `ms` have passed. */

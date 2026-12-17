@@ -72,8 +72,9 @@ import { routeKey } from "@/app/routes";
 import type { HerdrState, PaneInfo, Workspace } from "@/core/gen";
 import { useDecisions } from "@/features/autoAnswer/hooks";
 import { inboxBadge } from "@/features/autoAnswer/review";
-import { archiveWithUndo, openAnswerHud, setArchived, setMuted, stopAgent } from "@/features/board/agentActions";
+import { archiveWithUndo, openAnswerHud, runBulk, setArchived } from "@/features/board/agentActions";
 import { useBoard } from "@/features/board/boardStore";
+import { type BulkId, bulkActions } from "@/features/board/selection";
 import { typing } from "@/features/board/useBoardKeys";
 import { useRenameAgain } from "@/features/board/renameAgain";
 import { useBrowserLendItem } from "@/features/browser/agentMenu";
@@ -187,14 +188,17 @@ function PaneMenu({ fold, paneId, items, bulk = false, children }: { fold?: Fold
   );
 }
 
-/** Name part of a folded row: the workspace's name, then the pane's own name unless that repeats it, then uncommitted files. */
+/**
+ * Name part of a folded row: the workspace's name, then the pane's own name unless that repeats it, then uncommitted
+ * files. The pane's name (an agent's, a shell's) keeps its width, up to 40% of the row, and the workspace's name gives way first.
+ */
 function FoldedName({ fold, paneLabel }: { fold: Fold; paneLabel: string }) {
   const second = foldedPaneLabel(fold.branch, paneLabel);
   const dirty = fold.ws.repo?.dirty ?? 0;
   return (
     <>
       <span className={cn("min-w-0 truncate font-mono text-[11px]", !second && "flex-1")}>{fold.branch}</span>
-      {second && <span className="mr-auto min-w-0 max-w-[40%] shrink-10 truncate text-[10.5px] font-semibold text-mute-2">{second}</span>}
+      {second && <span className="mr-auto max-w-[40%] shrink-0 truncate text-[10.5px] font-semibold text-mute-2">{second}</span>}
       {dirty > 0 && (
         <Tooltip content={`${dirty} uncommitted file${dirty === 1 ? "" : "s"}`}>
           <span className="shrink-0 font-mono text-[10px] text-warn">●{dirty}</span>
@@ -264,9 +268,20 @@ function visibleAgentKeys(): string[] {
   return Array.from(document.querySelectorAll<HTMLElement>("[data-sidebar-agent]"), (el) => el.dataset.sidebarAgent ?? "");
 }
 
+/** The sidebar's bulk menu items: icon, tooltip, and whether the selection clears once the agents moved lanes. */
+const BULK_ITEM: Record<BulkId, { icon: ReactNode; description: string; clears: boolean }> = {
+  markDone: { icon: <Archive />, description: ACTIONS.markDone.description, clears: true },
+  reopen: { icon: <ArchiveRestore />, description: ACTIONS.reopen.description, clears: true },
+  resume: { icon: <RotateCw />, description: ACTIONS.resumeTurn.description, clears: false },
+  stop: { icon: <Square />, description: ACTIONS.stopTurn.description, clears: false },
+  mute: { icon: <BellOff />, description: ACTIONS.mute.description, clears: false },
+  unmute: { icon: <Bell />, description: ACTIONS.unmute.description, clears: false },
+};
+
 /**
  * Right-click menu over a multi-selection (`useBoard.picked`, shared with the board): the same bulk actions as the board's
- * SelectionBar, on the selected rows that are on screen. A split shows one session, so there is no "open in split" here.
+ * SelectionBar (`bulkActions`), on the selected rows that are on screen. A split shows one session, so there is no
+ * "open in split" here.
  */
 function BulkMenuItems() {
   const picked = useBoard((s) => s.picked);
@@ -275,56 +290,26 @@ function BulkMenuItems() {
   const agents = useCore(useShallow((s) => keys.map((k) => s.agents[k])));
   const muted = useSettings((s) => s.mutedAgents);
   const clear = () => useBoard.getState().clearPicked();
-  const live = agents.filter((a) => a !== undefined);
-  const active = live.filter((a) => !a.archived).map((a) => a.key);
-  const done = live.filter((a) => a.archived).map((a) => a.key);
-  const running = live.filter((a) => a.column === "running").map((a) => a.key);
-  const resumable = live.filter((a) => f5Offer(a, Date.now()) === "resume").map((a) => a.key);
-  const allMuted = keys.length > 0 && keys.every((k) => (muted ?? []).includes(k));
+  const actions = bulkActions(agents.filter((a) => a !== undefined), muted ?? [], Date.now());
   return (
     <>
       <ContextMenuLabel>{keys.length} agents selected</ContextMenuLabel>
-      {active.length > 0 && (
-        <ContextMenuItem
-          icon={<Archive />}
-          title={ACTIONS.markDone.description}
-          onSelect={() => {
-            void archiveWithUndo(active);
-            clear();
-          }}
-        >
-          Mark {active.length} done
-        </ContextMenuItem>
-      )}
-      {done.length > 0 && (
-        <ContextMenuItem
-          icon={<ArchiveRestore />}
-          title={ACTIONS.reopen.description}
-          onSelect={() => {
-            done.forEach((k) => void setArchived(k, false).catch(() => {}));
-            clear();
-          }}
-        >
-          Reopen {done.length}
-        </ContextMenuItem>
-      )}
-      {resumable.length > 0 && (
-        <ContextMenuItem icon={<RotateCw />} title={ACTIONS.resumeTurn.description} onSelect={() => resumable.forEach((k) => void retryTurn(k))}>
-          Resume {resumable.length}
-        </ContextMenuItem>
-      )}
-      {running.length > 0 && (
-        <ContextMenuItem icon={<Square />} title={ACTIONS.stopTurn.description} onSelect={() => running.forEach((k) => void stopAgent(k))}>
-          Stop {running.length === 1 ? "1 turn" : `${running.length} turns`}
-        </ContextMenuItem>
-      )}
-      <ContextMenuItem
-        icon={allMuted ? <Bell /> : <BellOff />}
-        title={allMuted ? ACTIONS.unmute.description : ACTIONS.mute.description}
-        onSelect={() => void setMuted(keys, !allMuted)}
-      >
-        {allMuted ? "Unmute" : "Mute"} {keys.length}
-      </ContextMenuItem>
+      {actions.map((a) => {
+        const item = BULK_ITEM[a.id];
+        return (
+          <ContextMenuItem
+            key={a.id}
+            icon={item.icon}
+            title={item.description}
+            onSelect={() => {
+              runBulk(a);
+              if (item.clears) clear();
+            }}
+          >
+            {a.label}
+          </ContextMenuItem>
+        );
+      })}
       <ContextMenuSeparator />
       <ContextMenuItem icon={<X />} shortcut="Esc" onSelect={clear}>
         Clear selection

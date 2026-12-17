@@ -11,8 +11,8 @@ use std::time::Duration;
 use serde_json::Value;
 use tf_proto::{
     Answer, ApiError, AppCapabilities, AppEvent, AppInfo, AppMethod, ConnPhase, ConnStatus, Delivery, Empty,
-    HostKind, HostMethod, HostProfile, HostSaveParams, HostSecrets, HostState, HostStatusEntry, HostsListResult, NeedsKind,
-    NeedsYou, Notification, NotifyKind, Presence, PresenceState, Settings, SshAuth, StatePatch, TunnelListResult, UiPresence,
+    HostKind, HostMethod, HostPreference, HostPreferenceValue, HostProfile, HostSaveParams, HostSecrets, HostState, HostStatusEntry, HostsListResult,
+    NeedsKind, NeedsYou, Notification, NotifyKind, Presence, PresenceState, Settings, SshAuth, StatePatch, TunnelListResult, UiPresence,
     WslDistrosResult,
 };
 use tf_transport::TransportError;
@@ -828,6 +828,7 @@ fn validate_profile(mut p: HostProfile, platform: &str) -> Result<HostProfile, A
     }
     // Host group (Dispatch Auto pool): inner whitespace collapsed, capped at a label's length.
     p.group = trim(p.group).map(|g| g.split_whitespace().collect::<Vec<_>>().join(" ").chars().take(MAX_GROUP_LEN).collect::<String>().trim_end().to_string());
+    tidy_preference(&mut p);
     if p.port == Some(0) {
         return Err(invalid("port must be 1-65535"));
     }
@@ -856,6 +857,16 @@ fn validate_profile(mut p: HostProfile, platform: &str) -> Result<HostProfile, A
         HostKind::Demo => {}
     }
     Ok(p)
+}
+
+/// Dispatch's Auto preference as saved: `normal` (the default) is absent, and a known value stays
+/// only on a host in a group, since no other host is ever Auto's. A value this build does not know
+/// (a newer app's) is kept as written, group or not: what it means is that app's to say.
+fn tidy_preference(p: &mut HostProfile) {
+    let drop = matches!(&p.preference, Some(HostPreferenceValue::Known(k)) if *k == HostPreference::Normal || p.group.is_none());
+    if drop {
+        p.preference = None;
+    }
 }
 
 /// Save-time checks of the secrets a password / key host signs in with (`s`: as they will be
@@ -1874,6 +1885,7 @@ mod tests {
             auto_connect: false,
             relay_port: None,
             group: None,
+            preference: None,
         }
     }
 
@@ -1934,6 +1946,80 @@ mod tests {
         let mut g = profile(HostKind::Local);
         g.group = Some("x".repeat(100));
         assert_eq!(validate_profile(g, "linux").unwrap().group.map(|s| s.chars().count()), Some(MAX_GROUP_LEN));
+        // Auto's preference: normal is kept as absent, and a known value only on a host in a group.
+        use HostPreferenceValue::{Known, Unknown};
+        let pref = |group: Option<&str>, preference: HostPreferenceValue| {
+            let mut p = profile(HostKind::Local);
+            p.group = group.map(Into::into);
+            p.preference = Some(preference);
+            validate_profile(p, "linux").unwrap().preference
+        };
+        assert_eq!(pref(Some("farm"), Known(HostPreference::Prefer)), Some(Known(HostPreference::Prefer)));
+        assert_eq!(pref(Some("farm"), Known(HostPreference::ManualOnly)), Some(Known(HostPreference::ManualOnly)));
+        assert_eq!(pref(Some("farm"), Known(HostPreference::Normal)), None);
+        assert_eq!(pref(Some("   "), Known(HostPreference::LessOften)), None, "a blank group is no group");
+        assert_eq!(pref(None, Known(HostPreference::Prefer)), None);
+        // A newer app's value is kept as written, group or not, whatever JSON it is.
+        assert_eq!(pref(Some("farm"), Unknown("sometimes".into())), Some(Unknown("sometimes".into())));
+        assert_eq!(pref(None, Unknown("sometimes".into())), Some(Unknown("sometimes".into())));
+        let weighted = serde_json::json!({ "mode": "weighted", "weight": 0.25 });
+        assert_eq!(pref(Some("farm"), Unknown(weighted.clone())), Some(Unknown(weighted)));
+        assert_eq!(pref(None, Unknown(3.into())), Some(Unknown(3.into())));
+    }
+
+    /// `hosts.json` of apps before 0.10.0 loads as written (no preference: every host normal), and
+    /// saving one host leaves the others' entries as they were. A newer app's file loads as written
+    /// too, a preference this build does not know included (a string or an object), and keeps it
+    /// through saves here, so a downgrade and an upgrade round-trip it.
+    #[tokio::test]
+    async fn hosts_json_of_older_apps_loads_unchanged() {
+        let dir = tempfile::tempdir().unwrap();
+        let older = serde_json::json!({ "profiles": [
+            { "id": "forge-k2j9d", "name": "forge", "kind": "tailscaleSsh", "address": "forge", "port": 22, "herdrSession": "default",
+              "color": "#a99cc2", "autoConnect": false, "group": "build farm" },
+            { "id": "studio-x1", "name": "studio-pc", "kind": "tailscaleSsh", "address": "100.64.0.7", "user": "aron", "port": 2222,
+              "auth": "key", "keyPath": "~/.ssh/id_ed25519", "herdrSession": "work", "color": "#86b3aa", "autoConnect": false,
+              "relayPort": 47467, "group": "build farm" },
+            { "id": "lab", "name": "Lab", "kind": "local", "herdrSession": "default", "autoConnect": false }
+        ]});
+        std::fs::write(dir.path().join("hosts.json"), serde_json::to_vec_pretty(&older).unwrap()).unwrap();
+        let platform = Arc::new(TestPlatform::default());
+        let (engine, _rx) = Engine::start(cfg(dir.path()), platform.clone()).await;
+        let list = engine.call(None, "hosts.list", serde_json::json!({})).await.unwrap();
+        assert_eq!(list["profiles"], older["profiles"]);
+
+        // Preferring forge rewrites the file with forge's preference and the others untouched.
+        let mut forge = older["profiles"][0].clone();
+        forge["preference"] = "prefer".into();
+        engine.call(None, "hosts.save", forge.clone()).await.unwrap();
+        let file: Value = serde_json::from_slice(&std::fs::read(dir.path().join("hosts.json")).unwrap()).unwrap();
+        assert_eq!(file["profiles"], serde_json::json!([forge, older["profiles"][1], older["profiles"][2]]));
+        engine.shutdown().await;
+        drop(engine);
+
+        // A newer app's file loads as written: preferences this build does not know (a string, an
+        // object: neither fails the file), a value outside a group, an explicit `normal`.
+        let mut newer = older.clone();
+        newer["profiles"][0]["preference"] = "sometimes".into();
+        newer["profiles"][1]["preference"] = serde_json::json!({ "weights": [2, 1] });
+        newer["profiles"][2]["preference"] = "lessOften".into();
+        newer["profiles"].as_array_mut().unwrap().push(serde_json::json!({ "id": "nas-7", "name": "nas", "kind": "tailscaleSsh", "address": "nas",
+            "herdrSession": "default", "autoConnect": false, "group": "build farm", "preference": "normal" }));
+        std::fs::write(dir.path().join("hosts.json"), serde_json::to_vec(&newer).unwrap()).unwrap();
+        let (engine, _rx) = Engine::start(cfg(dir.path()), platform).await;
+        let list = engine.call(None, "hosts.list", serde_json::json!({})).await.unwrap();
+        assert_eq!(list["profiles"], newer["profiles"]);
+        let saved = || serde_json::from_slice::<Value>(&std::fs::read(dir.path().join("hosts.json")).unwrap()).unwrap()["profiles"].clone();
+        // Saving another host keeps them; forge saved as the editor sends it back keeps its unknown value.
+        let mut studio = newer["profiles"][1].clone();
+        studio["name"] = "studio".into();
+        engine.call(None, "hosts.save", studio).await.unwrap();
+        assert_eq!(saved()[1]["preference"], newer["profiles"][1]["preference"], "an object comes back as written");
+        assert_eq!(saved()[0], newer["profiles"][0]);
+        assert_eq!(saved()[2], newer["profiles"][2]);
+        assert_eq!(saved()[3], newer["profiles"][3]);
+        engine.call(None, "hosts.save", newer["profiles"][0].clone()).await.unwrap();
+        assert_eq!(saved()[0]["preference"], "sometimes");
     }
 
     /// Window focus checks only links the host has been quiet on (a live one hears a pong every

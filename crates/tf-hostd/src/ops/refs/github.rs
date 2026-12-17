@@ -8,7 +8,9 @@
 //! `NOT_FOUND` at its alias) but prints the whole answer all the same: the data is read, and only
 //! errors other than `NOT_FOUND` fail the call.
 
+use std::collections::HashSet;
 use std::path::Path;
+use std::time::Duration;
 
 use serde_json::Value;
 use tf_proto::{
@@ -46,8 +48,13 @@ pub(super) fn refs_query(numbers: &[u32]) -> String {
 
 const SEARCH_QUERY: &str = "query($q: String!, $n: Int!) { search(query: $q, type: ISSUE, first: $n) { nodes { ...F } } } ";
 
-const ISSUE_QUERY: &str = "query($owner: String!, $name: String!, $number: Int!) { repository(owner: $owner, name: $name) { nameWithOwner url \
-issue(number: $number) { ...F body thread: comments(last: 50) { totalCount nodes { author { login } createdAt body } } } } } ";
+const ISSUE_QUERY: &str = "query($owner: String!, $name: String!, $number: Int!) { repository(owner: $owner, name: $name) { nameWithOwner url viewerPermission \
+issue(number: $number) { ...F body authorAssociation thread: comments(last: 50) { totalCount nodes { id author { login } authorAssociation createdAt body } } } } } ";
+
+/// An issue's whole read, the app's request (30 s) with room to spare: the permission checks of its
+/// members and collaborators get what the GraphQL read left of it, at most [`CHECKS_TIME`].
+const ISSUE_TIME: Duration = Duration::from_secs(26);
+const CHECKS_TIME: Duration = Duration::from_secs(8);
 
 /// GitHub's search words for the `#` picker: the repository's open ones, the latest updated first,
 /// narrowed by kind, assignee (`@me`), label and the user's words.
@@ -364,8 +371,10 @@ pub(super) async fn list(
 }
 
 /// Issue `number` with its description and comments; `not_found` for a number that is no issue (a
-/// pull request's included).
+/// pull request's included). A member or a collaborator among its author and commenters is of the
+/// team only once GitHub's permission check says they may push ([`confirm`]).
 pub(super) async fn issue(cwd: &Path, repo: &Repo, number: u32) -> Result<ForgeIssue, ApiError> {
+    let start = tokio::time::Instant::now();
     let (owner, name) = owner_name(repo);
     let (data, _) = graphql(
         cwd,
@@ -375,12 +384,58 @@ pub(super) async fn issue(cwd: &Path, repo: &Repo, number: u32) -> Result<ForgeI
         &[("number", number)],
     )
     .await?;
-    parse_issue(repo, &data).ok_or_else(|| {
+    let mut issue = parse_issue(repo, &data).ok_or_else(|| {
         ApiError::new(
             "not_found",
             format!("#{number} is not an issue of {}", repo.display()),
         )
-    })
+    })?;
+    let logins = unconfirmed_logins(&issue);
+    if !logins.is_empty() && crate::forge::viewer_pushes(&data["repository"]) {
+        let deadline = (start + ISSUE_TIME).min(tokio::time::Instant::now() + CHECKS_TIME);
+        confirm(
+            &mut issue,
+            &crate::forge::github_writers(repo, &logins, deadline).await,
+        );
+    }
+    Ok(issue)
+}
+
+/// An author's role: GitHub's association (`authorAssociation`) where the answer has one, a
+/// member or a collaborator unconfirmed ([`crate::forge::github_role`]).
+fn role(v: &Value) -> Option<tf_proto::ForgeRole> {
+    v.get("authorAssociation").and_then(Value::as_str).map(crate::forge::github_role)
+}
+
+/// The issue's author and commenters whose write access decides their role: its members and
+/// collaborators ([`crate::forge::unconfirmed`]).
+pub(super) fn unconfirmed_logins(issue: &ForgeIssue) -> Vec<String> {
+    let author = (issue.item.author.as_deref(), issue.author_role);
+    let comments = issue.comments.iter().map(|c| (c.author.as_deref(), c.role));
+    std::iter::once(author)
+        .chain(comments)
+        .filter_map(|(login, role)| match (login, role) {
+            (Some(l), Some(r)) if crate::forge::unconfirmed(r) => Some(l.to_string()),
+            _ => None,
+        })
+        .collect()
+}
+
+/// Roles once `writers` (lowercase logins GitHub says may push) is known: a member or a
+/// collaborator among them is of the team, the others stay unconfirmed.
+pub(super) fn confirm(issue: &mut ForgeIssue, writers: &HashSet<String>) {
+    let confirmed = |r: tf_proto::ForgeRole, login: Option<&str>| {
+        let write = login.is_some_and(|l| writers.contains(&l.to_ascii_lowercase()));
+        crate::forge::with_write(r, write)
+    };
+    if let Some(r) = issue.author_role {
+        issue.author_role = Some(confirmed(r, issue.item.author.as_deref()));
+    }
+    for c in &mut issue.comments {
+        if let Some(r) = c.role {
+            c.role = Some(confirmed(r, c.author.as_deref()));
+        }
+    }
 }
 
 /// The answer to `ISSUE_QUERY`.
@@ -405,13 +460,15 @@ pub(super) fn parse_issue(repo: &Repo, data: &Value) -> Option<ForgeIssue> {
     let comments: Vec<ForgeComment> = shown
         .iter()
         .map(|c| {
-            let (body, clipped) = clip_text(
-                c.get("body").and_then(Value::as_str).unwrap_or(""),
-                COMMENT_MAX,
-            );
+            let raw = c.get("body").and_then(Value::as_str).unwrap_or("");
+            let (body, clipped) = clip_text(raw, COMMENT_MAX);
             cut |= clipped;
             ForgeComment {
+                // The node id: what the REST API calls `node_id` (PR feedback's issue watch).
+                id: c.get("id").and_then(Value::as_str).map(str::to_string),
+                rev: Some(crate::prfeedback::issues::rev(raw)),
                 author: c.get("author").and_then(|a| text(a, "login")),
+                role: role(c),
                 at: time(c, "createdAt"),
                 body,
             }
@@ -429,10 +486,12 @@ pub(super) fn parse_issue(repo: &Repo, data: &Value) -> Option<ForgeIssue> {
     Some(ForgeIssue {
         repo: repo_ref(repo),
         more_comments: total.saturating_sub(comments.len()) as u32,
+        author_role: role(v),
         item,
         body,
         comments,
         images,
         cut,
+        read_at: None,
     })
 }

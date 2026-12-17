@@ -6,7 +6,7 @@ import { attachUploadSource, getDraftUploads, hydrateDraftUploads, moveDraftUplo
 import type { HostProfile, HostState } from "@/core/gen";
 import { isAndroid, isTauri, toast } from "@/design";
 import { canonicalRemote, groupHosts } from "@/features/dispatch/auto";
-import { dispatchDraftKey, dispatchTarget, worldHostIds } from "@/features/dispatch/send";
+import { dispatchDraftKey, dispatchTarget, manualOnly, worldHostIds } from "@/features/dispatch/send";
 import { useDispatch } from "@/features/dispatch/store";
 import { composerDraftKey, useSessionUi } from "@/features/session/state";
 import { type AppliedPrefill, usePrefill } from "./store";
@@ -51,8 +51,10 @@ function clonesOf(i: PlaceInputs, hostIds: readonly string[], id: string): Map<s
 /**
  * Where a prefilled task lands. A task about a repository (a shared GitHub issue or pull request, a GitLab issue or merge request)
  * goes to a clone of it: on the current target when it has one (an Auto group keeps the task in
- * the group, keyed by the repository), else on the first host that has one. Otherwise: Dispatch's
- * current target and its last repo. `repo: null` = none picked yet (Dispatch asks; the task waits).
+ * the group, keyed by the repository), else on the first host that has one, a Manual-only host
+ * (Auto's preference) only when no other has one: the task waits for the user's Send under that
+ * host's own name. Otherwise: Dispatch's current target and its last repo. `repo: null` = none
+ * picked yet (Dispatch asks; the task waits).
  */
 export function prefillPlace(i: PlaceInputs, about?: string): { target: string | undefined; repo: string | null } {
   const hostIds = worldHostIds(i);
@@ -62,7 +64,7 @@ export function prefillPlace(i: PlaceInputs, about?: string): { target: string |
     if (group && target && groupHosts([...i.profiles], group).some((p) => clones.has(p.id))) return { target, repo: about };
     const here = target && !group ? clones.get(target) : undefined;
     if (target && here) return { target, repo: here };
-    const first = hostIds.find((h) => clones.has(h));
+    const first = hostIds.find((h) => clones.has(h) && !manualOnly(i.profiles, h)) ?? hostIds.find((h) => clones.has(h));
     const root = first ? clones.get(first) : undefined;
     if (first && root) return { target: first, repo: root };
   }

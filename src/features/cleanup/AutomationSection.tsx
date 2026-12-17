@@ -3,10 +3,10 @@ import { useState } from "react";
 import { navigate, useCore } from "@/core";
 import type { CleanupOwner, CleanupWorktree } from "@/core/gen";
 import { formatBytes } from "@/core/upload";
-import { Button, Chip, Spinner, Tile, Tooltip, cn, formatAge } from "@/design";
+import { Button, Chip, Spinner, Tile, Tooltip, cn } from "@/design";
 import { GROUP_PAGE, KIND_WORDS } from "./AgentSection";
 import { HOLD_WORDS } from "./actions";
-import { classify } from "./classify";
+import { ago, classify } from "./classify";
 import { DeleteAllButton } from "./DeleteAllDialogs";
 import type { AutomationGroup } from "./groups";
 import { WorktreeRow } from "./WorktreeRow";
@@ -38,6 +38,8 @@ export function AutomationSection({
   disabled,
   wait,
   forgetOff,
+  onPrune,
+  pruneOff,
 }: {
   hostId: string;
   group: AutomationGroup;
@@ -67,6 +69,10 @@ export function AutomationSection({
   wait?: string;
   /** Why its rows' Forget is off: the host's tf-hostd predates `forget`. */
   forgetOff?: string;
+  /** A row's Prune (hosts ≥ 0.10.0). */
+  onPrune?(w: CleanupWorktree): void;
+  /** Why its rows' Prune waits: a prune runs on the host. */
+  pruneOff?: string;
 }) {
   const [shown, setShown] = useState(GROUP_PAGE);
   const agentIds = useCore((s) => (s.hosts[hostId]?.state.agents ?? []).map((a) => a.id).join("\n"));
@@ -105,7 +111,7 @@ export function AutomationSection({
                   {n} worktree{n === 1 ? "" : "s"}
                 </b>
                 {group.bytes > 0 && ` · ${group.partial ? "≥ " : ""}${formatBytes(group.bytes)}`}
-                {group.usedAt !== undefined && ` · used ${formatAge(now - group.usedAt)}`}
+                {group.usedAt !== undefined && ` · used ${ago(now - group.usedAt)}`}
                 {multiRepo && repos && ` · ${repos}`}
                 {group.own && " · its own worktree is reused by every run"}
                 {kinds.length > 0 && <span className="text-mute-2"> · {kinds.join(" · ")}</span>}
@@ -150,6 +156,8 @@ export function AutomationSection({
                     onDelete={() => onDelete(w)}
                     wait={wait}
                     forgetOff={forgetOff}
+                    onPrune={onPrune && (() => onPrune(w))}
+                    pruneOff={pruneOff}
                   />
                 );
               })}

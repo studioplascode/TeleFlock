@@ -1,6 +1,7 @@
 import { create } from "zustand";
-import { persist } from "zustand/middleware";
+import { createJSONStorage, persist } from "zustand/middleware";
 import { type BoardSort, draftKey, drafts } from "@/core";
+import { deviceStorage } from "@/core/deviceStorage";
 import type { Column } from "@/core/gen";
 import { pickRangeTo, togglePicked } from "./selection";
 
@@ -81,6 +82,7 @@ export const useBoard = create<BoardState>()(
     }),
     {
       name: "tf.board",
+      storage: createJSONStorage(() => deviceStorage),
       partialize: ({ sort }) => ({ sort }),
       // A stored value from a later version this one doesn't know falls back to the lane order.
       merge: (stored, current) => {

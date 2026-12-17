@@ -110,6 +110,19 @@ jobs:
         with:
           workspaces: '. -> target'
 
+      - name: Cache the speech engine's archives (crates/tf-dictation/build.rs)
+        # The sha256-pinned sherpa-onnx Android archive (45 MB, shared libraries for every ABI) and
+        # the VAD model, not what they unpack to: build.rs checks an archive's sha256 before it
+        # extracts it, but trusts an extracted directory. Keyed by build.rs, where the version and
+        # every sha256 are pinned. After rust-cache: post steps run in reverse, so this saves before
+        # rust-cache's cleanup deletes the files in target/ that cargo didn't make.
+        uses: actions/cache@v4
+        with:
+          path: |
+            target/native-cache/*.tar.bz2
+            target/native-cache/*-silero_vad.onnx
+          key: sherpa-onnx-aarch64-linux-android-${{ hashFiles('crates/tf-dictation/build.rs') }}
+
       - name: Install frontend deps
         run: bun install --frozen-lockfile
 
@@ -136,13 +149,24 @@ jobs:
       - name: Build APK (arm64-v8a)
         run: bun tauri android build --apk --ci --target aarch64
 
-      - name: arm64-v8a is the only ABI, with both native libraries
+      - name: arm64-v8a is the only ABI, with every native library; the speech engine is no NEEDED library of the app's
+        # Keep in sync with scripts/build-android.sh and scripts/release.sh.
         run: |
+          readelf="$NDK_HOME/toolchains/llvm/prebuilt/linux-x86_64/bin/llvm-readelf"
           for apk in src-tauri/gen/android/app/build/outputs/apk/universal/release/*.apk; do
             libs="$(unzip -Z1 "$apk" | grep '^lib/')"
             echo "$apk:" $libs
-            grep -qx 'lib/arm64-v8a/libteleflock_lib.so' <<<"$libs" && grep -qx 'lib/arm64-v8a/libtf_tailnet.so' <<<"$libs" &&
-              ! grep -qv '^lib/arm64-v8a/' <<<"$libs" || exit 1
+            for lib in libteleflock_lib.so libtf_tailnet.so libsherpa-onnx-c-api.so libonnxruntime.so; do
+              grep -qx "lib/arm64-v8a/$lib" <<<"$libs" || { echo "missing lib/arm64-v8a/$lib"; exit 1; }
+            done
+            ! grep -qv '^lib/arm64-v8a/' <<<"$libs" || exit 1
+            dir="$(mktemp -d)"
+            unzip -q "$apk" 'lib/arm64-v8a/*' -d "$dir"
+            (cd "$dir/lib/arm64-v8a" && sha256sum --quiet -c "$GITHUB_WORKSPACE/crates/tf-dictation/android-engine.sha256") || exit 1
+            ! "$readelf" -d "$dir/lib/arm64-v8a/libteleflock_lib.so" | grep -E 'NEEDED.*\[(libsherpa|libonnxruntime|libc\+\+_shared)' || exit 1
+            for so in "$dir"/lib/arm64-v8a/*.so; do
+              ! "$readelf" -lW "$so" | awk '$1 == "LOAD" && $NF != "0x4000" { bad = 1 } END { exit !bad }' || { echo "$so: LOAD not 16 KB aligned"; exit 1; }
+            done
           done
 
       - name: Sign with apksigner if Gradle left it unsigned

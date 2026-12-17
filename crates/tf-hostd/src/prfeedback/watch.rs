@@ -16,7 +16,13 @@
 //!    pull request reviewed before the next round), unless the repository's watch is new: then
 //!    nothing that was there counts.
 //! 4. **Routing** (`StoreData::admit`): items, auto-send's handovers ([`super::Service::deliver`],
-//!    one message per agent), a notification per agent for what waits for the user.
+//!    one message per agent), a notification per agent for what waits for the user. What the
+//!    account gh (glab) is signed in with wrote is left out (the agents reply with it).
+//! 5. **Issues** ([`super::issues::round`]): the issues agents were started from follow their
+//!    agents, and while their repository follows issues each is read for new comments and edits.
+//!
+//! What a round changes is written down once, at its end, and only when something changed
+//! (`Service::note`, `Service::flush`).
 //!
 //! A used-up GitHub rate limit holds every read on that GitHub host until it resets, the GitHub
 //! watch's too: `Gh` notes it (`automations::github::limited_until`), and both look first.
@@ -29,7 +35,7 @@ use tf_proto::model::{Agent, Notification, NotifyAction, NotifyKind};
 use tf_proto::{Answer, Forge, Millis, PullSetStatus};
 use tracing::{debug, info, warn};
 
-use super::store::{Found, OpenPull, Owner, PullKey, RepoWatch};
+use super::store::{Found, Me, OpenPull, Owner, PullKey, RepoWatch};
 use super::{Service, auto_client, gitlab, message, repo_key};
 use crate::automations::github::{Fail, Gh, limited_until, split};
 use crate::daemon::Daemon;
@@ -137,7 +143,7 @@ fn pick<'a>(
 /// request with whether its agent runs.
 #[derive(Default)]
 struct Look {
-    me: Option<String>,
+    me: Option<Me>,
     found: Vec<(PullKey, Vec<Found>)>,
 }
 
@@ -160,22 +166,25 @@ pub(super) async fn round(svc: &Arc<Service>, daemon: &Arc<Daemon>) {
     // Agents on the boards looked at, live or parked: (session, agent id).
     let mut present: HashSet<(String, String)> = HashSet::new();
     let mut looked: HashSet<String> = HashSet::new();
-    if !on.is_empty() {
-        for ctx in &ctxs {
-            let (board, pulled) = ctx.state.snapshot_at();
-            // No herdr view yet (the context just started, herdr is down): an empty board says nothing.
-            if pulled == 0 {
-                continue;
-            }
-            looked.insert(ctx.herdr_session.clone());
-            present.extend(
-                board
-                    .agents
-                    .iter()
-                    .map(|a| (ctx.herdr_session.clone(), a.id.clone())),
-            );
+    // The boards looked at, by herdr session (the issues' part follows agents on them).
+    let mut boards: HashMap<String, Vec<Agent>> = HashMap::new();
+    for ctx in &ctxs {
+        let (board, pulled) = ctx.state.snapshot_at();
+        // No herdr view yet (the context just started, herdr is down): an empty board says nothing.
+        if pulled == 0 {
+            continue;
+        }
+        looked.insert(ctx.herdr_session.clone());
+        present.extend(
+            board
+                .agents
+                .iter()
+                .map(|a| (ctx.herdr_session.clone(), a.id.clone())),
+        );
+        if !on.is_empty() {
             claims.extend(claims_of(ctx, &board.agents, now).await);
         }
+        boards.insert(ctx.herdr_session.clone(), board.agents);
     }
     let live: HashMap<(String, String), bool> = claims
         .iter()
@@ -192,6 +201,9 @@ pub(super) async fn round(svc: &Arc<Service>, daemon: &Arc<Daemon>) {
         };
         admit(svc, &ctxs, look, &live, now);
     }
+    svc.flush();
+    super::issues::round(svc, &ctxs, &boards, now).await;
+    // An issue's comments stay while its origin follows the agent (a resume gives it another id).
     let gone: HashSet<(String, String)> = svc.read(|d| {
         d.items
             .iter()
@@ -199,33 +211,76 @@ pub(super) async fn round(svc: &Arc<Service>, daemon: &Arc<Daemon>) {
                 i.status == super::store::Status::Waiting
                     && looked.contains(&i.session)
                     && !present.contains(&(i.session.clone(), i.agent_id.clone()))
+                    && !(i.issue && d.origin(&i.session, &i.agent_id, &i.key()).is_some())
             })
             .map(|i| (i.session.clone(), i.agent_id.clone()))
             .collect()
     });
-    svc.with(|d| {
+    svc.note(|d| {
         d.drop_unclaimed(now);
         d.tidy(&gone, now);
     });
+    svc.flush();
     // Auto-send: one message per agent with what it took (the first time, or again after a
     // delivery that could not go: the agent was answering a question, restarting).
-    for (session, agent_id) in svc.read(|d| d.auto_agents()) {
+    let batch = svc.batch();
+    let agents = svc.read(|d| d.auto_agents());
+    // A count belongs to what auto-send holds now: none left over for a later batch.
+    svc.auto_tries
+        .lock()
+        .unwrap()
+        .retain(|who, _| agents.contains(who));
+    for (session, agent_id) in agents {
         let Some(ctx) = ctxs.iter().find(|c| c.herdr_session == session) else {
             continue;
         };
-        match svc.deliver(ctx, &agent_id, &[], true, &auto_client()).await {
-            Ok(_) => {}
-            Err(e) if e.code == "not_found" => {}
+        let who = (session.clone(), agent_id.clone());
+        let failed = match svc.deliver(ctx, &agent_id, &[], true, &auto_client()).await {
+            Ok(_) => None,
+            Err(e) if e.code == "not_found" => None,
             // Done since auto-send took it: it waits for the user (Revive & address), announced.
             Err(e) if e.code == "parked" => {
                 let ids = svc.with(|d| d.unauto(&session, &agent_id));
                 if !ids.is_empty() {
                     info!(%session, agent = %agent_id, items = ids.len(), "PR feedback: the agent is done; what auto-send took waits for the user");
-                    announce(svc, ctx, &agent_id, &ids, true, now);
+                    announce(svc, ctx, &agent_id, &ids, true, None, now);
                 }
+                None
             }
-            Err(e) => debug!(agent = %agent_id, "PR feedback: auto-send waits: {}", e.message),
+            Err(e) => Some(e),
+        };
+        let Some(e) = failed else {
+            svc.auto_tries.lock().unwrap().remove(&who);
+            continue;
+        };
+        // It can't go (the agent waits for an answer, restarts, its bridge failed): tried too
+        // often or too late, it waits for the user, announced with why.
+        let tries = {
+            let mut all = svc.auto_tries.lock().unwrap();
+            let n = all.entry(who.clone()).or_default();
+            *n += 1;
+            *n
+        };
+        let ids = svc.with(|d| d.auto_failed(&session, &agent_id, tries, now, batch));
+        if ids.is_empty() {
+            debug!(agent = %agent_id, tries, "PR feedback: auto-send waits: {}", e.message);
+            continue;
         }
+        svc.auto_tries.lock().unwrap().remove(&who);
+        info!(%session, agent = %agent_id, items = ids.len(), tries, "PR feedback: auto-send couldn't hand it over ({}); it waits for the user", e.message);
+        announce(svc, ctx, &agent_id, &ids, false, Some(&e.message), now);
+    }
+    // What waits for the user and wasn't announced: an issue's batch that went still, what
+    // auto-send took and gave back (switched off, its repository no longer watched).
+    for (session, agent_id, ids) in svc.read(|d| d.announcements(now, batch)) {
+        let Some(ctx) = ctxs.iter().find(|c| c.herdr_session == session) else {
+            continue;
+        };
+        let parked = !boards
+            .get(&session)
+            .and_then(|b| b.iter().find(|a| a.id == agent_id))
+            .is_some_and(|a| !super::done(a));
+        announce(svc, ctx, &agent_id, &ids, parked, None, now);
     }
     for ctx in &ctxs {
         svc.publish(ctx);
@@ -289,6 +344,7 @@ fn own(
             forge,
             repo: repo.to_string(),
             number: pull.number,
+            issue: false,
         };
         let current = svc.read(|d| d.pull(&key).map(|p| p.agent_id.clone()));
         let Some((claim, presented)) = pick(claims, forge, repo, pull, current.as_deref()) else {
@@ -296,7 +352,7 @@ fn own(
         };
         let owner = claim.owner(presented, pull);
         let first = current.is_none();
-        svc.with(|d| d.claim(&key, &owner, now));
+        svc.note(|d| d.claim(&key, &owner, now));
         owned.push((key, first));
     }
     owned
@@ -333,13 +389,13 @@ async fn github_look(svc: &Service, repo: &str, claims: &[&Claim], now: Millis) 
         Err(f) => {
             failed(repo, &f);
             w.error = Some(f.message);
-            svc.with(|d| d.set_watch(w));
+            svc.note(|d| d.set_watch(w));
             return Look::default();
         }
     }
     let owned = own(svc, Forge::Github, repo, &w.open, claims, now);
     if owned.is_empty() {
-        svc.with(|d| d.set_watch(w));
+        svc.note(|d| d.set_watch(w));
         return Look::default();
     }
     let numbers: HashSet<u32> = owned.iter().map(|(k, _)| k.number).collect();
@@ -357,7 +413,7 @@ async fn github_look(svc: &Service, repo: &str, claims: &[&Claim], now: Millis) 
         } else {
             w.comments.clone()
         };
-        match super::github::feed(&api, &format!("repos/{path}/{feed}"), &prev_feed).await {
+        match super::github::feed(&api, &format!("repos/{path}/{feed}"), &prev_feed, now).await {
             Ok((next, new)) => {
                 for (n, f) in new.iter().filter_map(parse) {
                     if numbers.contains(&n) {
@@ -398,7 +454,7 @@ async fn github_look(svc: &Service, repo: &str, claims: &[&Claim], now: Millis) 
                         found.entry(key.number).or_default().push(f);
                     }
                 }
-                svc.with(|d| {
+                svc.note(|d| {
                     if let Some(p) = d.pull_mut(key) {
                         p.cursor = next;
                         p.checked_at = Some(now);
@@ -409,7 +465,7 @@ async fn github_look(svc: &Service, repo: &str, claims: &[&Claim], now: Millis) 
             Err(f) => {
                 failed(repo, &f);
                 let limit = f.retry_at.is_some();
-                svc.with(|d| {
+                svc.note(|d| {
                     if let Some(p) = d.pull_mut(key) {
                         p.error = Some(f.message);
                     }
@@ -420,7 +476,7 @@ async fn github_look(svc: &Service, repo: &str, claims: &[&Claim], now: Millis) 
             }
         }
     }
-    svc.with(|d| d.set_watch(w));
+    svc.note(|d| d.set_watch(w));
     // Trust is GitHub's permission check of each author (cached an hour), never the association.
     for list in found.values_mut() {
         super::github::resolve_write(&api, repo, list).await;
@@ -434,7 +490,7 @@ async fn github_look(svc: &Service, repo: &str, claims: &[&Claim], now: Millis) 
     let me = if found.is_empty() {
         None
     } else {
-        crate::automations::github::me(repo).await
+        super::github::me(repo).await
     };
     Look {
         me,
@@ -446,6 +502,7 @@ async fn github_look(svc: &Service, repo: &str, claims: &[&Claim], now: Millis) 
                         forge: Forge::Github,
                         repo: repo.to_string(),
                         number: n,
+                        issue: false,
                     },
                     f,
                 )
@@ -484,7 +541,7 @@ async fn gitlab_look(svc: &Service, key: &str, claims: &[&Claim], now: Millis) -
         Err(e) => {
             debug!(repo = %key, "PR feedback: {}", e.message);
             w.error = Some(e.message);
-            svc.with(|d| d.set_watch(w));
+            svc.note(|d| d.set_watch(w));
             return Look::default();
         }
     }
@@ -521,7 +578,7 @@ async fn gitlab_look(svc: &Service, key: &str, claims: &[&Claim], now: Millis) -
                 if !list.is_empty() {
                     found.push((pull.clone(), list));
                 }
-                svc.with(|d| {
+                svc.note(|d| {
                     if let Some(p) = d.pull_mut(pull) {
                         p.cursor = next;
                         p.checked_at = Some(now);
@@ -529,14 +586,14 @@ async fn gitlab_look(svc: &Service, key: &str, claims: &[&Claim], now: Millis) -
                     }
                 });
             }
-            Err(e) => svc.with(|d| {
+            Err(e) => svc.note(|d| {
                 if let Some(p) = d.pull_mut(pull) {
                     p.error = Some(e.message);
                 }
             }),
         }
     }
-    svc.with(|d| d.set_watch(w));
+    svc.note(|d| d.set_watch(w));
     // What waited for the account the agents post with comes in once glab can say it.
     for (pull, _) in &owned {
         if !found.iter().any(|(k, _)| k == pull)
@@ -571,7 +628,7 @@ fn admit(
             continue;
         };
         let running = live.get(&owner).copied().unwrap_or(false);
-        let admitted = svc.with(|d| d.admit(&key, found, look.me.as_deref(), running, now));
+        let admitted = svc.note(|d| d.admit(&key, found, look.me.as_ref(), running, now));
         if !admitted.auto.is_empty() {
             info!(repo = %key.repo, number = key.number, agent = %owner.1, items = admitted.auto.len(), "PR feedback: auto-send takes new feedback");
         }
@@ -590,13 +647,24 @@ fn admit(
             .get(&(session.clone(), agent_id.clone()))
             .copied()
             .unwrap_or(false);
-        self::announce(svc, ctx, &agent_id, &ids, parked, now);
+        self::announce(svc, ctx, &agent_id, &ids, parked, None, now);
     }
 }
 
 /// `ids` wait for the user: one notification to `agent_id`'s session with Send (Revive & address
-/// when its agent is `parked` or marked done) and Dismiss.
-fn announce(svc: &Service, ctx: &Ctx, agent_id: &str, ids: &[String], parked: bool, now: Millis) {
+/// when its agent is `parked` or marked done; Revive & send for an issue's comments) and Dismiss;
+/// only Open when one of them is untrusted (from outside the repository, or another agent's): a
+/// tap there would send text the user hasn't read. `failed`: auto-send took them and couldn't hand
+/// them over (why, in words).
+pub(super) fn announce(
+    svc: &Service,
+    ctx: &Ctx,
+    agent_id: &str,
+    ids: &[String],
+    parked: bool,
+    failed: Option<&str>,
+    now: Millis,
+) {
     let items = svc.read(|d| {
         d.items
             .iter()
@@ -607,18 +675,37 @@ fn announce(svc: &Service, ctx: &Ctx, agent_id: &str, ids: &[String], parked: bo
     let Some(first) = items.first() else { return };
     let stopped = items.iter().find(|i| i.held).and_then(|i| {
         svc.read(|d| {
-            d.pull(&i.key()).map(|p| {
+            d.thread_state(&i.thread()).map(|(rounds, paused)| {
                 (
-                    p.rounds,
+                    rounds,
                     d.settings(i.forge, &i.repo).map_or(0, |s| s.max_rounds),
-                    p.paused,
+                    paused,
                 )
             })
         })
     });
-    let (title, body) = message::notice(&first.agent_name, &items, parked, stopped);
+    let (title, body) = message::notice(&first.agent_name, &items, parked, stopped, failed);
     let id = new_id("n");
     svc.with(|d| d.announced(ids, &id));
+    let actions = notice_actions(&items, parked);
+    info!(session = %ctx.herdr_session, agent = %agent_id, items = items.len(), parked, actions = actions.len(), "PR feedback: waits for the user");
+    ctx.state.broadcast_notification(Notification {
+        id: id.clone(),
+        at: now,
+        kind: NotifyKind::Info,
+        agent_id: agent_id.to_string(),
+        title,
+        body,
+        request_id: Some(format!("{}{id}", super::PREFIX)),
+        actions,
+    });
+}
+
+/// A notification's buttons for `items`: Send (Revive & address when its agent is `parked` or
+/// marked done; Revive & send for an issue's comments) and Dismiss, as answers; only Open when one
+/// of them is untrusted (from outside the repository, or another agent's post): a tap there would
+/// send text the user hasn't read.
+pub(super) fn notice_actions(items: &[super::store::Item], parked: bool) -> Vec<NotifyAction> {
     let answer = |choice: &str| {
         Some(Answer {
             choices: vec![choice.to_string()],
@@ -631,27 +718,28 @@ fn announce(svc: &Service, ctx: &Ctx, agent_id: &str, ids: &[String], parked: bo
             decline: false,
         })
     };
-    let send = if parked { "Revive & address" } else { "Send" };
-    info!(session = %ctx.herdr_session, agent = %agent_id, items = items.len(), parked, "PR feedback: waits for the user");
-    ctx.state.broadcast_notification(Notification {
-        id: id.clone(),
-        at: now,
-        kind: NotifyKind::Info,
-        agent_id: agent_id.to_string(),
-        title,
-        body,
-        request_id: Some(format!("{}{id}", super::PREFIX)),
-        actions: vec![
-            NotifyAction {
-                id: "send".into(),
-                label: send.into(),
-                answer: answer("send"),
-            },
-            NotifyAction {
-                id: "dismiss".into(),
-                label: "Dismiss".into(),
-                answer: answer("dismiss"),
-            },
-        ],
-    });
+    let send = match (parked, items.iter().all(|i| i.issue)) {
+        (false, _) => "Send",
+        (true, true) => "Revive & send",
+        (true, false) => "Revive & address",
+    };
+    if items.iter().any(|i| !i.trusted) {
+        return vec![NotifyAction {
+            id: "open".into(),
+            label: "Open".into(),
+            answer: None,
+        }];
+    }
+    vec![
+        NotifyAction {
+            id: "send".into(),
+            label: send.into(),
+            answer: answer("send"),
+        },
+        NotifyAction {
+            id: "dismiss".into(),
+            label: "Dismiss".into(),
+            answer: answer("dismiss"),
+        },
+    ]
 }

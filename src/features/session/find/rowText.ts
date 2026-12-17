@@ -1,4 +1,5 @@
 import type { ToolItem, TranscriptItem } from "@/core/gen";
+import { answerOf, answerTexts } from "../artifacts/formSend";
 import { stripAnsi } from "../lib/ansi";
 import { shownEvalCells } from "../tools/evalArgs";
 import { rowText } from "../tools/shellScript";
@@ -20,9 +21,14 @@ export function rowTexts(item: TranscriptItem): string[] {
     if (s) out.push(s);
   };
   switch (item.kind) {
-    case "user":
-      add(item.text);
+    case "user": {
+      // A form answer shows as its card: what the card shows, not the lines it carries for the agent
+      // (tf-hostd counts the whole message in a row not loaded yet; the loaded row's count holds).
+      const answer = answerOf(item);
+      if (answer) out.push(...answerTexts(answer));
+      else add(item.text);
       break;
+    }
     case "assistant":
       add(item.text);
       add(item.error);

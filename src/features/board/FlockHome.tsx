@@ -48,6 +48,7 @@ import { JobsMeter, WaitingForJobs } from "./JobsMeter";
 import { LoadChip } from "./LoadChip";
 import { useNotableLoad } from "@/features/hosts/agentLoad";
 import { RadarChip, useHasRadar } from "@/features/radar/RadarChip";
+import { DevServerChip } from "@/features/preview/DevServerChip";
 import { KeepPostedToggle } from "@/features/settings/KeepPosted";
 import { RetryLine } from "./RetryLine";
 import { retryOf } from "./retry";
@@ -134,14 +135,15 @@ function Widgets() {
       return online && at !== undefined && !retryOf(a) && now - at > QUIET_AFTER_MS ? n + 1 : n;
     }, 0),
   );
-  const tile = "flex h-24 flex-col justify-between rounded-[20px] p-3";
+  // At least 96 px, taller when Android's text zoom grows the figures; each button is a grid, so its tile fills the row.
+  const tile = "flex min-h-24 flex-col justify-between rounded-[20px] p-3";
   return (
     // minmax(0, …): no tile's content widens its column; labels wrap or truncate, the spend figure shrinks to its tile
     <div className="grid grid-cols-[minmax(0,1fr)_minmax(0,1fr)_minmax(0,1.35fr)] gap-2">
       <button
         type="button"
         onClick={() => (needs[0] ? openAnswerHud(needs[0]) : navigate({ name: "inbox" }))}
-        className="text-left pressable focus-ring rounded-tile"
+        className="grid text-left pressable focus-ring rounded-tile"
         aria-label={needs.length > 0 ? `${needs.length} need you: answer` : "Nothing needs you: open Inbox"}
       >
         {/* Keyed by the count: Calm's bounded sunset pulse plays again for each new arrival (the button keeps focus). */}
@@ -156,7 +158,7 @@ function Widgets() {
         type="button"
         disabled={running.length === 0}
         onClick={() => document.getElementById(RUNNING_ID)?.scrollIntoView({ behavior: calm ? "auto" : "smooth", block: "start" })}
-        className="min-w-0 text-left pressable focus-ring rounded-tile disabled:pointer-events-none"
+        className="grid min-w-0 text-left pressable focus-ring rounded-tile disabled:pointer-events-none"
         aria-label={`${running.length} running${quiet > 0 ? `, ${quiet} quiet (no events for over 90 seconds)` : ""}: jump to Running`}
       >
         <Tile className={cn(tile, "overflow-hidden")}>
@@ -178,7 +180,7 @@ function Widgets() {
           </div>
         </Tile>
       </button>
-      <button type="button" onClick={() => navigate({ name: "usage" })} className="min-w-0 text-left pressable focus-ring rounded-tile" aria-label={`${formatUsd(cost)} today: open Usage`}>
+      <button type="button" onClick={() => navigate({ name: "usage" })} className="grid min-w-0 text-left pressable focus-ring rounded-tile" aria-label={`${formatUsd(cost)} today: open Usage`}>
         {/* @container: the cost figure shrinks to the tile (up to text-2xl) instead of clipping */}
         <Tile className={cn(tile, "min-w-0 @container")}>
           <NumberTicker value={cost} format={formatUsd} className="font-display text-hero-fit leading-none font-bold text-ink [--fit-max:var(--text-2xl)]" />
@@ -260,13 +262,16 @@ function RowMeta({ agentKey, diff = true }: { agentKey: string; diff?: boolean }
   const subPct = subs > 0 ? omp?.subagents?.completionPct : undefined;
   const model = omp?.model ? `${omp.model.label ?? omp.model.id}${omp.thinking && omp.thinking !== "off" ? ` · ${omp.thinking}` : ""}` : null;
   const stat = diff && !isChat(agent) ? agent.diff : undefined;
-  if (!omp?.progress && !omp?.context && subPct == null && !omp?.jobs?.running && !heavy && !stat && !radar && omp?.link !== "notShared" && !model) return null;
+  if (!omp?.progress && !omp?.context && subPct == null && !omp?.jobs?.running && !omp?.devServers?.length && !heavy && !stat && !radar && omp?.link !== "notShared" && !model) return null;
   return (
     <div className="mt-1.5 flex min-w-0 flex-wrap items-center gap-x-2.5 gap-y-1 @container">
       <ProgressChip agentKey={agentKey} />
       {omp?.context && <ContextMeter ctx={omp.context} model={omp.model?.id} barClassName="@max-[300px]:hidden" />}
       {subPct != null && <SubagentsDone pct={subPct} live={subs} />}
       {omp?.jobs && <JobsMeter jobs={omp.jobs} />}
+      <span className="contents" {...stopRow}>
+        <DevServerChip agentKey={agentKey} />
+      </span>
       {heavy && <LoadChip agentKey={agentKey} />}
       {stat && <DiffStat {...stat} />}
       {radar && <RadarChip agentKey={agentKey} />}

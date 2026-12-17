@@ -32,7 +32,8 @@ export function AddedOpen({ server, onOpen }: { server: McpServer; onOpen(s: Mcp
       onClick={() => onOpen(server)}
       title={`Already set up as “${server.name}” in ${definedIn(server)}`}
       aria-label={`Added as “${server.name}”: open it`}
-      className="absolute top-2.5 right-2.5 inline-flex h-6 items-center gap-1 rounded-full bg-done/12 pr-2.5 pl-2 text-[11px] font-bold whitespace-nowrap text-done shadow-[inset_0_0_0_1px_color-mix(in_srgb,var(--color-done)_25%,transparent)] pressable touch-hit focus-ring hover:bg-done/20"
+      // tight: 10 px below the card's top and the grid's gap is 8 px, so a 48 px area would reach into the card above
+      className="absolute top-2.5 right-2.5 inline-flex h-6 items-center gap-1 rounded-full bg-done/12 pr-2.5 pl-2 text-[11px] font-bold whitespace-nowrap text-done shadow-[inset_0_0_0_1px_color-mix(in_srgb,var(--color-done)_25%,transparent)] pressable touch-hit-tight focus-ring hover:bg-done/20"
     >
       <Check className="size-3" />
       Added

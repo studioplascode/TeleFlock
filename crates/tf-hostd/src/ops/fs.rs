@@ -364,14 +364,19 @@ pub async fn read(p: &FsReadParams) -> Result<FsReadResult, ApiError> {
 /// Reads up to `cap` bytes; from `offset` on (clamped to the size) as base64 when a range was asked
 /// for: decoding a range as text could split a character at either end and lose its bytes.
 fn read_blocking(path: &Path, cap: u64, offset: Option<u64>) -> Result<FsReadResult, ApiError> {
-    use std::io::{Read, Seek, SeekFrom};
     let meta = std::fs::metadata(path).map_err(|e| io_error(e, path))?;
     if meta.is_dir() {
         return Err(ApiError::new("invalid_params", format!("{} is a directory", path.display())));
     }
-    let size = meta.len();
+    let f = std::fs::File::open(path).map_err(|e| io_error(e, path))?;
+    read_open(f, meta.len(), path, cap, offset)
+}
+
+/// [`read_blocking`] of a file already open (`size`: its length, `path`: what it is called), for a
+/// caller that checked the file it opened rather than a path.
+pub(crate) fn read_open(mut f: std::fs::File, size: u64, path: &Path, cap: u64, offset: Option<u64>) -> Result<FsReadResult, ApiError> {
+    use std::io::{Read, Seek, SeekFrom};
     let start = offset.unwrap_or(0).min(size);
-    let mut f = std::fs::File::open(path).map_err(|e| io_error(e, path))?;
     if start > 0 {
         f.seek(SeekFrom::Start(start)).map_err(|e| io_error(e, path))?;
     }

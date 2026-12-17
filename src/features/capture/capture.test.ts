@@ -86,6 +86,9 @@ describe("where a prefilled task lands", () => {
     expect(prefillPlace({ ...base, lastHost: "h3", lastRepo: { h3: "/other" } }, "github.com/studio/teleflock")).toEqual({ target: "h3", repo: "/work/tf" });
     // It doesn't: the first host that has one.
     expect(prefillPlace({ ...base, lastHost: "h1", lastRepo: { h1: "/src/app" } }, "github.com/studio/teleflock")).toEqual({ target: "h2", repo: "/code/tf" });
+    // A host Auto leaves alone only when no other host has a clone.
+    const leftAlone = base.profiles.map((p) => (p.id === "h2" ? { ...p, preference: "manualOnly" as const } : p));
+    expect(prefillPlace({ ...base, profiles: leftAlone, lastHost: "h1", lastRepo: { h1: "/src/app" } }, "github.com/studio/teleflock")).toEqual({ target: "h3", repo: "/work/tf" });
     // An Auto group with a clone keeps the task in the group, keyed by the repository.
     expect(prefillPlace({ ...base, lastHost: "auto:pool", lastRepo: {} }, "github.com/studio/teleflock")).toEqual({ target: "auto:pool", repo: "github.com/studio/teleflock" });
     // A GitLab merge request link finds its clone through a nested group's remote, any spelling.

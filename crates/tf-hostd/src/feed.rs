@@ -85,6 +85,18 @@ fn settles_something(frame: &HostFrame) -> bool {
     matches!(event_type(frame), Some("message_end" | "turn_end" | "agent_end" | "tool_execution_end" | "auto_compaction_end"))
 }
 
+/// A service of the session may have started or ended: a `bash` call that started a named service
+/// ended (omp's `details.service`), or omp reported that services it ran ended (its
+/// `launch-completion` message, `details.daemons`).
+fn service_changed(frame: &HostFrame) -> bool {
+    let HostFrame::Event { event } = frame else { return false };
+    match event.get("type").and_then(Value::as_str) {
+        Some("tool_execution_end") => event.get("toolName").and_then(Value::as_str) == Some("bash") && event.pointer("/result/details/service").is_some_and(Value::is_object),
+        Some("message_end") => event.pointer("/message/customType").and_then(Value::as_str) == Some("launch-completion"),
+        _ => false,
+    }
+}
+
 fn merge(into: &mut Update, more: Update) {
     into.events.extend(more.events);
     into.replies.extend(more.replies);
@@ -775,6 +787,7 @@ async fn run(weak: &Weak<Inner>, session: &Arc<OmpSession>, token: u64, mut feed
                     None
                 };
                 let settles = settles_something(&frame);
+                let service = service_changed(&frame);
                 let now = now_ms();
                 let (update, usage) = {
                     let mut st = session.lock();
@@ -791,6 +804,11 @@ async fn run(weak: &Weak<Inner>, session: &Arc<OmpSession>, token: u64, mut feed
                 };
                 tail_due |= settles;
                 omp::publish(&inner, session, &update, usage, now, false).await;
+                // Its port may be open now (the agent's card offers the preview), or closed: its
+                // server leaves the card at once, not at the next scheduled look (§3.48).
+                if service {
+                    crate::devservers::kick();
+                }
             }
         }
     }
@@ -1092,6 +1110,26 @@ mod tests {
         child.wait().unwrap();
         assert!(!process_alive(pid), "pid {pid} exited");
         assert!(process_alive(0), "no pid: nothing to tell");
+    }
+
+    /// A service started (the `bash` call that named it ended) or ended (omp's `launch-completion`,
+    /// as omp 19.7 delivers it): the dev servers on the cards are looked at again at once.
+    #[test]
+    fn a_service_starting_or_ending_is_seen() {
+        let event = |event: Value| HostFrame::Event { event };
+        let started = event(serde_json::json!({"type": "tool_execution_end", "toolName": "bash", "toolCallId": "t1", "isError": false,
+            "result": {"content": [{"type": "text", "text": "started"}], "details": {"service": {"name": "web", "state": "ready"}}}}));
+        let ended = event(serde_json::json!({"type": "message_end", "message": {"role": "custom", "customType": "launch-completion",
+            "content": "Supervised process web failed with exit code 1.", "display": true,
+            "details": {"daemons": [{"id": "7fb32142-d90b-4532-98fc-f5db840da1a0", "kind": "proc", "key": "web", "state": "failed", "exitCode": 1}]}}}));
+        assert!(service_changed(&started));
+        assert!(service_changed(&ended));
+        let plain_bash = event(serde_json::json!({"type": "tool_execution_end", "toolName": "bash", "result": {"details": {}}}));
+        let other_notice = event(serde_json::json!({"type": "message_end", "message": {"role": "custom", "customType": "async-result", "content": "done"}}));
+        let started_message = event(serde_json::json!({"type": "message_start", "message": {"role": "custom", "customType": "launch-completion"}}));
+        for frame in [plain_bash, other_notice, started_message] {
+            assert!(!service_changed(&frame), "{frame:?}");
+        }
     }
 
     /// Every line the real extension (bridge 2.0.0 in omp 18.13.2) wrote to a probing hostd.

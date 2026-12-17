@@ -185,7 +185,7 @@ export function Templates({ index }: { index: number }) {
                     )}
                   </div>
                 </button>
-                <div className="flex shrink-0 gap-0.5">
+                <div className="flex shrink-0 touch-hit-cluster gap-0.5">
                   <IconButton label={`Edit ${t.name}`} size="sm" onClick={() => edit(t)}>
                     <Pencil />
                   </IconButton>

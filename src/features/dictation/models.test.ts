@@ -1,6 +1,6 @@
 import { describe, expect, test } from "bun:test";
 import type { DictationModel, DictationState } from "@/core/gen";
-import { downloadPercent, heardLanguage, languageNote, languageOptions, onDevicePick, takeoverAfterRemoving } from "./models";
+import { downloadLabel, downloadPercent, heardLanguage, languageNote, languageOptions, linkOf, onDevicePick, takeoverAfterRemoving, wifiHint } from "./models";
 
 function model(id: string, extra: Partial<DictationModel> = {}): DictationModel {
   return { id, name: id, summary: "", languages: "", languageCodes: ["en"], autoLanguage: true, takesLanguage: false, size: 1000, ramMb: 300, speed: 4, accuracy: 4, notes: "", recommended: false, phase: "available", ...extra };
@@ -26,6 +26,36 @@ function state(models: DictationModel[], selected?: string, language = "auto"): 
 }
 
 const installed = { phase: "installed" } as const;
+
+describe("downloads on a phone", () => {
+  const MB = 1024 * 1024;
+  const parakeet = model("parakeet", { size: 670_478_772 });
+  const canary = model("canary", { size: 207_170_046 });
+
+  test("the button says what a phone downloads, and how much is left of an interrupted download", () => {
+    expect(downloadLabel(parakeet, true)).toBe("Download 639 MB");
+    expect(downloadLabel(canary, true)).toBe("Download 198 MB");
+    expect(downloadLabel({ ...parakeet, downloaded: 400 * MB }, true)).toBe("Resume · 239 MB left");
+    expect(downloadLabel({ ...parakeet, downloaded: 400 * MB, error: "sha256 mismatch" }, true)).toBe("Retry");
+    // Desktops keep the short words: the size is on the row.
+    expect(downloadLabel(parakeet, false)).toBe("Download");
+    expect(downloadLabel({ ...parakeet, downloaded: 1 }, false)).toBe("Resume");
+  });
+
+  test("big downloads get a Wi-Fi hint, louder on mobile data; none on Wi-Fi or for Canary", () => {
+    expect(wifiHint(parakeet, "unknown")).toBe("Best over Wi-Fi");
+    expect(wifiHint(parakeet, "cellular")).toBe("You're on mobile data");
+    expect(wifiHint(parakeet, "wifi")).toBeNull();
+    expect(wifiHint(canary, "cellular")).toBeNull();
+    // What is left decides: an almost finished download needs no warning.
+    expect(wifiHint({ ...parakeet, downloaded: 600 * MB }, "cellular")).toBeNull();
+    expect(linkOf("wifi")).toBe("wifi");
+    expect(linkOf("ethernet")).toBe("wifi");
+    expect(linkOf("cellular")).toBe("cellular");
+    expect(linkOf(undefined)).toBe("unknown");
+    expect(linkOf("bluetooth")).toBe("unknown");
+  });
+});
 
 describe("which model dictates", () => {
   test("On this device picks the recommended model when it is installed, else the first installed one in catalog order", () => {

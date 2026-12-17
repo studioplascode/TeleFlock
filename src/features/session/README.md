@@ -67,7 +67,7 @@ Tests: `bun test src/features/session/composer/queue.test.ts`.
 Restart onto a newer omp (`composer/fresh.ts`, `composer/FreshStrip.tsx`; architecture §3.9 "Restarts onto a newer
 omp", hosts ≥ 0.10.0): when the card carries `omp.fresh` and the agent is idle, a line above the composer says
 "omp 19.5.1 → 19.7.0: sending restarts it first"; while the restart runs (`fresh.restartingSince`) every device shows
-"Restarting onto omp 19.7.0…" and the composer waits ("Wait until it is back"). The message itself waits on the host,
+"Restarting onto omp 19.7.0…" and the composer waits ("Restarting onto a newer omp: wait until it is back"). The message itself waits on the host,
 so the draft clears only once it reached the restarted agent. Only a newer omp or TeleFlock bridge makes an agent
 stale: a changed reviewer model (`task.agentModelOverrides`, the model role it uses, an `agents/*.md` definition)
 reaches a running agent's next subagent by itself (omp 19.7, shown in the `scripts/lab/freshomp` lab), so nothing says
@@ -330,7 +330,9 @@ correction, the keeper, scrolls in the frame a row changed by what the rows on s
 stays, also when the reader scrolled in the same frame: what they scrolled to; following the bottom: nothing moves
 down), the browser's own scroll anchoring is off and the virtualiser writes rows' places to the DOM itself. Live rows
 keep their height (subagent cards' live line and meters, the "Working…" footer), and each row keeps its first size
-estimate (`heldEstimates`: a streaming message's growing estimate moved the rows below it). Both engines keep scroll
+estimate (`heldEstimates`: a streaming message's growing estimate moved the rows below it). The list's growth is
+followed from the virtualiser's `onChange`, not a resize observer on the content (the browser held that observer's
+notice to the next frame whenever a row grew: "ResizeObserver loop completed with undelivered notifications"). Both engines keep scroll
 positions in whole CSS pixels: the keeper goes to the nearest one and carries the rest, so a fractional change leaves
 what the reader looks at within half a pixel of where they left it, never drifting. Lab:
 `bun scripts/lab/scroll/jiggle.ts` (`?demo&busy=24`, Chromium and WebKitGTK, what every frame painted for 60 s:
@@ -457,6 +459,8 @@ hosts) there is no progress and no Back. Tests: `bun test src/features/session/a
 - Context meters (`ContextMeter` in `subagents/SubagentMeters.tsx` and `board/LiveBits.tsx`, the composer pill, the inspector's `ctx` meter, the X-ray header) all read `design/lib/context.ts`: omp's window for a model can be smaller than what the provider takes (gpt-6-luna: listed 272K, 376K in use), so past the window, or with none, there is no percentage and no warning-coloured bar: "376K ctx" with a tooltip saying omp's window is too small. Never above 100 %.
 - `xray/`: the session dialog `context` (`/context`, the inspector's context meter): omp's `/context` breakdown from `session.context`, Compact with focus (`agent.compact`), Drop images (`agent.slash /shake images` when the answer allows it), jump to a tool row, and the totals + terminal fallback for `unsupported`.
 - Tests: `bun test src/features/session/xray` (rows, shares, bar, focus suggestion, the demo methods).
+
+- Forms in presented pages (architecture §3.32 "Forms"): `artifacts/sandbox.ts` (the prelude `FORM_SUBMITS`: submissions, changed marks per field and pre-filled values, hidden parts of a name, file fields off; the policies, `savedDocument` for Save and Open in browser, without scripts unless Open with scripts), `androidPage.ts` (the Android page through the browser's own parser: every form to its endpoint under a token per build, text fields capped to what the phone can hand over, number fields as bounded text, the page's own policies and frames' `srcdoc` dropped), `forms.ts` (reading and bounding a submission with what a reader can't see written out, fields by the page's exact names (look-alikes refused, hidden parts apart), Android's `formShapes`/`readFormQuery` with changed marks from the markup, the sheet's long values and the Send and link-prompt press rules, the gate and rate), `arming.ts` (the form sheet's and the link prompt's arming: 1 s after the dialog settles and after the last press in it), `formSend.ts` (the message, delivery, what was sent per form), `FormSheet.tsx` (the confirm step: unseen fields first under a banner, values before labels, pre-filled values and look-alike names flagged, long values behind Show all, the message open when it matters, Send armed, held on touch), `FormAnswerCard.tsx` (the transcript card, from `transcript/rows.tsx`; never in a subagent's transcript), `SandboxFrame.tsx` (the strip above the page with the answered forms' marks, outside the page), `core/formAnswer.ts` (the message format and its strict parser); src-tauri `docs.rs` serves Android's form endpoint. Tests: `bun test src/core/formAnswer.test.ts src/features/session/artifacts` (jsdom, pinned to 26.1.0, stands in for the browser's parser and DOM), `cargo test -p teleflock --lib -- docs:: csp`. Lab: `scripts/lab/artifacts/setup.sh --fresh art-lab` then `bun scripts/lab/artifacts/drive.ts art-lab` (`PRESENT-FORM` and the forms walk against real omp, in Chromium and WebKitGTK: tick, type, submit, confirm, the agent's row and its echo, the card, the sent mark, an update; the page's own `requestSubmit()` opens no sheet; a form posting elsewhere reaches no network).
 
 ## herdr not up (architecture §6.6; `HerdrGate.tsx`, `features/hosts/herdrHealth.ts`)
 

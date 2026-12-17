@@ -5,7 +5,7 @@ import type { CompactionItem, ImageRef, ModeItem, NoticeItem, ThinkingItem, Tool
 import { cn, Elapsed, formatCompact, formatElapsed, formatUsd, Lightbox, LightboxTrigger, LogoMark, Shimmer, Tooltip, useNow } from "@/design";
 import { useHerdrFreeze } from "@/features/hosts/HerdrControls";
 import { SessionCtx } from "../context";
-import { IrcBubble } from "../irc/IrcBubble";
+import { IrcBubble, IrcSelfCtx } from "../irc/IrcBubble";
 import { Markdown } from "../markdown/Markdown";
 import { useCopy } from "../markdown/CodeBlock";
 import { type AgentText, type MessageSource, carriesCopy, messageMarkdown } from "./messageMarkdown";
@@ -16,6 +16,8 @@ import { ErrorCard } from "./ErrorCard";
 import { retryNoticeText } from "./limitRuns";
 import { RefsText } from "@/features/refs/ForgeChip";
 import { MakeRuleButton } from "@/features/rules/MakeRule";
+import { FormAnswerCard } from "../artifacts/FormAnswerCard";
+import { answerOf } from "../artifacts/formSend";
 
 /** `in:<peer>` / `out:<peer>` for IRC rows (consecutive rows with the same key group), else null. */
 export function ircThreadKey(item: TranscriptItem | undefined): string | null {
@@ -150,6 +152,10 @@ function useForeignAuthor(author: string | undefined): string | null {
 
 function UserRow({ item, own }: { item: UserItem; own: boolean }) {
   const author = useForeignAuthor(item.author);
+  // A form the user answered in a presented page (§3.32 "Forms"): its card, never its text as
+  // markup. A subagent's user rows are its parent's prompts, never the user's form answers.
+  const inSubagent = useContext(IrcSelfCtx) !== null;
+  const answer = inSubagent ? undefined : answerOf(item);
   if (item.synthetic) {
     return (
       <div className="flex justify-end">
@@ -160,7 +166,7 @@ function UserRow({ item, own }: { item: UserItem; own: boolean }) {
   return (
     <div className="group/msg flex flex-col items-end gap-1 pt-2 max-md:gap-0.5 max-md:pt-0.5">
       <div data-find-skip className="flex items-center gap-2 pr-1 text-[11px] font-bold text-mute-2">
-        {own && <MakeRuleButton text={item.text} />}
+        {own && !answer && <MakeRuleButton text={item.text} />}
         {item.steering && (
           <span className="flex items-center gap-1 rounded-full bg-accent/14 px-2 py-0.5 text-[10px] tracking-wider text-accent-hi uppercase" title="Sent while the agent was working">
             <CornerDownRight className="size-3" />
@@ -170,17 +176,21 @@ function UserRow({ item, own }: { item: UserItem; own: boolean }) {
         {author ? <span className="rounded-full bg-ink/6 px-2 py-0.5 text-[10.5px] text-ink-2 shadow-hairline">{author}</span> : <span>You</span>}
         <span className="font-semibold tabular">{clock(item.at)}</span>
       </div>
-      <div
-        className={cn(
-          "max-w-[min(720px,88%)] rounded-[20px] rounded-tr-[8px] px-4 py-2.5 text-[13.5px] leading-[1.55] whitespace-pre-wrap text-ink [overflow-wrap:anywhere] max-md:max-w-[92%] max-md:rounded-[18px] max-md:rounded-tr-[6px] max-md:px-3.5 max-md:py-2",
-          item.steering
-            ? "bg-[linear-gradient(135deg,color-mix(in_srgb,var(--color-accent)_24%,transparent),color-mix(in_srgb,var(--color-run-2)_16%,transparent))] shadow-[inset_0_0_0_1px_color-mix(in_srgb,var(--color-accent)_35%,transparent)]"
-            : "bg-tile-4 shadow-[inset_0_1px_0_rgb(255_255_255/0.06),var(--shadow-d1)]",
-        )}
-      >
-        <RefsText text={item.text} message />
-        {item.images.length > 0 && <UserImages images={item.images} />}
-      </div>
+      {answer ? (
+        <FormAnswerCard id={item.id} answer={answer} />
+      ) : (
+        <div
+          className={cn(
+            "max-w-[min(720px,88%)] rounded-[20px] rounded-tr-[8px] px-4 py-2.5 text-[13.5px] leading-[1.55] whitespace-pre-wrap text-ink [overflow-wrap:anywhere] max-md:max-w-[92%] max-md:rounded-[18px] max-md:rounded-tr-[6px] max-md:px-3.5 max-md:py-2",
+            item.steering
+              ? "bg-[linear-gradient(135deg,color-mix(in_srgb,var(--color-accent)_24%,transparent),color-mix(in_srgb,var(--color-run-2)_16%,transparent))] shadow-[inset_0_0_0_1px_color-mix(in_srgb,var(--color-accent)_35%,transparent)]"
+              : "bg-tile-4 shadow-[inset_0_1px_0_rgb(255_255_255/0.06),var(--shadow-d1)]",
+          )}
+        >
+          <RefsText text={item.text} message />
+          {item.images.length > 0 && <UserImages images={item.images} />}
+        </div>
+      )}
     </div>
   );
 }
@@ -333,7 +343,7 @@ function ThinkingRow({ item }: { item: ThinkingItem }) {
         aria-expanded={open}
         disabled={item.redacted && !live}
         className={cn(
-          "focus-ring pressable inline-flex items-center gap-1.5 rounded-full px-2.5 py-1 text-[11.5px] font-semibold shadow-hairline",
+          "focus-ring pressable relative inline-flex touch-hit items-center gap-1.5 rounded-full px-2.5 py-1 text-[11.5px] font-semibold shadow-hairline",
           live ? "bg-accent/10 text-accent-ink" : "bg-ink/[0.04] text-mute hover:text-ink",
         )}
       >
@@ -350,9 +360,10 @@ function ThinkingRow({ item }: { item: ThinkingItem }) {
         {!item.redacted && <ChevronDown className={cn("size-3 transition-transform duration-300", !open && "-rotate-90")} />}
       </button>
       {live && !open && tail && (
-        <div className="relative mt-1.5 max-h-[4.8em] overflow-hidden pl-3 text-xs leading-[1.6] text-mute italic [mask-image:linear-gradient(transparent,#000_60%)]">
+        // Three lines: text zoom grows lh (Blink, Android's WebView) or em (WebKitGTK's text-only zoom), the larger is the line.
+        <div className="relative mt-1.5 max-h-[max(4.8em,3lh)] overflow-hidden pl-3 text-xs leading-[1.6] text-mute italic [mask-image:linear-gradient(transparent,#000_60%)]">
           <span className="absolute top-0 bottom-0 left-0 w-px bg-accent/40" />
-          <div className="flex min-h-[4.8em] flex-col justify-end whitespace-pre-wrap">{tail}</div>
+          <div className="flex min-h-[max(4.8em,3lh)] flex-col justify-end whitespace-pre-wrap">{tail}</div>
         </div>
       )}
       {open && !item.redacted && (
@@ -396,7 +407,7 @@ function CompactionRow({ item }: { item: CompactionItem }) {
   useOpenOnFind(item.id, () => setOpen(true));
   return (
     <div className="py-1">
-      <button type="button" data-find-skip onClick={() => setOpen((o) => !o)} aria-expanded={open} className="focus-ring group/cmp flex w-full items-center gap-3 rounded-md text-left">
+      <button type="button" data-find-skip onClick={() => setOpen((o) => !o)} aria-expanded={open} className="focus-ring group/cmp relative flex w-full touch-hit-tight items-center gap-3 rounded-md text-left">
         <span className="h-px flex-1 bg-gradient-to-r from-transparent to-review/40" />
         <span className="flex items-center gap-1.5 rounded-full bg-review/10 px-3 py-1 text-[11px] font-bold text-review shadow-[inset_0_0_0_1px_color-mix(in_srgb,var(--color-review)_30%,transparent)]">
           <Layers className="size-3" />

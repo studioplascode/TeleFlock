@@ -1,10 +1,10 @@
-import { FolderGit2, HardDrive, RotateCw, Server, Sparkles, Trash2, WifiOff } from "lucide-react";
+import { CircleStop, FolderGit2, HardDrive, Recycle, RotateCw, Server, Sparkles, Trash2, TriangleAlert, WifiOff } from "lucide-react";
 import { type ReactNode, useEffect, useState } from "react";
-import { navigate, useCore, useHostIds, useHostState, useHosts } from "@/core";
+import { navigate, toApiError, useCore, useHostIds, useHostState, useHosts } from "@/core";
 import { forgeWords } from "@/core/forge";
-import type { CleanupOwner, CleanupRepo, CleanupWorktree } from "@/core/gen";
+import type { CleanupOwner, CleanupPruneLeftover, CleanupPruneRun, CleanupRepo, CleanupWorktree } from "@/core/gen";
 import { formatBytes } from "@/core/upload";
-import { Button, EmptyState, IconButton, PageHeader, SegmentedControl, Select, Skeleton, Spinner, Tile, Tooltip, cn, formatAge, useIsMobile, useNow } from "@/design";
+import { Button, EmptyState, IconButton, PageHeader, SegmentedControl, Select, Skeleton, Spinner, Tile, Tooltip, cn, toast, useIsMobile, useNow } from "@/design";
 import { OutdatedHost } from "@/features/automations/parts";
 import { ChatCleanup } from "@/features/chats/ChatCleanup";
 import { HostPicker } from "@/features/dispatch/RepoBar";
@@ -14,24 +14,53 @@ import { deleteAll, removeMany, removeOne } from "./actions";
 import { AgentSection } from "./AgentSection";
 import { AutomationSection } from "./AutomationSection";
 import { backgroundNote, followsScan } from "./background";
-import { type BulkKind, STALE_DAYS, bulkSet, classify, repoForge, sortForPage, staleCutoff, totals } from "./classify";
-import { type DeleteAllOutcome, deletesAll } from "./deleteAll";
+import { type BulkKind, STALE_DAYS, ago, bulkSet, classify, repoForge, sortForPage, staleCutoff, totals } from "./classify";
+import { type DeleteAllOutcome, deletesAll, worktreeName } from "./deleteAll";
 import { DeleteAllButton, DeleteAllResults } from "./DeleteAllDialogs";
 import { type AgentGroup, type AutomationGroup, groupByAutomation, groupByOwner, ownerLabel } from "./groups";
 import { diskLevel } from "./disk";
 import { IdleShellsSection } from "./IdleShellsSection";
+import { PruneDialog } from "./PruneDialog";
+import { openPrune, watchPrune } from "./pruneStore";
+import { type PruneAllSet, pruneAllSet, prunes, runTitle } from "./rebuild";
 import { StorageSection } from "./StorageSection";
 import { type CleanupGrouping, useCleanupPrefs } from "./store";
-import { useCleanupReport, useCleanupStorage } from "./useCleanup";
+import { useCleanupReport, useCleanupStorage, usePruneRun } from "./useCleanup";
 import { WorktreeRow, useRepoForge } from "./WorktreeRow";
 
-/** Free space of the host's home file system, with the low-disk level's tone. */
-function DiskTile({ hostId }: { hostId: string }) {
+/** The Disk tile's prune part (hosts ≥ 0.10.0): what the idle worktrees could free, a prune that runs, what one left. */
+interface DiskPrune {
+  set: PruneAllSet;
+  /** The host's prune while it goes. */
+  running?: CleanupPruneRun;
+  /** `running` is as last seen: the host isn't answering. */
+  stale: boolean;
+  stopping: boolean;
+  /** Folders prunes set aside and didn't finish deleting. */
+  leftovers: CleanupPruneLeftover[];
+  /** Why "Prune all idle" waits (the host is offline, its report is from before this visit). */
+  off?: string;
+  onPruneAll(): void;
+  onShowRun(): void;
+  onStop(): void;
+}
+
+/**
+ * Free space of the host's home file system, with the low-disk level's tone; on hosts that prune, the part of it idle
+ * worktrees' rebuildable folders take (hatched) with "Prune all idle" (the biggest only on hosts with many), a prune's
+ * progress with Stop while it runs, and what a stopped one left.
+ */
+function DiskTile({ hostId, prune }: { hostId: string; prune?: DiskPrune }) {
   const free = useCore((s) => s.hosts[hostId]?.state.health?.diskFree);
   const total = useCore((s) => s.hosts[hostId]?.state.health?.diskTotal);
   if (free === undefined || total === undefined || total <= 0) return null;
   const level = diskLevel(free, total);
   const used = Math.min(100, Math.max(0, (1 - free / total) * 100));
+  const idle = prune?.set.idle;
+  const running = prune?.running;
+  const left = prune?.leftovers ?? [];
+  // The rebuildable part of what is used, at its end (what pruning would hand back).
+  const back = idle && used > 0 ? Math.min(100, (idle.bytes / total / (used / 100)) * 100) : 0;
   return (
     <Tile data-status={level === "ok" ? undefined : level === "critical" ? "error" : "needs-you"} className="flex flex-col gap-1.5 p-4 max-md:p-3.5">
       <div className="kicker flex items-center gap-1.5">
@@ -41,9 +70,70 @@ function DiskTile({ hostId }: { hostId: string }) {
         {formatBytes(free)} <span className="text-xs font-semibold text-mute">free of {formatBytes(total)}</span>
       </div>
       <div className="h-1.5 overflow-hidden rounded-full bg-ink/8">
-        <div className={cn("h-full rounded-full", level === "ok" ? "bg-done" : "st-bg")} style={{ width: `${used}%` }} />
+        <div className={cn("relative h-full overflow-hidden rounded-full", level === "ok" ? "bg-done" : "st-bg")} style={{ width: `${used}%` }}>
+          {back > 0 && (
+            <div
+              className="absolute inset-y-0 right-0 bg-[repeating-linear-gradient(135deg,var(--color-sheet-1)_0_2px,transparent_2px_5px)] opacity-80"
+              style={{ width: `${Math.max(back, 1.5)}%` }}
+              title="Rebuildable folders in idle worktrees"
+            />
+          )}
+        </div>
       </div>
       {level !== "ok" && <p className="text-2xs font-semibold st-text">{level === "critical" ? "Almost full: builds and agents start failing." : "Running low."}</p>}
+      {prune && running ? (
+        <div className="mt-auto flex items-center gap-2 pt-1 text-xs text-ink-2">
+          {prune.stale ? <TriangleAlert className="size-3.5 shrink-0 text-warn" aria-hidden /> : <Spinner />}
+          <span className="min-w-0 flex-1 truncate tabular" title={prune.stale ? "As last seen: the host isn't answering" : undefined}>
+            {runTitle(running, formatBytes)}
+            {prune.stale && <span className="text-mute-2"> · as last seen</span>}
+          </span>
+          <Button size="sm" variant="ghost" icon={<CircleStop />} loading={prune.stopping} disabled={prune.stale} onClick={prune.onStop}>
+            Stop
+          </Button>
+          <Button size="sm" variant="ghost" onClick={prune.onShowRun}>
+            Show
+          </Button>
+        </div>
+      ) : (
+        prune &&
+        (left.length > 0 || prune.set.items.length > 0) && (
+          <div className="mt-auto flex flex-col gap-1.5 pt-1">
+            {left.length > 0 && (
+              <p className="flex items-center gap-1.5 text-2xs text-warn">
+                <TriangleAlert className="size-3.5 shrink-0" aria-hidden />
+                <span className="min-w-0 flex-1">A stopped prune left {left.length === 1 ? "a folder" : `${left.length} folders`} partly deleted</span>
+                <Button size="sm" variant="ghost" className="-my-1 h-6" onClick={prune.onShowRun}>
+                  Show
+                </Button>
+              </p>
+            )}
+            {prune.set.items.length > 0 && idle && (
+              <>
+                <p className="flex items-center gap-1.5 text-2xs text-mute">
+                  <Recycle className="size-3.5 shrink-0 text-accent-ink" aria-hidden />
+                  <span>
+                    <b className="font-semibold text-ink-2 tabular">{formatBytes(idle.bytes)}</b> rebuildable in {idle.worktrees} idle worktree
+                    {idle.worktrees === 1 ? "" : "s"}
+                  </span>
+                </p>
+                <Tooltip
+                  content={
+                    prune.off ??
+                    `Delete just their build output and installs (target/, node_modules/, .venv/, …); the worktrees stay.${prune.set.capped ? ` The ${prune.set.items.length} biggest (${formatBytes(prune.set.bytes)}) at a time.` : ""} Shows exactly what goes first.`
+                  }
+                >
+                  <span className="self-start">
+                    <Button size="sm" variant={level === "ok" ? "secondary" : "primary"} icon={<Recycle />} disabled={!!prune.off} onClick={prune.onPruneAll}>
+                      {prune.set.capped ? `Prune the ${prune.set.items.length} biggest…` : "Prune all idle…"}
+                    </Button>
+                  </span>
+                </Tooltip>
+              </>
+            )}
+          </div>
+        )
+      )}
     </Tile>
   );
 }
@@ -95,6 +185,8 @@ function RepoSection({
   disabled,
   wait,
   forgetOff,
+  onPrune,
+  pruneOff,
 }: {
   hostId: string;
   repo: CleanupRepo;
@@ -117,6 +209,10 @@ function RepoSection({
   wait?: string;
   /** Why its rows' Forget is off: the host's tf-hostd predates `forget`. */
   forgetOff?: string;
+  /** A row's Prune (hosts ≥ 0.10.0). */
+  onPrune?(w: CleanupWorktree): void;
+  /** Why its rows' Prune waits: a prune runs on the host. */
+  pruneOff?: string;
 }) {
   const agentIds = useCore((s) => (s.hosts[hostId]?.state.agents ?? []).map((a) => a.id).join("\n"));
   const live = new Set(agentIds.split("\n"));
@@ -161,6 +257,8 @@ function RepoSection({
                   onDelete={() => onDelete(w)}
                   wait={wait}
                   forgetOff={forgetOff}
+                  onPrune={onPrune && (() => onPrune(w))}
+                  pruneOff={pruneOff}
                 />
               );
             })}
@@ -200,7 +298,14 @@ export function CleanupView({ hostId: routeHost }: { hostId?: string }) {
 
   const q = useCleanupReport(hostId);
   const storage = useCleanupStorage(hostId);
+  const pruning = usePruneRun(hostId, prunes(q.data));
   const now = useNow(60_000);
+  const pruneEnded = pruning.ended;
+  const reload = q.reload;
+  // A prune that ended during the visit: the rows say what it pruned, and their sizes drop.
+  useEffect(() => {
+    if (pruneEnded > 0) reload();
+  }, [pruneEnded, reload]);
   // A bulk removal: a tile's, a group's ("cleanable", "automation"), or a group's Delete all ("all", `checking` while
   // the host says what each worktree is now).
   const [removing, setRemoving] = useState<{
@@ -242,6 +347,32 @@ export function CleanupView({ hostId: routeHost }: { hostId?: string }) {
   const autoGroups = byAgent ? groupByAutomation(report, now, staleDays) : [];
   const groups = byAgent ? groupByOwner(report, now, staleDays, new Set(autoGroups.flatMap((g) => g.items.map((p) => p.worktree.path)))) : [];
   const owners = report?.owners ? new Map(report.owners.map((o) => [o.key, o])) : undefined;
+  // Rebuildable folders (tf-hostd ≥ 0.10.0): a row's Prune, "Prune all idle" in the Disk tile.
+  const pruneHost = hostId !== undefined && prunes(report) ? hostId : undefined;
+  const onPrune = pruneHost ? (w: CleanupWorktree) => openPrune(pruneHost, [w], `Prune ${worktreeName(w)}?`) : undefined;
+  const idleSet = pruneAllSet(report);
+  // The host prunes one run at a time: while one goes, the rows' Prune waits.
+  const pruneRunning = pruning.run !== undefined && pruning.run.finishedAt === undefined && !pruning.interrupted ? pruning.run : undefined;
+  const pruneOff = pruneRunning ? `${hostName} is pruning: prune this once that is through` : undefined;
+  const stopPrune = () =>
+    void pruning.stop().catch((e: unknown) => {
+      const err = toApiError(e);
+      toast({ title: `Couldn't stop the prune on ${hostName}`, description: err.hint ? `${err.message} — ${err.hint}` : err.message, status: "error" });
+    });
+  const diskPrune: DiskPrune | undefined = pruneHost
+    ? {
+        set: idleSet,
+        running: pruneRunning,
+        stale: pruning.stale,
+        stopping: pruning.stopping,
+        leftovers: pruning.leftovers,
+        off: wait,
+        onPruneAll: () =>
+          openPrune(pruneHost, idleSet.items, idleSet.capped ? `Prune the ${idleSet.items.length} biggest idle worktrees?` : "Prune all idle worktrees?"),
+        onShowRun: () => watchPrune(pruneHost),
+        onStop: stopPrune,
+      }
+    : undefined;
 
   const deleteOne = async (w: CleanupWorktree) => {
     if (!hostId) return;
@@ -383,7 +514,7 @@ export function CleanupView({ hostId: routeHost }: { hostId?: string }) {
     body = (
       <>
         <div className="grid gap-3 sm:grid-cols-3">
-          <DiskTile hostId={hostId} />
+          <DiskTile hostId={hostId} prune={diskPrune} />
           <BulkTile
             title="Merged or closed"
             about="Their pull request is merged or closed."
@@ -427,11 +558,11 @@ export function CleanupView({ hostId: routeHost }: { hostId?: string }) {
           </span>
           {q.waiting ? (
             <span className="inline-flex items-center gap-1.5">
-              <WifiOff className="size-3.5" aria-hidden /> {hostName} is offline: its last report{shownAt !== undefined && `, scanned ${formatAge(now - shownAt)}`}
+              <WifiOff className="size-3.5" aria-hidden /> {hostName} is offline: its last report{shownAt !== undefined && `, scanned ${ago(now - shownAt)}`}
             </span>
           ) : q.updating ? (
             <>
-              {shownAt !== undefined && <span>scanned {formatAge(now - shownAt)}</span>}
+              {shownAt !== undefined && <span>scanned {ago(now - shownAt)}</span>}
               <span className="inline-flex items-center gap-1.5">
                 <Spinner /> Updating…
               </span>
@@ -447,7 +578,7 @@ export function CleanupView({ hostId: routeHost }: { hostId?: string }) {
               <Spinner /> sizes and pull requests are filling in…
             </span>
           ) : (
-            report.scannedAt !== undefined && <span>scanned {formatAge(now - report.scannedAt)}</span>
+            report.scannedAt !== undefined && <span>scanned {ago(now - report.scannedAt)}</span>
           )}
           {q.error && !q.waiting && <span className="text-error/90">Couldn't update: {q.error.message}</span>}
           {report.owners !== undefined && repos.length > 0 && (
@@ -514,6 +645,8 @@ export function CleanupView({ hostId: routeHost }: { hostId?: string }) {
                   disabled={bulkDisabled}
                   wait={wait}
                   forgetOff={forgetOff}
+                  onPrune={onPrune}
+                  pruneOff={pruneOff}
                 />
               );
             })}
@@ -542,6 +675,8 @@ export function CleanupView({ hostId: routeHost }: { hostId?: string }) {
                   disabled={bulkDisabled}
                   wait={wait}
                   forgetOff={forgetOff}
+                  onPrune={onPrune}
+                  pruneOff={pruneOff}
                 />
               );
             })}
@@ -564,6 +699,8 @@ export function CleanupView({ hostId: routeHost }: { hostId?: string }) {
               disabled={bulkDisabled}
               wait={wait}
               forgetOff={forgetOff}
+              onPrune={onPrune}
+              pruneOff={pruneOff}
             />
           ))
         )}
@@ -580,8 +717,11 @@ export function CleanupView({ hostId: routeHost }: { hostId?: string }) {
     </Button>
   );
 
-  const results = allDone && allDone.hostId === hostId && (
-    <DeleteAllResults outcome={allDone.outcome} about={allDone.about} home={home} onClose={() => setAllDone(null)} />
+  const results = (
+    <>
+      {allDone && allDone.hostId === hostId && <DeleteAllResults outcome={allDone.outcome} about={allDone.about} home={home} onClose={() => setAllDone(null)} />}
+      {pruneHost && <PruneDialog hostId={pruneHost} hostName={hostName} home={home} rows={report?.repos.flatMap((r) => r.worktrees) ?? []} prune={pruning} />}
+    </>
   );
 
   if (mobile) {

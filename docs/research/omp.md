@@ -170,7 +170,7 @@ The catalog comes from the source (SlashCatalog scout, `slash-commands/*.ts`) pl
 | `/pause` | none | pause screen (Esc/Enter/Space resumes) | N | Freeze all agents. | Partly |
 | `/live` `/record` | none | voice / recording | N | — | No |
 | `/forget-approvals` | none | direct | N | Clear remembered grants. | Yes |
-| `/marketplace` `/plugins` `/reload-plugins` | subcommands | direct, or SEL without a target | N | Plugins. | Yes |
+| `/marketplace` `/plugins` `/reload-plugins` (omp ≤ 19.7.0; `/reload keep` from 19.7.1) | subcommands | direct, or SEL without a target | N | Plugins. | Yes |
 | `/retry` `/restart` `/exit` `/quit` (`/q`) | none | direct | exit/quit Y | Retry, restart the process, quit. On quit omp prints `omp --resume <uuid>` `[observed]`. | Yes |
 | `/browser` `/ssh` `/omfg` `/cleanse` | args | direct, or panel/SEL | N | Misc. | Mostly |
 
@@ -408,7 +408,7 @@ There is no `omp sessions` command. `omp session` exists, but it is `pack|unpack
 | **Memory** | Backend `off\|local\|hindsight\|mnemopi\|sharpshooter` (default off). Local files under `~/.omp/agent/memories/<project>/`. | `/memory view\|stats\|sync\|…`; the output is a panel (I4). | Inject, plus read the files over SSH. |
 | **MCP** | `/mcp list` (config), `/session info` "MCP Servers" panel `[observed]`. Config lives in `.omp/mcp.json` and `~/.omp/agent/mcp.json`. **Live connection status is not in collab or RPC state.** | `/mcp enable\|disable\|reload` | Read the config over SSH; inject. |
 | **Skills** | Dirs `.omp/skills/<n>/SKILL.md` and `~/.omp/agent/skills/`. RPC `get_available_commands` lists `/skill:*`. | `/skill:<name> args` | Inject. Collab `prompt` does **not** expand skills `[inferred from 1.1]`. |
-| **Extensions** | `~/.omp/agent/extensions/`, `.omp/extensions/`, `-e`. `/extensions` is a TUI dashboard. | `--no-extensions`, `-e` at launch; `/reload-plugins` | Launch flags |
+| **Extensions** | `~/.omp/agent/extensions/`, `.omp/extensions/`, `-e`. `/extensions` is a TUI dashboard. | `--no-extensions`, `-e` at launch; `/reload keep` (`/reload-plugins` before omp 19.7.1) | Launch flags |
 | **Background jobs** | Status line "⚙ 1"; `/jobs` panel `[observed]` | `/jobs kill <id>\|all` | Inject |
 | **Tool cards and thinking blocks** | Collab `message_update` / `tool_execution_*` events and replicated entries. Thinking content arrives in assistant content blocks. | — | Collab |
 | **Context meter** | Collab `SessionState.contextUsage{tokens, contextWindow, percent}`; bridge `ctx.getContextUsage()` `[observed]` | `/compact` | Collab |
@@ -651,12 +651,13 @@ Problem: a provider whose accounts differ in which models they may use (Anthropi
 
 ---
 
-## omp 19.4.9 – 19.7.0 (review for TeleFlock 0.10.0)
+## omp 19.4.9 – 19.7.1 (review for TeleFlock 0.10.0)
 
-`bun scripts/omp-watch.ts` 19.4.8 → 19.7.0 (installed omp 19.7.0), read in `.research/omp-src/v19.7.0/` and the 19.4.9 – 19.6.1 packages from npm. Bridge changes: `docs/bridge-protocol.md` "Bridge 2.10.0" › "omp 19.7.0".
+`bun scripts/omp-watch.ts` 19.4.8 → 19.7.1 (installed omp 19.7.1), read in `.research/omp-src/` and the 19.4.9 – 19.7.1 packages from npm. Bridge changes: `docs/bridge-protocol.md` "Bridge 2.10.0" › "omp 19.7.0".
 
 | omp change | Version | TeleFlock | Why |
 |---|---|---|---|
+| `/reload [tree] [keep]` replaces `/reload-plugins` (`/refresh` stays as its alias); `/wrapped [year]` | 19.7.1 | matched | Both catalogs gate them by omp version (`SINCE`); hostd refuses `/reload-plugins` from 19.7.1 (`UNTIL`: it would reach the model as a prompt). The plugins and rules reloads send `/reload keep` to a 19.7.1 session and `/reload-plugins` to an older one (`ops/mcp/reload.rs` `Reload::command`, by the version the session's bridge reports). `/mcp reload` is unchanged. `/wrapped` opens in the terminal. |
 | `/perf [days]`, `/precise [prompt]`, `/refresh` | 19.4.10, 19.6.0, 19.7.0 | matched | Both catalogs (`ompCommands.ts`, hostd `inject::CATALOG`), gated by omp version (`SINCE`): on an older omp the name would reach the model as a prompt. `/precise <task>` is a Dispatch first command that replaces plan mode (`sessionMode`). |
 | `/branch` and `/handoff` reworded; `/handoff --local`; `/modelpreset clear`; `/resume @agy`; `/secrets rm #<n>`; `/compact spotlight\|shake\|smolscan` | 19.4.9 – 19.6.1 | matched | Catalog descriptions, argument hints and choices; `/compact <method>` goes to omp, other text stays TeleFlock's compact focus. |
 | Precise mode (`SessionModeState.precise`, exclusive with plan, vibe, goal) | 19.6.0 | matched | Bridge `state.precise` (latest `mode_change`), replica journal, `SessionMeta.precise`; the session header's Plan chip shows "Precise on" and leaves it (`/precise`); `setPlan` refuses with a clear reason while it is on. Vibe and loop modes have no chip in TeleFlock, so none for them. |

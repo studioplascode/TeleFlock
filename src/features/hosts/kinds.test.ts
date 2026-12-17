@@ -1,5 +1,5 @@
 import { describe, expect, test } from "bun:test";
-import { defaultHostName, hostAuth, kindBadge, versionBelow } from "./kinds";
+import { defaultHostName, hostAuth, hostPreference, kindBadge } from "./kinds";
 
 describe("defaultHostName", () => {
   test("MagicDNS names keep their first label; IPs stay as typed", () => {
@@ -19,21 +19,6 @@ describe("defaultHostName", () => {
   });
 });
 
-describe("versionBelow", () => {
-  test("compares the first version in the text", () => {
-    expect(versionBelow("omp 18.11.9", "18.12")).toBe(true);
-    expect(versionBelow("18.12.0", "18.12")).toBe(false);
-    expect(versionBelow("omp/18.12.3 linux-x64", "18.12")).toBe(false);
-    expect(versionBelow("19.0", "18.12")).toBe(false);
-    expect(versionBelow("17.40.1", "18.12")).toBe(true);
-  });
-
-  test("no version found is not 'below'", () => {
-    expect(versionBelow("not found", "18.12")).toBe(false);
-    expect(versionBelow(undefined, "18.12")).toBe(false);
-  });
-});
-
 describe("hostAuth / kindBadge", () => {
   test("SSH hosts sign in with Tailscale SSH unless they say otherwise", () => {
     expect(hostAuth({ kind: "tailscaleSsh" })).toBe("tailscale");
@@ -46,5 +31,15 @@ describe("hostAuth / kindBadge", () => {
     expect(kindBadge({ kind: "tailscaleSsh", auth: "tailscale" })).toBe("Tailscale");
     expect(kindBadge({ kind: "tailscaleSsh", auth: "key" })).toBe("SSH");
     expect(kindBadge({ kind: "wsl" })).toBe("WSL");
+  });
+
+  test("Auto preference: none is normal; a value a newer app wrote counts as Manual only", () => {
+    expect(hostPreference(undefined)).toBe("normal");
+    expect(hostPreference({})).toBe("normal");
+    expect(hostPreference({ preference: "lessOften" })).toBe("lessOften");
+    expect(hostPreference({ preference: "sometimes" })).toBe("manualOnly");
+    expect(hostPreference({ preference: { weights: [2, 1] } })).toBe("manualOnly");
+    // An object's own keys only: no prototype name passes for a preference.
+    expect(hostPreference({ preference: "constructor" })).toBe("manualOnly");
   });
 });

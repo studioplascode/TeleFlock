@@ -1,5 +1,6 @@
 import { create } from "zustand";
-import { persist } from "zustand/middleware";
+import { createJSONStorage, persist } from "zustand/middleware";
+import { deviceStorage } from "./deviceStorage";
 
 /** The omp model role Rambler rewrites with: `tiny` is the fastest, `default` the smartest. */
 export type RamblerRole = "tiny" | "smol" | "default";
@@ -31,6 +32,6 @@ export const usePrefs = create<Prefs>()(
       setRambler: (rambler) => set({ rambler }),
       setRamblerRole: (ramblerRole) => set({ ramblerRole }),
     }),
-    { name: "tf.prefs", partialize: ({ hints, aiNaming, rambler, ramblerRole }) => ({ hints, aiNaming, rambler, ramblerRole }) },
+    { name: "tf.prefs", storage: createJSONStorage(() => deviceStorage), partialize: ({ hints, aiNaming, rambler, ramblerRole }) => ({ hints, aiNaming, rambler, ramblerRole }) },
   ),
 );

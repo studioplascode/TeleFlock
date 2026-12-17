@@ -332,7 +332,7 @@ function EntryRow({ entry, index, count, chain, models, error, onChange, onMove,
         accept={(t) => isModelSelector(t) || isWildcard(t)}
         onPick={(m) => onChange(formatChainEntry(m, keepThinking(models, m, parsed.thinking)))}
       />
-      <div className="flex items-center gap-1 max-sm:w-full max-sm:pl-6.5">
+      <div className="flex touch-hit-cluster items-center gap-1 max-sm:w-full max-sm:pl-6.5">
         <ThinkingSelect
           model={parsed.wildcard ? undefined : parsed.model}
           models={models}

@@ -395,6 +395,7 @@ impl Call {
                     role_models: Default::default(),
                     fallback_chains: Default::default(),
                     auto_answer: None,
+                    issues: vec![],
                 };
                 Ok(Call::Dispatch(Box::new(Dispatch { task, place, dir, base_name, base, spec })))
             }

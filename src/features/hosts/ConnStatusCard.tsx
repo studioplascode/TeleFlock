@@ -206,7 +206,8 @@ function AuthRequired({ hostId, url, appTailnet }: { hostId: string; url?: strin
           </code>
           <button
             type="button"
-            className="grid size-7 place-items-center rounded-sm text-on-sun/80 pressable focus-ring hover:bg-white/15 hover:text-on-sun"
+            // tight: the link's bar holds a 32 px area, 6 px around the button
+            className="relative grid size-7 touch-hit-tight place-items-center rounded-sm text-on-sun/80 pressable focus-ring hover:bg-white/15 hover:text-on-sun"
             aria-label="Copy sign-in link"
             title="Copy link"
             onClick={() => {
@@ -311,7 +312,7 @@ function HostKey({ hostId, info }: { hostId: string; info?: HostKeyInfo }) {
             </code>
             <button
               type="button"
-              className="grid size-6 shrink-0 place-items-center rounded-sm text-mute pressable focus-ring hover:bg-ink/10 hover:text-ink"
+              className="relative grid size-6 shrink-0 touch-hit-tight place-items-center rounded-sm text-mute pressable focus-ring hover:bg-ink/10 hover:text-ink"
               aria-label="Copy fingerprint"
               title="Copy fingerprint"
               onClick={() => {

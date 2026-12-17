@@ -1,5 +1,6 @@
 import { create } from "zustand";
-import { persist } from "zustand/middleware";
+import { createJSONStorage, persist } from "zustand/middleware";
+import { deviceStorage } from "@/core/deviceStorage";
 
 /** Device-local Automations state: the host last shown (when the route names none). */
 interface AutomationsPrefs {
@@ -13,6 +14,6 @@ export const useAutomationsPrefs = create<AutomationsPrefs>()(
       lastHost: null,
       setLastHost: (lastHost) => set({ lastHost }),
     }),
-    { name: "tf.automations", partialize: ({ lastHost }) => ({ lastHost }) },
+    { name: "tf.automations", storage: createJSONStorage(() => deviceStorage), partialize: ({ lastHost }) => ({ lastHost }) },
   ),
 );

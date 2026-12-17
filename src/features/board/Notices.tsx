@@ -2,8 +2,9 @@ import { FlaskConical, X } from "lucide-react";
 import { AnimatePresence, motion } from "motion/react";
 import type { ReactNode } from "react";
 import { create } from "zustand";
-import { persist } from "zustand/middleware";
+import { createJSONStorage, persist } from "zustand/middleware";
 import { core, navigate, useCore, useHostIds, useHostStale, useHosts, useUi } from "@/core";
+import { deviceStorage } from "@/core/deviceStorage";
 import { Button, IconButton, StatusOrb, cn, formatAge, toast, useNow } from "@/design";
 import { LinkAccountNudge } from "@/features/accounts/LinkAccountNudge";
 import { IdleShellsNotice } from "@/features/cleanup/IdleShellsNotice";
@@ -73,7 +74,7 @@ function StaleHost({ hostId, order }: { hostId: string; order: number }) {
 
 /** Notices the user hid (per host for setup gaps, `demo` for the demo notice; the Hosts view keeps showing gaps). */
 const useDismissedGaps = create<{ hostIds: string[]; dismiss(hostId: string): void }>()(
-  persist((set) => ({ hostIds: [], dismiss: (hostId) => set((s) => ({ hostIds: [...s.hostIds, hostId] })) }), { name: "tf.board.setupGaps" }),
+  persist((set) => ({ hostIds: [], dismiss: (hostId) => set((s) => ({ hostIds: [...s.hostIds, hostId] })) }), { name: "tf.board.setupGaps", storage: createJSONStorage(() => deviceStorage) }),
 );
 
 /** What a setup gap hides, as consequences: the full row and the folded tray's line. */

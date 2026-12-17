@@ -5,7 +5,7 @@
  * the thinking levels that choice offers. Pure (tested in mainModel.test.ts).
  */
 import type { HostInfo, ModelInfo, RoleBinding, ThinkingLevel } from "@/core/gen";
-import { versionBelow } from "@/features/hosts/kinds";
+import { versionBelow } from "@/features/hosts/version";
 import { BUILTIN_ROLES, parseRoleSelector, THINKING_LEVELS } from "@/features/ompSettings/model";
 import type { RoleMap } from "./roles";
 

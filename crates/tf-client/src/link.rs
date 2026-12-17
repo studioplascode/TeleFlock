@@ -48,7 +48,7 @@ pub const HOST_SYNC_TIMEOUT: Duration = Duration::from_secs(180);
 /// `bun install`, `git clone`, registry tarballs; up to 240 s), then read the list again.
 pub const PLUGINS_CHANGE_TIMEOUT: Duration = Duration::from_secs(300);
 /// Rule changes start omp on the host twice (omp checks the file, then lists the rules again, up to
-/// 15 s and 20 s) around the write and the running sessions' `/reload-plugins`.
+/// 15 s and 20 s) around the write and the running sessions' `/reload keep` (`/reload-plugins` before omp 19.7.1).
 pub const RULES_CHANGE_TIMEOUT: Duration = Duration::from_secs(90);
 /// `ai.complete` / `ai.wait`: what the link allows beyond the request's own `timeoutMs`, by which the host
 /// answers (the answer, an error, or `pending` for a call that runs on).

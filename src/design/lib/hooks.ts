@@ -1,5 +1,7 @@
-import { type RefObject, startTransition, useEffect, useLayoutEffect, useState, useSyncExternalStore } from "react";
+import { type RefObject, startTransition, useCallback, useEffect, useLayoutEffect, useRef, useState, useSyncExternalStore } from "react";
+import { flushSync } from "react-dom";
 import { MOBILE_MAX_WIDTH } from "../tokens";
+import { FIT_START, type FitState, fitStep } from "./fit";
 
 /** One MediaQueryList per query: `matchMedia` is a native call worth avoiding on every snapshot read. */
 const queries = new Map<string, MediaQueryList>();
@@ -75,6 +77,97 @@ export function useMinWidth(ref: RefObject<Element | null>, px: number): boolean
     return () => ro.disconnect();
   }, [ref, px]);
   return wide;
+}
+
+/** The room a row has and the width its content takes now (px). */
+export type FitMeasure = (el: HTMLElement) => { room: number; need: number };
+
+/** A row as wide as its container that clips or scrolls what doesn't fit: its box is the room, its scroll width the need. */
+const ownWidth: FitMeasure = (el) => ({ room: el.clientWidth, need: el.scrollWidth });
+
+/**
+ * How wide `text`'s first `chars` characters are drawn, with two of them more for an ellipsis: the least of a
+ * truncated label that still reads. A range measures them as drawn, under an ellipsis too.
+ */
+export function readableWidth(text: Text, chars: number): number {
+  const cut = Math.min(chars, text.length);
+  const range = document.createRange();
+  range.setStart(text, 0);
+  range.setEnd(text, cut);
+  return range.getBoundingClientRect().width * (1 + 2 / Math.max(1, cut));
+}
+
+/**
+ * A truncating text that is no use cut to less than its first `chars` characters (a branch cut to "f"): step 1 of
+ * `useStepFit(ref, 1, readableText(chars))` once its box is narrower than that, and narrower than the whole text.
+ * Hide it there with `invisible`, which keeps its box: nothing around it moves, so the step holds.
+ */
+export function readableText(chars: number): FitMeasure {
+  return (el) => {
+    const text = el.firstChild;
+    return { room: el.clientWidth, need: text instanceof Text ? Math.min(el.scrollWidth, readableWidth(text, chars)) : 0 };
+  };
+}
+
+/**
+ * The step a row has to take back to fit (`fitStep`): 0 shows everything, `last` the least. Measured
+ * after every render, re-rendered before the frame paints, and whenever the row or anything in it
+ * changes size (Android's text zoom and a web font arriving resize the text, not the box), fitted in
+ * the next frame. `content`, for a row whose parts or words change: what it holds. Other content fits
+ * afresh from step 0, since the widths it stepped back at were another content's (a part that became
+ * shorter while it was gone would otherwise stay gone). So does a web font that arrives (fonts swap in):
+ * the widths before it were the fallback's.
+ */
+export function useStepFit(ref: RefObject<HTMLElement | null>, last: number, measure: FitMeasure = ownWidth, content?: string): number {
+  const [state, setState] = useState<FitState>(FIT_START);
+  const [held, setHeld] = useState(content);
+  if (held !== content) {
+    setHeld(content);
+    setState(FIT_START);
+  }
+  const how = useRef(measure);
+  const observer = useRef<ResizeObserver | null>(null);
+  const update = useCallback(() => {
+    const el = ref.current;
+    if (!el) return;
+    const { room, need } = how.current(el);
+    setState((s) => fitStep(s, room, need, last));
+  }, [ref, last]);
+  useLayoutEffect(() => {
+    how.current = measure;
+    update();
+    // what this render put in the row is watched too
+    const el = ref.current;
+    if (el && observer.current) for (const node of [el, ...el.querySelectorAll("*")]) observer.current.observe(node);
+  });
+  useEffect(() => {
+    const fonts = typeof document === "undefined" ? undefined : document.fonts;
+    if (!fonts) return;
+    const refit = () => setState(FIT_START);
+    fonts.addEventListener("loadingdone", refit);
+    return () => fonts.removeEventListener("loadingdone", refit);
+  }, []);
+  useLayoutEffect(() => {
+    if (typeof ResizeObserver === "undefined") return;
+    // In the next frame, before it paints: a step taken inside the observer's callback resizes what it watches, whose
+    // notifications the browser then holds to the frame after ("ResizeObserver loop completed with undelivered notifications").
+    let frame = 0;
+    const ro = new ResizeObserver(() => {
+      frame ||= requestAnimationFrame(() => {
+        frame = 0;
+        flushSync(update);
+      });
+    });
+    observer.current = ro;
+    const el = ref.current;
+    if (el) for (const node of [el, ...el.querySelectorAll("*")]) ro.observe(node);
+    return () => {
+      ro.disconnect();
+      cancelAnimationFrame(frame);
+      observer.current = null;
+    };
+  }, [ref, update]);
+  return Math.min(state.step, last);
 }
 
 /**

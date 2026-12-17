@@ -611,7 +611,8 @@ function SteerComposer({ agentKey, sub, mobile, blocked, onSent }: { agentKey: s
 
   return (
     <div className={cn("shrink-0", mobile ? "px-2.5 pt-2 pb-[max(10px,env(safe-area-inset-bottom))]" : "px-6 pt-2 pb-5 [@media(max-height:720px)]:pb-3")}>
-      <div className="mx-auto w-full" style={{ maxWidth: TRANSCRIPT_MAX_WIDTH }}>
+      {/* a label: a tap anywhere on the box's padding focuses the one-line field, a touch target taller than the text itself (the buttons inside keep their own taps) */}
+      <label className="mx-auto block w-full" style={{ maxWidth: TRANSCRIPT_MAX_WIDTH }}>
         <Textarea
           value={text}
           onChange={(e) => setText(e.target.value)}
@@ -648,7 +649,7 @@ function SteerComposer({ agentKey, sub, mobile, blocked, onSent }: { agentKey: s
             </>
           }
         />
-      </div>
+      </label>
     </div>
   );
 }

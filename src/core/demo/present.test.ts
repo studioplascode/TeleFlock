@@ -2,13 +2,14 @@ import { describe, expect, test } from "bun:test";
 import { mediaByPath, sniffMedia } from "@/features/review/diff/media";
 import { kindForName } from "@/features/session/artifacts/kinds";
 import { assetKey, cssRefs, keyDir, markdownRefs, markupRefs } from "@/features/session/artifacts/sandbox";
-import { parseBlocks } from "@/features/session/markdown/parse";
+import { parseBlocks, parseInline } from "@/features/session/markdown/parse";
+import { composeFormAnswer } from "../formAnswer";
 import type { ArtifactContent, ArtifactFile, PresentedArtifact, SessionArtifacts, SessionSnapshot, ToolItem } from "../gen";
 import { ManualClock } from "./clock";
 import { DemoEngine } from "./engine";
 
-/** A call to the forge demo host. */
-type Call = <T>(method: string, params?: unknown) => Promise<T>;
+/** A call to the forge demo host; `advance` moves the demo's clock on. */
+type Call = (<T>(method: string, params?: unknown) => Promise<T>) & { advance: (ms: number) => void };
 type Presented = ToolItem & { artifact: PresentedArtifact };
 
 function rig(): Call {
@@ -16,11 +17,12 @@ function rig(): Call {
   const engine = new DemoEngine({ mode: "backend", clock });
   engine.subscribe(() => {});
   clock.advance(8000);
-  return async <T>(method: string, params: unknown = {}): Promise<T> => {
+  const call = async <T>(method: string, params: unknown = {}): Promise<T> => {
     const p = engine.callHost("forge", method, params);
     clock.advance(400);
     return (await p) as T;
   };
+  return Object.assign(call, { advance: (ms: number) => clock.advance(ms) });
 }
 
 /** The docs session's finished `present` rows and its artifacts listing. */
@@ -66,6 +68,7 @@ describe("demo host: presented artifacts", () => {
       ["Board pack pipeline", "mermaid"],
       ["Notification chimes", "audio"],
       ["Card flight", "video"],
+      ["Pick the round 2 ideas to build", "html"],
     ]);
     for (const { artifact: a, ...r } of rows) {
       // a file by its path; inline text with its kind
@@ -94,7 +97,7 @@ describe("demo host: presented artifacts", () => {
       else expect(included?.slice(1).map(Number)).toEqual([a.assets, Math.ceil(assets.reduce((n, f) => n + f.size, 0) / 1024)]);
     }
     // the screenshot came with the notes' second version
-    expect(rows.map((r) => r.artifact.assets)).toEqual([1, 2, 3, 3, 0, 0, 0, 0, 0]);
+    expect(rows.map((r) => r.artifact.assets)).toEqual([1, 2, 3, 3, 0, 0, 0, 0, 0, 0]);
   });
 
   test("a document's copied files are exactly the ones it loads, stylesheets' own references included", async () => {
@@ -122,7 +125,7 @@ describe("demo host: presented artifacts", () => {
     const call = rig();
     const { list } = await docs(call);
     const presented = list.files.filter((f) => f.name.startsWith("presented/"));
-    expect(presented.length).toBe(4 + 1 + 2 + 3 + 3 + 5);
+    expect(presented.length).toBe(4 + 1 + 2 + 3 + 3 + 5 + 1);
     for (const f of presented) {
       const data = await read(call, f.name, { base64: true });
       expect(data).toMatchObject({ name: f.name, url: f.url, size: f.size, mtime: f.mtime, truncated: false });
@@ -226,6 +229,48 @@ describe("demo host: presented artifacts", () => {
     expect([webm.b.length, sniffMedia(webm.b)?.mime, mediaByPath(webm.a.name)?.mime]).toEqual([webm.a.size, "video/webm", "video/webm"]);
   });
 
+  test("the round 2 ideas page: a scriptless form whose answer the docs agent reads", async () => {
+    const call = rig();
+    const { rows } = await docs(call);
+    const ideas = rows.find((r) => r.artifact.title === "Pick the round 2 ideas to build");
+    const page = (await read(call, ideas?.artifact.name ?? "")).text ?? "";
+    expect(page).not.toContain("<script");
+    expect(page.match(/<form name="ideas">/g)).toHaveLength(1);
+    expect(page.match(/<input type="checkbox" name="ideas" value="I\d+">/g)).toHaveLength(6);
+    expect(page).toContain('<textarea id="notes" name="notes"');
+  });
+
+  test("an answer to the ideas page: the docs agent replies with the picks in the notes' order, the notes quoted as typed", async () => {
+    const call = rig();
+    const { rows } = await docs(call);
+    const ideas = rows.find((r) => r.artifact.title === "Pick the round 2 ideas to build")?.artifact;
+    const notes = "I21 first, then I33; keep snake_case and *stars* as typed";
+    const text = composeFormAnswer({
+      document: ideas?.name ?? "",
+      title: ideas?.title ?? "",
+      version: ideas?.version,
+      form: "ideas",
+      presenter: "main",
+      marks: "page",
+      fields: [
+        { name: "ideas", value: ["I36", "I33", "I21"], changed: true },
+        { name: "notes", value: notes, changed: true },
+      ],
+    });
+    await call("agent.prompt", { agentId: "docs", text, images: [], delivery: "auto" });
+    call.advance(30_000);
+    const snap = await call<SessionSnapshot>("session.open", { agentId: "docs" });
+    const reply = snap.items.findLast((i) => i.kind === "assistant");
+    const said = reply?.kind === "assistant" ? reply.text : "";
+    expect(said.split("\n")[0]).toBe("Got your picks: **I21** New issue comments reach the agent, **I33** Send what you see, **I36** Fix MCP failures where they happen.");
+    expect(said).toContain("in the order your notes give");
+    const quote = parseBlocks(said).flatMap((b) => (b.t === "p" && b.text.startsWith("From your notes:") ? parseInline(b.text) : []));
+    expect(quote).toEqual([
+      { t: "text", v: "From your notes: " },
+      { t: "em", c: [{ t: "text", v: notes }] },
+    ]);
+  });
+
   test("the documents use what the viewer renders: the notes' Markdown blocks, the report's script", async () => {
     const call = rig();
     const { rows } = await docs(call);
@@ -233,7 +278,7 @@ describe("demo host: presented artifacts", () => {
     const blocks = parseBlocks(notes.text ?? "");
     expect(new Set(blocks.map((b) => b.t))).toEqual(new Set(["h", "p", "list", "table", "code"]));
     expect(blocks.flatMap((b) => (b.t === "code" ? [[b.lang, b.open]] : []))).toEqual([["ts", false], ["mermaid", false]]);
-    for (const r of rows.filter((x) => x.artifact.kind === "html")) {
+    for (const r of rows.filter((x) => x.artifact.kind === "html" && x.artifact.title === "Q3 revenue report")) {
       const page = (await read(call, r.artifact.name)).text ?? "";
       const scripts = [...page.matchAll(/<script>([\s\S]*?)<\/script>/g)].map((m) => m[1] ?? "");
       expect(scripts.length).toBe(1);

@@ -13,6 +13,9 @@
 //!   runs git only where something moved meanwhile.
 //! * (0.9.6) the last report: the page is answered from it at once after a start, until the first
 //!   scan. Removals never act on it: they check the worktree itself right before (`remove.rs`).
+//! * (0.10.0) each idle worktree's rebuildable folders with the tree they were found in and what
+//!   deleting each frees (`rebuild.rs`), and what its last prune deleted that is still gone: the
+//!   rows say it after a restart without a walk.
 //!
 //! Not kept: "gh is signed out" and "no GitHub remote": one lookup finds them again, and the user
 //! may have just fixed them.
@@ -34,6 +37,7 @@ use serde::{Deserialize, Serialize};
 use tf_proto::{CleanupPr, CleanupReport, Millis};
 use tokio::sync::OnceCell;
 
+use super::rebuild::{PrunedMemo, RebuildMemo};
 use super::sessions;
 use super::signals::{RepoMemo, StatusMemo};
 use super::size::Fingerprint;
@@ -96,6 +100,10 @@ pub(crate) struct Facts {
     pub repos: HashMap<String, RepoMemo>,
     /// The last report (0.9.6).
     pub report: Option<CleanupReport>,
+    /// Worktree path → its rebuildable folders (0.10.0).
+    pub rebuild: HashMap<String, RebuildMemo>,
+    /// Worktree path → what its last prune deleted that is still gone (0.10.0).
+    pub pruned: HashMap<String, PrunedMemo>,
 }
 
 impl Facts {
@@ -105,6 +113,8 @@ impl Facts {
         self.prs.retain(|_, m| now - m.checked_at < KEEP_FOR_MS);
         self.statuses.retain(|_, m| now - m.at < KEEP_FOR_MS);
         self.repos.retain(|_, m| now - m.at < KEEP_FOR_MS);
+        self.rebuild.retain(|_, m| now - m.ignored_at < KEEP_FOR_MS);
+        self.pruned.retain(|_, m| now - m.at.max(m.seen_at) < KEEP_FOR_MS);
         self
     }
 }
@@ -248,6 +258,7 @@ fn save() {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::ops::cleanup::rebuild::{FolderMemo, Measured, PrunedFolder};
     use std::collections::HashSet;
 
     fn pr(state: &str) -> CleanupPr {
@@ -273,8 +284,9 @@ mod tests {
         std::fs::write(path, lines.join("\n") + "\n").unwrap();
     }
 
-    /// A daemon restart keeps the session index, the sizes and the pull requests: what was saved
-    /// is what comes back, and the index needs no file read again.
+    /// A daemon restart keeps the session index, the sizes, the pull requests, the rebuildable
+    /// folders and what a prune deleted: what was saved is what comes back, and the index needs no
+    /// file read again.
     #[test]
     fn the_cache_file_round_trips() {
         let td = tempfile::tempdir().unwrap();
@@ -294,7 +306,7 @@ mod tests {
         let size = SizeMemo { bytes: 1 << 40, files: 9, partial: false, fingerprint: fp, measured_at: 1_000, at: 2_000, tree: Some(tree) };
         let record = crate::ops::git::WorktreeRecord { path: "/wt/b".into(), head: Some("f".repeat(40)), branch: Some("feat".into()), ..Default::default() };
         let signals = super::super::signals::Signals { head: record.head.clone(), branch: record.branch.clone(), ..Default::default() };
-        let report = CleanupReport { scanned_at: Some(4_000), scanning: false, repos: Vec::new(), gh_error: None, owners: Some(Vec::new()), sessions_pending: None, background: None, stats: None, delete_all: false };
+        let report = CleanupReport { scanned_at: Some(4_000), scanning: false, repos: Vec::new(), gh_error: None, owners: Some(Vec::new()), sessions_pending: None, background: None, stats: None, delete_all: false, prune: false };
         let facts = Facts {
             sizes: [("/wt/b".to_string(), size)].into(),
             prs: [
@@ -306,6 +318,25 @@ mod tests {
             statuses: [("/wt/b".to_string(), StatusMemo { signals, at: 3_000, dirty: Some(2), unpushed: Some(1), files_at: Some(2_500), orphan: false, moved_at: Some(2_000) })].into(),
             repos: [("/r".to_string(), RepoMemo { stamp: Default::default(), records: vec![record], at: 3_000, common: Some("/r/.git".into()) })].into(),
             report: Some(report),
+            rebuild: [(
+                "/wt/b".to_string(),
+                RebuildMemo {
+                    tree: fp,
+                    ignored_at: 3_000,
+                    folders: vec![FolderMemo {
+                        path: "web/node_modules".into(),
+                        ino: 77,
+                        fingerprint: fp,
+                        ignored: true,
+                        checkout: false,
+                        rebuild: Some("bun install".into()),
+                        measured: Some(Measured { bytes: 5 << 30, shared: 1 << 20, files: 900, partial: false }),
+                        measured_at: 3_000,
+                    }],
+                },
+            )]
+            .into(),
+            pruned: [("/wt/c".to_string(), PrunedMemo { at: 3_500, bytes: 7 << 30, folders: vec![PrunedFolder { path: "target".into(), rebuild: Some("cargo build".into()), bytes: 7 << 30 }], seen_at: 3_900 })].into(),
         };
         let file = file(&td.path().join("home"));
         let disk = Disk { v: VERSION, sessions: Some(index.to_saved()), scans: [("default".to_string(), facts.clone())].into() };

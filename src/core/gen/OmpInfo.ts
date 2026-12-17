@@ -2,6 +2,7 @@
 import type { AgentProgress } from "./AgentProgress";
 import type { ContextUsage } from "./ContextUsage";
 import type { CostInfo } from "./CostInfo";
+import type { DevServer } from "./DevServer";
 import type { FreshOmp } from "./FreshOmp";
 import type { GoalInfo } from "./GoalInfo";
 import type { IdleRecap } from "./IdleRecap";
@@ -80,4 +81,12 @@ progress?: AgentProgress,
  * host's `ToolUpdates.restartIdle` is on; a message to a busy agent goes the normal way.
  * Absent otherwise, and from older hosts.
  */
-fresh?: FreshOmp, };
+fresh?: FreshOmp, 
+/**
+ * The dev servers its omp session started that listen now (§3.48, hosts ≥ 0.10.0): the
+ * commands omp's daemon runs for it (`bash` with a `name`, processes adopted with `o2ctl
+ * services add`) with a TCP port the host's `127.0.0.1` or `[::1]` reaches as theirs,
+ * what the card's preview chip opens. At most [`DevServer::MAX_PER_AGENT`], the likeliest
+ * page first. Absent while none listens, and from older hosts.
+ */
+devServers?: Array<DevServer>, };

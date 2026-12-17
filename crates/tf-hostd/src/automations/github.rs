@@ -689,6 +689,19 @@ impl Hit {
         (self.event == GithubEvent::PullRequest && i.open && self.own_head() && !i.head_ref.is_empty()).then_some(i.head_ref.as_str())
     }
 
+    /// The issue a run on an issue event starts from (`AgentSpec.issues`): read now, its comments
+    /// not given (the prompt's block carries its text only).
+    pub fn origin(&self) -> Option<tf_proto::AgentIssue> {
+        (self.event == GithubEvent::Issue && !self.item.url.is_empty()).then(|| tf_proto::AgentIssue {
+            forge: (self.forge == Forge::Gitlab).then_some(Forge::Gitlab),
+            url: self.item.url.clone(),
+            number: self.item.number,
+            title: Some(self.item.title.clone()).filter(|t| !t.is_empty()),
+            read_at: Some(now_ms()),
+            seen: Vec::new(),
+        })
+    }
+
     /// The `[a-z0-9-]` part a run's branch names the item by: `pr123` (GitLab: `mr12`), `issue45`,
     /// `release-v1-2-0`.
     pub fn tag(&self) -> String {
@@ -1983,28 +1996,44 @@ pub(crate) fn note_limited(host: &str, at: Millis) {
     *until = (*until).max(at);
 }
 
-/// Logins [`me`] found (none: the lookup failed), by GitHub host.
-static ME: LazyLock<Cache<Option<String>>> = LazyLock::new(Default::default);
-/// The last login [`me`] found, by GitHub host: what `@me` stands for while a lookup fails.
-static LAST_ME: LazyLock<Mutex<HashMap<String, String>>> = LazyLock::new(Default::default);
+/// The account gh is signed in with: its login and numeric user id.
+pub type Account = (String, Option<u64>);
+/// Accounts [`account`] found (none: the lookup failed), by GitHub host.
+static ME: LazyLock<Cache<Option<Account>>> = LazyLock::new(Default::default);
+/// The last account [`account`] found, by GitHub host: what `@me` stands for while a lookup fails.
+static LAST_ME: LazyLock<Mutex<HashMap<String, Account>>> = LazyLock::new(Default::default);
 
-/// The login gh is signed in with on `repo`'s GitHub host (cached for an hour), for `@me`; while gh
-/// can't say, the one it last said (none: it never did since the daemon started).
+/// The login gh is signed in with on `repo`'s GitHub host, for `@me` ([`account`]).
 pub async fn me(repo: &str) -> Option<String> {
+    account(repo).await.map(|(login, _)| login)
+}
+
+/// The account gh is signed in with on `repo`'s GitHub host, its login and numeric id (cached for
+/// an hour; the id stays with the account when a login changes hands); while gh can't say, the one
+/// it last said (none: it never did since the daemon started).
+pub async fn account(repo: &str) -> Option<Account> {
     let host = split(repo).0;
-    let cached = lock(&ME).get(host).filter(|(at, login)| at.elapsed() < if login.is_some() { ME_TTL } else { ME_RETRY }).map(|(_, login)| login.clone());
-    let login = match cached {
-        Some(login) => login,
+    let cached = lock(&ME).get(host).filter(|(at, a)| at.elapsed() < if a.is_some() { ME_TTL } else { ME_RETRY }).map(|(_, a)| a.clone());
+    let found = match cached {
+        Some(a) => a,
         None => {
-            let login = gh_api(host, &["user", "--jq", ".login"], TIMEOUT).await.ok().map(|out| out.line().trim().to_string()).filter(|l| !l.is_empty());
-            lock(&ME).insert(host.to_string(), (Instant::now(), login.clone()));
-            if let Some(l) = &login {
-                lock(&LAST_ME).insert(host.to_string(), l.clone());
+            let a = gh_api(host, &["user", "--jq", r#""\(.id) \(.login)""#], TIMEOUT).await.ok().and_then(|out| parse_account(&out.line()));
+            lock(&ME).insert(host.to_string(), (Instant::now(), a.clone()));
+            if let Some(a) = &a {
+                lock(&LAST_ME).insert(host.to_string(), a.clone());
             }
-            login
+            a
         }
     };
-    login.or_else(|| lock(&LAST_ME).get(host).cloned())
+    found.or_else(|| lock(&LAST_ME).get(host).cloned())
+}
+
+/// `<id> <login>` as [`account`] asks gh for it.
+fn parse_account(line: &str) -> Option<Account> {
+    let line = line.trim();
+    let (id, login) = line.split_once(' ').unwrap_or(("", line));
+    let login = login.trim();
+    (!login.is_empty() && login != "null").then(|| (login.to_string(), id.parse().ok()))
 }
 
 /// Where a check reads GitHub's REST API: gh on the host, or a test's answers.

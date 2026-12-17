@@ -13,7 +13,7 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use serde_json::{json, Value};
-use tf_proto::{ApiError, AuthFlow, AuthFlowState, AuthPaste};
+use tf_proto::{ApiError, AuthFlow, AuthFlowState, AuthPaste, McpScope, McpSignIn};
 
 use super::helper::{HelperEnv, Running};
 use crate::authflow::{self, FlowCtl, LoopbackRedirect};
@@ -109,6 +109,8 @@ async fn signed_in(flow: &FlowCtl, ctx: &Ctx, t: &Target) {
     }
     flow.update(|f| f.account = Some(t.name.clone()));
     flow.finish(AuthFlowState::Done, Some(msg));
+    let scope = if t.project.is_some() { McpScope::Project } else { McpScope::User };
+    super::record_sign_in(ctx, McpSignIn { name: t.name.clone(), scope, path: t.path.display().to_string(), at: crate::util::now_ms() }).await;
     if t.project.is_some() {
         super::mark_dirty(&t.check_key, &t.name);
     } else {

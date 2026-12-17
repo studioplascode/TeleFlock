@@ -78,13 +78,26 @@ tokio-tungstenite = { version = "0.30", default-features = false, features = ["c
 
 [target.'cfg(unix)'.dependencies]
 libc = "0.2"
+# Cleanup's prune deletes through open folders (ops/cleanup/delete.rs: openat, unlinkat, never a
+# symlink followed); already in Cargo.lock through tempfile.
+rustix = { version = "1", features = ["fs"] }
 
 [target.'cfg(windows)'.dependencies]
+# Wdk_* and Win32_System_IO/Ioctl: Cleanup's prune deletes through handles, each child opened
+# relative to its folder's without following a junction (ops/cleanup/delete.rs: NtOpenFile).
+# Win32_NetworkManagement_IpHelper and Win32_Networking_WinSock: the listening sockets, each with
+# the process that created it and when it was bound (ops/services/windows.rs: GetExtendedTcpTable).
 windows-sys = { version = "0.61", features = [
+  "Wdk_Foundation",
+  "Wdk_Storage_FileSystem",
   "Win32_Foundation",
+  "Win32_NetworkManagement_IpHelper",
+  "Win32_Networking_WinSock",
   "Win32_Security",
   "Win32_Security_Authorization",
   "Win32_Storage_FileSystem",
+  "Win32_System_IO",
+  "Win32_System_Ioctl",
   "Win32_System_JobObjects",
   "Win32_System_Pipes",
   "Win32_System_Threading",

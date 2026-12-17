@@ -24,6 +24,13 @@ export const SELECTION_SCRIPT = `/*tf:selection*/(() => {
   return s ? String(s) : "";
 })()`;
 
+/**
+ * What a screenshot of the tab pictures: the viewport in CSS px, where the page is scrolled to, the
+ * device pixel ratio and the page's address (Send what you see tells the agent, and checks the page
+ * didn't change while it was captured).
+ */
+export const VIEW_SCRIPT = `/*tf:view*/({ width: innerWidth, height: innerHeight, scrollX, scrollY, dpr: devicePixelRatio, href: location.href })`;
+
 /** The binding the Chrome Web Store hook calls (`Runtime.addBinding` on the store's tabs only). */
 export const STORE_BINDING = "__teleflockStoreInstall";
 

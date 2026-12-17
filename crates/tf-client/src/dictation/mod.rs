@@ -1,8 +1,8 @@
 //! On-device dictation (`dictation.*` app methods, `tf_proto::dictation`; architecture §5.2 and
 //! §6.16): the speech models of this device (catalog, verified downloads, the chosen model,
 //! language and microphone) and live recognition sessions, on tf-dictation (feature `voice`: the
-//! desktop app and lab devservers, [`voice`]). Without the feature every method answers
-//! `unsupported`: the Android app keeps its system speech recognizer.
+//! desktop and Android apps and lab devservers, [`voice`]). Without the feature every method
+//! answers `unsupported`.
 //!
 //! Sessions: `dictation.start {session}` listens with the chosen model, and the session's events
 //! go out as `AppEvent::DictationSession` under the id the page chose. One session runs at a time:
@@ -52,7 +52,7 @@ impl Dictation {
         #[cfg(not(feature = "voice"))]
         Err(ApiError::new(
             "unsupported",
-            format!("{}: this TeleFlock has no on-device speech engine (the desktop app has it; Android uses its own speech recognizer)", m.name()),
+            format!("{}: this TeleFlock has no on-device speech engine (the desktop and Android apps have it)", m.name()),
         ))
     }
 

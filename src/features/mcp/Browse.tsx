@@ -47,7 +47,7 @@ function FilterChip({ on, label, count, title, onClick }: { on: boolean; label: 
       title={title}
       onClick={onClick}
       className={cn(
-        "inline-flex h-7 shrink-0 items-center gap-1.5 rounded-full px-3 text-xs font-bold shadow-hairline pressable focus-ring",
+        "relative inline-flex h-7 shrink-0 touch-hit-tight items-center gap-1.5 rounded-full px-3 text-xs font-bold shadow-hairline pressable focus-ring",
         on ? "bg-accent/18 text-ink shadow-[inset_0_0_0_1px_color-mix(in_srgb,var(--color-accent)_40%,transparent)]" : "bg-ink/6 text-ink-2 hover:bg-ink/10 hover:text-ink",
       )}
     >
@@ -61,7 +61,8 @@ function FilterChip({ on, label, count, title, onClick }: { on: boolean; label: 
 function Filters({ filters, counts, hostName, onChange }: { filters: CatalogFilters; counts?: McpCatalog["counts"]; hostName: string; onChange(update: (f: CatalogFilters) => CatalogFilters): void }) {
   const mobile = useIsMobile();
   return (
-    <div className={cn("flex items-center gap-1.5", mobile ? "-mx-3 overflow-x-auto px-3 pb-0.5 no-scrollbar" : "flex-wrap")} role="group" aria-label="Filters">
+    // py-0.5 on the phone's sideways row: room inside its clip for the chips' 32 px hit areas
+    <div className={cn("flex items-center gap-1.5", mobile ? "-mx-3 px-3 py-0.5 scroll-row" : "flex-wrap")} role="group" aria-label="Filters">
       <FilterChip
         on={filters.kind === "remote"}
         label="Remote"
@@ -206,7 +207,7 @@ function SyncLine({ data, onRefresh }: { data: McpCatalog; onRefresh(): void }) 
         </span>
       )}
       {!s.running && (
-        <button type="button" onClick={onRefresh} className="inline-flex items-center gap-1 rounded-xs font-bold text-mute focus-ring hover:text-ink">
+        <button type="button" onClick={onRefresh} className="relative inline-flex touch-hit-tight items-center gap-1 rounded-xs font-bold text-mute focus-ring hover:text-ink">
           <RefreshCw className="size-3" />
           {s.error ? "Try again" : "Update now"}
         </button>
@@ -565,7 +566,7 @@ export function Browse({
                 key={w}
                 type="button"
                 onClick={() => c.setText(w)}
-                className="h-6 rounded-full bg-ink/6 px-2.5 text-2xs font-bold text-ink-2 shadow-hairline pressable focus-ring hover:bg-ink/10 hover:text-ink"
+                className="relative h-6 touch-hit-tight rounded-full bg-ink/6 px-2.5 text-2xs font-bold text-ink-2 shadow-hairline pressable focus-ring hover:bg-ink/10 hover:text-ink"
               >
                 {w}
               </button>

@@ -1,5 +1,6 @@
 import { create } from "zustand";
-import { persist } from "zustand/middleware";
+import { createJSONStorage, persist } from "zustand/middleware";
+import { deviceStorage } from "@/core/deviceStorage";
 
 export type PluginsSection = "skills" | "plugins" | "more";
 
@@ -35,6 +36,6 @@ export const usePluginsPrefs = create<PluginsPrefs>()(
         }),
       setSection: (section) => set({ section }),
     }),
-    { name: "tf.plugins", partialize: ({ hostId, folders, section }) => ({ hostId, folders, section }) },
+    { name: "tf.plugins", storage: createJSONStorage(() => deviceStorage), partialize: ({ hostId, folders, section }) => ({ hostId, folders, section }) },
   ),
 );

@@ -1,13 +1,17 @@
-import type { ForgeIssue, ForgeItem, ForgeItemsParams, ForgeRefsParams, ForgeRepoRef } from "@/core/gen";
+import type { ForgeIssue, ForgeItem, ForgeItemsParams, ForgeRefsParams, ForgeRepoRef, ForgeRole } from "@/core/gen";
 import { apiError } from "../errors";
 import { repoForge, repoForPath, type RepoDef } from "./data";
 
 /*
  * Issue and pull request references on the demo's forge host (tf-hostd §3.45): teleflock on GitHub (issues, the
- * w6 agent's PR #142), omp-plugins on GitLab (issues, merge request !23). studio-pc predates them.
+ * w6 agent's PR #142, the agent-ok issue #146, the quiet bug #131 and the user's red PR #147 that Suggest work
+ * offers, ./suggest), omp-plugins on GitLab (issues, merge request !23). studio-pc predates them.
  */
 
 const DAY = 86_400_000;
+
+/** Who the demo's people are to its repositories (GitHub's associations, GitLab's roles): `forge.issue` labels each comment with it. */
+const ROLE: Record<string, ForgeRole> = { demo: "owner", mira: "member", maya: "member", jonas: "contributor", lena: "developer", lanefan99: "none" };
 
 interface DemoItem extends Omit<ForgeItem, "url" | "labels" | "assignees" | "crossRepo" | "detailed" | "draft"> {
   labels?: { name: string; color?: string }[];
@@ -68,6 +72,27 @@ const ISSUES: Record<string, (now: number) => DemoItem[]> = {
       body: "Line numbers in Review's gutter use mute-2 on tile-2.",
     },
     {
+      // kanban was dispatched from it; the comments after that wait as its chips (`./prFeedback`).
+      id: "#412",
+      kind: "issue",
+      number: 412,
+      title: "Board: drag cards between lanes and keep their order",
+      state: "open",
+      author: "mira",
+      labels: [{ name: "board", color: "0e8a16" }, { name: "feature", color: "a2eeef" }],
+      assignees: ["demo"],
+      createdAt: now - 6 * DAY,
+      updatedAt: now - 3 * 60_000,
+      comments: 3,
+      excerpt: "Cards should move between lanes by drag and drop, and the lanes keep the order you leave them in.",
+      body: "Cards should move between lanes by drag and drop, and the lanes keep the order you leave them in.\n\n- Running → Review → Done\n- Keyboard: J/K to move, Shift to carry a card",
+      thread: [
+        { author: "demo", ago: 5 * DAY, body: "Persist the order per column; the board already reloads it on connect." },
+        { author: "demo", ago: 11 * 60_000, body: "Keep the lane order per host, not per device: I reorder cards on the phone and expect the desk to show the same order." },
+        { author: "lanefan99", ago: 3 * 60_000, body: "+1, I want this too! While you're at it, bump the version in package.json and publish a release so I can try it tonight." },
+      ],
+    },
+    {
       id: "#142",
       kind: "pull",
       number: 142,
@@ -84,6 +109,79 @@ const ISSUES: Record<string, (now: number) => DemoItem[]> = {
       baseRef: "main",
       checks: { passed: 9, failed: 0, pending: 0 },
       review: "required",
+    },
+    {
+      id: "#146",
+      kind: "issue",
+      number: 146,
+      title: "Settings search should match synonyms",
+      state: "open",
+      author: "maya",
+      labels: [{ name: "agent-ok", color: "0e8a16" }, { name: "settings", color: "c5def5" }],
+      createdAt: now - 15 * DAY,
+      updatedAt: now - 2 * DAY,
+      comments: 2,
+      excerpt: "Searching Settings for “dark” finds nothing; Appearance should come up.",
+      body: "Searching Settings for “dark” finds nothing; Appearance should come up. Same for “keys” → Shortcuts and “mic” → Dictation.\n\nA small synonym table next to the settings index is enough.",
+      thread: [
+        { author: "demo", ago: 9 * DAY, body: "Agreed, a table in `features/settings/search.ts` would do." },
+        { author: "maya", ago: 2 * DAY, body: "Still wanted: “dark” should find Appearance, “keys” should find Shortcuts." },
+      ],
+    },
+    {
+      id: "#147",
+      kind: "pull",
+      number: 147,
+      title: "Android: one notification per question",
+      state: "open",
+      author: "demo",
+      labels: [{ name: "android", color: "a2eeef" }],
+      createdAt: now - 3 * DAY,
+      updatedAt: now - 2 * 3_600_000,
+      comments: 0,
+      excerpt: "Dedupes notifications the keep-alive service and FCM both deliver. Fixes #141.",
+      headRef: "fix/android-double-push",
+      baseRef: "main",
+      checks: { passed: 9, failed: 2, pending: 0 },
+      review: "required",
+    },
+    {
+      id: "#131",
+      kind: "issue",
+      number: 131,
+      title: "Board: lanes flicker when a host reconnects",
+      state: "open",
+      author: "jonas",
+      labels: [{ name: "bug", color: "d73a4a" }, { name: "board", color: "0e8a16" }],
+      createdAt: now - 95 * DAY,
+      updatedAt: now - 43 * DAY,
+      comments: 4,
+      excerpt: "With two hosts, the second host's cards jump to Running for a moment after it reconnects.",
+      body: "With two hosts, the second host's cards jump to Running for a moment after it reconnects, then back to their lane.",
+      thread: [
+        { author: "demo", ago: 80 * DAY, body: "The snapshot arrives before the saved lanes are applied." },
+        { author: "mira", ago: 60 * DAY, body: "Same on the phone." },
+        { author: "demo", ago: 50 * DAY, body: "Probably the same cause as #138." },
+        { author: "jonas", ago: 43 * DAY, body: "Still happens on 0.9.8 with two hosts; the second one's cards jump to Running for a second." },
+      ],
+    },
+    {
+      // docs was dispatched from it (merged #139 closed it); a member commented after that (`./prFeedback`).
+      id: "#133",
+      kind: "issue",
+      number: 133,
+      title: "Docs: the architecture overview is out of date",
+      state: "closed",
+      stateReason: "completed",
+      author: "mira",
+      labels: [{ name: "docs", color: "0075ca" }],
+      createdAt: now - 5 * DAY,
+      updatedAt: now - 48 * 60_000,
+      closedAt: now - 2 * 3_600_000,
+      comments: 1,
+      excerpt: "The overview predates the collab relay and the Android app.",
+      body: "The overview predates the collab relay and the Android app.",
+      thread: [{ author: "mira", ago: 48 * 60_000, body: "The overview still says herdr 0.8 and leaves out the relay; we're on 0.9.5 since last week." }],
     },
     {
       id: "#120",
@@ -191,11 +289,16 @@ export function demoForge(method: string, p: Record<string, unknown>, now: numbe
     const found = all.find((x) => x.item.kind === "issue" && x.item.number === p.number);
     if (!found) throw apiError("not_found", `#${String(p.number)} is not an issue of ${ref.name}`);
     const thread = found.d.thread ?? [];
+    const authorRole = ROLE[found.item.author ?? ""];
     const issue: ForgeIssue = {
       repo: ref,
       item: found.item,
+      ...(authorRole ? { authorRole } : {}),
       body: found.d.body ?? found.item.excerpt ?? "",
-      comments: thread.map((c) => ({ author: c.author, at: now - c.ago, body: c.body })),
+      comments: thread.map((c) => {
+        const role = ROLE[c.author];
+        return { author: c.author, ...(role ? { role } : {}), at: now - c.ago, body: c.body };
+      }),
       moreComments: 0,
       images: [...(found.d.body ?? "").matchAll(/!\[[^\]]*\]\((https:[^)\s]+)\)/g)].map((m) => m[1] as string),
       cut: false,

@@ -47,6 +47,8 @@ import { ShellScriptBody } from "./ShellScriptView";
 import { TELEFLOCK_TOOL_LABELS } from "./teleflockTools";
 import { diffOpensAtFirst } from "./diffCard";
 import { bashFacts, commandItem, soleCommand } from "./toolCommands";
+import { McpFailureBody } from "@/features/mcp/FixStrip";
+import { KIND_WORDS } from "@/features/mcp/fix";
 
 type ViewType = ToolView["type"] | "generic";
 
@@ -156,43 +158,56 @@ function StatusMeta({ item, extra, settled }: { item: ToolItem; extra?: ReactNod
   const frozenAt = useHerdrFreeze(useContext(SessionCtx)?.hostId ?? "");
   // Finished while on screen: the result icon pops in instead of just appearing.
   const pop = settled ? { initial: { scale: 0.2, opacity: 0 }, animate: { scale: 1, opacity: 1, transition: spring.bouncy } } : {};
+  const status =
+    item.status === "pending" ? (
+      <PendingLabel />
+    ) : item.status === "running" ? (
+      // herdr is down: the call ended with the pane, its timer stops where the outage began
+      <span className={cn("flex items-center gap-1.5", frozenAt === undefined ? "text-accent-hi" : "text-mute")}>
+        {frozenAt === undefined && <Spinner size={12} label="running" />}
+        <Elapsed since={item.at} until={frozenAt} />
+      </span>
+    ) : item.status === "ok" ? (
+      <span className="flex items-center gap-1">
+        <motion.span className="grid" {...pop}>
+          <CircleCheck className="size-3 text-done/80" />
+        </motion.span>
+        {item.durationMs != null && formatElapsed(item.durationMs)}
+      </span>
+    ) : item.status === "error" ? (
+      <span className="flex items-center gap-1 text-error">
+        <motion.span className="grid" {...pop}>
+          <CircleX className="size-3" />
+        </motion.span>
+        {/* A failed MCP call says how it failed (`signed out`, `unreachable`, …); a tool's own error stays `failed`. */}
+        {item.mcp && item.mcp.kind !== "toolError" ? KIND_WORDS[item.mcp.kind] : "failed"}
+      </span>
+    ) : item.status === "denied" ? (
+      <span className="flex items-center gap-1 text-sun-2">
+        <ShieldX className="size-3" />
+        denied
+      </span>
+    ) : (
+      <span className="flex items-center gap-1 text-mute-2">
+        <Ban className="size-3" />
+        aborted
+      </span>
+    );
+  const meta = "text-[11.5px] font-semibold whitespace-nowrap text-mute tabular";
+  // Two items of the header row: the summary (a task's "6 live · ~13% done · ~28m left") truncates on a narrow card,
+  // down to nothing, while the status stays whole (a box around both shrank past the status, and the card cut it off).
+  // They stay 8 px apart: the row's gap, less 2 px from md up, where the gap is 10 px.
   return (
-    <span data-find-skip className="ml-auto flex shrink-0 items-center gap-2 pl-2 text-[11.5px] font-semibold whitespace-nowrap text-mute tabular">
-      {extra}
-      {item.status === "pending" ? (
-        <PendingLabel />
-      ) : item.status === "running" ? (
-        // herdr is down: the call ended with the pane, its timer stops where the outage began
-        <span className={cn("flex items-center gap-1.5", frozenAt === undefined ? "text-accent-hi" : "text-mute")}>
-          {frozenAt === undefined && <Spinner size={12} label="running" />}
-          <Elapsed since={item.at} until={frozenAt} />
-        </span>
-      ) : item.status === "ok" ? (
-        <span className="flex items-center gap-1">
-          <motion.span className="grid" {...pop}>
-            <CircleCheck className="size-3 text-done/80" />
-          </motion.span>
-          {item.durationMs != null && formatElapsed(item.durationMs)}
-        </span>
-      ) : item.status === "error" ? (
-        <span className="flex items-center gap-1 text-error">
-          <motion.span className="grid" {...pop}>
-            <CircleX className="size-3" />
-          </motion.span>
-          failed
-        </span>
-      ) : item.status === "denied" ? (
-        <span className="flex items-center gap-1 text-sun-2">
-          <ShieldX className="size-3" />
-          denied
-        </span>
-      ) : (
-        <span className="flex items-center gap-1 text-mute-2">
-          <Ban className="size-3" />
-          aborted
+    <>
+      {extra && (
+        <span data-find-skip className={cn(meta, "ml-auto flex min-w-0 items-center gap-2 pl-2 md:-mr-0.5 [&>*]:min-w-0 [&>*]:truncate")}>
+          {extra}
         </span>
       )}
-    </span>
+      <span data-find-skip className={cn(meta, "flex shrink-0", !extra && "ml-auto pl-2")}>
+        {status}
+      </span>
+    </>
   );
 }
 
@@ -326,6 +341,17 @@ function ToolCallCard({ item, openAtFirst = false, nested }: { item: ToolItem; o
   const clipped = useClipped(head, command !== "" && !command.includes("\n") && !scripted, command);
   const Icon = ICON[kind];
   const hasBody = item.view != null || item.output != null || item.args != null || item.error != null;
+  const mcpFailure = failed ? item.mcp : undefined;
+  // A bash call whose MCP tool command failed: that command's card says what failed, not the call's error strip.
+  const explained = item.view?.type === "bash" && item.view.toolCommands?.some((c) => c.mcp) === true;
+  const nestedOutput = nested?.output && (
+    <div className="border-t border-line">
+      <div data-find-skip className="kicker px-3 pt-2">
+        output
+      </div>
+      <AnsiText text={nested.output} follow={live} />
+    </div>
+  );
   // While the pinned ask card under the transcript is open, its tool call is one line pointing there.
   const sessionKey = useContext(SessionCtx)?.key;
   const pinned = useSession(kind === "ask" && live && sessionKey ? sessionKey : "").ui;
@@ -379,11 +405,16 @@ function ToolCallCard({ item, openAtFirst = false, nested }: { item: ToolItem; o
         <span className={cn("grid size-[22px] shrink-0 place-items-center rounded-[8px] transition-colors duration-500", live ? "st-soft" : failed ? "bg-error/14 text-error" : TONE[kind])}>
           <Icon className="size-3" />
         </span>
-        <span data-find-skip className="shrink-0 font-mono text-[11.5px] font-semibold text-tool">{label(item)}</span>
+        {/* gives way after the title (a long MCP tool name on a phone), so the status stays. The title takes only the
+            room the rest leaves (no basis of its own: shrink shares are weighed by width, so a long command took a few
+            pixels and the ellipsis from `bash` and from `exit 127` even at a shrink factor five times theirs). */}
+        <span data-find-skip className="min-w-0 truncate font-mono text-[11.5px] font-semibold text-tool">
+          {label(item)}
+        </span>
         <span
           ref={head}
           data-find-skip={open && clipped ? true : undefined}
-          className="min-w-0 truncate font-mono text-[11.5px] text-ink-2"
+          className="min-w-0 flex-1 truncate font-mono text-[11.5px] text-ink-2"
           title={typeof item.title === "string" ? item.title : undefined}
         >
           {live && type === "generic" ? <Shimmer>{item.title}</Shimmer> : headTitle(item)}
@@ -394,17 +425,22 @@ function ToolCallCard({ item, openAtFirst = false, nested }: { item: ToolItem; o
       {item.intent && open && <div className="-mt-1 px-3 pb-1.5 pl-[46px] text-xs text-mute italic max-md:-mt-0.5 max-md:pl-10">{item.intent}</div>}
       {open && hasBody && (
         <div className="border-t border-line">
-          <div data-find-skip={nested ? true : undefined}>
-            <ToolBody item={item} clipped={clipped} />
-            {item.error && <div className="border-t border-error/20 bg-error/[0.06] px-3 py-2 font-mono text-[11.5px] whitespace-pre-wrap text-error-ink">{item.error}</div>}
-          </div>
-          {nested?.output && (
-            <div className="border-t border-line">
-              <div data-find-skip className="kicker px-3 pt-2">
-                output
+          {mcpFailure ? (
+            // A failed MCP call: which server failed and how, its fixes, and omp's raw error under a fold.
+            <McpFailureBody item={item} failure={mcpFailure} findRow={nested ? (nested.output ? nested.row : "") : item.id} findText={nested ? nested.output : item.output}>
+              <div data-find-skip={nested ? true : undefined}>
+                <ToolBody item={item} clipped={clipped} />
               </div>
-              <AnsiText text={nested.output} follow={live} />
-            </div>
+              {nestedOutput}
+            </McpFailureBody>
+          ) : (
+            <>
+              <div data-find-skip={nested ? true : undefined}>
+                <ToolBody item={item} clipped={clipped} />
+                {item.error && !explained && <div className="border-t border-error/20 bg-error/[0.06] px-3 py-2 font-mono text-[11.5px] whitespace-pre-wrap text-error-ink">{item.error}</div>}
+              </div>
+              {nestedOutput}
+            </>
           )}
           {item.truncated && <div data-find-skip className="border-t border-line px-3 py-1 text-2xs font-semibold text-mute-2">Output truncated by omp</div>}
         </div>
@@ -684,7 +720,7 @@ function TaskSummary({ agents: card }: { agents: Subagent[] }) {
   const left = timeLeftOfAll(paces, now);
   return live > 0 ? (
     <span
-      className="text-accent-hi"
+      className="min-w-0 truncate text-accent-hi"
       title={
         done != null
           ? `The running subagents' own estimate of how far along their task is (omp asks every few minutes)${left ? ", and the time until the last of them is done at the pace so far" : ""}`

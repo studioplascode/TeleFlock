@@ -1,8 +1,9 @@
 import { CircleAlert, RefreshCw, Search, Server, X } from "lucide-react";
 import { type ReactNode, useEffect, useMemo, useRef, useState } from "react";
 import { create } from "zustand";
-import { persist } from "zustand/middleware";
+import { createJSONStorage, persist } from "zustand/middleware";
 import { navigate, useHostIds, useHosts, useHostState } from "@/core";
+import { deviceStorage } from "@/core/deviceStorage";
 import type { OmpSetting } from "@/core/gen";
 import { Button, cn, EmptyState, IconButton, Input, LogoMark, PageHeader, Select, Skeleton, Tile, useCalmMotion, useIsMobile } from "@/design";
 import { MobileHeader } from "@/features/shell/MobileHeader";
@@ -17,7 +18,7 @@ import { useOmpSettings } from "./useOmpSettings";
 
 /** The host the page showed last (device-local). */
 const useLastHost = create<{ hostId?: string; set: (hostId: string) => void }>()(
-  persist((set) => ({ set: (hostId) => set({ hostId }) }), { name: "tf.ompSettings", partialize: ({ hostId }) => ({ hostId }) }),
+  persist((set) => ({ set: (hostId) => set({ hostId }) }), { name: "tf.ompSettings", storage: createJSONStorage(() => deviceStorage), partialize: ({ hostId }) => ({ hostId }) }),
 );
 
 /** Route host, else the last one shown, else the first online host, else the first host. */
@@ -247,7 +248,7 @@ export function OmpSettingsView({ hostId: routeHost }: { hostId?: string }) {
       </div>
     );
     const rail = (
-      <nav aria-label="omp settings tabs" className={cn(mobile ? "-mx-3 flex gap-1 overflow-x-auto px-3 pb-1" : "sticky top-4 flex flex-col gap-0.5 self-start")}>
+      <nav aria-label="omp settings tabs" className={cn(mobile ? "-mx-3 flex gap-1 px-3 pb-1 scroll-row" : "sticky top-4 flex flex-col gap-0.5 self-start")}>
         {tabs.map((t) => (
           <TabButton
             key={t.id}

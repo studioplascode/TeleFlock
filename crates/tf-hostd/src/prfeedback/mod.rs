@@ -15,21 +15,38 @@
 //! * with auto-send on for the repository, feedback from people with write access and from listed
 //!   bots goes to a live agent as a follow-up by itself, up to the repository's rounds per pull
 //!   request; past them, or while paused, it waits and the agent's card asks the user (Needs you,
-//!   [`attach`]). Anything else needs the user's tap and reaches the agent marked untrusted.
+//!   [`attach`]). What it can't hand over (the agent waits for an answer, restarts) waits for the
+//!   user after a few tries, announced with why. Anything else needs the user's tap and reaches
+//!   the agent marked untrusted.
+//!
+//! The issues agents were started from ([`record_origins`]: Dispatch's tasks on issues, an
+//! automation's run on an issue event) are followed the same way ([`issues`]): comments written
+//! after the agent got the issue, and edits of the comments it has, become its items, batched
+//! when they come a few minutes apart.
+//!
+//! The account gh (glab) is signed in with is the user's, and every agent on the host posts with
+//! it too ([`posts`]): what an agent posted itself never comes back to it, another agent's post
+//! always needs the user's tap and is never called theirs, and what else that account wrote is
+//! trusted but never sent by itself: no agent's rows can say for certain who wrote it.
 //!
 //! The app sees the waiting items in `HostInfo.prFeedback`. Notifications and the Needs-you card
 //! are answered through `agent.answer` with their `prfb:…` request ids ([`answer`]).
 
 pub mod github;
 pub mod gitlab;
+pub mod issues;
 pub mod message;
+pub mod posts;
 pub mod store;
+#[cfg(test)]
+mod issue_tests;
 #[cfg(test)]
 mod tests;
 mod watch;
 
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, AtomicI64, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, OnceLock, Weak};
 use std::time::Duration;
 
@@ -37,7 +54,7 @@ use serde_json::Value;
 use tf_proto::host::ClientInfo;
 use tf_proto::model::{ActivityKind, Agent, Column, NeedsKind, NeedsOption, NeedsYou, OptionTone};
 use tf_proto::{
-    AnswerParams, ApiError, Delivery, Empty, Forge, HostMethod, PrFeedbackEdited,
+    AgentIssue, AnswerParams, ApiError, Delivery, Empty, Forge, HostMethod, PrFeedbackEdited,
     PrFeedbackItemsParams, PrFeedbackRepoRef, PrFeedbackSendParams, PrFeedbackSendResult,
     PromptParams,
 };
@@ -73,6 +90,16 @@ pub struct Service {
     /// One delivery at a time, each reading what still waits under it: a piece of feedback reaches
     /// its agent once, whichever device (or auto-send) sends it.
     sending: tokio::sync::Mutex<()>,
+    /// How long an issue's comments wait for more before they are announced or auto-sent
+    /// ([`store::BATCH_MS`]; a lab home's `TF_HOSTD_PR_FEEDBACK_BATCH`).
+    batch: AtomicI64,
+    /// Auto-send's failed deliveries in a row per agent (session, agent id): past
+    /// [`store::AUTO_TRIES`] what it took waits for the user (`StoreData::auto_failed`).
+    auto_tries: Mutex<HashMap<(String, String), u32>>,
+    /// A change was noted ([`Service::note`]) and not written down yet.
+    dirty: AtomicBool,
+    /// A hash of what the file holds: the same contents are never written again.
+    saved: AtomicU64,
 }
 
 static SERVICES: Mutex<Vec<(PathBuf, Arc<Service>)>> = Mutex::new(Vec::new());
@@ -99,6 +126,13 @@ pub fn start(daemon: &Arc<Daemon>) {
         return;
     }
     let every = every(&daemon.paths);
+    if !daemon.paths.is_default_home()
+        && let Some(secs) = std::env::var("TF_HOSTD_PR_FEEDBACK_BATCH")
+            .ok()
+            .and_then(|s| s.parse::<i64>().ok())
+    {
+        svc.batch.store(secs.max(1) * 1000, Ordering::Relaxed);
+    }
     tokio::spawn(svc.run(every, daemon.shutdown.child_token()));
 }
 
@@ -114,30 +148,113 @@ fn every(paths: &crate::paths::Paths) -> Duration {
         .map_or(EVERY, |s| Duration::from_secs(s.max(2)))
 }
 
+/// An agent started in `ctx`'s session from `issues` (`AgentSpec.issues`, `ops::agent::start_agent`;
+/// an automation's run on an issue event): its origins, kept for PR feedback whether it is on or
+/// not, so the issues' later comments can reach it.
+pub fn record_origins(ctx: &Ctx, agent_id: &str, name: &str, issues: &[AgentIssue]) {
+    let origins = issues::origins_of(&ctx.herdr_session, agent_id, name, issues, now_ms());
+    if origins.is_empty() {
+        return;
+    }
+    let numbers: Vec<u32> = origins.iter().map(|o| o.number).collect();
+    let svc = service(&ctx.paths.home);
+    svc.with(|d| {
+        for o in origins {
+            d.record_origin(o);
+        }
+    });
+    info!(session = %ctx.herdr_session, agent = %agent_id, issues = ?numbers, "PR feedback: the agent's issues are kept for their comments");
+    svc.publish(ctx);
+}
+
+/// Agent `from` goes on as `to` in a new omp session (`crate::restart`: an ended card whose omp
+/// never saved its session starts again): the issues it started from, and their comments waiting
+/// for it, are `to`'s now.
+pub fn hand_over(ctx: &Ctx, from: &str, to: &str, name: &str) {
+    if from == to || to.is_empty() {
+        return;
+    }
+    let svc = service(&ctx.paths.home);
+    if svc.with(|d| d.hand_over(&ctx.herdr_session, from, to, name)) {
+        info!(session = %ctx.herdr_session, %from, %to, "PR feedback: the agent's issues go on with its new session");
+        svc.publish(ctx);
+    }
+}
+
 impl Service {
     fn open(file: PathBuf) -> Service {
+        let data = StoreData::load(&file);
+        // What the file holds already (none when it is missing): a round that changes nothing
+        // after the daemon starts writes nothing either.
+        let saved = if file.exists() {
+            serde_json::to_vec(&data).map_or(0, |b| content_hash(&b))
+        } else {
+            0
+        };
         Service {
-            data: Mutex::new(StoreData::load(&file)),
+            data: Mutex::new(data),
             file,
             daemon: Mutex::new(Weak::new()),
             kick: tokio::sync::Notify::new(),
             shown: Mutex::new(HashMap::new()),
             sending: tokio::sync::Mutex::new(()),
+            batch: AtomicI64::new(store::BATCH_MS),
+            auto_tries: Mutex::new(HashMap::new()),
+            dirty: AtomicBool::new(false),
+            saved: AtomicU64::new(saved),
         }
+    }
+
+    /// How long an issue's comments wait for more ([`Service::batch`]).
+    fn batch(&self) -> tf_proto::Millis {
+        self.batch.load(Ordering::Relaxed)
     }
 
     fn read<R>(&self, f: impl FnOnce(&StoreData) -> R) -> R {
         f(&self.data.lock().unwrap())
     }
 
-    /// A change, written down at once.
+    /// A change, written down at once (with whatever was noted before it).
     fn with<R>(&self, f: impl FnOnce(&mut StoreData) -> R) -> R {
         let mut data = self.data.lock().unwrap();
         let out = f(&mut data);
-        if let Err(e) = data.save(&self.file) {
-            warn!(path = %self.file.display(), "PR feedback: save failed: {e}");
-        }
+        self.save(&data);
         out
+    }
+
+    /// A change of the watch's, written down at the end of its round ([`Self::flush`]).
+    fn note<R>(&self, f: impl FnOnce(&mut StoreData) -> R) -> R {
+        let out = f(&mut self.data.lock().unwrap());
+        self.dirty.store(true, Ordering::Relaxed);
+        out
+    }
+
+    /// Writes down what was noted, if anything.
+    fn flush(&self) {
+        if self.dirty.load(Ordering::Relaxed) {
+            self.save(&self.data.lock().unwrap());
+        }
+    }
+
+    /// Writes `data` (atomically, fsynced), unless the file holds it already: a round that found
+    /// nothing new (GitHub's 304s) writes nothing.
+    fn save(&self, data: &StoreData) {
+        self.dirty.store(false, Ordering::Relaxed);
+        let bytes = match serde_json::to_vec(data) {
+            Ok(b) => b,
+            Err(e) => {
+                warn!(path = %self.file.display(), "PR feedback: save failed: {e}");
+                return;
+            }
+        };
+        let hash = content_hash(&bytes);
+        if self.saved.load(Ordering::Relaxed) == hash {
+            return;
+        }
+        match crate::paths::write_atomic(&self.file, &bytes) {
+            Ok(()) => self.saved.store(hash, Ordering::Relaxed),
+            Err(e) => warn!(path = %self.file.display(), "PR feedback: save failed: {e}"),
+        }
     }
 
     async fn run(self: Arc<Self>, every: Duration, cancel: CancellationToken) {
@@ -159,7 +276,8 @@ impl Service {
     /// Shows the session what it holds now (`HostInfo.prFeedback`), and rebuilds its board when it
     /// moved (an agent's Needs-you card comes or goes, [`attach`]).
     fn publish(&self, ctx: &Ctx) {
-        let info = self.read(|d| d.info(&ctx.herdr_session));
+        let batch = self.batch();
+        let info = self.read(|d| d.info(&ctx.herdr_session, batch));
         let rev = self.read(|d| d.rev);
         let moved = self
             .shown
@@ -188,7 +306,9 @@ impl Service {
     /// `items` (all of the agent's waiting ones when empty; auto-send's own when `auto`) to their
     /// agent as one message, once: they are settled on disk as sent before it goes out (a crash
     /// never sends them twice) and put back when it can't go. Returns the message, what it sent and
-    /// whether the agent was parked (it resumes with it).
+    /// whether the agent was parked (it resumes with it). Auto-send's go only to a live agent, on
+    /// a path that never resumes or revives one (`ops::agent::prompt_live`, which looks again under
+    /// this delivery's lock right before it sends).
     async fn deliver(
         &self,
         ctx: &Ctx,
@@ -208,7 +328,8 @@ impl Service {
         }
         let session = ctx.herdr_session.clone();
         let items = if auto {
-            self.with(|d| d.auto_ready(&session, agent_id))
+            let batch = self.batch();
+            self.with(|d| d.auto_ready(&session, agent_id, now_ms(), batch))
         } else {
             self.read(|d| d.waiting(&session, agent_id, ids))
         };
@@ -229,16 +350,22 @@ impl Service {
             images: Vec::new(),
             delivery: Delivery::FollowUp,
         };
-        if let Err(e) = crate::ops::agent::prompt(ctx, params, client).await {
+        let went = if auto {
+            crate::ops::agent::prompt_live(ctx, params, client).await
+        } else {
+            crate::ops::agent::prompt(ctx, params, client).await
+        };
+        if let Err(e) = went {
             self.with(|d| d.restore(undo));
             return Err(e);
         }
-        let round = first.and_then(|k| {
+        let round = first.and_then(|t| {
             self.read(|d| {
-                d.pull(&k).map(|p| {
+                d.thread_state(&t).map(|(rounds, _)| {
                     (
-                        p.rounds,
-                        d.settings(k.forge, &k.repo).map_or(0, |s| s.max_rounds),
+                        rounds,
+                        d.settings(t.key.forge, &t.key.repo)
+                            .map_or(0, |s| s.max_rounds),
                     )
                 })
             })
@@ -252,8 +379,16 @@ impl Service {
     }
 }
 
+/// A hash of the store's serialized contents ([`Service::save`]).
+fn content_hash(bytes: &[u8]) -> u64 {
+    use std::hash::Hasher as _;
+    let mut h = twox_hash::XxHash64::with_seed(0);
+    h.write(bytes);
+    h.finish()
+}
+
 fn nothing_waits() -> ApiError {
-    ApiError::new("not_found", "No PR feedback waits for this agent")
+    ApiError::new("not_found", "No feedback waits for this agent")
         .with_hint("It was sent, taken into a composer or dismissed already")
 }
 
@@ -301,12 +436,38 @@ pub async fn handle(ctx: &Ctx, req: HostMethod, client: &ClientHandle) -> Result
                 forge: p.forge.unwrap_or(Forge::Github),
                 repo: p.repo.clone(),
                 number: p.number,
+                issue: p.issue,
             };
-            let live = svc
-                .read(|d| d.pull(&key).map(|p| p.agent_id.clone()))
-                .and_then(|id| ctx.state.agent(&id))
-                .is_some_and(|a| !done(&a));
-            svc.with(|d| d.pause(&key, p.paused, live))?;
+            if p.issue {
+                // The board's store is asked first: never with PR feedback's data locked (the
+                // board's rebuild asks PR feedback with its own locked, `attach`).
+                let agents: Vec<String> = svc.read(|d| {
+                    d.origins
+                        .iter()
+                        .filter(|o| o.session == ctx.herdr_session && o.key() == key)
+                        .map(|o| o.agent_id.clone())
+                        .collect()
+                });
+                let live: std::collections::HashSet<String> = agents
+                    .into_iter()
+                    .filter(|id| ctx.state.agent(id).is_some_and(|a| !done(&a)))
+                    .collect();
+                svc.with(|d| {
+                    d.pause_issue(
+                        &ctx.herdr_session,
+                        &key,
+                        p.agent_id.as_deref(),
+                        p.paused,
+                        &|id: &str| live.contains(id),
+                    )
+                })?;
+            } else {
+                let live = svc
+                    .read(|d| d.pull(&key).map(|p| p.agent_id.clone()))
+                    .and_then(|id| ctx.state.agent(&id))
+                    .is_some_and(|a| !done(&a));
+                svc.with(|d| d.pause(&key, p.paused, live))?;
+            }
             if !p.paused {
                 // What auto-send held back may go now.
                 svc.kick.notify_one();
@@ -454,6 +615,8 @@ fn card_of(rest: &str) -> (&str, &str) {
 /// `agent.answer` of a PR feedback request: `send` hands the feedback over (Send, Revive &
 /// address), `dismiss` (or a cancel) puts it aside. A Needs-you card's answer takes what the card
 /// showed or nothing: when what waits changed since, it is refused (the card shows the change).
+/// A notification's answer never sends untrusted comments (it offers only Open for them): the
+/// user reads those in the strip or the Inbox first.
 pub async fn answer(ctx: &Ctx, p: AnswerParams, client: &ClientHandle) -> Result<(), ApiError> {
     let svc = service(&ctx.paths.home);
     let items = match p.request_id.strip_prefix(AGENT_PREFIX).map(card_of) {
@@ -483,6 +646,11 @@ pub async fn answer(ctx: &Ctx, p: AnswerParams, client: &ClientHandle) -> Result
         p.answer.choices.first().map(String::as_str),
     ) {
         (true, _) | (false, Some("dismiss")) => dismiss(ctx, &svc, &p.agent_id, &ids),
+        (false, Some("send")) if items.iter().any(|i| !i.trusted) => Err(ApiError::new(
+            "invalid_params",
+            "Comments from outside the repository aren't sent from a notification",
+        )
+        .with_hint("Open the agent and send them from its feedback chips")),
         (false, Some("send")) => svc
             .deliver(ctx, &p.agent_id, &ids, false, client)
             .await

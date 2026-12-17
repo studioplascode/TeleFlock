@@ -1308,6 +1308,29 @@ describe("extension against a fake hostd", () => {
 		expect((await request(hostd, "prompt", { text: "x", delivery: "later" })).ok).toBe(false);
 	});
 
+	test("prompt: a follow-up goes by omp's own state: after the turn while a dialog of the turn waits, a turn of its own once omp idles", async () => {
+		// hostd sends "Send after the turn" as `followUp` whatever herdr says (herdr reports a turn
+		// some 0.2 s after omp started it): omp's session decides here, not herdr.
+		const hostd = await startHostd();
+		const omp = await bridged(hostd);
+		await request(hostd, "liveSubscribe");
+		omp.session.isStreaming = true;
+		const asking = omp.tui.runnerUi.select("Deploy now?", ["Yes", "No"], {});
+		await until(() => hostd.live().some(l => l.f?.t === "ui-request"));
+		const waiting = await request(hostd, "prompt", { text: "here is the token", delivery: "followUp" });
+		expect(waiting.result).toEqual({ queued: true });
+		expect(omp.pi.sent.at(-1)).toEqual(["here is the token", { deliverAs: "followUp" }]);
+		const shown = hostd.live().find(l => l.f?.t === "ui-request")?.f.request;
+		const reqId = shown !== null && typeof shown === "object" && "reqId" in shown ? shown.reqId : undefined;
+		expect(typeof reqId).toBe("number");
+		await request(hostd, "uiResponse", { reqId, value: null });
+		expect(await asking).toBeUndefined();
+		omp.session.isStreaming = false;
+		const idle = await request(hostd, "prompt", { text: "and then deploy", delivery: "followUp" });
+		expect(idle.result).toEqual({ queued: false });
+		expect(omp.pi.sent.at(-1)).toEqual(["and then deploy", undefined]);
+	});
+
 	test("agentCmd: chat revives and steers, kill aborts and tombstones, unsupported without omp's manager", async () => {
 		const hostdA = await startHostd();
 		const omp = await bridged(hostdA);

@@ -17,7 +17,7 @@ const PAGES: readonly { name: OmpAreaPage; icon: LucideIcon; label: string }[] =
  */
 export function OmpAreaNav({ current, hostId, className }: { current: OmpAreaPage; hostId?: string; className?: string }) {
   return (
-    <nav aria-label="omp on this host" className={cn("-mx-1 flex gap-1 overflow-x-auto px-1 no-scrollbar", className)}>
+    <nav aria-label="omp on this host" className={cn("-mx-1 flex gap-1 px-1 scroll-row", className)}>
       {PAGES.map(({ name, icon: Icon, label }) => {
         const active = name === current;
         return (

@@ -17,4 +17,9 @@ autoSend: boolean, maxRounds: number,
 /**
  * Bots whose feedback auto-send takes (`coderabbitai[bot]`), as the forge names them.
  */
-bots: Array<string>, };
+bots: Array<string>, 
+/**
+ * New comments on the issues its agents were started from reach them too (on unless
+ * switched off).
+ */
+issues: boolean, };

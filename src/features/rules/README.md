@@ -31,9 +31,9 @@ this" on the user's messages in a live session.
   folder's list; a project's rule only in its folder's; omp loads one rule per name (a project's
   beats the global one, every rule beats a built-in one), the others are listed as hidden.
 - **Changes** (4–8 s) name the content hash the file was listed with: another device's save in
-  between answers `conflict`. Running sessions get file changes through omp's `/reload-plugins`
-  (trigger rules at once, the others at a session's next prompt rebuild: the host's `note`);
-  switches through omp's config watcher.
+  between answers `conflict`. Running sessions get file changes through omp's `/reload keep`
+  (`/reload-plugins` before omp 19.7.1; trigger rules at once, the others at a session's next prompt rebuild:
+  the host's `note`); switches through omp's config watcher.
 - **Errors.** `invalid_params` under the editor (a `name:` one on the name field), `already_exists`
   on the name field, `conflict` / `not_found` as banners; `unsupported` offers omp's update;
   `busy` and retryable errors Try again; `unknown_method` is the outdated-host state.

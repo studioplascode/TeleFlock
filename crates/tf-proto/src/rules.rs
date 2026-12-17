@@ -18,7 +18,7 @@
 //!
 //! **Changes** carry the content hash of the file they replace ([`RuleFile::hash`]): a file that
 //! changed since it was listed answers `conflict`, so two devices never overwrite each other.
-//! Running sessions get file changes through omp's `/reload-plugins` ([`McpReload`]); switches
+//! Running sessions get file changes through omp's `/reload keep` (`/reload-plugins` before omp 19.7.1; [`McpReload`]); switches
 //! reach them through omp's own config watcher.
 
 use crate::{InstallScope, McpReload};

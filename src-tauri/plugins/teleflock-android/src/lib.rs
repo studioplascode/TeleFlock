@@ -18,6 +18,9 @@
 //! * Dictation (`Dictation.kt`): the `RECORD_AUDIO` permission flow and the system
 //!   `SpeechRecognizer`, whose partial and final phrases stream to the webview over a channel
 //!   (Android's WebView has no working Web Speech API). Webview-only: no Rust API.
+//! * The microphone for the on-device speech engine (`Microphone.kt`, `AudioRecord` with the
+//!   voice recognition source): started and stopped from Rust ([`start_mic`], [`stop_mic`]), its
+//!   16-bit PCM handed to the app over JNI ([`set_mic_sink`], [`MicFeed`]).
 //! * Save (`Saving.kt`): files the page saves (presented documents, diagrams) are staged in the
 //!   cache dir and written where the user picks in the system's save dialog
 //!   (`ACTION_CREATE_DOCUMENT`): the WebView has no downloads. Webview-only: no Rust API.
@@ -47,8 +50,53 @@ mod android;
 #[cfg(target_os = "android")]
 pub use android::{
     ApkInstall, Permission, TeleFlockAndroid, TeleFlockAndroidExt, has_activity, in_foreground, post_notification,
-    retract_notification, set_sink, start_keep_posted, stop_keep_posted,
+    retract_notification, set_mic_sink, set_sink, start_keep_posted, start_mic, stop_keep_posted, stop_mic,
 };
+
+/// What the Kotlin microphone capture hands to the app ([`set_mic_sink`]), on its own thread.
+#[derive(Debug)]
+pub enum MicFeed<'a> {
+    /// Mono 16-bit PCM at `rate` Hz from capture `id`.
+    Audio { id: u64, rate: u32, samples: &'a [i16] },
+    /// Capture `id` ended by itself: `error` says why (the recorder failed); none when it was
+    /// stopped (the app left the front, or the app asked).
+    Ended { id: u64, error: Option<String> },
+}
+
+/// Why the Kotlin microphone capture didn't start.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum MicRefusal {
+    /// RECORD_AUDIO isn't granted.
+    Permission(String),
+    /// TeleFlock isn't in front, or left it while the recorder opened: it never records in the
+    /// background.
+    Background(String),
+    /// No recorder could be opened (another app holds the microphone, no input), or Kotlin
+    /// couldn't be reached.
+    Device(String),
+}
+
+/// The longest message taken from Kotlin's capture (a recorder's error text).
+pub const MIC_MESSAGE_MAX: usize = 300;
+
+/// `MicFeed` text from Kotlin: one line, at most [`MIC_MESSAGE_MAX`] characters.
+pub fn mic_message(text: &str) -> String {
+    text.chars().map(|c| if c.is_control() { ' ' } else { c }).take(MIC_MESSAGE_MAX).collect::<String>().trim().to_owned()
+}
+
+/// `RustCalls.startMic`'s answer: empty when the capture runs, else `permission:<why>`,
+/// `background:<why>` or `device:<why>`.
+pub fn parse_mic_start(answer: &str) -> Result<(), MicRefusal> {
+    if answer.is_empty() {
+        return Ok(());
+    }
+    match answer.split_once(':') {
+        Some(("permission", why)) => Err(MicRefusal::Permission(mic_message(why))),
+        Some(("background", why)) => Err(MicRefusal::Background(mic_message(why))),
+        Some((_, why)) => Err(MicRefusal::Device(mic_message(why))),
+        None => Err(MicRefusal::Device(mic_message(answer))),
+    }
+}
 
 /// A user action on one of our notifications, delivered from the Kotlin `ActionReceiver`.
 #[derive(Debug, Clone, Deserialize, Serialize, PartialEq, Eq)]
@@ -210,6 +258,28 @@ mod tests {
     use std::time::Duration;
 
     use super::*;
+
+    #[test]
+    fn the_microphones_start_answer_tells_a_refusal_from_a_missing_device() {
+        assert_eq!(parse_mic_start(""), Ok(()));
+        assert_eq!(parse_mic_start("permission:RECORD_AUDIO isn't granted"), Err(MicRefusal::Permission("RECORD_AUDIO isn't granted".into())));
+        // The app left the screen while the capture started: not a missing microphone.
+        assert_eq!(
+            parse_mic_start("background:TeleFlock left the front while the microphone opened"),
+            Err(MicRefusal::Background("TeleFlock left the front while the microphone opened".into()))
+        );
+        assert_eq!(
+            parse_mic_start("device:the recorder didn't start (state 0): another app may be using the microphone"),
+            Err(MicRefusal::Device("the recorder didn't start (state 0): another app may be using the microphone".into()))
+        );
+        // Anything else is a device's trouble, its text kept to one bounded line.
+        assert_eq!(parse_mic_start("busy"), Err(MicRefusal::Device("busy".into())));
+        let long = format!("device:{}\nmore", "x".repeat(1_000));
+        match parse_mic_start(&long) {
+            Err(MicRefusal::Device(m)) => assert!(m.chars().count() <= MIC_MESSAGE_MAX && !m.contains('\n')),
+            other => panic!("{other:?}"),
+        }
+    }
 
     #[test]
     fn an_action_reply_reports_its_outcome_and_an_unanswered_one_fails() {

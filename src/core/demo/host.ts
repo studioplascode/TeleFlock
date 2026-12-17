@@ -30,6 +30,8 @@ import type {
   SetupStatus,
   Started,
   StatePatch,
+  SuggestPeekParams,
+  SuggestWorkParams,
   Tab,
   TranscriptItem,
   UiRequest,
@@ -42,6 +44,7 @@ import type {
 } from "@/core/gen";
 import { apiError } from "../errors";
 import { demoForge } from "./forgeRefs";
+import { demoSuggest, demoSuggestPeek, demoSuggestShow } from "./suggest";
 import { forgeWords } from "../forge";
 import { demoSecrets, simSecrets, storeDemoSecret } from "./secrets";
 import { ircOf } from "../irc";
@@ -119,6 +122,7 @@ import { DemoAgentTools } from "./agentTools";
 import { DemoBrowserAgents } from "./browserAgents";
 import { DemoAgentChat } from "./agentChat";
 import { seedAskForms } from "./askForms";
+import { mcpRetryTurn, seedMcpFailures } from "./mcpFailures";
 import { seedOmpPrompts } from "./ompPrompts";
 import { AUTO_ANSWER_OFF, AUTO_ANSWER_ON, DemoAutoAnswer } from "./autoAnswer";
 import { DemoSearch } from "./search";
@@ -139,6 +143,17 @@ import { type DemoPr, demoPrView, greenTurn, rebaseTarget, rebaseTurn } from "./
 import { DEMO_VERSION } from "./version";
 
 export type HostVariant = "forge" | "studio";
+
+/** `?demo&disk=low`: forge runs low on disk, so the board's low-disk notice offers to prune its biggest idle worktrees. */
+export type DemoDiskKnob = "low" | null;
+
+function readDiskKnob(): DemoDiskKnob {
+  try {
+    return typeof location !== "undefined" && new URLSearchParams(location.search).get("disk") === "low" ? "low" : null;
+  } catch {
+    return null;
+  }
+}
 
 /** What `pi.getCommands()` returns on the demo host: a prompt template, a skill, an extension command. */
 const DEMO_CUSTOM_COMMANDS: CommandInfo[] = [
@@ -161,6 +176,8 @@ export interface HostEnv {
   notificationsRead?(hostId: string, ids: string[]): void;
   /** The device the demo's app reports (Settings → device name). */
   device?(): string;
+  /** Demo knob (`?demo&disk=low`); read from the page URL when absent. */
+  disk?: DemoDiskKnob;
 }
 
 const OTHER_DEVICE = "Pixel 9";
@@ -476,6 +493,13 @@ export class DemoHost implements SimHost {
         sim.agent.omp = { ...sim.agent.omp, jobs };
         this.dirtyAgents.add(agentId);
       },
+      // Its dev servers on its card (§3.48): studio-pc plays a tf-hostd before 0.10.0, which has none.
+      setDevServers: (agentId, devServers) => {
+        const sim = this.sims.get(agentId);
+        if (!sim?.agent.omp || this.variant !== "forge") return;
+        sim.agent.omp = { ...sim.agent.omp, devServers };
+        this.dirtyAgents.add(agentId);
+      },
     }));
   }
   /** omp's MCP servers (`mcp.*`, `./mcp`); studio-pc plays a host whose tf-hostd predates them. */
@@ -637,8 +661,11 @@ export class DemoHost implements SimHost {
       ...(variant === "forge" ? { pulls: this.pullsSim().info() } : {}),
       ...(variant === "forge" ? { prFeedback: this.prFeedbackSim().info() } : {}),
     };
-    // studio-pc's disk is nearly full: once it is online the board warns (low-disk notice → Cleanup).
-    const disk = variant === "forge" ? { diskFree: 412e9, diskTotal: 1000e9 } : { diskFree: 6.4e9, diskTotal: 512e9 };
+    // forge has room (its Cleanup page still shows what its idle worktrees' build output holds); `?demo&disk=low` runs it
+    // low, so the board's low-disk notice offers to prune the biggest (which frees it, `./cleanup`). studio-pc's is nearly
+    // full, and its tf-hostd predates the Cleanup page.
+    const low = (env.disk === undefined ? readDiskKnob() : env.disk) === "low";
+    const disk = variant === "forge" ? { diskFree: low ? 9.4e9 : 412e9, diskTotal: 1000e9 } : { diskFree: 6.4e9, diskTotal: 512e9 };
     this.health = { at: now, cpuPct: 34, cores: variant === "forge" ? 16 : 24, load1: 2.1, memUsed: 21.4e9, memTotal: 64e9, ...disk, uptimeS: 86400 * 12 + 3600 * 5 };
     this.usageTotals = { costUsd: 0, tokens: 0, input: 0, output: 0 };
     this.status = { phase: "idle", since: now, attempt: 0 };
@@ -738,6 +765,7 @@ export class DemoHost implements SimHost {
       this.decide.seed();
       seedOmpPrompts({ now: () => this.now(), seedSim: (def, wsId) => this.addAgent(def, wsId, this.addPane(wsId, null)) });
       seedAskForms({ now: () => this.now(), seedSim: (def, wsId) => this.addAgent(def, wsId, this.addPane(wsId, null)) });
+      seedMcpFailures({ now: () => this.now(), seedSim: (def, wsId) => this.addAgent(def, wsId, this.addPane(wsId, null)) });
     } else {
       this.usageTotals = { costUsd: 1.31, tokens: 160_000, input: 140_000, output: 20_000 };
       this.sims.get("render")?.resume(renderTurn());
@@ -1259,6 +1287,25 @@ export class DemoHost implements SimHost {
     this.env.emit({ type: "hostPatch", hostId: this.id, rev: this.rev, ops });
   }
 
+  /** A prune on the Cleanup page freed `bytes` on the host's disk. */
+  private freeDisk(bytes: number): void {
+    const h = this.health;
+    this.health = { ...h, diskFree: Math.min(h.diskTotal, h.diskFree + bytes) };
+    this.rev += 1;
+    this.env.emit({ type: "hostPatch", hostId: this.id, rev: this.rev, ops: [{ op: "health", health: this.health }] });
+  }
+
+  /** The Cleanup page's `?demo&prune=restart`: tf-hostd restarted mid-prune, so its `attach` link drops and comes back. */
+  private hostdRestarted(): void {
+    this.setPhase("reconnecting", {
+      attempt: 1,
+      nextRetryAt: this.now() + 2500,
+      message: "tf-hostd restarted; reconnecting",
+      error: { code: "not_connected", message: "tf-hostd attach ended (tf-hostd restarted)", retryable: true },
+    });
+    this.schedule(2500, () => this.connectSequence(false));
+  }
+
   private jitterHealth(): void {
     const h = this.health;
     const working = [...this.sims.values()].filter((s) => s.agent.state === "working").length;
@@ -1337,6 +1384,7 @@ export class DemoHost implements SimHost {
 
   private archive(sim: AgentSim, archived: boolean, author = "You"): void {
     sim.agent.archived = archived;
+    if (archived) sim.dropHeld();
     if (sim.agent.state !== "working" && sim.agent.state !== "blocked") {
       sim.agent.column = archived ? "done" : "review";
       sim.agent.stateSince = this.now();
@@ -1434,6 +1482,15 @@ export class DemoHost implements SimHost {
       if (this.variant !== "forge") throw apiError("unknown_method", `unknown method \`${method}\``);
       return demoForge(method, p, this.now());
     }
+    // Suggest work (./suggest): studio-pc plays a tf-hostd before 0.10.0.
+    if (method === "suggest.work") {
+      if (this.variant !== "forge") throw apiError("unknown_method", `unknown method \`${method}\``);
+      return demoSuggest(p as unknown as SuggestWorkParams, this.now());
+    }
+    if (method === "suggest.peek") {
+      if (this.variant !== "forge") throw apiError("unknown_method", `unknown method \`${method}\``);
+      return demoSuggestPeek(p as unknown as SuggestPeekParams);
+    }
     if (method.startsWith("pulls.")) {
       if (this.variant !== "forge") throw apiError("unknown_method", `unknown method \`${method}\``);
       return this.pullsSim().call(method, p);
@@ -1473,7 +1530,14 @@ export class DemoHost implements SimHost {
     if (method.startsWith("jobs.") || method.startsWith("services.")) return this.jobsSim().call(method, p);
     if (method.startsWith("cleanup.idleShells")) return this.idleShells.call(method, p);
     if (method.startsWith("cleanup."))
-      return (this.cleanup ??= new DemoCleanup({ supported: this.variant === "forge", clock: this.env.clock, state: () => this.hostState(), call: (m, q) => this.dispatch(m, q) })).call(method, p);
+      return (this.cleanup ??= new DemoCleanup({
+        supported: this.variant === "forge",
+        clock: this.env.clock,
+        state: () => this.hostState(),
+        call: (m, q) => this.dispatch(m, q),
+        freed: (bytes) => this.freeDisk(bytes),
+        restarted: () => this.hostdRestarted(),
+      })).call(method, p);
     if (method.startsWith("auth.")) return this.auth.call(method, p);
     if (method.startsWith("accounts.")) return this.accounts.call(method, p);
     if (method.startsWith("gh.auth") || method === "git.identity" || method === "git.setIdentity") return this.github.call(method, p);
@@ -1483,8 +1547,8 @@ export class DemoHost implements SimHost {
     }
     if (method.startsWith("notify.")) return (this.notifyRouting ??= new DemoNotify({ supported: this.variant === "forge", now: () => this.now() })).call(method, p);
     if (method.startsWith("hostSync.")) return demoHostSync(this, () => ({ id: this.id, variant: this.variant, clock: this.env.clock, agents: () => this.agentsList(), ompVersion: () => this.info.omp?.version })).call(method, p);
-    if (method.startsWith("mcp."))
-      return (this.mcp ??= new DemoMcp({
+    if (method.startsWith("mcp.")) {
+      const answer = (this.mcp ??= new DemoMcp({
         supported: this.variant === "forge",
         clock: this.env.clock,
         home: HOME,
@@ -1492,7 +1556,24 @@ export class DemoHost implements SimHost {
         auth: this.auth,
         ompVersion: () => this.info.omp?.version,
         folderExists: (path) => this.isDir(path),
+        signedIn: (s) => {
+          // tf-hostd keeps the newest sign-in per definition and tells every device (`HostInfo.mcpSignIns`).
+          const kept = (this.info.mcpSignIns ?? []).filter((x) => !(x.name === s.name && x.scope === s.scope && x.path === s.path));
+          this.info = { ...this.info, mcpSignIns: [...kept, s].slice(-32) };
+          if (!this.online) return;
+          this.rev += 1;
+          this.env.emit({ type: "hostPatch", hostId: this.id, rev: this.rev, ops: [{ op: "info", info: { ...this.info, setup: this.setup } }] });
+        },
       })).call(method, p);
+      // tf-hostd sends a reload's follow-up once the reload ran (a failed MCP call's "Tell the agent to retry"): now when
+      // the session is idle, else it holds it in the session's queue until the turn ends.
+      if (method === "mcp.reloadSession" && typeof p.followUp === "string" && p.followUp.trim()) {
+        const sim = this.ompSim(p.agentId);
+        if (sim.agent.state === "working") sim.holdAfterReload(p.followUp, mcpRetryTurn(sim.agent.id, p.followUp));
+        else this.deliverPrompt(sim, { text: p.followUp, delivery: "followUp" });
+      }
+      return answer;
+    }
     if (method.startsWith("skills.") || method.startsWith("plugins."))
       return (this.plugins ??= new DemoPlugins({
         supported: this.variant === "forge",
@@ -1642,7 +1723,7 @@ export class DemoHost implements SimHost {
       case "agent.dequeue": {
         const sim = this.ompSim(p.agentId);
         if (!sim.caps.bridge) throw apiError("unsupported", "Pulling back queued messages needs the TeleFlock bridge extension in this omp session");
-        return { text: sim.dequeue() };
+        return { text: sim.dequeue(p.afterReload === true) };
       }
       case "agent.keys": {
         const sim = this.sim(p.agentId);
@@ -1880,14 +1961,21 @@ export class DemoHost implements SimHost {
   }
 
   private deliverPrompt(sim: AgentSim, p: Record<string, unknown>): unknown {
+    // A new message drops what tf-hostd holds for the reload (the reload stays).
+    sim.dropHeld();
     const text = this.str(p, "text").trim();
     const delivery = typeof p.delivery === "string" ? p.delivery : "auto";
     const onto = rebaseTarget(text);
+    // Images the prompt carries (the composer's, Send what you see's) land on its user row.
+    const images = (Array.isArray(p.images) ? p.images : [])
+      .filter((i): i is { mime: string; data: string } => typeof i?.mime === "string" && typeof i?.data === "string")
+      .slice(0, 8)
+      .map((i) => ({ mime: i.mime, data: i.data }));
     if (sim.agent.state === "working") {
-      if (delivery === "followUp") sim.followUp(text);
-      else sim.steer(text);
-    } else if (onto && this.askFix(sim)) sim.startTurn(text, { steps: rebaseTurn(onto) });
-    else sim.startTurn(text);
+      if (delivery === "followUp") sim.followUp(text, images);
+      else sim.steer(text, undefined, images);
+    } else if (onto && this.askFix(sim)) sim.startTurn(text, { steps: rebaseTurn(onto), images });
+    else sim.startTurn(text, { steps: mcpRetryTurn(sim.agent.id, text), images });
     return {};
   }
 
@@ -2861,6 +2949,8 @@ export class DemoHost implements SimHost {
     if (path.includes("\\") || path.split("/").some((c) => c === "" || c === "." || c === "..")) throw apiError("invalid_params", `\`${path}\` is not a path inside the repository`);
     const pulled = this.pulls?.show(rev, path);
     if (pulled) return pulled;
+    const quoted = demoSuggestShow(this.str(p, "cwd"), rev, path);
+    if (quoted) return quoted;
     const read = demoMediaRead(path, "before", typeof p.offset === "number" ? p.offset : 0, typeof p.maxBytes === "number" ? p.maxBytes : undefined);
     if (!read) throw apiError("not_found", `\`${path}\` is not in \`${rev}\``);
     return read;

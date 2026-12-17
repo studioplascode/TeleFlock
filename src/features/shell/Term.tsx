@@ -5,8 +5,10 @@ import { GLOSSARY, type GlossaryId } from "./glossary";
 /**
  * A term with a plain-language meaning: dotted underline, tooltip on hover/focus (desktop) or a
  * small popover on tap (touch, where tooltips never open). The visible text stays as written.
+ * `row`: the term names its row (a checklist line, a section's title), which on touch is its target
+ * (`touch-hit-row`: the row is positioned and holds no other control under it).
  */
-export function Term({ id, children, className }: { id: GlossaryId; children?: ReactNode; className?: string }) {
+export function Term({ id, children, className, row = false }: { id: GlossaryId; children?: ReactNode; className?: string; row?: boolean }) {
   const fine = useFinePointer();
   const entry = GLOSSARY[id];
   const text = children ?? entry.term;
@@ -23,7 +25,7 @@ export function Term({ id, children, className }: { id: GlossaryId; children?: R
   return (
     <Popover>
       <PopoverTrigger asChild>
-        <button type="button" className={cn(trigger, "text-left")} onClick={(e) => e.stopPropagation()}>
+        <button type="button" className={cn(trigger, "text-left", row && "touch-hit-row")} onClick={(e) => e.stopPropagation()}>
           {text}
         </button>
       </PopoverTrigger>

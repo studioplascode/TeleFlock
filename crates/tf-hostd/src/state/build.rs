@@ -314,7 +314,7 @@ fn omp_info(i: &AgentInputs<'_>, meta: Option<&BoardMeta>) -> OmpInfo {
             (Some(c), Some(m)) => tf_collab::replica::merge_queue(&c.queue, &m.queue),
             (Some(c), None) => c.queue.clone(),
             (None, Some(m)) => m.queue.clone(),
-            (None, None) => tf_proto::model::QueueInfo { steering: vec![], follow_up: vec![] },
+            (None, None) => tf_proto::model::QueueInfo { steering: vec![], follow_up: vec![], after_reload: None },
         },
         turn_started_at: i.turn_started_at,
         last_turn_ended_at: i.last_turn_ended_at,
@@ -326,6 +326,8 @@ fn omp_info(i: &AgentInputs<'_>, meta: Option<&BoardMeta>) -> OmpInfo {
         progress: ctl.and_then(|c| c.progress.clone()).filter(|_| i.turn_started_at.is_some() || i.omp.is_some_and(|v| v.turn_active)),
         // Filled by the state store from the restart worker (`crate::restart::fresh`).
         fresh: None,
+        // Filled by the state store from the dev servers worker (`crate::devservers`).
+        dev_servers: None,
     }
 }
 
@@ -1154,7 +1156,7 @@ mod tests {
                 goal: None,
                 context: None,
                 cost: None,
-                queue: tf_proto::model::QueueInfo { steering: vec![], follow_up: vec![] },
+                queue: tf_proto::model::QueueInfo { steering: vec![], follow_up: vec![], after_reload: None },
                 started_at: None,
                 todos: None,
                 subagents: None,

@@ -2,8 +2,9 @@ import { CircleAlert, KeyRound, Plus, RefreshCw, Server, ShieldAlert, Star } fro
 import { motion } from "motion/react";
 import { type ReactNode, useEffect, useState } from "react";
 import { create } from "zustand";
-import { persist } from "zustand/middleware";
+import { createJSONStorage, persist } from "zustand/middleware";
 import { core, navigate, useHostIds, useHosts } from "@/core";
+import { deviceStorage } from "@/core/deviceStorage";
 import type { AccountsSnapshot, AuthFlow } from "@/core/gen";
 import { Button, cn, EmptyState, IconButton, PageHeader, Select, Skeleton, spring, Spinner, Tile, useIsMobile } from "@/design";
 import { isFinalFlow } from "@/features/auth";
@@ -17,7 +18,7 @@ import { loadAccounts, useHostAccounts } from "./store";
 
 /** The host the page showed last (device-local). */
 const useLastHost = create<{ hostId?: string; set: (hostId: string) => void }>()(
-  persist((set) => ({ set: (hostId) => set({ hostId }) }), { name: "tf.accounts", partialize: ({ hostId }) => ({ hostId }) }),
+  persist((set) => ({ set: (hostId) => set({ hostId }) }), { name: "tf.accounts", storage: createJSONStorage(() => deviceStorage), partialize: ({ hostId }) => ({ hostId }) }),
 );
 
 /** Route host, else the last one shown, else the first online host, else the first host. */

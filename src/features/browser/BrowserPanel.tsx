@@ -12,12 +12,15 @@ import { AddExtensionDialog, ExtensionPopupOverlay } from "./Extensions";
 import { openAddDialog } from "./extensionState";
 import { type ChromeAction, nextZoom } from "./input";
 import { groupTabs, ownerOf, userDrives } from "./owners";
+import { usePageOverlays } from "./observe";
 import { ChooserBar, CrashedNotice, DialogOverlay, WatchOnly } from "./PageOverlays";
 import { TabStrip } from "./TabStrip";
 import { Toolbar } from "./Toolbar";
 import { Viewport } from "./Viewport";
 // Session recording: its Record control joins the toolbar.
 import "@/features/recording";
+// Send what you see: Send to agent joins the toolbar of an agent's preview, its capture layer the page.
+import "@/features/preview/register";
 
 export type PanelMode = "split" | "page" | "fullscreen";
 
@@ -85,6 +88,7 @@ function Running({ status, mode, agentKey, fullscreen, onFullscreen }: { status:
   const zoom = useBrowserUi((s) => (active ? (s.zoom[active.id] ?? 1) : 1));
   const stale = useBrowserUi((s) => !!active && s.staleFrame === active.id);
   const storeInstall = useBrowserUi((s) => s.storeInstall);
+  const pageOverlays = usePageOverlays((s) => s.items);
 
   // The Chrome Web Store's own "Add to Chrome": the same Add dialog, on that extension.
   useEffect(() => {
@@ -166,6 +170,9 @@ function Running({ status, mode, agentKey, fullscreen, onFullscreen }: { status:
             {chooser?.tabId === active.id && drives && <ChooserBar chooser={chooser} />}
             {owner.kind === "agent" && !drives && <WatchOnly tabId={active.id} owner={owner} />}
             <ExtensionPopupOverlay onChrome={onChrome} />
+            {pageOverlays.map(({ id, component: Overlay }) => (
+              <Overlay key={id} tabId={active.id} />
+            ))}
           </>
         )}
       </div>

@@ -337,7 +337,7 @@ crate::herdr_health::down_error(session) -> Option<ApiError> // `herdr_down` whi
   `host/teleflock-plugins/teleflock-plugins.ts` (the MCP helper's runner, `HelperSpec` `HELPER`);
   changes run `omp skill …` / `omp plugin …` without a shell or TTY, one at a time (`cli.rs`: argv
   rules, omp's error and script-consent texts → `scripts_need_consent`); skill switches edit
-  `disabledExtensions`. Changes reload running sessions with `/reload-plugins` (`mcp/reload.rs`).
+  `disabledExtensions`. Changes reload running sessions with `/reload keep` (`/reload-plugins` before omp 19.7.1) (`mcp/reload.rs`).
 
 - **rules.\*** (`rules/`, architecture §3.43): omp's rules. Reads run omp's rules loader in the same
   helper (op `rules`: every provider, switched-off and hidden rules included, each in omp's bucket);
@@ -345,7 +345,7 @@ crate::herdr_health::down_error(session) -> Option<ApiError> // `herdr_down` whi
   Changes write those files (`files.rs`): checked by omp's parser first (op `check`), compared with
   the hash they were read with under one lock (`conflict`), replaced whole, never through a link.
   Switches edit `disabledExtensions` (`rule:<name>`, the lock skill switches share) and `ttsr.*`;
-  file and `ttsr.*` changes reload running sessions with `/reload-plugins`.
+  file and `ttsr.*` changes reload running sessions with `/reload keep` (`/reload-plugins` before omp 19.7.1).
 
 - **forge.\*** (`refs/`, architecture §3.45; hosts ≥ 0.10.0): `#12` / `!7` references of the repository
   a folder's checkout is on (`crate::forge::detect`, origin first). `forge.refs` (≤ 50 a call): GitHub

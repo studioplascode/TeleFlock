@@ -6,8 +6,10 @@ import { blockedAction } from "@/features/browser/actions";
 import { haptic } from "@/features/shell/haptics";
 import { confirmResumeMoved } from "@/features/move/resumeGuard";
 import { keepAsDrafts } from "@/features/replies/actions";
+import { retryTurn } from "@/features/session/resume/actions";
 import { useSessionUi } from "@/features/session/state";
 import { removeWorktreeTarget, type WorktreeTarget, worktreeTargetOf } from "@/features/workspace/workspaceActions";
+import type { BulkAction } from "./selection";
 
 function isApiError(e: unknown): e is ApiError {
   return typeof e === "object" && e !== null && "code" in e && "message" in e;
@@ -173,6 +175,15 @@ export async function stopAgent(key: string): Promise<void> {
   } catch (err) {
     reportError(`Couldn't stop ${agentLabel(key)}`, err);
   }
+}
+
+/** Runs a bulk action of a multi-selection (`bulkActions`: the board's SelectionBar, the sidebar's menu) on its agents. */
+export function runBulk({ id, keys }: BulkAction): void {
+  if (id === "markDone") void archiveWithUndo(keys);
+  else if (id === "reopen") for (const k of keys) void setArchived(k, false).catch(() => {});
+  else if (id === "resume") for (const k of keys) void retryTurn(k);
+  else if (id === "stop") for (const k of keys) void stopAgent(k);
+  else void setMuted(keys, id === "mute");
 }
 
 /** Open the agent's session; tagged cards on screen morph into its header (design `morphTo`). */

@@ -4,14 +4,20 @@ import { correction, type KeptView, type Placed, prepended, ScrollKeeper } from 
 /**
  * A list as the keeper sees it: rows with heights and a gap between them, a view `height` tall at
  * `scrollTop`. `whole` is what the browser keeps of a scroll position (`ENGINES`); the content's
- * floor is recorded.
+ * floor is recorded, and a content that got shorter than the view's bottom pulls the view up, as a
+ * browser does once it lays out.
  */
 class Model implements KeptView<string> {
   rows: { id: string; h: number }[];
   top = 0;
   floorPx = 0;
-  /** How much of the rows' height the list's own height lacks yet (the virtualiser makes it up later). */
+  /**
+   * How much of the rows' height the list's own height lacks yet (the virtualiser makes it up later);
+   * below zero, how much taller it is (estimates for rows not measured yet).
+   */
   lag = 0;
+  /** Whether the last row is rendered (its end known). */
+  endKnown = true;
   constructor(
     heights: number[],
     readonly height = 600,
@@ -21,14 +27,21 @@ class Model implements KeptView<string> {
     this.rows = heights.map((h, i) => ({ id: `r${i}`, h }));
   }
   get scrollTop(): number {
+    this.top = Math.min(this.top, this.max());
     return this.top;
   }
   set scrollTop(v: number) {
     this.top = Math.max(0, Math.min(this.whole(v), this.max()));
   }
   max(): number {
-    const end = this.rows.reduce((y, r) => y + r.h + this.gap, 0) - this.lag;
-    return Math.max(0, Math.max(end, this.floorPx) - this.height);
+    return Math.max(0, Math.max(this.rowsEnd() - this.lag, this.floorPx) - this.height);
+  }
+  /** Below the last row, and the gap after it standing for the footer and padding. */
+  rowsEnd(): number {
+    return this.rows.reduce((y, r) => y + r.h + this.gap, 0);
+  }
+  end(): number | null {
+    return this.endKnown ? this.rowsEnd() : null;
   }
   start(id: string): number | null {
     let y = 0;
@@ -277,6 +290,105 @@ describe("ScrollKeeper following the bottom", () => {
       k.keep();
       expect({ lag, at: m.screen(below) }).toEqual({ lag, at });
     }
+  });
+
+  test("a view the list's own write took past its rows (heights still estimated) settles on the rows' end as they measure in", () => {
+    // the rows at the end rendered when the list goes there, or only after it went (the virtualiser's range moves next)
+    for (const rendered of [true, false]) {
+      const m = new Model(rows(30), 600, Math.floor);
+      // A session opening: the list's height is its rows' estimates, 1000 px more than they measure.
+      m.lag = -1000;
+      m.endKnown = rendered;
+      const k = new ScrollKeeper(m, () => true);
+      k.scroll(() => {
+        m.scrollTop = m.max();
+      });
+      // the write's scroll event comes before the rows measure
+      k.keep(true);
+      m.endKnown = true;
+      k.keep();
+      expect({ rendered, floor: m.floorPx <= m.rowsEnd() }).toEqual({ rendered, floor: true });
+      // the rows measure in: the list is as tall as they are, nothing holds the view in the room below them
+      m.lag = 0;
+      k.keep();
+      expect({ rendered, bottom: m.scrollTop + m.height }).toEqual({ rendered, bottom: m.rowsEnd() });
+      expect(m.probes().at(-1)).toBe("r29");
+    }
+  });
+
+  test("a view the list's estimates left past its rows is not carried there by rows above measuring in; room the floor held is", () => {
+    const m = new Model(rows(30), 600, Math.floor);
+    // A session opening: the list's height still holds an estimate 53 px over what its row measures,
+    // and the list went to its end, past the rows.
+    m.lag = -53;
+    const k = new ScrollKeeper(m, () => true);
+    k.scroll(() => {
+      m.scrollTop = m.max();
+    });
+    // The rows above the view measure in 169 px taller, and that row as it is: the rows on screen move
+    // down 169 px, the list's end 116 px. The view goes down with them as far as the rows reach.
+    m.resize("r0", 269);
+    m.lag = 0;
+    k.keep();
+    expect(m.scrollTop + m.height).toBe(m.rowsEnd());
+    // Settled: a row on screen shrinking leaves room the floor holds, and a row above growing carries
+    // it along: nothing on screen moves down.
+    const at = m.screen("r29");
+    m.resize("r28", 60);
+    k.keep();
+    m.resize("r1", 140);
+    k.keep();
+    expect(m.screen("r29")).toBe(at - 40);
+  });
+
+  test("a view the list's estimates left past its rows, moving up with a row above that shrank, holds none of that room", () => {
+    const m = new Model(rows(30), 600, Math.floor);
+    // A session opening: the list's height still holds an estimate 15 px over what its row measures,
+    // and the list went to its end, past the rows.
+    m.lag = -15;
+    const k = new ScrollKeeper(m, () => true);
+    k.scroll(() => {
+      m.scrollTop = m.max();
+    });
+    // A row above the view comes out 38 px shorter, before the list is: the view moves up with the rows.
+    m.resize("r3", 62);
+    m.lag = -53;
+    k.keep();
+    // The rows above measure in 169 px taller, and the row over its estimate as it is: the view goes
+    // down with the rows on screen as far as the rows reach.
+    m.resize("r0", 269);
+    m.lag = 0;
+    k.keep();
+    expect(m.scrollTop + m.height).toBe(m.rowsEnd());
+  });
+
+  test("a row above the view shrinking takes the floor down with the view: going to the bottom stays on the rows", () => {
+    const m = new Model(rows(30), 600, Math.floor);
+    bottom(m);
+    const k = new ScrollKeeper(m, () => true);
+    k.keep();
+    m.resize("r3", 60);
+    k.keep();
+    expect(m.scrollTop + m.height).toBe(m.rowsEnd());
+    // the glide or a jump to the bottom: no room below the rows to go into
+    k.scroll(() => {
+      m.scrollTop = m.max();
+    });
+    expect(m.scrollTop + m.height).toBe(m.rowsEnd());
+  });
+
+  test("room a row shrinking on screen left stays while the list's own scroll event comes in", () => {
+    const m = new Model(rows(30), 600, Math.floor);
+    bottom(m);
+    const k = new ScrollKeeper(m, () => true);
+    k.keep();
+    const top = m.scrollTop;
+    m.resize("r28", 60);
+    k.keep();
+    // a glide step's scroll event, landing after the row shrank
+    k.keep(true);
+    expect(m.scrollTop).toBe(top);
+    expect(m.floorPx).toBe(top + m.height);
   });
 
   test("a row above the view changing size moves nothing on screen", () => {

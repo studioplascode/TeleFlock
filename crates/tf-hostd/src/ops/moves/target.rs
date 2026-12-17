@@ -669,6 +669,7 @@ async fn spec_for(ctx: &Ctx, src: &MoveCheck) -> AgentSpec {
         role_models: src.role_models.clone(),
         fallback_chains: src.fallback_chains.clone(),
         auto_answer: src.auto_answer.clone(),
+        issues: Vec::new(),
     }
 }
 

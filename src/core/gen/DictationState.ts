@@ -5,9 +5,16 @@ import type { DictationModel } from "./DictationModel";
 
 export type DictationState = { 
 /**
- * This build runs speech models on the device (its speech engine is built in).
+ * Speech models run on this device: the build carries the engine and nothing says it
+ * can't run here (`unavailable`).
  */
 supported: boolean, 
+/**
+ * Why speech models can't run on this device although the build carries the engine (the
+ * Android app: its libraries didn't load, or ended the app while loading), for Settings;
+ * `supported` is false then and the mic uses the system's speech recognition.
+ */
+unavailable?: string, 
 /**
  * `desktop` | `phone`: what `DictationModel.recommended` is for.
  */

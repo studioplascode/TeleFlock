@@ -541,6 +541,7 @@ pub fn profile(addr: SocketAddr) -> HostProfile {
         auto_connect: false,
         relay_port: None,
         group: None,
+        preference: None,
     }
 }
 

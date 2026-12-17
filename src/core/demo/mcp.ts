@@ -31,6 +31,8 @@ import type {
   McpServer,
   McpServerDraft,
   McpServerInfo,
+  McpSessionReload,
+  McpSignIn,
   McpStatus,
   McpTestResult,
   McpTool,
@@ -59,6 +61,8 @@ export interface McpHostEnv {
   folderExists?(path: string): boolean;
   /** Runners on the host's PATH for `mcp.catalog` (absent: npx, uvx and docker). */
   runtimes?: string[];
+  /** A sign-in completed: tf-hostd tells every device (`HostInfo.mcpSignIns`). */
+  signedIn?(s: McpSignIn): void;
 }
 
 const CHECK_MS = 1200;
@@ -240,6 +244,13 @@ const TOOLS = {
     t("deploy_edge_function", "Deploys an Edge Function to a Supabase project."),
     t("generate_typescript_types", "Generates TypeScript types for a project."),
   ],
+  figma: [
+    t("get_design_context", "Generate UI code for a Figma node: structure, styles, variables and assets."),
+    t("get_variable_defs", "Get the variables and styles (colors, spacing, typography) a node uses."),
+    t("get_screenshot", "Get a screenshot of a Figma node."),
+    t("get_metadata", "Get a node's layers as XML: ids, names, types, positions and sizes."),
+    t("get_code_connect_map", "Map Figma nodes to the components in your codebase (Code Connect)."),
+  ],
   docs: [
     t("search_docs", "Search TeleFlock's docs: architecture, bridge protocol and feature READMEs."),
     t("read_doc", "Read one document by its path under docs/ or src/features."),
@@ -319,6 +330,8 @@ export class DemoMcp {
         return this.test(p);
       case "mcp.reload":
         return this.reloadSessions(this.cwdOf(p));
+      case "mcp.reloadSession":
+        return this.reloadSession(p);
       case "mcp.authStart":
         return this.authStart(p);
       case "mcp.signOut":
@@ -355,6 +368,8 @@ export class DemoMcp {
         extra: [],
       },
       { name: "sentry", server: http("https://mcp.sentry.dev/mcp", { timeoutMs: 60_000 }), enabled: true, extra: ["auth"] },
+      // Figma's Dev Mode server, local while the desktop app runs (it does now: the pricing agent's call failed while it was closed).
+      { name: "figma", server: http("http://127.0.0.1:3845/mcp"), enabled: true, extra: [] },
       { name: "sequential-thinking", server: stdio("npx", ["-y", "@modelcontextprotocol/server-sequential-thinking"]), enabled: true, extra: [] },
     );
     this.signedIn.add("https://mcp.sentry.dev/mcp");
@@ -574,6 +589,17 @@ export class DemoMcp {
     return r;
   }
 
+  /** `mcp.reloadSession`: tf-hostd's `/mcp reload` in one session, now when it is idle, else when its turn ends. */
+  private reloadSession(p: Record<string, unknown>): McpSessionReload {
+    const a = this.env.agents().find((x) => x.id === p.agentId);
+    if (!a) throw apiError("not_found", `agent ${String(p.agentId)} not found`);
+    if (a.kind !== "omp") throw apiError("unsupported", `\`${a.name}\` is a ${a.kind} agent; use the terminal`);
+    if (a.omp?.link !== "live" || !a.omp.bridge) {
+      throw apiError("unsupported", "Reloading MCP in a session needs the TeleFlock bridge extension in it", { hint: "Restart the agent from TeleFlock: its session then picks the servers up anew" });
+    }
+    return { now: a.state !== "working" };
+  }
+
   private changed(cwd: string | undefined, scope: McpScope | undefined): McpChanged {
     // A user-level change reaches every session; a project's only those started in its folder.
     return { list: this.listOf(cwd), reload: this.reloadSessions(scope === "project" ? cwd : undefined) };
@@ -726,6 +752,7 @@ export class DemoMcp {
         this.signedIn.add(url);
         if (!r.entry.extra.includes("auth")) r.entry.extra.push("auth");
         this.recheck(cwd, name);
+        this.env.signedIn?.({ name, scope: r.origin === "project" ? "project" : "user", path: r.path, at: this.env.clock.now() });
       },
     });
   }
@@ -789,6 +816,7 @@ export class DemoMcp {
     } catch {
       return { status: "failed", error: `invalid URL: ${server.url ?? ""}`, tools: [], ms: 20 };
     }
+    if (u.host === "127.0.0.1:3845") return { status: "connected", tools: TOOLS.figma, serverInfo: { name: "Figma Dev Mode MCP Server", version: "1.0.0" }, ms: 240 };
     if (u.hostname === "localhost" || u.hostname === "127.0.0.1") return { status: "failed", error: `fetch failed: connect ECONNREFUSED 127.0.0.1:${u.port || (u.protocol === "https:" ? 443 : 80)}`, tools: [], ms: 60 };
     const open = OPEN_HOSTS[u.host];
     if (open) return { status: "connected", tools: open.tools, serverInfo: open.info, ms: 700 + (hashOf(id) % 500) };

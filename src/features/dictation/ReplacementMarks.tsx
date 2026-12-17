@@ -3,11 +3,12 @@ import { useMirrorBox } from "@/features/refs/ComposerRefs";
 import type { Replacement } from "./replacements";
 
 /*
- * Rambler's replacements in a composer: a faint dotted underline under each term it put in for other words, drawn in
- * a mirror of the text box under its transparent background (the references' mirror, `useMirrorBox`), so the text
- * stays plain text. Resting the pointer on one names what was said; a click puts it back. A tap (phone) only places
- * the caret, as always: there is no hover to tell what it would do, and the strip's "Use raw transcript" swaps the
- * whole fill back.
+ * Replacements in a composer: a faint dotted underline under each term Rambler, or one of the person's own words (Your
+ * words), put in for other words, drawn in a mirror of the text box under its transparent background (the
+ * references' mirror, `useMirrorBox`), so the text stays plain text. Resting the pointer on one names what was said;
+ * a click puts it back (and, while learning is on, Rambler keeps it as said next time; one of the person's words counts
+ * it against itself). A tap (phone) only places the caret, as always: there is no hover to tell what it would do, and
+ * the strip's "Use raw transcript" swaps the whole fill back.
  */
 
 export interface ReplacementMarks {
@@ -30,8 +31,14 @@ function markAt(mirror: HTMLDivElement | null, x: number, y: number): number | n
   return null;
 }
 
+/** What resting the pointer on a mark says (`learning`: Settings' "Learn from my corrections"). */
+function markTitle(m: Replacement, learning: boolean): string {
+  if (m.yours) return `Heard “${m.said}”: written as in your words. Click to put it back`;
+  return learning ? `Heard “${m.said}”. Click to put it back: Rambler keeps it as said next time` : `Heard “${m.said}”. Click to put it back`;
+}
+
 /** `marks` (in `text`, in order) of a text area; nothing for another kind of field, or none to show. */
-export function useReplacementMarks(ta: RefObject<HTMLTextAreaElement | null>, text: string, marks: readonly Replacement[], revert: (i: number) => void): ReplacementMarks {
+export function useReplacementMarks(ta: RefObject<HTMLTextAreaElement | null>, text: string, marks: readonly Replacement[], revert: (i: number) => void, learning = false): ReplacementMarks {
   const mirror = useRef<HTMLDivElement>(null);
   const box = useMirrorBox(ta, mirror, text);
   const hovered = useRef<number | null>(null);
@@ -61,7 +68,7 @@ export function useReplacementMarks(ta: RefObject<HTMLTextAreaElement | null>, t
     hovered.current = i;
     const m = i === null ? undefined : marks[i];
     el.style.cursor = m ? "pointer" : "";
-    if (m) el.title = `Heard “${m.said}”. Click to put it back`;
+    if (m) el.title = markTitle(m, learning);
     else el.removeAttribute("title");
   };
   return {

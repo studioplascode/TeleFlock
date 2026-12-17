@@ -11,6 +11,14 @@
 //! per pull request; past them the feedback waits and the agent's card asks the user (Needs you).
 //! Anything else needs the user's tap and reaches the agent marked untrusted.
 //!
+//! The issues agents were started from (`AgentSpec.issues`, an automation's issue event) are
+//! followed the same way, per repository (`issues`): comments written after the agent got the
+//! issue, and edits of the comments it has, become its items (`issue`), `💬 @you · 23:31`.
+//! Comments written with the account gh or glab is signed in with (`mine`) are the user's or one
+//! of their agents': an agent's own posts don't come back to it, another agent's (`posted_by`)
+//! always need the user's tap, and a comment that only looks like the agent's own (`own_post`)
+//! waits hidden until the user opens it.
+//!
 //! Hosts before 0.10.0 answer `prFeedback.*` with `unknown_method` and publish no
 //! `HostInfo.prFeedback`, so apps leave the feature out for them.
 
@@ -92,6 +100,58 @@ wire_struct! {
         #[serde(default, skip_serializing_if = "std::ops::Not::not")]
         #[ts(as = "Option<bool>", optional)]
         pub held: bool,
+        /// A comment on an issue the agent was started from (`number` is the issue's, `kind`
+        /// `comment`), not on one of its pull requests.
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        #[ts(as = "Option<bool>", optional)]
+        pub issue: bool,
+        /// An issue comment the agent already had, edited since: `text` is what it says now.
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        #[ts(as = "Option<bool>", optional)]
+        pub edited: bool,
+        /// Written with the account gh (glab) is signed in with on the host (`@you`): by the user,
+        /// or by one of their agents using that account. Trusted unless an agent posted it, but
+        /// never sent by itself: it waits for the user's Send.
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        #[ts(as = "Option<bool>", optional)]
+        pub mine: bool,
+        /// Another agent of the host posted it with that account (its name, as its card shows
+        /// it): never sent by itself, never the user's words; it reaches the agent marked
+        /// untrusted. Hosts before 0.10.0 never send it.
+        pub posted_by: Option<String>,
+        /// Looks like the agent's own post (a posting call of its carried the comment's whole
+        /// text): it waits hidden ("Looks like an agent's own post · Show"), never sent by itself,
+        /// never announced.
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        #[ts(as = "Option<bool>", optional)]
+        pub own_post: bool,
+        /// Hidden text was taken out of this comment before anyone saw it: invisible characters
+        /// (Unicode tags, bidi controls, zero-width and other format characters, variation
+        /// selectors, Hangul fillers), HTML comments and Markdown comments (link reference
+        /// definitions). `text` is what is left; the agent is told.
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        #[ts(as = "Option<bool>", optional)]
+        pub stripped: bool,
+        /// Auto-send took it: it goes to the agent by itself at about `goes_at`, with nothing for
+        /// the user to do (Pause stops it). Hosts before 0.10.0 never send it.
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        #[ts(as = "Option<bool>", optional)]
+        pub auto: bool,
+        /// When auto-send hands it over (the host's clock): a pull request's at the next round, an
+        /// issue's once its batch went still. Only with `auto`.
+        pub goes_at: Option<Millis>,
+    }
+}
+
+wire_struct! {
+    /// Older comments put aside for one agent because too many waited (outsiders' and the rest
+    /// counted apart): the strip and the Inbox say so ("12 older outsider comments set aside").
+    pub struct PrFeedbackAside {
+        pub agent_id: String,
+        /// From outside the repository (untrusted).
+        pub untrusted: u32,
+        /// Everyone else's.
+        pub trusted: u32,
     }
 }
 
@@ -116,6 +176,11 @@ wire_struct! {
         pub paused: bool,
         /// Why the watch's last look at it failed.
         pub error: Option<String>,
+        /// An issue the agent was started from, followed for its new comments (`number` is the
+        /// issue's), not a pull request.
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        #[ts(as = "Option<bool>", optional)]
+        pub issue: bool,
     }
 }
 
@@ -130,6 +195,11 @@ wire_struct! {
         /// The pull requests watched for this herdr session's agents.
         #[serde(default)]
         pub pulls: Vec<PrFeedbackPull>,
+        /// Agents whose older waiting comments were put aside (too many waited), until the user
+        /// handles what waits for them.
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        #[ts(as = "Option<Vec<PrFeedbackAside>>", optional)]
+        pub aside: Vec<PrFeedbackAside>,
     }
 }
 
@@ -155,7 +225,16 @@ wire_struct! {
         pub max_rounds: u32,
         /// Bots whose feedback auto-send takes (`coderabbitai[bot]`), as the forge names them.
         pub bots: Vec<String>,
+        /// New comments on the issues its agents were started from reach them too (on unless
+        /// switched off).
+        #[serde(default = "crate::prfeedback::on")]
+        pub issues: bool,
     }
+}
+
+/// A repository's `issues` before it was switched.
+pub fn on() -> bool {
+    true
 }
 
 wire_struct! {
@@ -190,6 +269,8 @@ wire_struct! {
         /// 1–10.
         pub max_rounds: Option<u32>,
         pub bots: Option<Vec<String>>,
+        /// Follow the issues its agents were started from.
+        pub issues: Option<bool>,
         /// Forget the repository's settings.
         #[serde(default, skip_serializing_if = "std::ops::Not::not")]
         #[ts(as = "Option<bool>", optional)]
@@ -247,12 +328,18 @@ wire_struct! {
 }
 
 wire_struct! {
-    /// `prFeedback.pause`: pause or resume auto-send for one pull request.
+    /// `prFeedback.pause`: pause or resume auto-send for one pull request, or (`issue`) for the
+    /// comments of an issue `agentId` was started from.
     pub struct PrFeedbackPauseParams {
         pub repo: String,
         pub forge: Option<Forge>,
         pub number: u32,
         pub paused: bool,
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        #[ts(as = "Option<bool>", optional)]
+        pub issue: bool,
+        /// The agent an issue's auto-send is paused for (`issue`; absent: each agent started from it).
+        pub agent_id: Option<String>,
     }
 }
 
@@ -285,17 +372,29 @@ mod tests {
             url: "https://github.com/acme/app/pull/42#discussion_r1".into(),
             at: 1,
             held: false,
+            issue: false,
+            edited: false,
+            mine: false,
+            posted_by: None,
+            own_post: false,
+            stripped: false,
+            auto: false,
+            goes_at: None,
         };
         let v = serde_json::to_value(&item).unwrap();
         assert_eq!(v["kind"], "line");
         assert_eq!(v["trusted"], true);
-        for absent in ["forge", "bot", "cut", "held", "verdict"] {
+        for absent in [
+            "forge", "bot", "cut", "held", "verdict", "issue", "edited", "mine", "postedBy",
+            "ownPost", "stripped",
+        ] {
             assert!(v.get(absent).is_none(), "{absent} should be absent: {v}");
         }
         let back: PrFeedbackItem = serde_json::from_value(v).unwrap();
         assert_eq!(back, item);
         let info: PrFeedbackInfo = serde_json::from_value(serde_json::json!({ "rev": 2 })).unwrap();
-        assert!(info.items.is_empty() && info.pulls.is_empty());
+        assert!(info.items.is_empty() && info.pulls.is_empty() && info.aside.is_empty());
+        assert!(serde_json::to_value(&info).unwrap().get("aside").is_none());
         assert_eq!(
             serde_json::to_value(PrReviewVerdict::ChangesRequested).unwrap(),
             "changesRequested"

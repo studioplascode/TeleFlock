@@ -210,10 +210,23 @@ wire_struct! {
         /// omp's supervisor answers for it (false: read from omp's store while no daemon runs, an
         /// adopted or re-adopted process omp cannot wait on, a session's registered process).
         pub supervised: bool,
-        /// TCP ports its process tree listens on at a loopback or any address (Linux `/proc`, every
-        /// process of the unit; elsewhere the port of a loopback URL in `ready_match`): what Preview
-        /// tunnels to.
+        /// TCP ports its process tree listens on that the host's loopback reaches as its own: no
+        /// other process (no other user's) answers `127.0.0.1` or `[::1]` there first (Linux
+        /// `/proc/net/tcp*`, macOS `lsof`, Windows `netstat`, every process of the unit and its
+        /// children; else the port of a loopback URL in `ready_match`, see `ports_unconfirmed`):
+        /// what Preview tunnels to.
         pub ports: Vec<u16>,
+        /// Of `ports`, those reached at the host's IPv6 loopback `[::1]` only (it listens on `::1`
+        /// or an IPv6-only wildcard, and `127.0.0.1` is free or another process's): Preview tunnels
+        /// to `::1` for these, to `127.0.0.1` for the rest (hosts ≥ 0.10.0).
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        #[ts(as = "Option<Vec<u16>>", optional)]
+        pub ipv6_ports: Vec<u16>,
+        /// Why `ports` could not be confirmed with the host's socket table and come from the
+        /// loopback URL in `ready_match` alone (no table on this system, `lsof` or `netstat`
+        /// failing, no process of it known): something else may answer there, so no agent is
+        /// credited with the page (hosts ≥ 0.10.0). Absent when the table confirmed them.
+        pub ports_unconfirmed: Option<String>,
     }
 }
 

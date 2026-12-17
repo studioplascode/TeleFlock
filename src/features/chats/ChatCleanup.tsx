@@ -98,11 +98,12 @@ function ChatRow({ hostId, row, home, now, removing, onDelete }: { hostId: strin
           {agent ? (
             <button
               type="button"
-              className="min-w-0 truncate rounded-sm text-left text-sm font-bold text-ink focus-ring hover:underline"
+              // the title truncates in a span, so the button doesn't clip its hit area; tight: the folder's line is 2 px below
+              className="relative flex min-w-0 touch-hit-tight rounded-sm text-left text-sm font-bold text-ink focus-ring hover:underline"
               title={`Open ${agent.name}`}
               onClick={() => navigate({ name: "agent", hostId, agentId: agent.id })}
             >
-              {row.title}
+              <span className="truncate">{row.title}</span>
             </button>
           ) : (
             <span className="min-w-0 truncate text-sm font-bold text-ink">{row.title}</span>

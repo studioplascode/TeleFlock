@@ -6,6 +6,7 @@ import { getSessionItem, getTranscript, loadOlder, useAgent, useCore, useSession
 import type { TranscriptItem } from "@/core/gen";
 import { cn, Elapsed, IconButton, Shimmer, Skeleton, Spinner, spring, StatusOrb, Tooltip, useIdleReady } from "@/design";
 import { useHerdrDown } from "@/features/hosts/HerdrControls";
+import { quietCards } from "@/features/mcp/fix";
 import { ACTIONS } from "@/features/shell/vocab";
 import { inSessionScope } from "../context";
 import { useTranscriptFind } from "../find/hooks";
@@ -30,7 +31,7 @@ const ROW_GAP_DENSE = 8;
 export const TRANSCRIPT_MAX_WIDTH = 1120;
 /** Growth larger than this while following is a jump (session switch, big paste), not a glide. */
 const GLIDE_MAX_PX = 900;
-/** Where a jump to a row's start lands its top: under the faded top edge (and a phone's pager dots). */
+/** Where a jump to a row's start lands its top: under the faded top edge. */
 const JUMP_TOP_PX = 28;
 /** A row whose top is this close to that spot is already there: no pill. */
 const JUMP_NEAR_PX = 24;
@@ -153,6 +154,8 @@ export function Transcript({ agentKey, pageKeys = false, ...layout }: Transcript
   const folded = useMemo(() => (finding ? null : foldLimitRuns(rawIds, rawItems)), [finding, rawIds, rawItems]);
   const ids = folded?.ids ?? rawIds;
   const items = folded?.items ?? rawItems;
+  // Failed MCP calls whose card opens on its line alone (another of its server and turn carries the fixes): their estimates.
+  const quiet = useMemo(() => quietCards(rawItems), [rawItems]);
   // The newest message (the agent's text or the user's prompt, whichever is newer): the pill beside
   // "jump to latest" brings its start up. From the store, so a text row that starts streaming takes
   // over without a new id.
@@ -171,6 +174,7 @@ export function Transcript({ agentKey, pageKeys = false, ...layout }: Transcript
         {...layout}
         ids={ids}
         items={items}
+        quiet={quiet}
         loading={session.status === "loading"}
         hasMore={session.hasMore}
         onLoadOlder={() => loadOlder(agentKey)}
@@ -195,6 +199,8 @@ export interface TranscriptLogProps extends TranscriptLayout {
   ids: string[];
   /** The item of each id (same order), for size estimates before rows are measured. */
   items?: readonly (TranscriptItem | undefined)[];
+  /** The session's own transcript: cards of failed MCP calls that open on their line alone (`quietCards`), for the estimates. */
+  quiet?: ReadonlySet<string>;
   /** Height of row `index` before it is measured, for lists of something else than transcript items (default: from `items`). */
   estimateSize?: (index: number) => number;
   /** One row; `rail` = draw the gutter timeline. */
@@ -241,6 +247,7 @@ export interface TranscriptLogProps extends TranscriptLayout {
 export function TranscriptLog({
   ids,
   items,
+  quiet,
   estimateSize,
   renderRow,
   loading = false,
@@ -265,6 +272,8 @@ export function TranscriptLog({
 }: TranscriptLogProps) {
   const scrollRef = useRef<HTMLDivElement>(null);
   const contentRef = useRef<HTMLDivElement>(null);
+  // Around the footer: what of the content changes size other than the list (the "Working…" footer).
+  const footerRef = useRef<HTMLDivElement>(null);
   const stick = useRef(true);
   const [stuck, setStuck] = useState(true);
   const [unseen, setUnseen] = useState(0);
@@ -275,6 +284,9 @@ export function TranscriptLog({
   const keeper = useRef<ScrollKeeper<Element> | null>(null);
   // The first row as the previous render had it: an older page that came in moved it down.
   const firstId = useRef(ids[0]);
+  // The list's height as the virtualiser last made it, and what follows its change (`resized`).
+  const listSize = useRef(0);
+  const resized = useRef(() => {});
   // Where the last scroll event left the list: the next one moved it down from there or not.
   const lastTop = useRef(0);
   const gapRef = useRef(ROW_GAP);
@@ -312,8 +324,8 @@ export function TranscriptLog({
   // and moved the rows below it, the message unchanged on screen). New ones for a new density.
   const held = useMemo(() => new Map<string, number>(), [dense]);
   const estimate = useMemo(
-    () => heldEstimates(held, ids, (i) => (estimateSize ? estimateSize(i) : estimateRowHeight(items?.[i], dense))),
-    [held, ids, items, dense, estimateSize],
+    () => heldEstimates(held, ids, (i) => (estimateSize ? estimateSize(i) : estimateRowHeight(items?.[i], dense, quiet))),
+    [held, ids, items, quiet, dense, estimateSize],
   );
   const initialHeight = typeof window === "undefined" ? 800 : window.innerHeight;
   // Stable while the rows are: a new getItemKey makes the virtualizer re-measure every row (O(n))
@@ -326,7 +338,7 @@ export function TranscriptLog({
     getItemKey: itemKey,
     overscan: settled ? overscan : Math.min(overscan, 2),
     gap: dense ? ROW_GAP_DENSE : ROW_GAP,
-    // Phones float the pager dots over this strip.
+    // Room above the first row: the faded top edge.
     paddingStart: 16,
     // First render already sits at the bottom (where the layout effect scrolls to), so opening a
     // session builds only the last screenful of rows instead of the top ones and then the bottom.
@@ -340,7 +352,18 @@ export function TranscriptLog({
     // correction and the old places: the view jumped by the change and back).
     directDomUpdates: true,
     directDomUpdatesMode: "position",
-    onChange: () => keeper.current?.keep(),
+    // The list's height changed (rows measured, in or out): follow it, or aim the pills, here, in the
+    // frame the virtualiser made it so. Not from a resize observer on the content: the virtualiser
+    // measures rows in a resize observer and sizes the list in it, and the browser holds a size change
+    // that makes to a box no deeper than the rows to the next frame ("ResizeObserver loop completed
+    // with undelivered notifications", every frame a row grew while following the bottom).
+    onChange: (instance) => {
+      keeper.current?.keep();
+      const size = instance.getTotalSize();
+      if (size === listSize.current) return;
+      listSize.current = size;
+      resized.current();
+    },
   });
   virtualizer.shouldAdjustScrollPositionOnItemSizeChange = NO_ADJUST;
   // An older page came in above: the rows the reader is on sit lower by its height. The virtualiser
@@ -368,7 +391,7 @@ export function TranscriptLog({
     const content = contentRef.current;
     if (!el || !content) return;
     keeper.current = new ScrollKeeper(
-      domView(el, content, () => listRef.current, () => gapRef.current),
+      domView(el, content, () => listRef.current, () => gapRef.current, () => idsRef.current.length),
       () => stick.current,
     );
     return () => {
@@ -400,10 +423,11 @@ export function TranscriptLog({
   // The list scrolling itself (`write`), with the keeper's corrections up to then and its probes after.
   const scrollList = (write: () => void) => (keeper.current ? keeper.current.scroll(write) : write());
 
+  // `smooth`: Jump to latest, a sent message; reduced motion snaps there too.
   const toBottom = (smooth = false) => {
     const el = scrollRef.current;
     if (!el) return;
-    if (smooth) el.scrollTo({ top: el.scrollHeight, behavior: "smooth" });
+    if (smooth && document.documentElement.dataset.motion !== "reduced") el.scrollTo({ top: el.scrollHeight, behavior: "smooth" });
     else
       scrollList(() => {
         el.scrollTop = el.scrollHeight;
@@ -433,23 +457,22 @@ export function TranscriptLog({
     glideRaf.current = requestAnimationFrame(step);
   };
 
-  // Follow growth (new rows, streaming text, rows measuring) while stuck to the bottom. A view that
-  // got shorter or taller (ask card, queue chips, keyboard) keeps the last row on its bottom in the
-  // same frame; scrolled up, what the reader looks at stays (the keeper).
+  // Follow growth (the list's in the virtualiser's onChange above; the footer's here) while stuck to
+  // the bottom. A view that got shorter or taller (ask card, queue chips, keyboard) keeps the last row
+  // on its bottom in the same frame; scrolled up, what the reader looks at stays (the keeper).
   useEffect(() => {
-    const content = contentRef.current;
+    const footer = footerRef.current;
     const viewport = scrollRef.current;
-    if (!content || !viewport) return;
+    if (!footer || !viewport) return;
     let height = viewport.clientHeight;
     const ro = new ResizeObserver(() => {
       keeper.current?.keep();
-      const resized = viewport.clientHeight !== height;
+      const reshaped = viewport.clientHeight !== height;
       height = viewport.clientHeight;
-      if (stick.current && resized) toBottom();
-      if (stick.current) glide();
-      else locate();
+      if (stick.current && reshaped) toBottom();
+      resized.current();
     });
-    ro.observe(content);
+    ro.observe(footer);
     ro.observe(viewport);
     return () => {
       ro.disconnect();
@@ -568,6 +591,7 @@ export function TranscriptLog({
     aimBack();
     setNav(navAt());
   };
+  resized.current = () => (stick.current ? glide() : locate());
   // A new target (rows streaming in), rows paged in, or the list let go of the bottom / caught it.
   useLayoutEffect(() => locate(), [ids, jumpBack?.id, stuck, hasMore]);
 
@@ -784,8 +808,7 @@ export function TranscriptLog({
       >
         <div ref={contentRef} className="mx-auto w-full" style={{ maxWidth: TRANSCRIPT_MAX_WIDTH, paddingLeft: padX, paddingRight: padX, paddingBottom: padBottom }}>
           {hasMore && (
-            // Dense (phone): clears the pager dots floated over the top edge.
-            <div className={cn("flex justify-center text-2xs font-semibold text-mute-2", dense ? "pt-6" : "pt-3")}>
+            <div className="flex justify-center pt-3 text-2xs font-semibold text-mute-2">
               {loadingOlder ? <Shimmer>Loading earlier messages…</Shimmer> : "Scroll up for earlier messages"}
             </div>
           )}
@@ -814,7 +837,7 @@ export function TranscriptLog({
               })}
             </div>
           )}
-          {footer}
+          <div ref={footerRef}>{footer}</div>
         </div>
       </div>
       {/*

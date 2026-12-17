@@ -2,9 +2,10 @@ import { Archive, Database, HardDrive, Image, Play, RotateCw } from "lucide-reac
 import { type ReactNode, useState } from "react";
 import type { CleanupStorage, GcCategory, GcRun } from "@/core/gen";
 import { formatBytes } from "@/core/upload";
-import { Button, Spinner, Tile, cn, formatAge, useNow } from "@/design";
+import { Button, Spinner, Tile, cn, useNow } from "@/design";
 import { confirmAction } from "@/features/workspace/shared/overlays";
 import { tildify } from "@/features/workspace/shared/paths";
+import { ago } from "./classify";
 import type { StorageQuery } from "./useCleanup";
 
 const CATEGORIES: readonly GcCategory[] = ["blobs", "wal", "compress"];
@@ -128,7 +129,7 @@ export function StorageSection({ q, hostName, home }: { q: StorageQuery; hostNam
         </ul>
         <Errors run={check} />
         <div className="flex flex-wrap items-center gap-2">
-          <span className="text-2xs text-mute-2">Checked {formatAge(now - (check.finishedAt ?? check.startedAt))}</span>
+          <span className="text-2xs text-mute-2">Checked {ago(now - (check.finishedAt ?? check.startedAt))}</span>
           <Button size="sm" variant="primary" icon={<Play />} className="ml-auto" disabled={busy || held || chosen.length === 0} onClick={() => void apply()}>
             Apply {chosen.length > 0 ? `(${chosen.length})` : ""}
           </Button>
@@ -162,7 +163,7 @@ export function StorageSection({ q, hostName, home }: { q: StorageQuery; hostNam
         {applied && (
           <div className="flex flex-col gap-1 border-t border-line pt-2">
             <p className="text-xs text-ink-2">
-              Applied {formatAge(now - (applied.finishedAt ?? applied.startedAt))}: {didWords(applied)}
+              Applied {ago(now - (applied.finishedAt ?? applied.startedAt))}: {didWords(applied)}
             </p>
             <Errors run={applied} />
           </div>

@@ -271,6 +271,43 @@ wire_struct! {
 }
 
 wire_struct! {
+    /// An MCP sign-in TeleFlock completed (`mcp.authStart`: omp stored the credential), in
+    /// [`crate::model::HostInfo::mcp_sign_ins`]: the server, its definition (the file and scope it
+    /// is defined in) and when. A failed call's card counts a sign-in made elsewhere only from
+    /// these, never from `McpServer::signed_in` turning true in a later list: an edit of the config
+    /// (an `auth` block) can do that.
+    pub struct McpSignIn {
+        pub name: String,
+        pub scope: McpScope,
+        /// The config file that defines it (`McpServer::path`).
+        pub path: String,
+        /// When omp stored the credential (host time).
+        pub at: Millis,
+    }
+}
+
+wire_struct! {
+    /// `mcp.reloadSession` (hosts ≥ 0.10.0): omp's `/mcp reload` in one agent's session, which a
+    /// failed MCP call offers once its server works again (architecture §3.15 "Failed calls").
+    pub struct McpSessionReloadParams {
+        pub agent_id: String,
+        /// A message for the agent once the reload ran (the failed call's "Tell the agent to
+        /// retry" while the reload waits for its turn to end): sent after the reload, never
+        /// before it, as a follow-up (a turn of its own, or after one that began meanwhile).
+        /// A reload already waiting takes it along.
+        pub follow_up: Option<String>,
+    }
+}
+
+wire_struct! {
+    pub struct McpSessionReload {
+        /// The session reloaded its MCP servers now (and `followUp` went out); `false`: its turn
+        /// (or a subagent) still runs, and it reloads (then sends `followUp`) once that ends.
+        pub now: bool,
+    }
+}
+
+wire_struct! {
     /// Answer of every change: the list after it, and the reload of running sessions.
     pub struct McpChanged {
         pub list: McpList,

@@ -202,3 +202,24 @@ export function registerBrowserToolbarItem(id: string, component: ComponentType<
   useToolbarItems.setState((s) => ({ items: [...s.items.filter((x) => x.id !== id), { id, component }] }));
   return () => useToolbarItems.setState((s) => ({ items: s.items.filter((x) => x.id !== id || x.component !== component) }));
 }
+
+export interface PageOverlayProps {
+  /** The tab the panel shows. */
+  tabId: string;
+}
+
+interface PageOverlays {
+  items: { id: string; component: ComponentType<PageOverlayProps> }[];
+}
+
+export const usePageOverlays = create<PageOverlays>(() => ({ items: [] }));
+
+/**
+ * Renders `component` over the picture of the shown tab's page (the panel's page area, `absolute`
+ * children fill it) until the returned function runs: a feature's own layer over the page, which
+ * draws nothing until that feature asks it to (Send what you see marks a region there).
+ */
+export function registerBrowserPageOverlay(id: string, component: ComponentType<PageOverlayProps>): () => void {
+  usePageOverlays.setState((s) => ({ items: [...s.items.filter((x) => x.id !== id), { id, component }] }));
+  return () => usePageOverlays.setState((s) => ({ items: s.items.filter((x) => x.id !== id || x.component !== component) }));
+}

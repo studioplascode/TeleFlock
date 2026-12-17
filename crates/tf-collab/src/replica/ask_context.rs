@@ -161,6 +161,7 @@ mod tests {
             error: None,
             artifact: None,
             user_run: None,
+            mcp: None,
         })
     }
 

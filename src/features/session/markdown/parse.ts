@@ -1270,6 +1270,10 @@ const matching =
 function emCloser(src: string, p: number, code: number): number {
   const ch = code === 42 ? "*" : "_";
   for (let e = src.indexOf(ch, p); e >= 0; e = src.indexOf(ch, e + 1)) {
+    // An escaped one (an odd run of backslashes before it) is text.
+    let slashes = 0;
+    while (e - 1 - slashes >= p && src.charCodeAt(e - 1 - slashes) === 92) slashes++;
+    if (slashes % 2 === 1) continue;
     const next = src.charCodeAt(e + 1);
     if (src.charCodeAt(e - 1) !== 32 && next !== code && (code === 42 || !isWord(next))) return e;
   }

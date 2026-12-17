@@ -19,6 +19,7 @@ const COMMANDS: &[&str] = &[
     "stage_file",
     "save_file",
     "open_preview",
+    "take_preview_captures",
 ];
 
 fn main() {

@@ -54,6 +54,10 @@ class PreviewArgs {
     var title: String = "Preview"
     /** Second line under the title (`127.0.0.1:5173 → 127.0.0.1:49152`). */
     var subtitle: String? = null
+    /** The agent whose preview this is (its name): with [token], the window offers Send to agent. */
+    var agent: String? = null
+    /** Chosen by the app (≤ [PreviewCaptures.MAX_TOKEN] chars), returned verbatim with every capture from the window. */
+    var token: String? = null
 }
 
 @InvokeArg
@@ -123,6 +127,8 @@ class TeleFlockPlugin(private val firstActivity: Activity) : Plugin(firstActivit
     override fun load(webView: WebView) {
         Notifications.ensureChannels(activity)
         watchNetwork(activity.applicationContext)
+        // What a preview window captured for its agent; the page takes it with `take_preview_captures`.
+        PreviewCaptures.onQueued = { activity.runOnUiThread { trigger("previewCapture", JSObject()) } }
         // A share, or the Keep me posted tile, that launched the app cold.
         activity.intent?.let { onLaunch(it) }
     }
@@ -154,12 +160,15 @@ class TeleFlockPlugin(private val firstActivity: Activity) : Plugin(firstActivit
     }
 
     override fun onPause(activity: AppCompatActivity) {
-        // Leaving the front: keep what was said, then let go of the microphone.
+        // Leaving the front: keep what was said, then let go of the microphone (the system's
+        // recognizer, or the on-device engine's capture: its session decodes what it heard).
         dictation.stop(0)
+        Microphone.paused()
     }
 
     override fun onDestroy(activity: AppCompatActivity) {
         dictation.cancel(0)
+        Microphone.paused()
     }
 
     // ── notifications ─────────────────────────────────────────────────────────────────────────
@@ -384,7 +393,8 @@ class TeleFlockPlugin(private val firstActivity: Activity) : Plugin(firstActivit
     /**
      * Shows a preview tunnel's page in [PreviewActivity], a window whose WebView has no IPC: in a
      * frame of the app's page, the page could act as the app. Loopback pages only
-     * ([PreviewLinks.isLoopbackPage]); anything else is for the browser (`openUrl`).
+     * ([PreviewLinks.isLoopbackPage]); anything else is for the browser (`openUrl`). With `agent`
+     * and `token`, the window offers Send to agent ([SendWhatYouSee]).
      */
     @Command
     fun openPreview(invoke: Invoke) {
@@ -393,12 +403,28 @@ class TeleFlockPlugin(private val firstActivity: Activity) : Plugin(firstActivit
             invoke.reject("not a preview address on this device: ${a.url}", "BAD_URL")
             return
         }
+        if ((a.token?.length ?: 0) > PreviewCaptures.MAX_TOKEN) {
+            invoke.reject("the capture token is longer than ${PreviewCaptures.MAX_TOKEN} characters", "BAD_TOKEN")
+            return
+        }
         try {
-            activity.startActivity(PreviewActivity.intent(activity, a.url, a.title, a.subtitle))
+            activity.startActivity(PreviewActivity.intent(activity, a.url, a.title, a.subtitle, a.agent, a.token))
             invoke.resolve()
         } catch (e: ActivityNotFoundException) {
             invoke.reject("couldn't open the preview", "NO_HANDLER", e)
         }
+    }
+
+    /**
+     * What a preview window captured for its agent, handed over once (`{ captures: [{ id, token,
+     * mime, data, width, height, url, viewport, density, scroll, region?, at }] }`; the newest one
+     * only). The `previewCapture` event says one is waiting.
+     */
+    @Command
+    fun takePreviewCaptures(invoke: Invoke) {
+        val r = JSObject()
+        r.put("captures", PreviewCaptures.take())
+        invoke.resolve(r)
     }
 
     /**

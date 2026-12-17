@@ -1,5 +1,5 @@
 import type { SecretMasking, SessionMeta } from "@/core/gen";
-import { versionBelow } from "@/features/hosts/kinds";
+import { versionBelow } from "@/features/hosts/version";
 
 /**
  * Secrets for agents (architecture §6.27, host side §3.38): the rules the app checks before it

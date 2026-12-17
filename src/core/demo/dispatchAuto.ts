@@ -2,8 +2,9 @@ import { apiError } from "../errors";
 
 /*
  * Demo support for Dispatch 0.5: both demo hosts form one host group (so `?demo` shows Auto
- * spreading tasks over forge and studio-pc), and a first prompt may carry images; a message
- * that is a command starts its agent with `AgentSpec.command` (0.9.1).
+ * spreading tasks over forge and studio-pc, forge preferred and studio-pc less often, 0.10.0),
+ * and a first prompt may carry images; a message that is a command starts its agent with
+ * `AgentSpec.command` (0.9.1).
  */
 
 /** The demo hosts' group (Dispatch → "Auto · Demo flock"). */

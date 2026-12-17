@@ -333,6 +333,8 @@ async fn async_main(paths: Paths, relay_port: u16, bound: crate::ipc::Bound) -> 
     crate::bestof::start(&daemon);
     // Collision radar: worktrees whose changes meet, read while an app looks (§3.44).
     crate::radar::start(&daemon);
+    // Dev servers on agents' cards: what their omp sessions started that listen, while an app looks (§3.48).
+    crate::devservers::start(&daemon);
     // PR feedback: outside feedback on agents' pull requests finds its agent, while it is on (§3.46).
     crate::prfeedback::start(&daemon);
     // Auto-resume tickets (limits, restarts): due ones resume with no app connected.

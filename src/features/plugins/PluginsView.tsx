@@ -555,7 +555,7 @@ export function PluginsView({ hostId: routeHost }: { hostId?: string }) {
       { id: "more", label: "Get more", icon: <Store /> },
     ];
     const nav = (
-      <nav aria-label="Skills and plugins sections" className={cn(mobile ? "-mx-3 flex gap-1 overflow-x-auto px-3 pb-1 no-scrollbar" : "sticky top-4 flex flex-col gap-0.5 self-start")}>
+      <nav aria-label="Skills and plugins sections" className={cn(mobile ? "-mx-3 flex gap-1 px-3 pb-1 scroll-row" : "sticky top-4 flex flex-col gap-0.5 self-start")}>
         {sections.map((s) => (
           <SectionButton key={s.id} label={s.label} icon={s.icon} count={s.count} updates={s.updates} active={section === s.id} compact={mobile} onClick={() => setSection(s.id)} />
         ))}
@@ -675,7 +675,7 @@ export function PluginsView({ hostId: routeHost }: { hostId?: string }) {
             <div className="flex flex-wrap items-center gap-2">
               {hostPicker}
               {ready && (
-                <Button variant="ghost" icon={<RotateCw />} onClick={q.reloadSessions} title="Run /reload-plugins in the running omp sessions">
+                <Button variant="ghost" icon={<RotateCw />} onClick={q.reloadSessions} title="Reload the running omp sessions">
                   Reload sessions
                 </Button>
               )}

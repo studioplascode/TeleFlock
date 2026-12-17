@@ -116,13 +116,14 @@ pub fn parked_agent(r: &ParkedRecord) -> Agent {
         retry: None,
         retryable: None,
         request_restart: None,
-        queue: QueueInfo { steering: vec![], follow_up: vec![] },
+        queue: QueueInfo { steering: vec![], follow_up: vec![], after_reload: None },
         turn_started_at: None,
         last_turn_ended_at: r.last_turn_ended_at,
         // Filled by the state store from omp's recap journal (`crate::recaps`).
         recap: None,
         progress: None,
         fresh: None,
+        dev_servers: None,
     };
     Agent {
         id: r.agent_id.clone(),

@@ -1,17 +1,42 @@
 import { AnimatePresence, motion } from "motion/react";
-import { ArrowUp, Check, ClipboardList, Cpu, Goal, Hash, Layers, LayoutTemplate, Lock, Mic, MicOff, Paperclip, Slash, SlidersHorizontal, Sparkles, Split, X } from "lucide-react";
-import { type ClipboardEvent, type DragEvent, forwardRef, type KeyboardEvent, useImperativeHandle, useMemo, useRef, useState } from "react";
+import { ArrowUp, Check, ClipboardList, Cpu, Goal, Hash, Layers, LayoutTemplate, Lightbulb, Lock, Mic, MicOff, MoreHorizontal, Paperclip, Slash, SlidersHorizontal, Sparkles, Split, X } from "lucide-react";
+import { type ClipboardEvent, type DragEvent, forwardRef, type KeyboardEvent, type ReactNode, useImperativeHandle, useMemo, useRef, useState } from "react";
 import { type DraftImage, useAiNaming, useAiSuggestion, useCore, useDraft, useDraftImages, useHosts, useSettings } from "@/core";
 import { attachImages, dragHasFiles, splitAttachments, transferFiles } from "@/core/clipboardImages";
 import { attachUploads, detachDraftUploads, MAX_DRAFT_UPLOADS, removeDraftUpload, retryUploads, useDraftUploads } from "@/core/draftUploads";
-import type { ModelInfo, RoleBinding } from "@/core/gen";
+import type { AgentTemplate, ModelCatalog, ModelInfo, ModelPreset, RoleBinding } from "@/core/gen";
 import { expandPastes } from "@/core/pastes";
-import { Button, IconButton, Kbd, Lightbox, LightboxTrigger, Popover, PopoverContent, PopoverTrigger, Select, type SelectOption, Switch, Textarea, cn, spring, toast } from "@/design";
+import {
+  Button,
+  DropdownMenu,
+  DropdownMenuCheckboxItem,
+  DropdownMenuContent,
+  DropdownMenuItem,
+  DropdownMenuSeparator,
+  DropdownMenuTrigger,
+  type FitMeasure,
+  IconButton,
+  Kbd,
+  Lightbox,
+  LightboxTrigger,
+  Popover,
+  PopoverContent,
+  PopoverTrigger,
+  Select,
+  type SelectOption,
+  Switch,
+  Textarea,
+  cn,
+  readableWidth,
+  spring,
+  toast,
+  useStepFit,
+} from "@/design";
 import { AgentRolesSection, useHostTakesRoles } from "@/features/agentRoles/AgentRolesSection";
 import { launchMainText, overridesSummary, selectorLabel } from "@/features/agentRoles/roles";
 import { hostTakesRoleModel, mainRoles, mainSelector, ROLE_MODEL_MIN_HOSTD, roleName, roleOf, thinkingChoices } from "@/features/agentRoles/mainModel";
 import { ModelPresetsSection, PresetRows, useMatchingPreset } from "@/features/agentRoles/ModelPresets";
-import { type PresetPatch, withPreset } from "@/features/agentRoles/presets";
+import { type PresetFields, type PresetPatch, withPreset } from "@/features/agentRoles/presets";
 import { policyChipText } from "@/features/autoAnswer/format";
 import { useHostAutoAnswer } from "@/features/autoAnswer/hooks";
 import { AutoAnswerSection } from "@/features/autoAnswer/PolicyEditor";
@@ -19,6 +44,7 @@ import { useModelCatalog } from "@/features/workspace/shared/AgentFields";
 import { ResponsiveDialog } from "@/features/workspace/shared/ResponsiveDialog";
 import { templateSummary } from "@/features/workspace/shared/templates";
 import { useRamblerDictation } from "@/features/dictation/useRamblerDictation";
+import { lessonFor } from "@/features/dictation/dictionaryLedger";
 import { rememberTerms } from "@/features/dictation/vocabulary";
 import { PasteChips, PasteMenu } from "@/features/session/composer/PasteChips";
 import { isSlashDraft } from "@/features/session/composer/slash";
@@ -35,10 +61,37 @@ import { type FirstCommand, firstCommand, NEW_AGENT_OFFER, useNewAgentCommands }
 import { MAX_TASK_IMAGES } from "./images";
 import { type DispatchOptions, suggestDispatchName } from "./store";
 import { commandTask, prefetchKey, rambleAbout } from "./thread";
+import { dispatchTools, hasMenu, menuLabel, shortChars } from "./toolPlan";
 
 const DEFAULT = "default";
 const NO_MODELS: readonly ModelInfo[] = [];
 const NO_ROLES: readonly RoleBinding[] = [];
+/** A footer toggle that is on (Plan, Goal, More agent options with something set), and a phone's ⋯ while one inside it is. */
+const ON = "bg-accent/18 text-accent-hi shadow-[inset_0_0_0_1px_color-mix(in_srgb,var(--color-accent)_40%,transparent)]";
+
+/**
+ * What the phone footer's controls take (`useStepFit`): each one's box, the model pill (`data-fit`) as much as its whole
+ * label up to its cap or, once it may shorten (`"short"`), its first word (`shortChars`) and an ellipsis. The room is the row's.
+ */
+const fitTools: FitMeasure = (row) => {
+  const gap = parseFloat(getComputedStyle(row).columnGap) || 0;
+  let need = 0;
+  let shown = 0;
+  for (const child of row.children) {
+    if (!(child instanceof HTMLElement) || child.getClientRects().length === 0) continue;
+    const width = child.getBoundingClientRect().width;
+    const text = child.dataset.fit ? child.querySelector<HTMLElement>("[data-fit-text]") : null;
+    const label = text?.firstChild;
+    if (text && label instanceof Text) {
+      // what the label's ellipsis hides, within the pill's cap
+      const whole = Math.min(width + text.scrollWidth - text.clientWidth, parseFloat(getComputedStyle(child).maxWidth) || Infinity);
+      const short = width - text.getBoundingClientRect().width + readableWidth(label, shortChars(label.data));
+      need += child.dataset.fit === "short" ? Math.min(whole, short) : whole;
+    } else need += width;
+    shown++;
+  }
+  return { room: row.clientWidth, need: need + gap * Math.max(0, shown - 1) };
+};
 
 export interface DispatchComposerHandle {
   focus(): void;
@@ -66,10 +119,17 @@ export interface DispatchComposerProps {
   onSend(prompt: string, images: readonly DraftImage[], uploads: readonly string[], command?: FirstCommand, issues?: DispatchIssue[]): boolean;
   /** Issues checked in the `#` picker: start one task per issue (`note`: the rest of the draft, for each). */
   onIssues?(issues: DispatchIssue[], note: string): void;
-  /** Why sending is impossible right now (no repo, host offline); disables the composer. */
+  /** Why sending is impossible right now (no repo, host offline); disables the composer (phones: its placeholder). */
   disabledReason?: string | null;
   /** Present for a repository thread: the "Fan out" button beside Send (desktop; phones show it under the composer, `DispatchView`) hands the task to the Fan out dialog. */
   onFanOut?: () => void;
+  /**
+   * Present for a repository thread: the footer's ⋯ offers "Suggest work" (`open`), a few tasks the host finds in
+   * the repository (`about`: what it reads, shown under it); `blocked` says why it can't now (an older host).
+   */
+  suggest?: { open(): void; about: string; blocked?: string | null };
+  /** Shown above the box while no `/` palette or `#` picker is open: Suggest work's panel (keyed, for its exit). */
+  overlay?: ReactNode;
   placeholder: string;
   mobile: boolean;
 }
@@ -82,11 +142,15 @@ export interface DispatchComposerProps {
  * the host (their paths go with the first prompt). `/` opens the session composer's command
  * palette, narrowed to what a new agent can run; a message that is a command (no attachments) is
  * run by its agent as such, and a line under the text says so, or why it can't be. The footer
- * holds the per-dispatch options: template or model + thinking, and plan mode; beside the send
- * button (desktop), "Fan out" (`onFanOut`) hands the task to the Fan out dialog instead.
+ * holds the per-dispatch options: template or model + thinking, and plan mode, and (a repository
+ * thread, `suggest`) a ⋯ after the mic whose "Suggest work" opens Suggest work's panel, which sits
+ * above the box (`overlay`) and gives way to the `/` palette and `#` picker while they are open;
+ * beside the send button (desktop), "Fan out" (`onFanOut`) hands the task to the Fan out dialog instead.
+ * On phones the footer steps back to fit its row (`toolPlan.ts`: words first, then controls into ⋯;
+ * the model pill and the send button stay), and why sending is impossible is the placeholder.
  */
 export const DispatchComposer = forwardRef<DispatchComposerHandle, DispatchComposerProps>(function DispatchComposer(
-  { hostId, repo, folder = false, draftKey, uploadHost, options, onOptionsChange, onSend, onIssues, disabledReason, onFanOut, placeholder, mobile },
+  { hostId, repo, folder = false, draftKey, uploadHost, options, onOptionsChange, onSend, onIssues, disabledReason, onFanOut, suggest, overlay, placeholder, mobile },
   ref,
 ) {
   const [text, setText, clearText] = useDraft(draftKey);
@@ -96,6 +160,12 @@ export const DispatchComposer = forwardRef<DispatchComposerHandle, DispatchCompo
   const [viewing, setViewing] = useState<number | null>(null);
   const fileInput = useRef<HTMLInputElement>(null);
   const ta = useRef<HTMLTextAreaElement>(null);
+  /** What ⋯'s choice opens (Suggest work's panel, More agent options) once the menu has closed: it takes the focus then. */
+  const afterMenu = useRef<(() => void) | null>(null);
+  const [moreOpen, setMoreOpen] = useState(false);
+  const summary = useOptionsSummary(hostId, options);
+  /** The phone footer's controls, stepping back to fit (`dispatchTools`); desktop shows them all. */
+  const toolsRow = useRef<HTMLSpanElement>(null);
   // Large pastes become chips as in the session composer. No "Attach as local file": the agent's
   // session (where local:// lives) only exists once the task has started it.
   const paste = usePasteAttach({ draftKey, hostId, text, setText, ta, fileOff: "The new agent has no session yet: attach it as a block or inline" });
@@ -109,9 +179,19 @@ export const DispatchComposer = forwardRef<DispatchComposerHandle, DispatchCompo
   const about = rambleAbout(repo, folder);
   // The repository's words (its files and changes) bias the speech recognizer and go to Rambler.
   const target = hostId && repo && about ? { hostId, cwd: repo } : undefined;
-  const ramble = useRamblerDictation({ ...(hostId ? { hostId } : {}), ...(about ? { about } : {}), ...(target ? { target } : {}), text, setText, field: ta, mobile });
+  const ramble = useRamblerDictation({ ...(hostId ? { hostId } : {}), ...(about ? { about } : {}), ...(target ? { target } : {}), text, setText, field: ta, mobile, box: draftKey });
   const dictation = ramble.dictation;
   const canSend = !disabled && (!!text.trim() || images.length > 0 || uploads.length > 0);
+  const pill = useModelPill(hostId, options);
+  const offer = { mic: dictation.supported, summary: summary !== "" };
+  // fitted afresh when what the row holds changes (a model whose label is shorter, the catalog's label arriving)
+  const fitContent = `${pill.label}\n${summary}\n${dictation.supported}\n${!!suggest}`;
+  const tools = dispatchTools(useStepFit(toolsRow, mobile ? dispatchTools(0, offer).last : 0, fitTools, fitContent), offer);
+  const attachOff = disabled || (images.length >= MAX_TASK_IMAGES && uploads.length >= MAX_DRAFT_UPLOADS);
+  const listeningInMenu = dictation.listening && tools.mic === "menu";
+  // ⋯ is tinted while a toggle in it is on, and usable while anything in it is
+  const onInMenu = (options.plan && tools.plan === "menu") || (!!options.goal && tools.goal === "menu") || (summary !== "" && tools.options === "menu");
+  const menuOff = disabled && tools.plan !== "menu" && tools.goal !== "menu" && (tools.options !== "menu" || !hostId);
   // The `/` palette: omp's commands a new agent can run, and the folder's skills, prompt templates and extension commands.
   const known = useNewAgentCommands(hostId, repo);
   const palette = useSlashPalette({ custom: known.commands, setText, ta, mobile, offer: NEW_AGENT_OFFER, badge: (c) => (c.source === "omp" || c.source === "teleflock" ? null : c.source) });
@@ -177,7 +257,10 @@ export const DispatchComposer = forwardRef<DispatchComposerHandle, DispatchCompo
       toast({ title: command.title, description: command.description, status: "error" });
       return;
     }
+    const lesson = lessonFor(draftKey, text);
     if (!onSend(prepared.text.trim(), sent, sentUploads, command?.command, command ? undefined : issuesOf(prepared.text))) return;
+    // Its corrections of dictated words join the person's words (Your words), its identifiers the dictation vocabulary.
+    lesson();
     rememberTerms(prepared.text);
     clearText();
     undo.reset("");
@@ -240,7 +323,7 @@ export const DispatchComposer = forwardRef<DispatchComposerHandle, DispatchCompo
       onDragLeave={() => setDragging(false)}
       onDrop={onDrop}
     >
-      <AnimatePresence>{!paste.menu && (palette.element ?? refs.picker.element)}</AnimatePresence>
+      <AnimatePresence>{!paste.menu && (palette.element ?? refs.picker.element ?? overlay)}</AnimatePresence>
       <AnimatePresence>{paste.menu && <PasteMenu key="paste" paste={paste} mobile={mobile} />}</AnimatePresence>
       {images.length > 0 && (
         <div className="flex gap-2 overflow-x-auto px-3 pt-1 pb-2" aria-label="Attached images">
@@ -273,6 +356,15 @@ export const DispatchComposer = forwardRef<DispatchComposerHandle, DispatchCompo
           </span>
         </p>
       )}
+      {named.length > 0 && options.goal && !palette.open && !refs.picker.open && (
+        <p role="status" className="flex min-w-0 items-start gap-1.5 px-3 pb-2 text-2xs font-semibold text-mute">
+          <Goal className="mt-px size-3 shrink-0" />
+          <span className={cn("min-w-0 [overflow-wrap:anywhere]", mobile && "line-clamp-3")}>
+            Goal mode is left off: a goal is a single line, and {named.length === 1 ? "the issue's" : "the issues'"} comments need their own lines to show who
+            wrote them
+          </span>
+        </p>
+      )}
       {routed && !palette.open && (
         <p role="status" className={cn("flex min-w-0 items-start gap-1.5 px-3 pb-2 text-2xs font-semibold", routed.ok ? "text-mute" : "text-error")}>
           <Slash className="mt-px size-3 shrink-0" />
@@ -288,6 +380,13 @@ export const DispatchComposer = forwardRef<DispatchComposerHandle, DispatchCompo
                   .join(" · ")
               : `${routed.title}. ${routed.description ?? ""}`}
           </span>
+        </p>
+      )}
+      {/* phones: why sending is impossible is the placeholder (as in the session composer); this line says it while a draft hides that */}
+      {disabledReason && mobile && text !== "" && (
+        <p role="status" className="flex min-w-0 items-start gap-1.5 px-3 pb-2 text-2xs font-semibold text-mute-2">
+          <Lock className="mt-px size-3 shrink-0" />
+          <span className="line-clamp-2 min-w-0 [overflow-wrap:anywhere]">{disabledReason}</span>
         </p>
       )}
       <Textarea
@@ -333,7 +432,7 @@ export const DispatchComposer = forwardRef<DispatchComposerHandle, DispatchCompo
         }
         onKeyDown={onKeyDown}
         onPaste={onPaste}
-        placeholder={placeholder}
+        placeholder={mobile && disabledReason ? disabledReason : placeholder}
         aria-label="Task"
         disabled={disabled}
         autoFocus={!mobile && !disabled}
@@ -355,62 +454,166 @@ export const DispatchComposer = forwardRef<DispatchComposerHandle, DispatchCompo
                 e.target.value = "";
               }}
             />
-            <IconButton
-              label="Attach files"
-              size={mobile ? "md" : "sm"}
-              onClick={() => fileInput.current?.click()}
-              disabled={disabled || (images.length >= MAX_TASK_IMAGES && uploads.length >= MAX_DRAFT_UPLOADS)}
-            >
-              <Paperclip />
-            </IconButton>
-            {dictation.supported && (
-              <IconButton
-                label={dictation.listening ? "Stop dictation" : "Dictate"}
-                size={mobile ? "md" : "sm"}
-                variant={dictation.listening ? "sunset" : "ghost"}
-                onClick={dictation.toggle}
-                disabled={disabled}
-                className={cn(dictation.listening && "tf-loop animate-breathe [--tf-breath:1.1s]")}
-              >
-                {dictation.listening ? <MicOff /> : <Mic />}
-              </IconButton>
-            )}
-            <OptionsPopover hostId={hostId} options={options} onChange={onOptionsChange} mobile={mobile} />
-            <DispatchAgentOptions hostId={hostId} options={options} onChange={onOptionsChange} mobile={mobile} />
-            <button
-              type="button"
-              role="switch"
-              aria-checked={options.plan}
-              onClick={() => onOptionsChange({ ...options, plan: !options.plan, goal: options.plan ? options.goal : false })}
-              title="Plan mode: the agent proposes a plan before editing"
-              className={cn(
-                "inline-flex h-7 shrink-0 items-center gap-1 rounded-full px-2.5 text-2xs font-bold pressable focus-ring [&_svg]:size-3.5",
-                options.plan ? "bg-accent/18 text-accent-hi shadow-[inset_0_0_0_1px_color-mix(in_srgb,var(--color-accent)_40%,transparent)]" : "text-mute hover:bg-ink/6 hover:text-ink",
+            {/* Phones: the row clips rather than pushes, so the send button never leaves the box (the room above and below is the controls' hit areas'). */}
+            <span ref={toolsRow} className={mobile ? "-my-1 flex min-w-0 flex-1 items-center gap-1.5 overflow-hidden py-1" : "contents"}>
+              {tools.attach === "row" && (
+                <IconButton label="Attach files" size={mobile ? "md" : "sm"} onClick={() => fileInput.current?.click()} disabled={attachOff}>
+                  <Paperclip />
+                </IconButton>
               )}
-            >
-              <ClipboardList />
-              Plan
-            </button>
-            <button
-              type="button"
-              role="switch"
-              aria-checked={!!options.goal}
-              aria-label="Goal mode"
-              onClick={() => onOptionsChange({ ...options, goal: !options.goal, plan: options.goal ? options.plan : false })}
-              title="Goal mode: the task becomes the agent's goal, and it keeps working until the goal is met"
-              className={cn(
-                "inline-flex h-7 shrink-0 items-center gap-1 rounded-full px-2.5 text-2xs font-bold pressable focus-ring [&_svg]:size-3.5",
-                options.goal ? "bg-accent/18 text-accent-hi shadow-[inset_0_0_0_1px_color-mix(in_srgb,var(--color-accent)_40%,transparent)]" : "text-mute hover:bg-ink/6 hover:text-ink",
+              {dictation.supported && tools.mic === "row" && (
+                <IconButton
+                  label={dictation.listening ? "Stop dictation" : "Dictate"}
+                  size={mobile ? "md" : "sm"}
+                  variant={dictation.listening ? "sunset" : "ghost"}
+                  onClick={dictation.toggle}
+                  disabled={disabled}
+                  className={cn(dictation.listening && "tf-loop animate-breathe [--tf-breath:1.1s]")}
+                >
+                  {dictation.listening ? <MicOff /> : <Mic />}
+                </IconButton>
               )}
-            >
-              <Goal />
-              {!mobile && "Goal"}
-            </button>
+              {hasMenu(tools, !!suggest) && (
+                <DropdownMenu>
+                  <DropdownMenuTrigger asChild>
+                    <IconButton
+                      label={menuLabel(tools, !!suggest)}
+                      size={mobile ? "md" : "sm"}
+                      variant={listeningInMenu ? "sunset" : "ghost"}
+                      disabled={menuOff}
+                      className={cn(!listeningInMenu && onInMenu && ON)}
+                    >
+                      <MoreHorizontal />
+                    </IconButton>
+                  </DropdownMenuTrigger>
+                  <DropdownMenuContent
+                    side="top"
+                    align="start"
+                    className="max-w-[min(320px,calc(100vw-24px))]"
+                    onCloseAutoFocus={(e) => {
+                      // What a choice opens waits for the menu to be gone: while open, the menu holds the focus (a panel or sheet
+                      // opened from its item could not take it), and closed it gives the focus back to ⋯, where their keys don't reach.
+                      const open = afterMenu.current;
+                      if (!open) return;
+                      afterMenu.current = null;
+                      e.preventDefault();
+                      open();
+                    }}
+                  >
+                    {suggest && (
+                      <DropdownMenuItem
+                        icon={<Lightbulb />}
+                        disabled={disabled || !!suggest.blocked}
+                        onSelect={() => {
+                          afterMenu.current = () => suggest.open();
+                        }}
+                        className="h-auto py-2"
+                      >
+                        <span className="block truncate">Suggest work</span>
+                        <span className="block truncate text-[11px] font-medium text-mute-2">{suggest.blocked ?? suggest.about}</span>
+                      </DropdownMenuItem>
+                    )}
+                    {suggest && hasMenu(tools, false) && <DropdownMenuSeparator />}
+                    {tools.attach === "menu" && (
+                      <DropdownMenuItem icon={<Paperclip />} disabled={attachOff} onSelect={() => fileInput.current?.click()}>
+                        Attach files
+                      </DropdownMenuItem>
+                    )}
+                    {dictation.supported && tools.mic === "menu" && (
+                      <DropdownMenuItem icon={dictation.listening ? <MicOff /> : <Mic />} disabled={disabled} onSelect={dictation.toggle}>
+                        {dictation.listening ? "Stop dictation" : "Dictate"}
+                      </DropdownMenuItem>
+                    )}
+                    {tools.options === "menu" && (
+                      <DropdownMenuItem
+                        icon={<SlidersHorizontal />}
+                        disabled={!hostId}
+                        onSelect={() => {
+                          afterMenu.current = () => setMoreOpen(true);
+                        }}
+                        className="h-auto py-2"
+                      >
+                        <span className="block truncate">More agent options</span>
+                        <span className="block truncate text-[11px] font-medium text-mute-2">{summary || "Model roles, fallback chains and decide for me"}</span>
+                      </DropdownMenuItem>
+                    )}
+                    {/* the toggles leave the menu open (their tick is all that shows they changed); their text lines up with the items' that have icons */}
+                    {tools.plan === "menu" && (
+                      <DropdownMenuCheckboxItem
+                        checked={options.plan}
+                        className="pl-9"
+                        onSelect={(e) => e.preventDefault()}
+                        onCheckedChange={(plan) => onOptionsChange({ ...options, plan, goal: plan ? false : options.goal })}
+                      >
+                        Plan mode
+                      </DropdownMenuCheckboxItem>
+                    )}
+                    {tools.goal === "menu" && (
+                      <DropdownMenuCheckboxItem
+                        checked={!!options.goal}
+                        className="pl-9"
+                        onSelect={(e) => e.preventDefault()}
+                        onCheckedChange={(goal) => onOptionsChange({ ...options, goal, plan: goal ? false : options.plan })}
+                      >
+                        Goal mode
+                      </DropdownMenuCheckboxItem>
+                    )}
+                  </DropdownMenuContent>
+                </DropdownMenu>
+              )}
+              <OptionsPopover hostId={hostId} options={options} onChange={onOptionsChange} pill={pill} fit={mobile ? tools.model : undefined} />
+              <DispatchAgentOptions
+                hostId={hostId}
+                options={options}
+                onChange={onOptionsChange}
+                mobile={mobile}
+                summary={summary}
+                chip={tools.options === "menu" ? null : tools.options}
+                open={moreOpen}
+                onOpenChange={setMoreOpen}
+              />
+              {tools.plan !== "menu" && (
+                <button
+                  type="button"
+                  role="switch"
+                  aria-checked={options.plan}
+                  aria-label="Plan mode"
+                  onClick={() => onOptionsChange({ ...options, plan: !options.plan, goal: options.plan ? options.goal : false })}
+                  title="Plan mode: the agent proposes a plan before editing"
+                  className={cn(
+                    "relative inline-flex h-7 shrink-0 touch-hit-tight items-center gap-1 rounded-full px-2.5 text-2xs font-bold pressable focus-ring [&_svg]:size-3.5",
+                    options.plan ? ON : "text-mute hover:bg-ink/6 hover:text-ink",
+                  )}
+                >
+                  <ClipboardList />
+                  {tools.plan === "word" && "Plan"}
+                </button>
+              )}
+              {tools.goal === "row" && (
+                <button
+                  type="button"
+                  role="switch"
+                  aria-checked={!!options.goal}
+                  aria-label="Goal mode"
+                  onClick={() => onOptionsChange({ ...options, goal: !options.goal, plan: options.goal ? options.plan : false })}
+                  title="Goal mode: the task becomes the agent's goal, and it keeps working until the goal is met"
+                  className={cn(
+                    "relative inline-flex h-7 shrink-0 touch-hit-tight items-center gap-1 rounded-full px-2.5 text-2xs font-bold pressable focus-ring [&_svg]:size-3.5",
+                    options.goal ? ON : "text-mute hover:bg-ink/6 hover:text-ink",
+                  )}
+                >
+                  <Goal />
+                  {!mobile && "Goal"}
+                </button>
+              )}
+            </span>
             {disabledReason ? (
-              <span className="flex min-w-0 items-center gap-1.5 truncate text-2xs font-semibold text-mute-2">
-                <Lock className="size-3 shrink-0" />
-                <span className="truncate">{disabledReason}</span>
-              </span>
+              !mobile && (
+                <span className="flex min-w-0 items-center gap-1.5 truncate text-2xs font-semibold text-mute-2">
+                  <Lock className="size-3 shrink-0" />
+                  <span className="truncate">{disabledReason}</span>
+                </span>
+              )
             ) : (
               !mobile && (
                 <span className="flex min-w-0 items-center gap-2 truncate text-[11px] font-semibold text-mute-2 max-lg:hidden">
@@ -442,19 +645,26 @@ export const DispatchComposer = forwardRef<DispatchComposerHandle, DispatchCompo
   );
 });
 
-function OptionsPopover({ hostId, options, onChange, mobile }: { hostId?: string; options: DispatchOptions; onChange(o: DispatchOptions): void; mobile: boolean }) {
+/** The model pill's choice: the saved templates and the host's models it offers, the template or saved model preset in use, and its words. */
+interface ModelPill {
+  templates: readonly AgentTemplate[];
+  catalog: ModelCatalog | undefined;
+  template: AgentTemplate | undefined;
+  fields: PresetFields;
+  preset: ModelPreset | undefined;
+  /** What the pill says: the template, else the saved model preset the options are, else the model (and thinking). */
+  label: string;
+}
+
+function useModelPill(hostId: string | undefined, options: DispatchOptions): ModelPill {
   const templates = useSettings((s) => s.templates);
   const catalog = useModelCatalog(hostId);
   const template = templates.find((t) => t.id === options.templateId);
-  // Roles as main models need a daemon that starts agents on them (the demo host always does).
-  const takesRoles = useCore((s) => (hostId ? hostTakesRoleModel(s.hosts[hostId]?.state.info) : false));
-  const demo = useHosts((s) => s.profiles.find((p) => p.id === hostId)?.kind === "demo");
   // A saved model preset these options are (not over a template, whose model wins).
   const fields = { model: options.model, thinking: options.thinking, roleModels: options.roleModels ?? {}, fallbackChains: options.fallbackChains ?? {} };
   const matched = useMatchingPreset(fields);
   const preset = template ? undefined : matched;
   const models = catalog?.models ?? NO_MODELS;
-  const hostRoles = catalog?.roles ?? NO_ROLES;
   const modelLabel = (id: string) => {
     if (id === DEFAULT) return "Default model";
     if (roleOf(id)) return id;
@@ -462,6 +672,32 @@ function OptionsPopover({ hostId, options, onChange, mobile }: { hostId?: string
     return m?.label ?? id.split("/").pop() ?? id;
   };
   const label = template ? template.name : preset ? preset.name : [modelLabel(options.model), options.thinking !== DEFAULT && options.thinking].filter(Boolean).join(" · ");
+  return { templates, catalog, template, fields, preset, label };
+}
+
+/**
+ * The model pill (`pill`, `useModelPill`) and its menu. `fit` (phones): the footer's step (`DispatchToolsPlan.model`): its
+ * whole label (up to its cap), or as little as its first word once the footer lets it shorten; never under a tap target.
+ */
+function OptionsPopover({
+  hostId,
+  options,
+  onChange,
+  pill,
+  fit,
+}: {
+  hostId?: string;
+  options: DispatchOptions;
+  onChange(o: DispatchOptions): void;
+  pill: ModelPill;
+  fit?: "whole" | "short";
+}) {
+  const { templates, catalog, template, fields, preset, label } = pill;
+  // Roles as main models need a daemon that starts agents on them (the demo host always does).
+  const takesRoles = useCore((s) => (hostId ? hostTakesRoleModel(s.hosts[hostId]?.state.info) : false));
+  const demo = useHosts((s) => s.profiles.find((p) => p.id === hostId)?.kind === "demo");
+  const models = catalog?.models ?? NO_MODELS;
+  const hostRoles = catalog?.roles ?? NO_ROLES;
 
   const modelOptions = useMemo<SelectOption[]>(() => {
     const defaultRole = mainSelector(DEFAULT, hostRoles, options.roleModels);
@@ -491,18 +727,21 @@ function OptionsPopover({ hostId, options, onChange, mobile }: { hostId?: string
     onChange({ ...options, model, thinking: options.thinking !== DEFAULT && !next.includes(options.thinking) ? DEFAULT : options.thinking });
   };
 
-  const row = "flex w-full items-center gap-2.5 rounded-sm px-2.5 py-1.5 text-left text-sm font-semibold text-ink-2 hover:bg-ink/7 hover:text-ink focus-ring";
+  const row = "relative flex w-full touch-hit-tight items-center gap-2.5 rounded-sm px-2.5 py-1.5 text-left text-sm font-semibold text-ink-2 hover:bg-ink/7 hover:text-ink focus-ring";
   return (
     <Popover>
       <PopoverTrigger
+        data-fit={fit}
         className={cn(
-          "inline-flex h-7 min-w-0 shrink items-center gap-1.5 rounded-full px-2.5 text-2xs font-bold text-mute pressable focus-ring hover:bg-ink/6 hover:text-ink data-[state=open]:bg-ink/8 data-[state=open]:text-ink [&_svg]:size-3.5 [&_svg]:shrink-0",
-          mobile ? "max-w-[46vw]" : "max-w-[260px]",
+          "relative inline-flex h-7 touch-hit-tight items-center gap-1.5 rounded-full px-2.5 text-2xs font-bold text-mute pressable focus-ring hover:bg-ink/6 hover:text-ink data-[state=open]:bg-ink/8 data-[state=open]:text-ink [&_svg]:size-3.5 [&_svg]:shrink-0",
+          fit === "whole" ? "max-w-[46vw] shrink-0" : fit === "short" ? "max-w-[46vw] min-w-8 shrink" : "max-w-[260px] min-w-0 shrink",
         )}
         aria-label="Agent options"
       >
         {template ? <LayoutTemplate /> : preset ? <Layers /> : <Cpu />}
-        <span className="truncate">{label}</span>
+        <span data-fit-text="" className="truncate">
+          {label}
+        </span>
       </PopoverTrigger>
       <PopoverContent side="top" align="start" className="flex w-[min(360px,calc(100vw-24px))] flex-col gap-3">
         {templates.length > 0 && (
@@ -557,22 +796,48 @@ function OptionsPopover({ hostId, options, onChange, mobile }: { hostId?: string
   );
 }
 
+/** What More agent options sets, as its chip says it ("" while nothing is): roles and chains where the host takes them, decide for me where it has it. */
+function useOptionsSummary(hostId: string | undefined, options: DispatchOptions): string {
+  // The policy counts where the composer's host (Auto: the next pick) has decide for me.
+  const decides = !!useHostAutoAnswer(hostId);
+  const takesRoles = useHostTakesRoles(hostId);
+  return [takesRoles ? overridesSummary(options.roleModels ?? {}, options.fallbackChains ?? {}) : null, policyChipText(decides ? options.autoAnswer : undefined)]
+    .filter(Boolean)
+    .join(" · ");
+}
+
 /**
  * More options of the agents dispatched from here: model presets (and Reset all), their own model
- * roles and fallback chains, and decide for me. A footer chip with what is set opens them in a
- * dialog (a sheet on phones).
+ * roles and fallback chains, and decide for me. A footer chip with what is set (`summary`) opens them
+ * in a dialog (a sheet on phones); a phone's footer may show the chip as its icon, or leave it to ⋯
+ * (`chip` null), which opens the same dialog (`open`).
  */
-function DispatchAgentOptions({ hostId, options, onChange, mobile }: { hostId?: string; options: DispatchOptions; onChange(o: DispatchOptions): void; mobile: boolean }) {
-  const [open, setOpen] = useState(false);
+function DispatchAgentOptions({
+  hostId,
+  options,
+  onChange,
+  mobile,
+  summary,
+  chip,
+  open,
+  onOpenChange,
+}: {
+  hostId?: string;
+  options: DispatchOptions;
+  onChange(o: DispatchOptions): void;
+  mobile: boolean;
+  summary: string;
+  chip: "summary" | "icon" | null;
+  open: boolean;
+  onOpenChange(open: boolean): void;
+}) {
   const templates = useSettings((s) => s.templates);
   const catalog = useModelCatalog(open ? hostId : undefined);
   const roles = options.roleModels ?? {};
   const chains = options.fallbackChains ?? {};
-  // The policy counts where the composer's host (Auto: the next pick) has decide for me.
-  const decides = !!useHostAutoAnswer(hostId);
-  const takesRoles = useHostTakesRoles(hostId);
-  const summary = [takesRoles ? overridesSummary(roles, chains) : null, policyChipText(decides ? options.autoAnswer : undefined)].filter(Boolean).join(" · ");
   const what = "Model presets, roles, fallback chains and decide for me of the dispatched agents";
+  // what the chip says: phones show what is set until the footer needs the room
+  const shown = mobile && chip !== "summary" ? "" : summary;
   // The main model is the template's, else the model menu's.
   const template = templates.find((t) => t.id === options.templateId);
   const model = template ? (template.model ?? DEFAULT) : options.model;
@@ -580,32 +845,34 @@ function DispatchAgentOptions({ hostId, options, onChange, mobile }: { hostId?: 
   const value: PresetPatch = { model, thinking, roleModels: roles, fallbackChains: chains, autoAnswer: options.autoAnswer };
   return (
     <>
-      <button
-        type="button"
-        disabled={!hostId}
-        onClick={() => setOpen(true)}
-        aria-label={summary ? `More agent options: ${summary}` : "More agent options: model roles, fallback chains and decide for me"}
-        title={summary ? `${what}: ${summary}` : what}
-        className={cn(
-          "inline-flex h-7 min-w-0 shrink items-center gap-1 rounded-full px-2.5 text-2xs font-bold pressable focus-ring disabled:opacity-45 [&_svg]:size-3.5 [&_svg]:shrink-0",
-          summary ? "bg-accent/18 text-accent-hi shadow-[inset_0_0_0_1px_color-mix(in_srgb,var(--color-accent)_40%,transparent)]" : "text-mute hover:bg-ink/6 hover:text-ink",
-          mobile ? "max-w-[30vw]" : "max-w-[220px]",
-        )}
-      >
-        <SlidersHorizontal />
-        {summary ? <span className="truncate">{summary}</span> : !mobile && "More options"}
-      </button>
+      {chip && (
+        <button
+          type="button"
+          disabled={!hostId}
+          onClick={() => onOpenChange(true)}
+          aria-label={summary ? `More agent options: ${summary}` : "More agent options: model roles, fallback chains and decide for me"}
+          title={summary ? `${what}: ${summary}` : what}
+          className={cn(
+            "relative inline-flex h-7 touch-hit-tight items-center gap-1 rounded-full px-2.5 text-2xs font-bold pressable focus-ring disabled:opacity-45 [&_svg]:size-3.5 [&_svg]:shrink-0",
+            summary ? ON : "text-mute hover:bg-ink/6 hover:text-ink",
+            mobile ? "max-w-[30vw] shrink-0" : "max-w-[220px] min-w-0 shrink",
+          )}
+        >
+          <SlidersHorizontal />
+          {shown ? <span className="truncate">{shown}</span> : !mobile && "More options"}
+        </button>
+      )}
       {hostId && (
         <ResponsiveDialog
           open={open}
-          onOpenChange={setOpen}
+          onOpenChange={onOpenChange}
           title="More agent options"
           description="For the agents you dispatch from here."
           icon={<SlidersHorizontal />}
           width={760}
           tall
           footer={
-            <Button variant="primary" onClick={() => setOpen(false)} className={mobile ? "flex-1" : undefined}>
+            <Button variant="primary" onClick={() => onOpenChange(false)} className={mobile ? "flex-1" : undefined}>
               Done
             </Button>
           }

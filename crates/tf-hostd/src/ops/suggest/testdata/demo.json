@@ -1,0 +1,209 @@
+{
+  "_": "The demo's Suggest work (src/core/demo/suggest.ts): each repository's files at the demo's commit and what its forge says. The test the_demo_answers_what_the_host_would (tests.rs) runs the host's own scan, ranking and task drafting over them and writes src/core/demo/suggestAnswers.ts. Times are ages at the fixtures' now (tests.rs NOW).",
+  "commit": "3f9c2a71d4e08b5c6a2f19e7d03b84c5e6a1f207",
+  "repos": [
+    {
+      "name": "teleflock",
+      "forge": "github",
+      "host": "github.com",
+      "path": "demo/teleflock",
+      "files": {
+        "crates/tf-transport/src/reconnect.rs": "//! Reconnects the SSH transport when the link drops, then attaches herdr again.\n\nuse std::time::Duration;\n\nuse tokio::time::sleep;\n\nuse crate::ssh::{Session, SshError};\n\n/// How long the first retry waits.\nconst FIRST_DELAY: Duration = Duration::from_millis(500);\n\npub struct Reconnect {\n    attempts: u32,\n    last_error: Option<SshError>,\n}\n\nimpl Reconnect {\n    pub fn new() -> Self {\n        Self { attempts: 0, last_error: None }\n    }\n\n    /// Waits before the next attempt.\n    pub async fn wait(&mut self) {\n        self.attempts += 1;\n        // TODO: back off exponentially instead of a fixed 500 ms, capped at 30 s\n        sleep(FIRST_DELAY).await;\n    }\n\n    /// One attempt: a new session, then herdr attach.\n    pub async fn attempt(&mut self, host: &str) -> Result<Session, SshError> {\n        match Session::open(host).await {\n            Ok(session) => {\n                self.attempts = 0;\n                Ok(session)\n            }\n            Err(e) if e.is_auth() => {\n                // FIXME: an expired key retries forever; stop and ask for sign-in\n                self.last_error = Some(e.clone());\n                Err(e)\n            }\n            Err(e) => {\n                self.last_error = Some(e.clone());\n                Err(e)\n            }\n        }\n    }\n\n    /// What the host chip says while it reconnects.\n    pub fn status(&self) -> String {\n        // TODO(jonas): say which host and since when, not just the count\n        format!(\"retrying ({} attempts)\", self.attempts)\n    }\n}\n",
+        "src/features/board/AgentCard.tsx": "import { MoreHorizontal } from \"lucide-react\";\nimport type { Agent } from \"@/core/gen\";\nimport { IconButton, StatusOrb } from \"@/design\";\nimport { LaneMenu } from \"./LaneMenu\";\n\nexport function AgentCard({ agent, onOpen }: { agent: Agent; onOpen(): void }) {\n  return (\n    <article className=\"agent-card\" onClick={onOpen}>\n      <header className=\"flex items-center gap-2\">\n        <StatusOrb status={agent.column} />\n        <h3 className=\"truncate\">{agent.name}</h3>\n        {/* TODO: the lane menu needs an aria-label */}\n        <LaneMenu agent={agent}>\n          <IconButton size=\"sm\">\n            <MoreHorizontal />\n          </IconButton>\n        </LaneMenu>\n      </header>\n      <p className=\"line-clamp-2 text-mute\">{agent.title}</p>\n    </article>\n  );\n}\n",
+        "src/features/board/Lane.tsx": "import { useRef } from \"react\";\nimport type { Agent, Column } from \"@/core/gen\";\nimport { AgentCard } from \"./AgentCard\";\nimport { useDrop } from \"./drag\";\n\nexport function Lane({ column, agents, onMove }: { column: Column; agents: Agent[]; onMove(id: string, to: Column): void }) {\n  const list = useRef<HTMLUListElement>(null);\n  const drop = useDrop((id) => {\n    onMove(id, column);\n    // TODO: keyboard focus is lost after a drop; give it back to the moved card\n  });\n  return (\n    <section className=\"lane\" {...drop}>\n      <ul ref={list}>\n        {agents.map((a) => (\n          <li key={a.id}>\n            <AgentCard agent={a} onOpen={() => openAgent(a)} />\n          </li>\n        ))}\n      </ul>\n    </section>\n  );\n}\n",
+        "src/features/board/persist.ts": "import type { Column } from \"@/core/gen\";\n\nconst KEY = \"tf.board.lanes\";\n\n/** Lanes the user dragged cards to, by agent id. */\nexport function savedLanes(): Record<string, Column> {\n  try {\n    return JSON.parse(localStorage.getItem(KEY) ?? \"{}\") as Record<string, Column>;\n  } catch {\n    return {};\n  }\n}\n\nexport function applySaved(agentId: string, hostColumn: Column): Column {\n  // TODO: the lane is wrong after a reload: read the saved override after the host snapshot\n  return savedLanes()[agentId] ?? hostColumn;\n}\n"
+      },
+      "untouchedDays": {
+        "crates/tf-transport/src/reconnect.rs": 210
+      },
+      "scan": {
+        "me": "demo",
+        "pulls": [
+          {
+            "number": 147,
+            "title": "Android: one notification per question",
+            "head": "fix/android-double-push",
+            "base": "main",
+            "short": "c41d9e2",
+            "updatedHours": 2,
+            "checksTotal": 11,
+            "failing": [
+              {
+                "name": "unit (android)",
+                "workflow": "CI",
+                "url": "https://github.com/demo/teleflock/actions/runs/1942/job/5521"
+              },
+              {
+                "name": "ktlint",
+                "workflow": "CI",
+                "url": "https://github.com/demo/teleflock/actions/runs/1942/job/5523"
+              }
+            ]
+          }
+        ],
+        "issues": [
+          {
+            "number": 146,
+            "title": "Settings search should match synonyms",
+            "reason": "agents",
+            "label": "agent-ok",
+            "labels": [
+              "agent-ok",
+              "settings"
+            ],
+            "createdDays": 15,
+            "updatedDays": 2,
+            "comments": 2,
+            "author": "maya",
+            "authorRole": "member",
+            "last": {
+              "author": "maya",
+              "role": "member",
+              "days": 2,
+              "text": "Still wanted: “dark” should find Appearance, “keys” should find Shortcuts."
+            }
+          },
+          {
+            "number": 131,
+            "title": "Board: lanes flicker when a host reconnects",
+            "reason": "quiet",
+            "labels": [
+              "bug",
+              "board"
+            ],
+            "createdDays": 95,
+            "updatedDays": 43,
+            "comments": 4,
+            "author": "jonas",
+            "authorRole": "contributor",
+            "labelledByTeam": true,
+            "last": {
+              "author": "jonas",
+              "role": "contributor",
+              "days": 43,
+              "text": "Still happens on 0.9.8 with two hosts; the second one's cards jump to Running for a second."
+            }
+          }
+        ]
+      }
+    },
+    {
+      "name": "api-gateway",
+      "forge": "github",
+      "host": "github.com",
+      "path": "demo/api-gateway",
+      "files": {
+        "internal/db/pool.go": "package db\n\nimport (\n\t\"context\"\n\t\"database/sql\"\n)\n\n// Pool hands out connections to the gateway's handlers.\ntype Pool struct {\n\tdb   *sql.DB\n\tsize int\n}\n\n// TODO: make the pool size configurable (GATEWAY_POOL_SIZE)\nconst defaultSize = 16\n\nfunc (p *Pool) Get(ctx context.Context) (*sql.Conn, error) {\n\t// FIXME: connections leak when the context is cancelled mid-dial\n\treturn p.db.Conn(ctx)\n}\n\n// TODO: expose pool stats on /debug/vars\nfunc (p *Pool) Close() error {\n\treturn p.db.Close()\n}\n",
+        "internal/auth/refresh.go": "package auth\n\nimport \"time\"\n\nfunc (s *Store) Refresh(token string) (string, error) {\n\t// FIXME: refresh tokens race when two requests expire at the same time\n\tt, err := s.lookup(token)\n\tif err != nil {\n\t\treturn \"\", err\n\t}\n\treturn s.issue(t.User, time.Now().Add(s.ttl))\n}\n"
+      },
+      "untouchedDays": {
+        "internal/db/pool.go": 125
+      },
+      "scan": {
+        "me": "demo"
+      }
+    },
+    {
+      "name": "marketing-site",
+      "forge": "github",
+      "host": "github.com",
+      "path": "demo/marketing-site",
+      "files": {
+        "src/pages/index.astro": "---\nimport Hero from \"../components/Hero.tsx\";\n---\n\n<Hero />\n"
+      },
+      "scan": {
+        "me": "demo",
+        "issues": [
+          {
+            "number": 41,
+            "title": "Pricing page: annual toggle",
+            "reason": "welcome",
+            "label": "good first issue",
+            "labels": [
+              "good first issue"
+            ],
+            "assignees": [
+              "mira"
+            ],
+            "createdDays": 20,
+            "updatedDays": 3,
+            "comments": 1
+          },
+          {
+            "number": 44,
+            "title": "Hero video stutters on Safari",
+            "reason": "quiet",
+            "labels": [
+              "bug"
+            ],
+            "linked": true,
+            "createdDays": 70,
+            "updatedDays": 40,
+            "comments": 2
+          }
+        ]
+      }
+    },
+    {
+      "name": "infra",
+      "forge": "github",
+      "host": "github.com",
+      "path": "demo/infra",
+      "files": {
+        "ansible/roles/herdr/tasks/main.yml": "- name: Install herdr\n  ansible.builtin.get_url:\n    url: \"https://herdr.dev/releases/{{ herdr_version }}/herdr-linux-amd64\"\n    dest: /usr/local/bin/herdr\n    mode: \"0755\"\n  # TODO: verify the release checksum before installing\n\n- name: herdr config\n  ansible.builtin.template:\n    src: config.toml.j2\n    dest: \"{{ herdr_home }}/config.toml\"\n  # HACK: herdr reads its config only at start; restart it by hand after changes\n"
+      },
+      "scan": {
+        "me": "demo",
+        "ci": {
+          "branch": "main",
+          "sha": "9e1f2a3b7c4d5e6f8091a2b3c4d5e6f708192a3b",
+          "headline": "ci: cache bun installs between jobs",
+          "hours": 3,
+          "total": 6,
+          "failing": [
+            {
+              "name": "release (macos-14)",
+              "workflow": "Release",
+              "url": "https://github.com/demo/infra/actions/runs/882/job/3107"
+            }
+          ]
+        }
+      }
+    },
+    {
+      "name": "herdr-web",
+      "forge": "github",
+      "host": "github.com",
+      "path": "demo/herdr-web",
+      "scan": {
+        "me": "demo"
+      }
+    },
+    {
+      "name": "omp-plugins",
+      "forge": "gitlab",
+      "host": "gitlab.com",
+      "path": "demo/tools/omp-plugins",
+      "files": {
+        "src/jira.ts": "import type { Todo } from \"./types\";\n\nconst PAGE = 50;\n\nexport async function syncTodos(client: JiraClient, todos: Todo[]): Promise<void> {\n  const schema = client.schema();\n  // FIXME: custom fields are dropped when the schema loads after the field map is built\n  const fields = fieldMap(schema);\n  // TODO: page through more than 50 issues\n  const issues = await client.search({ maxResults: PAGE });\n  for (const todo of todos) {\n    const issue = issues.find((i) => i.key === todo.ref);\n    if (!issue) continue;\n    // TODO: retry on 429 with the Retry-After header\n    await client.update(issue.key, fields(todo));\n  }\n}\n"
+      },
+      "scan": {
+        "me": "demo"
+      }
+    },
+    {
+      "name": "untrusted-fork",
+      "forge": "github",
+      "host": "github.com",
+      "path": "stranger/untrusted-fork",
+      "files": {
+        "src/index.ts": "export function parse(input: string): string[] {\n  // FIXME: crashes on empty input\n  return input.split(\",\").map((s) => s.trim());\n}\n"
+      },
+      "error": {
+        "code": "gh_error",
+        "message": "GitHub does not show stranger/untrusted-fork to gh's sign-in",
+        "hint": "Issues and pull requests are read with the account gh is signed in with on this host."
+      }
+    }
+  ]
+}

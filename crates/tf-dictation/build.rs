@@ -1,10 +1,13 @@
 //! Links the speech engine (feature `engine`): the sherpa-onnx C API with onnxruntime, as the
 //! prebuilt libraries sherpa-onnx publishes for its v2.0.1 release, pinned by sha256. Desktop
-//! targets link them statically into the app. Android links the shared libraries, which an APK
-//! would have to carry next to the app's own library (`DEP_TF_DICTATION_ENGINE_LIB_DIR` names
-//! their directory); the Android app doesn't build this crate (it keeps the system speech
-//! recognizer). Also fetches the Silero voice activity model (630 KB, MIT), which the crate
-//! embeds (`OUT_DIR/silero_vad.onnx`).
+//! targets link them statically into the app. Android gets the shared libraries, which are not
+//! linked at all: the app opens them at the first use (`dlopen`, src/sys.rs), so a phone where they
+//! can't load still starts it. The APK carries them next to the app's own library: the app's build
+//! script copies the libraries `android-engine.sha256` pins (arm64-v8a, from the pinned archive)
+//! from `DEP_TF_DICTATION_ENGINE_LIB_DIR` (`…_LIBS`: `<name>=<sha256>` each), and every build checks
+//! them against those pins, the extracted copy in the cache too (which `.complete` alone would
+//! vouch for). Also fetches the Silero voice activity model (630 KB, MIT), which the crate embeds
+//! (`OUT_DIR/silero_vad.onnx`).
 //!
 //! Downloads (`curl`) go to a cache keyed by sha256, `$TF_NATIVE_CACHE` (default
 //! `<repo>/target/native-cache`), so every build dir (target/shared, target/release-*, the Linux
@@ -27,7 +30,17 @@ use std::{
 
 use sha2::{Digest, Sha256};
 
+/// The pinned sherpa-onnx release (its archives' names say it too); the Android app reports it as
+/// the engine's version without opening the library (`TF_SHERPA_ONNX_VERSION`).
+const VERSION: &str = "2.0.1";
 const RELEASE: &str = "https://github.com/k2-fsa/sherpa-onnx/releases/download/v2.0.1";
+
+/// What an APK carries for the engine (Android), `sha256sum` lines: the C API, which needs
+/// onnxruntime. Both need only the system's libc, libm, libdl, liblog and libandroid (no
+/// `libc++_shared.so`: libc++ is linked into each), and their LOAD segments are 16 KB aligned
+/// (`p_align` 0x4000, docs/build.md §10.5). `scripts/build-android.sh` and `scripts/release.sh`
+/// check the APK's copies against the same file.
+const SHARED_LIBS: &str = "android-engine.sha256";
 
 const VAD_URL: &str = "https://github.com/k2-fsa/sherpa-onnx/releases/download/asr-models/silero_vad.onnx";
 const VAD_SHA256: &str = "9e2449e1087496d8d4caba907f23e0bd3f78d91fa552479bb9c23ac09cbb1fd6";
@@ -98,6 +111,7 @@ fn main() {
     println!("cargo:rerun-if-changed=build.rs");
     println!("cargo:rerun-if-env-changed=TF_DICTATION_LIB_DIR");
     println!("cargo:rerun-if-env-changed=TF_NATIVE_CACHE");
+    println!("cargo:rustc-env=TF_SHERPA_ONNX_VERSION={VERSION}");
     if env::var_os("CARGO_FEATURE_ENGINE").is_none() {
         return;
     }
@@ -125,14 +139,32 @@ fn main() {
             if pre.shared { root.join("jniLibs").join(android_abi(&arch)) } else { find_lib_dir(&root) }
         }
     };
-    println!("cargo:rustc-link-search=native={}", lib_dir.display());
-    // For dependents' build scripts (`DEP_TF_DICTATION_ENGINE_LIB_DIR`: the shared libraries an
-    // Android APK would carry).
+    // For dependents' build scripts (`DEP_TF_DICTATION_ENGINE_LIB_DIR`, `…_LIBS`: the shared
+    // libraries an Android APK carries).
     println!("cargo:lib_dir={}", lib_dir.display());
     if pre.shared {
-        println!("cargo:rustc-link-lib=dylib=sherpa-onnx-c-api");
+        // Opened at run time, never linked: no `rustc-link-lib`, so the app's library doesn't
+        // need them to load (`NEEDED`). Each must be the pinned build, whatever the cache holds.
+        println!("cargo:rerun-if-changed={SHARED_LIBS}");
+        let pins = fs::read_to_string(SHARED_LIBS).unwrap_or_else(|e| panic!("tf-dictation: read {SHARED_LIBS}: {e}"));
+        let mut libs = Vec::new();
+        for line in pins.lines().filter(|l| !l.trim().is_empty()) {
+            let Some((sha256, name)) = line.split_once("  ") else { panic!("tf-dictation: {SHARED_LIBS}: not a sha256sum line: {line}") };
+            let path = lib_dir.join(name);
+            let got = sha256_file(&path).unwrap_or_else(|| panic!("tf-dictation: {} is missing: the engine's Android libraries are incomplete", path.display()));
+            let fix = if env::var_os("TF_DICTATION_LIB_DIR").is_some() {
+                "point TF_DICTATION_LIB_DIR at the pinned build".to_string()
+            } else {
+                format!("delete {} to fetch it again", lib_dir.display())
+            };
+            assert!(got == sha256, "tf-dictation: {} has sha256 {got}, {SHARED_LIBS} pins {sha256}: {fix}", path.display());
+            println!("cargo:rerun-if-changed={}", path.display());
+            libs.push(format!("{name}={sha256}"));
+        }
+        println!("cargo:libs={}", libs.join(" "));
         return;
     }
+    println!("cargo:rustc-link-search=native={}", lib_dir.display());
     // Not bundled into the rlib (onnxruntime alone is > 100 MB): the final link finds them on the
     // search path above.
     for lib in STATIC_LIBS {

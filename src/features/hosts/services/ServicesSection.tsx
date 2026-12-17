@@ -3,7 +3,7 @@ import { type ReactNode, useEffect, useState } from "react";
 import { agentKey, core, navigate, toApiError, useAgent } from "@/core";
 import type { Service, ServiceList, ServiceLogs, ServiceScope } from "@/core/gen";
 import { Badge, Button, cn, Elapsed, EmptyState, formatAge, formatElapsed, Spinner, toast, useNow, useWindowActive } from "@/design";
-import { PreviewButton } from "@/features/preview";
+import { PreviewButton, remoteHostOf } from "@/features/preview";
 import { actionsOf, commandCounts, groupsSummary, isLive, ompServices, scopeTitle, serviceRef, sessionProcesses, shownCommands, type UnitGroup, waitingFor } from "./servicesModel";
 
 /** The Services list re-reads `omp ps` every 5 s while open (hostd shares one run per 2 s). */
@@ -173,7 +173,7 @@ function ServiceRow({ hostId, scope, service: s, onChanged }: { hostId: string; 
           </button>
         )}
         <span className="ml-auto flex flex-wrap items-center gap-1">
-          {live && s.ports.map((port) => <PreviewButton key={port} hostId={hostId} port={port} />)}
+          {live && s.ports.map((port) => <PreviewButton key={port} hostId={hostId} port={port} remoteHost={remoteHostOf(s, port)} />)}
           {can.logs && (
             <Button size="sm" variant="ghost" icon={<FileText />} onClick={() => (logs ? setLogs(undefined) : void readLogs())} aria-label={`Logs of ${s.name}`}>
               Logs

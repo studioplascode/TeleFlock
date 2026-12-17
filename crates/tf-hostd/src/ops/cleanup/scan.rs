@@ -65,6 +65,7 @@ use tokio_util::sync::CancellationToken;
 
 use super::cache::{self, PrMemo, SizeMemo};
 use super::prs::{self, Lookup};
+use super::rebuild::{self, FolderMemo, Measured, PrunedFolder, PrunedMemo, RebuildMemo};
 use super::schedule::{EVERY, paced};
 use super::sessions::{self, MainFacts, WorkedIn};
 use super::signals::{self, FileStamp, RepoMemo, RepoStamp, STATUS_MAX_AGE, Signals, StatusDue, StatusMemo, age, file_stamp};
@@ -147,6 +148,10 @@ struct Inner {
     statuses: HashMap<String, StatusMemo>,
     /// Repository root → its linked worktrees.
     repos: HashMap<String, RepoMemo>,
+    /// Worktree path → its rebuildable folders (`rebuild.rs`).
+    rebuild: HashMap<String, RebuildMemo>,
+    /// Worktree path → what its last prune deleted that is still gone.
+    pruned: HashMap<String, PrunedMemo>,
     /// Folder → its repository root, as probed then.
     probes: HashMap<PathBuf, (Instant, Option<PathBuf>)>,
     /// Repository root → why its pull requests are unknown.
@@ -185,6 +190,7 @@ fn empty_report() -> CleanupReport {
         background: None,
         stats: None,
         delete_all: false,
+        prune: false,
     }
 }
 
@@ -275,6 +281,8 @@ impl Scanner {
         r.stats = g.stats.clone();
         // `cleanup.plan` and `cleanup.remove {discard}` (a group's Delete all).
         r.delete_all = true;
+        // `cleanup.prunePlan`, `cleanup.prune` and `cleanup.pruneStatus`: rebuildable folders.
+        r.prune = true;
         r
     }
 
@@ -323,6 +331,10 @@ impl Scanner {
 pub async fn report(ctx: &Ctx, p: &CleanupScanParams) -> CleanupReport {
     let sc = scanner(&ctx.herdr_session);
     restore(&ctx.paths.home, &ctx.herdr_session, &sc).await;
+    // A peek (the board's low-disk notice): the report as it is; nothing starts, nothing is taken over.
+    if p.peek {
+        return sc.answer();
+    }
     let mut rx = sc.tick.subscribe();
     let ask = sc.ask(p, now_ms());
     // A fresh report is answered at once, unless a scan the page follows runs (its follow-up asks
@@ -353,6 +365,7 @@ pub(crate) async fn restore(home: &Path, session: &str, sc: &Scanner) {
     g.restored = true;
     if let Some(kept) = cache::claim(session) {
         (g.sizes, g.prs, g.statuses, g.repos) = (kept.sizes, kept.prs, kept.statuses, kept.repos);
+        (g.rebuild, g.pruned) = (kept.rebuild, kept.pruned);
         if g.report.is_none() {
             g.report = kept.report.map(|r| CleanupReport { scanning: false, background: None, stats: None, ..r });
         }
@@ -406,8 +419,8 @@ fn evict(session: &str, gone: impl Fn(&str, &CleanupWorktree) -> bool) {
 }
 
 /// Puts a worktree's fresh row (`recheck`) into the last report: what git and the board say now,
-/// with what only a scan learns (size, pull request, owner, an agent's last use) kept from the row
-/// it replaces.
+/// with what only a scan learns (size, rebuildable folders and the last prune, pull request, owner,
+/// an agent's last use) kept from the row it replaces.
 fn refresh_row(sc: &Scanner, root: &Path, mut w: CleanupWorktree) {
     {
         let mut g = sc.inner.lock().unwrap();
@@ -418,6 +431,7 @@ fn refresh_row(sc: &Scanner, root: &Path, mut w: CleanupWorktree) {
             Some(old) => {
                 if !w.missing {
                     (w.size, w.size_partial) = (old.size, old.size_partial);
+                    (w.rebuildable, w.pruned) = (old.rebuildable.clone(), old.pruned.clone());
                 }
                 if (old.branch.as_deref(), old.head.as_deref()) == (w.branch.as_deref(), w.head.as_deref()) {
                     (w.pr, w.pr_checked_at, w.pr_error) = (old.pr.clone(), old.pr_checked_at, old.pr_error.clone());
@@ -574,6 +588,12 @@ struct Counters {
     prs_kept: AtomicU32,
     session_files: AtomicU32,
     session_bytes: AtomicU64,
+    /// Worktrees whose rebuildable folders were found again (their tree changed, or a recheck was
+    /// due), whose were kept, and those left for a later scan (its budget was spent); folders measured.
+    rebuild_checks: AtomicU32,
+    rebuild_kept: AtomicU32,
+    rebuild_deferred: AtomicU32,
+    rebuild_walks: AtomicU32,
 }
 
 fn add(a: &AtomicU32, n: u32) {
@@ -717,8 +737,12 @@ async fn scan(ctx: Arc<Ctx>, sc: Arc<Scanner>, run: Run) {
     };
     publish(&sc, &repos, &extra, false);
     let first_ms = started.elapsed().as_millis() as u64;
-    let budget = (!refresh).then_some((SIZE_BUDGET, SIZE_BUDGET_TIME));
-    fill_within(&sc, &mut repos, &extra, size_jobs, pr_jobs, &n, &run, budget).await;
+    // One budget for the sizes, then the rebuildable folders (a Rescan: none).
+    let spend = Spend::new((!refresh).then_some((SIZE_BUDGET, SIZE_BUDGET_TIME)));
+    fill_within(&sc, &mut repos, &extra, size_jobs, pr_jobs, &n, &run, &spend).await;
+    // Rebuildable folders of the worktrees no agent is in, from the trees just checked, within what
+    // the sizes left of the budget.
+    fill_rebuildable(&sc, &mut repos, &extra, &n, &run, refresh, &spend).await;
     let cancelled = run.cancel.is_cancelled();
     publish(&sc, &repos, &extra, !cancelled);
     tracing::info!(session = %ctx.herdr_session, repos = repos.len(), owners = extra.owners.len(), sessions_pending = extra.pending, git_ms, sessions_ms, first_ms, "cleanup scan facts");
@@ -761,6 +785,7 @@ fn finish(ctx: &Ctx, sc: &Scanner, run: &Run, n: &Counters, started: Instant, ca
         size_walks = stats.size_walks, size_checks = stats.size_checks, sizes_kept = stats.sizes_kept, sizes_deferred = stats.sizes_deferred,
         dir_stats = stats.dir_stats, dir_reads = stats.dir_reads, dir_entries = stats.dir_entries,
         pr_lookups = stats.pr_lookups, prs_kept = stats.prs_kept, session_files = stats.session_files, session_bytes = stats.session_bytes,
+        rebuild_checks = get(&n.rebuild_checks), rebuild_kept = get(&n.rebuild_kept), rebuild_deferred = get(&n.rebuild_deferred), rebuild_walks = get(&n.rebuild_walks),
         ms = stats.ms, "cleanup scan"
     );
     sc.inner.lock().unwrap().stats = Some(stats);
@@ -798,6 +823,7 @@ fn publish(sc: &Scanner, repos: &[CleanupRepo], extra: &Extra, done: bool) {
             background: None,
             stats: None,
             delete_all: false,
+            prune: false,
         });
     }
     sc.tick.send_modify(|t| *t += 1);
@@ -888,6 +914,8 @@ fn plan(g: &Inner, repos: &mut [CleanupRepo], gitlab: &HashSet<String>, refresh:
                 if let Some(m) = cached {
                     (w.size, w.size_partial) = (Some(m.bytes), m.partial);
                 }
+                w.rebuildable = g.rebuild.get(&w.path).and_then(RebuildMemo::wire);
+                w.pruned = g.pruned.get(&w.path).and_then(PrunedMemo::wire);
                 let work = match (size_due(cached, refresh, now), cached) {
                     (SizeDue::No, _) => None,
                     (SizeDue::Check, Some(m)) => Some(match &m.tree {
@@ -995,34 +1023,48 @@ enum Filled {
     Pr(PrJob, Lookup),
 }
 
-/// Measures and looks up what is due, publishing as results arrive. Sizes take turns within
-/// `budget` (folders looked at plus entries listed, and time: [`SIZE_BUDGET`] for a scan nobody
-/// asked for, none for a Rescan); the jobs left are counted as deferred.
+/// A scan's budget for the disk (folders looked at plus entries listed, and time:
+/// [`SIZE_BUDGET`] for a scan nobody asked for, none for a Rescan): the sizes spend it first, then
+/// the rebuildable folders.
+#[derive(Clone)]
+struct Spend {
+    limit: Option<(u64, Duration)>,
+    spent: Arc<AtomicU64>,
+    started: Instant,
+}
+
+impl Spend {
+    fn new(limit: Option<(u64, Duration)>) -> Spend {
+        Spend { limit, spent: Arc::new(AtomicU64::new(0)), started: Instant::now() }
+    }
+
+    /// The budget is spent.
+    fn out(&self) -> bool {
+        self.limit.is_some_and(|(units, time)| self.spent.load(Ordering::Relaxed) >= units || self.started.elapsed() >= time)
+    }
+
+    /// When its time is up, at the latest (a Rescan: a minute from now).
+    fn until(&self) -> Instant {
+        self.limit.map_or_else(|| Instant::now() + Duration::from_secs(60), |(_, time)| self.started + time)
+    }
+}
+
+/// Measures and looks up what is due, publishing as results arrive. Sizes take turns within the
+/// scan's budget (`spend`); the jobs left are counted as deferred.
 #[allow(clippy::too_many_arguments)]
-async fn fill_within(
-    sc: &Arc<Scanner>,
-    repos: &mut [CleanupRepo],
-    extra: &Extra,
-    sizes: Vec<SizeJob>,
-    pr_jobs: Vec<PrJob>,
-    n: &Arc<Counters>,
-    run: &Run,
-    budget: Option<(u64, Duration)>,
-) {
+async fn fill_within(sc: &Arc<Scanner>, repos: &mut [CleanupRepo], extra: &Extra, sizes: Vec<SizeJob>, pr_jobs: Vec<PrJob>, n: &Arc<Counters>, run: &Run, spend: &Spend) {
     let size_slots = Arc::new(Semaphore::new(SIZE_PARALLEL));
     let pr_slots = Arc::new(Semaphore::new(PR_PARALLEL));
-    let spent = Arc::new(AtomicU64::new(0));
-    let started = Instant::now();
     let mut set: tokio::task::JoinSet<Option<Filled>> = tokio::task::JoinSet::new();
     for job in sizes {
-        let (slots, n, spent, cancel, flag) = (size_slots.clone(), n.clone(), spent.clone(), run.cancel.clone(), run.low.clone());
+        let (slots, n, spend, cancel, flag) = (size_slots.clone(), n.clone(), spend.clone(), run.cancel.clone(), run.low.clone());
         set.spawn(low::scope(flag, async move {
             let _slot = slots.acquire_owned().await;
-            let spent_all = budget.is_some_and(|(units, time)| spent.load(Ordering::Relaxed) >= units || started.elapsed() >= time);
-            if cancel.is_cancelled() || spent_all {
+            if cancel.is_cancelled() || spend.out() {
                 add(&n.sizes_deferred, 1);
                 return None;
             }
+            let spent = &spend.spent;
             spent.fetch_add(job.cost, Ordering::Relaxed);
             let key = job.path.display().to_string();
             let checked = matches!(job.work, SizeWork::Check(_) | SizeWork::Fingerprint(_));
@@ -1125,6 +1167,281 @@ fn remember(
     g.prs.insert(job.key, memo);
 }
 
+// ───────────────────────────── rebuildable folders ─────────────────────────────
+
+/// A worktree whose rebuildable folders are found again: its tree changed since, or git's word on
+/// them or a measurement is due.
+struct RebuildJob {
+    at: At,
+    key: String,
+    /// Its folders as the size scan keeps them; `None` when it keeps none (a size walk past its
+    /// budget, a tree over 250 000 folders): its folders are walked for them.
+    tree: Option<Blob>,
+    /// The tree's fingerprint (`SizeMemo.fingerprint`).
+    fingerprint: Fingerprint,
+    old: Option<RebuildMemo>,
+    /// When git last said what it ignores: the oldest go first.
+    since: Millis,
+}
+
+/// What a worktree's rebuildable folders need: nothing while its tree held since they were found,
+/// git said what it ignores within [`STATUS_MAX_AGE`] (an ignore rule edited in place moves no
+/// folder) and every one was measured within [`SIZE_WALKED_FOR`] (a store linking files into it
+/// may have let go of them).
+fn rebuild_due(m: Option<&RebuildMemo>, tree: Fingerprint, refresh: bool, now: Millis) -> bool {
+    match m {
+        None => true,
+        Some(m) => {
+            refresh
+                || m.tree != tree
+                || age(m.ignored_at, now) >= paced(STATUS_MAX_AGE)
+                || m.folders.iter().filter(|f| f.ignored && !f.checkout).any(|f| f.measured.is_none_or(|x| x.partial) || age(f.measured_at, now) >= paced(SIZE_WALKED_FOR))
+        }
+    }
+}
+
+/// The rebuildable folders of the worktrees no agent is in (`rebuild.rs`), from their trees: none
+/// read from the disk while a tree held since; else found in it (a worktree whose tree is not
+/// kept: by a walk of its folders), asked of git, and measured where a folder's own stamps moved,
+/// within what the sizes left of the scan's budget (`spend`; a Rescan: none), looked at between
+/// folders. What a prune deleted stops being named once its folder is back.
+#[allow(clippy::too_many_arguments)]
+async fn fill_rebuildable(sc: &Arc<Scanner>, repos: &mut [CleanupRepo], extra: &Extra, n: &Arc<Counters>, run: &Run, refresh: bool, spend: &Spend) {
+    let now = now_ms();
+    let mut jobs = Vec::new();
+    {
+        let mut g = sc.inner.lock().unwrap();
+        for (ri, repo) in repos.iter().enumerate() {
+            for (wi, w) in repo.worktrees.iter().enumerate() {
+                if w.missing {
+                    continue;
+                }
+                if let Some(p) = g.pruned.get_mut(&w.path) {
+                    p.seen_at = now;
+                }
+                if w.agents > 0 || w.busy {
+                    continue;
+                }
+                let Some((tree, fingerprint)) = g.sizes.get(&w.path).map(|s| (s.tree.clone(), s.fingerprint)) else { continue };
+                let old = g.rebuild.get(&w.path);
+                if !rebuild_due(old, fingerprint, refresh, now) {
+                    add(&n.rebuild_kept, 1);
+                    continue;
+                }
+                jobs.push(RebuildJob { at: (ri, wi), key: w.path.clone(), tree, fingerprint, since: old.map_or(0, |m| m.ignored_at), old: old.cloned() });
+            }
+        }
+    }
+    jobs.sort_by_key(|j| j.since);
+    let slots = Arc::new(Semaphore::new(SIZE_PARALLEL));
+    let mut set: tokio::task::JoinSet<Option<(At, String, RebuildMemo)>> = tokio::task::JoinSet::new();
+    for job in jobs {
+        let (slots, n, spend, cancel, flag) = (slots.clone(), n.clone(), spend.clone(), run.cancel.clone(), run.low.clone());
+        set.spawn(low::scope(flag, async move {
+            let _slot = slots.acquire_owned().await;
+            if cancel.is_cancelled() || spend.out() {
+                add(&n.rebuild_deferred, 1);
+                return None;
+            }
+            add(&n.rebuild_checks, 1);
+            let (at, key) = (job.at, job.key.clone());
+            let memo = rebuild_job(job, &n, &spend, &cancel).await?;
+            Some((at, key, memo))
+        }));
+    }
+    while let Some(r) = set.join_next().await {
+        let Ok(Some(((ri, wi), key, memo))) = r else { continue };
+        {
+            let mut g = sc.inner.lock().unwrap();
+            let present: HashSet<&str> = memo.folders.iter().map(|f| f.path.as_str()).collect();
+            if let Some(p) = g.pruned.get_mut(&key) {
+                p.without_back(&present);
+            }
+            g.pruned.retain(|_, p| !p.folders.is_empty());
+            let w = &mut repos[ri].worktrees[wi];
+            w.rebuildable = memo.wire();
+            w.pruned = g.pruned.get(&key).and_then(PrunedMemo::wire);
+            g.rebuild.insert(key, memo);
+        }
+        publish(sc, repos, extra, false);
+    }
+}
+
+/// One worktree's rebuildable folders (`job`): found in its tree (one whose tree is not kept: by a
+/// walk of its folders now, within the scan's time, at its priority), asked of git (one `git
+/// ls-files`), and each one git ignores whole measured unless its own folders' stamps held since
+/// its last measurement, until the scan's budget is spent or it is stopped (a Rescan): the folders
+/// left keep what was known of them and the worktree is due again. `None` when git can't tell now
+/// (the memo stays as it was).
+async fn rebuild_job(job: RebuildJob, n: &Counters, spend: &Spend, cancel: &CancellationToken) -> Option<RebuildMemo> {
+    let path = PathBuf::from(&job.key);
+    // What a prune set aside in it, as its ledger lists it: never looked into.
+    let aside: Vec<String> = super::prune::aside_in(&path).iter().map(super::aside::Tomb::rel).collect();
+    // Each folder with its stamps' fingerprint when the tree says it.
+    let found: Vec<(String, u64, Option<Fingerprint>)> = match job.tree {
+        Some(blob) => {
+            let mut found = low::blocking_if_low(move || DirTree::decode(&blob.0).map(|t| t.find(rebuild::is_name, &aside)).unwrap_or_default()).await?;
+            // The biggest by the tree's own counts, when a worktree has more than a plan takes.
+            found.sort_by_key(|f| Reverse(f.bytes));
+            found.into_iter().filter_map(|f| Some((f.rel.to_str()?.replace('\\', "/"), f.ino, Some(f.fingerprint)))).collect()
+        }
+        None => {
+            let (at, until) = (path.clone(), spend.until());
+            let (found, touched) = low::blocking_if_low(move || {
+                let mut touched = Touched::default();
+                (rebuild::find_now(&at, until, &mut touched, &aside), touched)
+            })
+            .await?;
+            n.touched(&touched);
+            spend.spent.fetch_add(touched.stats + touched.entries, Ordering::Relaxed);
+            found.candidates.into_iter().map(|c| (c.rel, c.ino, None)).collect()
+        }
+    };
+    let rels: Vec<(String, u64, Option<Fingerprint>)> = found.into_iter().take(rebuild::MAX_FOLDERS).collect();
+    let names: Vec<String> = rels.iter().map(|(r, _, _)| r.clone()).collect();
+    let whole = if names.is_empty() {
+        HashSet::new()
+    } else {
+        add(&n.git_calls, 1);
+        match rebuild::ignored(&path, &names).await {
+            Ok((whole, _)) => whole,
+            Err(e) => {
+                tracing::debug!(worktree = %job.key, "cleanup: rebuildable folders unknown: {}", e.message);
+                return None;
+            }
+        }
+    };
+    let now = now_ms();
+    let old = job.old.unwrap_or_default();
+    let mut folders = Vec::new();
+    let mut complete = true;
+    for (rel, ino, fingerprint) in rels {
+        let ignored = whole.contains(&rel);
+        let kept = old.folders.iter().find(|o| o.path == rel && o.ino == ino);
+        if !ignored {
+            folders.push(FolderMemo { path: rel, ino, fingerprint: fingerprint.unwrap_or_default(), ignored: false, ..Default::default() });
+            continue;
+        }
+        // The budget spent, or a Rescan: the rest waits for the next scan as it was known.
+        if !complete || cancel.is_cancelled() || spend.out() {
+            complete = false;
+            folders.push(kept.map_or_else(|| FolderMemo { path: rel, ino, ignored: true, ..Default::default() }, |o| FolderMemo { ignored: true, ..o.clone() }));
+            continue;
+        }
+        let recent = kept.filter(|o| o.measured.is_some_and(|m| !m.partial) && age(o.measured_at, now) < paced(SIZE_WALKED_FOR));
+        // Its measurement holds while its folders' stamps held since (without a tree: read now).
+        let now_fingerprint = match (recent, fingerprint) {
+            (Some(_), None) => {
+                let dir = path.join(&rel);
+                let (fp, touched) = low::blocking_if_low(move || {
+                    let mut touched = Touched::default();
+                    (size::fingerprint(&dir, rebuild::budget(), &mut touched), touched)
+                })
+                .await?;
+                n.touched(&touched);
+                spend.spent.fetch_add(touched.stats + touched.entries, Ordering::Relaxed);
+                fp
+            }
+            (_, fp) => fp,
+        };
+        if let Some(o) = recent.filter(|o| now_fingerprint == Some(o.fingerprint)) {
+            folders.push(FolderMemo { ignored: true, ..o.clone() });
+            continue;
+        }
+        let (dir, top) = (path.join(&rel), path.clone());
+        let name = rel.rsplit('/').next().unwrap_or(&rel).to_string();
+        let measured = low::blocking_if_low(move || {
+            let mut touched = Touched::default();
+            let m = rebuild::measure(&dir, rebuild::budget(), &mut touched);
+            let hint = rebuild::rebuild_hint(&top, dir.parent().unwrap_or(&top), &name);
+            (m, hint, touched)
+        })
+        .await;
+        let Some((m, hint, touched)) = measured else { return None };
+        n.touched(&touched);
+        spend.spent.fetch_add(touched.stats + touched.entries, Ordering::Relaxed);
+        add(&n.rebuild_walks, 1);
+        let walked = m.as_ref().ok().map(|(_, fp)| *fp);
+        folders.push(FolderMemo {
+            path: rel,
+            ino,
+            fingerprint: fingerprint.or(walked).unwrap_or_default(),
+            ignored: true,
+            checkout: m.is_err(),
+            rebuild: hint,
+            measured: m.ok().map(|(m, _)| m),
+            measured_at: now,
+        });
+    }
+    // Cut short: due again at the next scan (its folders measured since are kept then).
+    Some(RebuildMemo { tree: if complete { job.fingerprint } else { Fingerprint::default() }, ignored_at: now, folders })
+}
+
+/// What the scans know of the worktree at `path`'s rebuildable folders (herdr session `session`).
+pub(crate) fn rebuild_memo(session: &str, path: &str) -> Option<RebuildMemo> {
+    scanner(session).inner.lock().unwrap().rebuild.get(path).cloned()
+}
+
+/// What makes the worktree at `path`'s folder `rel` again, as the scans found it.
+pub(crate) fn rebuild_of(session: &str, path: &str, rel: &str) -> Option<String> {
+    scanner(session).inner.lock().unwrap().rebuild.get(path)?.folders.iter().find(|f| f.path == rel)?.rebuild.clone()
+}
+
+/// A plan's measurement of a folder the scans found (same folder, `ino`), kept for the next with
+/// the fingerprint of its folders it was taken at; a checkout found in it (`Err`) makes it count
+/// no more.
+pub(crate) fn remember_measured(session: &str, path: &str, rel: &str, ino: u64, m: &Result<(Measured, Fingerprint), String>) {
+    let sc = scanner(session);
+    let mut g = sc.inner.lock().unwrap();
+    if let Some(f) = g.rebuild.get_mut(path).and_then(|r| r.folders.iter_mut().find(|f| f.path == rel && f.ino == ino)) {
+        match m {
+            Ok((m, fingerprint)) => (f.measured, f.fingerprint, f.checkout) = (Some(*m), *fingerprint, false),
+            Err(_) => (f.measured, f.checkout) = (None, true),
+        }
+        f.measured_at = now_ms();
+    }
+}
+
+/// After a prune deleted `pruned` (`gone`: their paths) in the worktree at `path` of the repository
+/// at `root`: its row says what was pruned and what makes it again (added to an earlier prune's
+/// folders still gone), no longer counts them as rebuildable, and its size drops by what they
+/// freed until the next scan checks its tree (due now) and finds its folders again. The cache file
+/// is saved soon (`cache::scanned`), so the row's note outlives a restart of tf-hostd.
+pub(crate) fn after_prune(session: &str, root: &Path, path: &str, pruned: Vec<PrunedFolder>, gone: &HashSet<String>) {
+    let sc = scanner(session);
+    {
+        let mut g = sc.inner.lock().unwrap();
+        let now = now_ms();
+        let freed: u64 = pruned.iter().map(|p| p.bytes).sum();
+        let note = g.pruned.entry(path.to_string()).or_default();
+        note.folders.retain(|f| !gone.contains(&f.path));
+        note.folders.extend(pruned);
+        (note.at, note.seen_at) = (now, now);
+        note.bytes = note.folders.iter().map(|f| f.bytes).sum();
+        let note = note.wire();
+        if let Some(m) = g.rebuild.get_mut(path) {
+            m.folders.retain(|f| !gone.contains(&f.path));
+            m.tree = Fingerprint::default();
+        }
+        let left = g.rebuild.get(path).and_then(RebuildMemo::wire);
+        if let Some(s) = g.sizes.get_mut(path) {
+            s.at = 0;
+        }
+        let row = g
+            .report
+            .as_mut()
+            .and_then(|r| r.repos.iter_mut().find(|r| same_path(Path::new(&r.root), root)))
+            .and_then(|r| r.worktrees.iter_mut().find(|w| w.path == path || same_path(Path::new(&w.path), Path::new(path))));
+        if let Some(w) = row {
+            w.pruned = note;
+            w.rebuildable = left;
+            w.size = w.size.map(|s| s.saturating_sub(freed));
+        }
+    }
+    sc.tick.send_modify(|t| *t += 1);
+    cache::scanned();
+}
+
 /// Every herdr session's memos and last report, for the cache file: of the scanners that took
 /// theirs from it (one that has not started since the daemon started leaves the file's as they are).
 pub(crate) fn facts() -> Vec<(String, cache::Facts)> {
@@ -1140,6 +1457,8 @@ pub(crate) fn facts() -> Vec<(String, cache::Facts)> {
                     statuses: g.statuses.clone(),
                     repos: g.repos.clone(),
                     report: g.report.clone().map(|r| CleanupReport { scanning: false, ..r }),
+                    rebuild: g.rebuild.clone(),
+                    pruned: g.pruned.clone(),
                 };
                 (s, facts)
             })
@@ -1153,6 +1472,7 @@ pub(crate) fn hold(session: &str, facts: cache::Facts) {
     let sc = scanner(session);
     let mut g = sc.inner.lock().unwrap();
     (g.restored, g.sizes, g.prs, g.statuses, g.repos, g.report) = (true, facts.sizes, facts.prs, facts.statuses, facts.repos, facts.report);
+    (g.rebuild, g.pruned) = (facts.rebuild, facts.pruned);
 }
 
 /// Test seam (`schedule.rs`): a scan that ended at `at` (wall clock) with an empty report.
@@ -1398,6 +1718,8 @@ async fn git_facts_with(
         automation_id: None,
         automation_kind: None,
         automation_in_use: false,
+        rebuildable: None,
+        pruned: None,
         path: rec.path,
         repo_root: Some(root.display().to_string()),
     };
@@ -1430,7 +1752,14 @@ async fn status(path: &Path) -> Status {
     ];
     match git::git(path, &args, STATUS_BUDGET).await {
         Ok(o) if o.ok() => {
-            let st = git::parse_status_v2(&o.stdout);
+            let mut st = git::parse_status_v2(&o.stdout);
+            // A folder a prune set aside, as its ledger lists it in this worktree and still that
+            // folder, is no change of the user's: only that untracked folder itself, never a
+            // tracked, staged or unmerged entry, and never by its name alone.
+            let aside = super::prune::aside_in(path);
+            if !aside.is_empty() {
+                st.entries.retain(|e| !(matches!(e.status, tf_proto::FileStatus::Untracked) && aside.iter().any(|t| t.is_at(e.path.trim_end_matches('/')))));
+            }
             Status {
                 dirty: Some(st.entries.len() as u32),
                 unpushed: st.upstream.is_some().then_some(st.ahead),
@@ -2017,6 +2346,8 @@ mod tests {
             automation_kind: None,
             automation_in_use: false,
             repo_root: None,
+            rebuildable: None,
+            pruned: None,
         }
     }
 
@@ -2493,6 +2824,86 @@ mod tests {
         assert_eq!(size_due(Some(&size_memo(1, now + 9 * 60 * min, now + 9 * 60 * min)), false, now), SizeDue::Walk, "stamped ahead of the clock (set back)");
     }
 
+    /// A worktree's rebuildable folders hold while its tree does; they are found again once a
+    /// folder anywhere in it came or went, git's word on them is 3 h old (an ignore rule edited in
+    /// place moves no folder), or a folder's measurement is 6 h old or partial; a Rescan finds
+    /// them again.
+    #[test]
+    fn rebuildable_folders_hold_while_the_tree_does() {
+        let now = 1_000 * 86_400_000;
+        let min = 60_000;
+        let tree = Fingerprint { dirs: 40, hash: 9 };
+        let folder = |measured_at: Millis, partial: bool| FolderMemo {
+            path: "target".into(),
+            ino: 7,
+            fingerprint: Fingerprint { dirs: 12, hash: 3 },
+            ignored: true,
+            checkout: false,
+            rebuild: Some("cargo build".into()),
+            measured: Some(Measured { bytes: 5 << 30, shared: 0, files: 900, partial }),
+            measured_at,
+        };
+        let memo = |ignored_at: Millis, f: FolderMemo| RebuildMemo { tree, ignored_at, folders: vec![f] };
+        let fresh = memo(now - 30 * min, folder(now - 30 * min, false));
+        assert!(rebuild_due(None, tree, false, now), "never found");
+        assert!(!rebuild_due(Some(&fresh), tree, false, now), "nothing moved");
+        assert!(rebuild_due(Some(&fresh), Fingerprint { dirs: 41, hash: 9 }, false, now), "a folder came");
+        assert!(rebuild_due(Some(&fresh), tree, true, now), "Rescan");
+        assert!(rebuild_due(Some(&memo(now - 4 * 60 * min, folder(now - 30 * min, false))), tree, false, now), "git's word is 3 h old");
+        assert!(rebuild_due(Some(&memo(now - 30 * min, folder(now - 7 * 60 * min, false))), tree, false, now), "measured 6 h ago");
+        assert!(rebuild_due(Some(&memo(now - 30 * min, folder(now - 30 * min, true))), tree, false, now), "a partial measurement");
+        let unignored = RebuildMemo { folders: vec![FolderMemo { ignored: false, measured: None, ..folder(0, false) }], ..fresh.clone() };
+        assert!(!rebuild_due(Some(&unignored), tree, false, now), "a folder git doesn't ignore is never measured");
+        assert_eq!(fresh.wire().map(|r| (r.bytes, r.folders.len(), r.at)), Some((5 << 30, 1, now - 30 * min)));
+        assert_eq!(unignored.wire(), None, "only what git ignores counts");
+    }
+
+    /// A worktree whose tree the size scan does not keep (a walk past its budget, a tree too big
+    /// to keep) still has its rebuildable folders found, by a walk of its folders, and held while
+    /// their stamps hold. With the scan's budget spent, or a Rescan stopping it, no folder is
+    /// measured: each keeps what was known of it and the worktree is due again.
+    #[tokio::test]
+    async fn rebuildable_folders_without_a_kept_tree_and_within_the_budget() {
+        let td = tempfile::tempdir().unwrap();
+        let r = td.path().join("r");
+        std::fs::create_dir_all(&r).unwrap();
+        sh(&r, &["init", "-q", "-b", "main"]);
+        std::fs::write(r.join(".gitignore"), "node_modules/\ntarget/\n").unwrap();
+        std::fs::write(r.join("Cargo.toml"), "[package]\n").unwrap();
+        for (dir, file) in [("target/debug", "x"), ("a/node_modules/p", "y.js"), ("b/node_modules/q", "z.js")] {
+            std::fs::create_dir_all(r.join(dir)).unwrap();
+            std::fs::write(r.join(dir).join(file), vec![b'x'; 9000]).unwrap();
+        }
+        sh(&r, &["add", ".gitignore", "Cargo.toml"]);
+        sh(&r, &["commit", "-q", "-m", "init"]);
+        let size = Fingerprint { dirs: 5, hash: 1 };
+        let job = |old: Option<RebuildMemo>| RebuildJob { at: (0, 0), key: r.display().to_string(), tree: None, fingerprint: size, old, since: 0 };
+        let go = CancellationToken::new;
+        let n = Counters::default();
+        let memo = rebuild_job(job(None), &n, &Spend::new(None), &go()).await.unwrap();
+        let mut found: Vec<&str> = memo.folders.iter().filter(|f| f.ignored).map(|f| f.path.as_str()).collect();
+        found.sort_unstable();
+        assert_eq!(found, ["a/node_modules", "b/node_modules", "target"]);
+        assert!(memo.folders.iter().all(|f| f.measured.is_some_and(|m| m.bytes >= 9000) && f.fingerprint != Fingerprint::default()), "{memo:?}");
+        assert_eq!(get(&n.rebuild_walks), 3);
+        assert!(!rebuild_due(Some(&memo), size, false, now_ms()), "complete: held while the size scan's fingerprint holds");
+
+        let n = Counters::default();
+        let again = rebuild_job(job(Some(memo.clone())), &n, &Spend::new(None), &go()).await.unwrap();
+        assert_eq!((get(&n.rebuild_walks), again.folders.clone()), (0, memo.folders.clone()), "held: nothing measured again");
+
+        let spent = Spend::new(Some((1, Duration::from_secs(60))));
+        spent.spent.store(1, Ordering::Relaxed);
+        let cut = rebuild_job(job(None), &Counters::default(), &spent, &go()).await.unwrap();
+        assert!(cut.folders.iter().all(|f| f.measured.is_none()), "nothing measured past the budget: {cut:?}");
+        assert!(rebuild_due(Some(&cut), size, false, now_ms()), "due again");
+        let stopped = go();
+        stopped.cancel();
+        let kept = rebuild_job(job(Some(memo.clone())), &Counters::default(), &Spend::new(None), &stopped).await.unwrap();
+        assert_eq!(kept.folders, memo.folders, "what was known stays");
+        assert!(rebuild_due(Some(&kept), size, false, now_ms()), "due again");
+    }
+
     /// After a daemon restart the scanner starts from the cache file: sizes and pull requests are
     /// shown at once and nothing is measured or asked again while they hold.
     #[test]
@@ -2528,7 +2939,7 @@ mod tests {
         let refresh = kind == CleanupScanKind::Refresh;
         let (sizes, _) = plan(&sc.inner.lock().unwrap(), &mut repos, &HashSet::new(), refresh, now_ms(), &n);
         let due = sizes.iter().map(|j| (j.path.clone(), match &j.work { SizeWork::Check(_) => SizeWork::Check(Blob::default()), w => w.clone() })).collect();
-        fill_within(sc, &mut repos, &Extra::default(), sizes, Vec::new(), &n, &run(kind), budget).await;
+        fill_within(sc, &mut repos, &Extra::default(), sizes, Vec::new(), &n, &run(kind), &Spend::new(budget)).await;
         (due, Arc::into_inner(n).unwrap())
     }
 
@@ -2735,7 +3146,7 @@ mod tests {
     }
 
     fn ask(latest: bool, refresh: bool) -> CleanupScanParams {
-        CleanupScanParams { refresh, wait_ms: Some(1500), latest }
+        CleanupScanParams { refresh, wait_ms: Some(1500), latest, peek: false }
     }
 
     /// The page's request against the latest report: answered from a fresh one with nothing

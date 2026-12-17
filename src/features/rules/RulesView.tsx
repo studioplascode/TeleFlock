@@ -135,7 +135,7 @@ function AlsoShaping({ list, home, hostId }: { list: RuleList; home?: string; ho
         {memory && (
           <div className="flex min-w-0 flex-wrap items-center gap-x-2.5 gap-y-1 py-2 text-xs text-ink-2">
             <span>{memory}</span>
-            <button type="button" onClick={() => showSetting(hostId, list.memoryBackend !== undefined ? "memory.backend" : "autolearn.enabled")} className="rounded-xs text-2xs font-bold text-accent-hi focus-ring hover:underline">
+            <button type="button" onClick={() => showSetting(hostId, list.memoryBackend !== undefined ? "memory.backend" : "autolearn.enabled")} className="relative touch-hit-tight rounded-xs text-2xs font-bold text-accent-hi focus-ring hover:underline">
               omp settings
             </button>
           </div>
@@ -492,7 +492,7 @@ export function RulesView({ hostId: routeHost }: { hostId?: string }) {
         {groups.builtin.length > 0 && (
           <section aria-label="Built into omp" className="flex flex-col gap-2">
             <div className="flex min-w-0 items-center gap-2 px-1 pt-1">
-              <button type="button" aria-expanded={builtinOpen} onClick={() => setBuiltinOpen(!builtinOpen)} className="flex min-w-0 items-baseline gap-2 rounded-xs focus-ring">
+              <button type="button" aria-expanded={builtinOpen} onClick={() => setBuiltinOpen(!builtinOpen)} className="relative flex min-w-0 touch-hit-tight items-baseline gap-2 rounded-xs focus-ring">
                 <ChevronRight className={cn("size-3 shrink-0 self-center text-mute-2 transition-transform", builtinOpen && "rotate-90")} aria-hidden />
                 <h2 className="kicker shrink-0">Built into omp</h2>
                 <span className="text-2xs font-bold text-mute-2 tabular">{groups.builtin.length}</span>

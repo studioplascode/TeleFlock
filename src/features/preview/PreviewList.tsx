@@ -139,7 +139,7 @@ function PendingRow({ p, host }: { p: PendingTunnel; host: string }) {
       meta={<span className="text-error">{p.hint ?? p.title}</span>}
       actions={
         <>
-          <IconButton label={`Retry tunnel to port ${p.port}`} size="sm" onClick={() => void openTunnel(p.hostId, p.port)}>
+          <IconButton label={`Retry tunnel to port ${p.port}`} size="sm" onClick={() => void openTunnel(p.hostId, p.port, p.remoteHost)}>
             <RotateCw />
           </IconButton>
           <IconButton label="Dismiss" size="sm" onClick={() => dismissPending(p.hostId, p.port)}>

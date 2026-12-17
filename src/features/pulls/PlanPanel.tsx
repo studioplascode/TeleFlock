@@ -21,6 +21,12 @@ function VerdictChip({ verdict, moved }: { verdict?: "approved" | "changes"; mov
   );
 }
 
+/**
+ * The phone's up/down buttons sit stacked without a gap, so no hit area could grow past their boxes:
+ * on touch screens each box is 32 px tall (the row may grow a few px), and the area widens to 32 px.
+ */
+const ARROW = "focus-ring relative grid size-7 touch-hit-tight place-items-center rounded-xs text-mute disabled:opacity-30 [@media(hover:none)]:h-8";
+
 /** One pull request in the merge order: its place, title, CI and mergeability, the user's verdict and what may conflict. */
 function OrderRow({
   n,
@@ -71,7 +77,7 @@ function OrderRow({
         {...attributes}
         {...listeners}
         aria-label={`Move ${sigil}${n} (place ${index + 1} of ${count})`}
-        className="focus-ring flex w-6 shrink-0 cursor-grab touch-none items-center justify-center rounded-l-md text-mute-2 hover:text-ink active:cursor-grabbing"
+        className="focus-ring relative flex w-6 shrink-0 touch-hit-tight cursor-grab touch-none items-center justify-center rounded-l-md text-mute-2 hover:text-ink active:cursor-grabbing"
       >
         <GripVertical className="size-3.5" />
       </button>
@@ -113,10 +119,10 @@ function OrderRow({
       </button>
       {mobile && (
         <span className="flex shrink-0 flex-col justify-center pr-1">
-          <button type="button" aria-label={`Move ${sigil}${n} up`} disabled={index === 0} onClick={() => onMove(index, index - 1)} className="focus-ring grid size-7 place-items-center rounded-xs text-mute disabled:opacity-30">
+          <button type="button" aria-label={`Move ${sigil}${n} up`} disabled={index === 0} onClick={() => onMove(index, index - 1)} className={ARROW}>
             <ArrowUp className="size-3.5" />
           </button>
-          <button type="button" aria-label={`Move ${sigil}${n} down`} disabled={index === count - 1} onClick={() => onMove(index, index + 1)} className="focus-ring grid size-7 place-items-center rounded-xs text-mute disabled:opacity-30">
+          <button type="button" aria-label={`Move ${sigil}${n} down`} disabled={index === count - 1} onClick={() => onMove(index, index + 1)} className={ARROW}>
             <ArrowDown className="size-3.5" />
           </button>
         </span>

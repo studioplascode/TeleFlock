@@ -405,7 +405,8 @@
 @utility tabular { font-variant-numeric: tabular-nums; }
 /*
  * Hero figure that shrinks to fit the nearest `@container` instead of clipping: hero size (or `--fit-max`)
- * while it fits, smaller once the container is narrower. NumberTicker publishes `--fit-em`, the text's width in em.
+ * while it fits, smaller once the container is narrower. NumberTicker publishes `--fit-em`, the text's width in em
+ * (Android's text zoom included: it grows the font size this sets, not em).
  */
 @utility text-hero-fit {
   font-size: min(var(--fit-max, var(--text-hero)), calc(100cqi / var(--fit-em, 5)));
@@ -433,7 +434,10 @@
 }
 /*
  * touch-hit: on touch screens, grow the hit area to at least 48×48 px (Material's minimum) around
- * the visual box without changing layout. Needs a positioned element; the pseudo layer is invisible.
+ * the visual box without changing layout. Needs a positioned element that doesn't clip (an
+ * overflow-hidden `truncate` cuts the area back to its box: truncate a span inside instead); the
+ * pseudo layer is invisible. --tf-hit sizes it (touch-hit-tight), --tf-hit-w its width alone
+ * (touch-hit-cluster).
  */
 @utility touch-hit {
   @media (hover: none) {
@@ -442,9 +446,50 @@
       position: absolute;
       top: 50%;
       left: 50%;
-      width: max(100%, 48px);
-      height: max(100%, 48px);
+      width: max(100%, var(--tf-hit-w, var(--tf-hit, 48px)));
+      height: max(100%, var(--tf-hit, 48px));
       transform: translate(-50%, -50%);
+    }
+  }
+}
+/*
+ * touch-hit for controls set close together (a wrapping row of chips, a row of swatches): 32 px, so a
+ * hit area never reaches into a neighbour's box and takes its taps.
+ */
+@utility touch-hit-tight {
+  --tf-hit: 32px;
+  @apply touch-hit;
+}
+/*
+ * touch-hit-cluster: a row of controls set close together (a list row's Edit · Duplicate · Delete, a chip's Send · Edit ·
+ * Dismiss, a bar's buttons). On touch screens the row's gap is 4 px (--tf-cluster-gap; 0px for a split button's joined
+ * halves) and each child's hit area is its box and half the gap on either side: neighbours' areas meet in the middle of
+ * the gap, never one over the other, and two 28 px icon buttons get 32 px each. The height stays the child's own
+ * (touch-hit's 48 px; touch-hit-tight's 32 px in a row that wraps).
+ */
+@utility touch-hit-cluster {
+  @media (hover: none) {
+    column-gap: var(--tf-cluster-gap, 4px);
+    & > * {
+      --tf-hit-w: calc(100% + var(--tf-cluster-gap, 4px));
+    }
+  }
+}
+/*
+ * touch-hit-row: a label that is its row's own (a glossary term naming a checklist line or a section): on touch screens
+ * the row is its hit area, at least 32 px tall. The row is its nearest positioned ancestor (`relative`) and holds no
+ * other control under it (a positioned one after it stays on top); the element itself stays unpositioned.
+ */
+@utility touch-hit-row {
+  @media (hover: none) {
+    &::after {
+      content: "";
+      position: absolute;
+      left: 0;
+      right: 0;
+      top: 50%;
+      height: max(100%, 32px);
+      transform: translateY(-50%);
     }
   }
 }
@@ -479,6 +524,21 @@
     animation-fill-mode: both;
     animation-timeline: scroll(self inline);
   }
+}
+/*
+ * A row of chips or tabs that scrolls sideways when it can't fit (rows that can step back first use
+ * `useStepFit`, so this is the last resort): no scrollbar, the edge with more past it fades
+ * (scroll-fade-x), and a scroll comes to rest on a whole chip just inside that fade.
+ */
+@utility scroll-row {
+  overflow-x: auto;
+  /* never a few px of vertical scroll (touch-hit's 48 px hit areas would make one) */
+  overflow-y: hidden;
+  overscroll-behavior-x: contain;
+  scroll-snap-type: x proximity;
+  scroll-padding-inline: 24px;
+  @apply no-scrollbar scroll-fade-x;
+  & > * { scroll-snap-align: start; }
 }
 @utility safe-bottom { padding-bottom: max(env(safe-area-inset-bottom), 0px); }
 

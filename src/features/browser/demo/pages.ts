@@ -532,6 +532,44 @@ const CLOUD_NAV = (active: string): Page["nav"] => ({
   account: "ada@acme.dev",
 });
 
+/** The demo agent's dev server (`web :5173`, the kanban board it builds), as its preview tunnel shows it. */
+const DEV: Site = { host: "127.0.0.1", name: "Flock board", color: "#a35cf0", letter: "F" };
+
+function devServerPage(url: string, origin: string): Page {
+  const card = (id: string, title: string, lead: string, snippet: string, letter: string, color: string, badge: { text: string; tone: Tone }): Row => ({ id, href: `${origin}/card/${id}`, title, lead, snippet, avatar: { letter, color }, badge });
+  return app(
+    DEV,
+    url,
+    "Board · Flock (dev)",
+    [
+      { t: "h", text: "Board", level: 1, sub: "Drag cards between lanes · J/K moves the selected card · Shift+J/K moves it across lanes" },
+      { t: "slot" },
+      {
+        t: "cards",
+        cards: [
+          { label: "Needs you", value: "2", note: "oldest waits 12 min", tone: "up" },
+          { label: "Running", value: "5", note: "+2 since 9:00", tone: "up" },
+          { label: "Review", value: "NaN", note: "undefined cards", tone: "down" },
+          { label: "Done", value: "14", note: "today" },
+        ],
+      },
+      { t: "h", text: "Running", level: 2, sub: "5 cards · sorted by last activity" },
+      {
+        t: "rows",
+        rows: [
+          card("pool", "Pooled Postgres client for the gateway", "pool · gpt-5.5 · ", "p99 down from 210 ms to 18 ms at size 16", "P", "#0284c7", { text: "running", tone: "info" }),
+          card("limits", "Per-tenant rate limits with a sliding window", "limits · opus-5 · ", "migrations/0042_rate_limits.sql drafted", "L", "#16a34a", { text: "running", tone: "info" }),
+          card("push", "Push notifications for blocked agents", "push · sonnet-5 · ", "FCM vs ntfy compared; ntfy over the tailnet", "N", "#ea580c", { text: "needs you", tone: "warning" }),
+          card("reconnect", "Reconnect after a network switch", "reconnect · opus-5 · ", "resumes the attach within 2 s", "R", "#7c3aed", { text: "running", tone: "info" }),
+          card("ci", "Cache bun install and turbo artifacts", "ci · luna · ", "cold 6m12s → warm 1m48s", "C", "#dc2626", { text: "failing", tone: "danger" }),
+        ],
+      },
+      { t: "p", text: "Vite dev server · HMR connected · lane order saved per host", tone: "small" },
+    ],
+    { nav: { links: [{ label: "Board", href: `${origin}/`, active: true }, { label: "Hosts", href: `${origin}/hosts` }, { label: "Settings", href: `${origin}/settings` }], account: "aron" } },
+  );
+}
+
 function billing(url: string): Page {
   return app(CLOUD, url, "Billing · Example Cloud", [
     { t: "h", text: "Billing", level: 1, sub: "Acme Inc. · Usage for October 2026 · resets on November 1" },
@@ -969,6 +1007,9 @@ function errorPage(url: string): Page {
 export function pageFor(url: string, memory: Memory): Page {
   if (url === "about:blank" || url === "") return { url: "about:blank", title: "about:blank", frame: "blank", maxWidth: 0, background: "#ffffff", blocks: [] };
   const u = parseUrl(url);
+  // An agent's dev server through a preview tunnel (Send what you see): the ports the demo's tunnels
+  // listen on (`49000 +`); anything else on this device's loopback stays refused.
+  if (u && u.protocol === "http:" && (u.hostname === "127.0.0.1" || u.hostname === "localhost") && Number(u.port) >= 49_000 && Number(u.port) < 50_000) return devServerPage(url, u.origin);
   const site = siteOf(url);
   if (!u || !site) return errorPage(url);
   const path = u.pathname.replace(/\/+$/, "") || "/";

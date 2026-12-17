@@ -3,12 +3,15 @@
 The app core's on-device speech recognition (`dictation.*`; docs/architecture.md §6.16) and Rambler, dictation
 tidied into a prompt by a model on the host (`ai.complete` task `ramble`; §3.8, §6.10). The mic's sources live with
 the composer: `useDictation` (`features/session/composer`) picks the app core's engine once a speech model is chosen,
-else Android's recognizer or the Web Speech API; a session keeps its engine until it ends (`engineInUse`).
+else Android's recognizer or the Web Speech API; where neither is there (Linux's WebKitGTK window) the engine keeps the
+mic, whose tap before a model is chosen says where to get one (`needsModel`); a session keeps its engine until it ends
+(`engineInUse`).
 
 On-device engine:
 - `store.ts`: `useDictationModels`, the app core's `DictationState` (`dictation.models`, then every
-  `AppEvent::Dictation`; `missing` when the core has none: `unsupported` on Android and builds without the engine,
-  `unknown_method` before 0.9.0), the routing of `AppEvent::DictationSession` events to whoever started each session
+  `AppEvent::Dictation`; `missing` when the core has none: `unsupported` from builds without the engine,
+  `unknown_method` before 0.9.0; the Android app has the engine and says `supported` false with the reason where it
+  can't run), the routing of `AppEvent::DictationSession` events to whoever started each session
   (`onDictationSession`), `chosenModel`, `openDictationSettings` (a composer's **Open settings** after a no-model
   error) and `newSessionId` (random: tabs sharing a devserver never collide).
 - `deviceSession.ts`: `DeviceSession`, one listening session: events under the page's id, listened to before
@@ -20,7 +23,10 @@ On-device engine:
   below), System / On this device, the models (size, languages, memory, speed and accuracy, Recommended, "Slow for
   live dictation"; download with progress, cancel, resume, Retry with the error; Use; delete with a confirm that names
   the takeover), the language, the microphone (listed when the card opens; a chosen one that isn't connected stays by
-  name), then `<RamblerRows/>`. A core without speech models gets one row that says what listens instead.
+  name), then `<RamblerRows/>`. A core without speech models gets one row that says what listens instead; one
+  whose engine can't run here (`unavailable`, the Android app) says why. On a phone (`device` `phone`) the sizes
+  are on the buttons, downloads of 300 MB or more get a Wi-Fi hint (`wifiHint`, `navigator.connection`), the slow
+  Whispers wait behind "2 more for computers", and Android picks the microphone.
 
 Microphone blocked (§6.16 "Microphone access"): Windows' and macOS' privacy settings and Android's permission never ask
 again once refused, and WebView2 (the Windows window's speech recognition) remembers its own Block for good.
@@ -57,22 +63,48 @@ Rambler (the logic in `@/core/rambler`, `rambler.test.ts`, and `@/core/ai`: `sug
 
 Flock vocabulary (docs/architecture.md §6.16 "Hotwords", §3.47):
 - `vocabulary.ts`: the ranked words of a text box's target (`VocabTarget`: an agent, or Dispatch's repository on its
-  host): the target's names, the host's files and identifiers (`session.vocabulary`, fetched while the box shows and
-  kept 20 s; hosts before 0.10.0 are skipped for 10 min), terms typed lately on this device (`rememberTerms` on send),
-  the flock's agent and host names and slash commands, by turns, at most 300 (`buildVocabulary`). The desktop engine
-  gets `hotwordsOf` at `dictation.start` (Parakeet hotwords), Android `biasingOf` (`EXTRA_BIASING_STRINGS`, spoken
-  words), Rambler `rambleContext` (target, the agent's work from the board, the vocabulary with fresh host words).
+  host): the person's own words first (Your words, below), the target's names, the host's files and identifiers
+  (`session.vocabulary`, fetched while the box shows and kept 20 s; hosts before 0.10.0 are skipped for 10 min),
+  terms typed lately on this device (`rememberTerms` on send), the flock's agent and host names and slash commands,
+  by turns, at most 300 (`buildVocabulary`). The desktop engine gets `hotwordsOf` at `dictation.start` (Parakeet
+  hotwords), Android `biasingOf` (`EXTRA_BIASING_STRINGS`, spoken words), Rambler `rambleContext` (target, the
+  agent's work from the board, the vocabulary with fresh host words, the person's corrections and keeps); a box
+  without a target gets the person's words alone (`wordsVocabulary`, `wordsContext`).
 - `replacements.ts`: finds the vocabulary terms a Rambler rewrite holds where the transcript had other words, and the
-  words that were said (`findReplacements` with the call's own vocabulary, `rambleTerms`), puts them back
-  (`revertAll`) and follows them through later edits (`followReplacements`).
+  words that were said (`findReplacements` with the call's own vocabulary, `rambleTerms`), where the person's own
+  words still are in a rewrite (`findYours`), puts them back (`revertAll`) and follows them through later edits
+  (`followReplacements`).
 - `ReplacementMarks.tsx` (`useReplacementMarks`, returned as `useRamblerDictation(…).marks`): a faint dotted
-  underline under each replaced term, drawn in a second mirror of the text area next to the references' one
-  (`useMirrorBox`, `Textarea`'s `backdrop`; the pointer handlers are merged with the references'). The pointer on one
-  shows "Heard “…”. Click to put it back"; a mouse click puts it back (one edit, Ctrl+Z takes it back). A tap only
-  places the caret (no hover on a phone to say what it would do; "Use raw transcript" swaps the whole fill).
+  underline under each replaced term (Rambler's, and the person's own words'), drawn in a second mirror of the text
+  area next to the references' one (`useMirrorBox`, `Textarea`'s `backdrop`; the pointer handlers are merged with the
+  references'). The pointer on one shows "Heard “…”. Click to put it back"; a mouse click puts it back (one edit,
+  Ctrl+Z takes it back) and, while learning is on, Rambler keeps it as said next time (a keep) or, for one of the
+  person's words, counts it against that word. A tap only places the caret (no hover on a phone to say what it
+  would do; "Use raw transcript" swaps the whole fill).
   The fill with replacements is two edits, the words as said and then the terms over them, so one Ctrl+Z puts back
   what was said and a second one empties the fill. The ask card's and Quick answer's Other fields are inputs: they
   get the vocabulary and the two-step fill (Ctrl+Z), no underline.
+
+Your words (docs/architecture.md §6.16 "Your words"): the person's own dictionary on this device, learned from their
+corrections of dictated text and added in Settings; every source and Rambler on or off.
+- `dictionary.ts`: the list (`tf.dictation.words` v1 in localStorage, checked on every read, at most 300 entries,
+  `?demo` keeps its own) of words ("Rambla → Rambler", or a word alone) and keeps ("draft slots dot ts" stays as said,
+  not `@src/core/draftSlots.ts`); when a word replaces by itself (`isAuto`: added by hand, or the same correction
+  learned on two sends more often than put back; never a learned phrase of everyday words); the replacement step
+  (`replaceWords`: whole words, any case, Unicode, the written word as written) that `useRamblerDictation` runs on
+  every final and on the words being recognised; what leads the vocabulary (`wordsForVocabulary`) and Rambler's
+  `<corrections>` (`wordsForRambler`); `useWords` for Settings and the hook.
+- `dictionaryLearn.ts`: what a send teaches (`lessonOf`): each dictated stretch aligned word by word with the sent
+  text (local alignment, so typing around and inside it is skipped), the differences of up to 6 words between
+  common words, and `judge`: a mishearing (sounds alike, or written as a term) rather than a rewording, an addition,
+  another form of a word, or a change of numbers, spacing, punctuation or case.
+- `dictionaryLedger.ts`: what dictation put into each box (by draft key, in memory, bounded) and `lessonFor`, which
+  the session composer, Dispatch and the Other fields of the ask card and Quick answer call when they send: learned
+  once the send was delivered, a correction that now replaces by itself announced with Undo.
+- `dictionaryCommon.ts`: everyday English and German words (a correction between them is a rewording).
+- `YourWords.tsx`: Settings → Dictation → Your words (after Rambler's rows): the list, newest first, with Replaces and
+  Kept as said, Add / Edit, Delete with Undo, Clear all behind a confirm, a find field past 8 entries, and the
+  "Learn from my corrections" switch.
 
 Surfaces: session `Composer`, `DispatchComposer` (Rambler's context: the thread's repository, none for a chat),
 `AskCard`'s Other field (the hook lives in the field, so closing it ends the session), `QuickAnswer`'s Other field
@@ -80,7 +112,9 @@ Surfaces: session `Composer`, `DispatchComposer` (Rambler's context: the thread'
 would, and what was said lands in the field's draft).
 
 Demo: `src/core/demo/dictation.ts` (`?demo`): the real catalog, downloads of a few seconds (progress, cancel, resume),
-sessions that hear a canned English or German ramble, `unsupported` on an Android user agent. The ramble says the
+sessions that hear a canned English or German ramble; an Android user agent gets the Android app's answers
+(Parakeet recommended with `navigator.deviceMemory` 8, else Canary); `?demo&engine=unavailable`: the engine can't
+run here; `?demo&model=chosen`: the recommended model is installed and chosen from the start. The ramble says the
 demo worktree's names as words ("draft slots dot ts", "dispatch composer"); the forge host answers
 `session.vocabulary` (`src/core/demo/vocabulary.ts`) and the demo Rambler model spells them from the prompt's
 `<vocabulary>` (`@src/core/draftSlots.ts`, `DispatchComposer`), so the fill shows both underlined. studio-pc plays a
@@ -95,4 +129,4 @@ tf-hostd and omp to the Rambler lab's mock). It checks the host's vocabulary, th
 `<vocabulary>` and transcript, that the mock got the whole prompt, and the `@path` rule on the result; the report is
 `/tmp/tf-lab-<lab>/logs/context.json`.
 
-Tests: `bun test src/features/dictation src/core/demo/dictation.test.ts src/core/demo/vocabulary.test.ts src/features/session/composer/useDictation.test.ts src/core/rambler.test.ts src/core/ai.test.ts src/core/ramblePrompt.test.ts`.
+Tests: `bun test src/features/dictation src/core/demo/dictation.test.ts src/core/demo/vocabulary.test.ts src/features/session/composer/useDictation.test.ts src/core/rambler.test.ts src/core/ai.test.ts src/core/ramblePrompt.test.ts` (Your words: `dictionary.test.ts`, `dictionaryLearn.test.ts`, `dictionaryLedger.test.ts`).

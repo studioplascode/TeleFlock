@@ -15,6 +15,14 @@
 //!   no branch, files git ignores, agents in it, a lock, a folder already gone); `cleanup.remove`
 //!   with `discard` then deletes each one as confirmed: its agents stopped first, past its lock,
 //!   its changes discarded, and refused (`worktree_changed`) when it changed since.
+//! * Rebuildable folders (0.10.0, `CleanupWorktree.rebuildable` and `pruned`): what of a worktree
+//!   no agent is in a build or an install makes again (`target`, `node_modules`, `.venv`, … that git
+//!   ignores whole), and what pruning it last deleted. `cleanup.prunePlan` lists exactly what a
+//!   prune deletes, asked now; `cleanup.prune` deletes just that as confirmed, each worktree and
+//!   folder checked again right before, as one run the app follows (`cleanup.pruneStatus`) and can
+//!   stop (`cleanup.pruneCancel`). The worktree, its branch, its uncommitted changes and every
+//!   other file (`.env`) stay. Each folder is set aside under another name before it is emptied:
+//!   what a stopped or interrupted prune left is listed until removed (`cleanup.pruneLeftovers`).
 //! * `cleanup.storage` / `cleanup.storageRun`: omp's own storage maintenance (`omp gc`), limited to
 //!   what is not a session: unreferenced blobs, database WAL files, filesystem compression of idle
 //!   session files. Sessions are never archived or deleted here.
@@ -44,6 +52,12 @@ wire_struct! {
         /// before. Older hosts ignore it.
         #[serde(default)]
         pub latest: bool,
+        /// The latest report as it is, however old, or none yet: no scan starts, and one that runs
+        /// is left as it is, its priority too (hosts ≥ 0.10.0: the board's low-disk notice). Older
+        /// hosts ignore it and may start a scan, so the app sends it only to hosts ≥ 0.10.0.
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        #[ts(as = "Option<bool>", optional)]
+        pub peek: bool,
     }
 }
 
@@ -73,6 +87,12 @@ wire_struct! {
         #[serde(default, skip_serializing_if = "std::ops::Not::not")]
         #[ts(as = "Option<bool>", optional)]
         pub delete_all: bool,
+        /// The host prunes worktrees' rebuildable folders (hosts ≥ 0.10.0): its rows carry
+        /// `rebuildable` and `pruned`, and it answers `cleanup.prunePlan`, `cleanup.prune` and
+        /// `cleanup.pruneStatus`. The page offers Prune and "Prune all idle".
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        #[ts(as = "Option<bool>", optional)]
+        pub prune: bool,
     }
 }
 
@@ -225,6 +245,300 @@ wire_struct! {
         #[serde(default, skip_serializing_if = "std::ops::Not::not")]
         #[ts(as = "Option<bool>", optional)]
         pub automation_in_use: bool,
+        /// What a build or an install makes again in it (hosts ≥ 0.10.0): measured while no agent is
+        /// in it. Absent: not measured (yet), or nothing.
+        pub rebuildable: Option<CleanupRebuildable>,
+        /// What its last prune deleted that is still gone (hosts ≥ 0.10.0): what the next build or
+        /// install there makes again.
+        pub pruned: Option<CleanupPruned>,
+    }
+}
+
+wire_struct! {
+    /// What of a worktree a build or an install makes again (`CleanupWorktree.rebuildable`): the
+    /// folders git ignores whole whose name says so (`target`, `node_modules`, `.venv`, `.next`, …),
+    /// but those with no build or lock file beside them (`CleanupRebuildFolder.noManifest`).
+    pub struct CleanupRebuildable {
+        /// What deleting them frees: the allocated blocks only they hold (a file also linked from
+        /// elsewhere, such as bun's or pnpm's package store, frees nothing).
+        pub bytes: u64,
+        /// A measurement stopped at its budget: at least `bytes`.
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        #[ts(as = "Option<bool>", optional)]
+        pub partial: bool,
+        /// The biggest of them (at most 6).
+        pub folders: Vec<CleanupRebuildFolder>,
+        /// How many more there are.
+        #[serde(default)]
+        pub more: u32,
+        /// When they were measured.
+        pub at: Millis,
+    }
+}
+
+wire_struct! {
+    /// A folder a build or an install makes again, as measured.
+    pub struct CleanupRebuildFolder {
+        /// Inside the worktree, `/`-separated (`target`, `web/node_modules`).
+        pub path: String,
+        /// What makes it again, as the files beside it say (`cargo build`, `bun install`, `uv sync`);
+        /// absent for a cache the next run of its tool makes again.
+        pub rebuild: Option<String>,
+        /// What deleting it frees (in `CleanupPruned`: what it freed).
+        pub bytes: u64,
+        /// Bytes of its files also linked from elsewhere (a package store, another copy): they stay.
+        #[serde(default)]
+        pub shared: u64,
+        #[serde(default)]
+        pub files: u64,
+        /// Its measurement stopped at its budget: at least `bytes`.
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        #[ts(as = "Option<bool>", optional)]
+        pub partial: bool,
+        /// Which folder it is (in a plan, `cleanup.prunePlan`): `cleanup.prune` deletes it only while
+        /// the folder at `path` is still this one.
+        pub id: Option<String>,
+        /// Nothing beside it or above it up to the worktree says what makes it again (no build or
+        /// lock file: a virtualenv made by hand, release artifacts), though its name is one a build
+        /// makes. Not counted as rebuildable; a plan lists it and the preview leaves it unticked.
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        #[ts(as = "Option<bool>", optional)]
+        pub no_manifest: bool,
+        /// In a plan: `bytes` are the scans' measurement from then, not one taken now (the plan ran
+        /// out of time); the folder may hold more or less now.
+        pub scanned_at: Option<Millis>,
+    }
+}
+
+wire_struct! {
+    /// What the last prune of a worktree deleted (`CleanupWorktree.pruned`), kept while those
+    /// folders are gone.
+    pub struct CleanupPruned {
+        pub at: Millis,
+        /// What it freed.
+        pub bytes: u64,
+        /// The folders still gone, with what makes them again (`bytes`: what each freed).
+        pub folders: Vec<CleanupRebuildFolder>,
+    }
+}
+
+wire_struct! {
+    /// `cleanup.prunePlan` (hosts ≥ 0.10.0, whose rows carry `rebuildable`): what pruning these
+    /// worktrees deletes, asked of each one now. At most 200.
+    pub struct CleanupPrunePlanParams {
+        pub worktrees: Vec<CleanupPlanRef>,
+    }
+}
+
+wire_struct! {
+    pub struct CleanupPrunePlan {
+        /// One per worktree asked, in that order.
+        pub worktrees: Vec<CleanupPrunePlanned>,
+    }
+}
+
+wire_struct! {
+    /// One worktree's prune, as it would go now.
+    pub struct CleanupPrunePlanned {
+        pub path: String,
+        /// The folders a prune deletes, biggest first, each with its `id` (at most 256).
+        #[serde(default)]
+        pub folders: Vec<CleanupRebuildFolder>,
+        /// What deleting them frees.
+        #[serde(default)]
+        pub bytes: u64,
+        /// Some folder's measurement stopped at its budget: at least `bytes`.
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        #[ts(as = "Option<bool>", optional)]
+        pub partial: bool,
+        /// Folders with a rebuildable name that stay, and why (git tracks files in it or doesn't
+        /// ignore it, a disk is mounted on it). At most 8.
+        #[serde(default)]
+        pub kept: Vec<CleanupPruneKept>,
+        /// Not every folder of it was looked at: the walk for them stopped at its budget, or it
+        /// holds more of them than a plan takes. A prune afterwards finds the rest.
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        #[ts(as = "Option<bool>", optional)]
+        pub incomplete: bool,
+        /// Why nothing is pruned in it now: an agent, a service or a command runs in it (`busy`), its
+        /// folder is gone (`not_found`), a main checkout or a folder that is no linked worktree
+        /// (`not_git_repo`), another repository's checkout now (`worktree_changed`), git can't say
+        /// what it ignores (`git_failed`), the plan ran out of time before it (`timeout`, retryable:
+        /// ask again for fewer worktrees).
+        pub error: Option<ApiError>,
+    }
+}
+
+wire_struct! {
+    /// A folder with a rebuildable name that a prune leaves, and why.
+    pub struct CleanupPruneKept {
+        pub path: String,
+        pub why: String,
+    }
+}
+
+wire_struct! {
+    /// `cleanup.prune` (hosts ≥ 0.10.0): deletes the folders a plan listed, as the user confirmed
+    /// them, one worktree after another, each checked again right before: nothing runs in the
+    /// worktree, each folder is still the one planned, on the worktree's disk, and ignored whole by
+    /// git. Starts the host's prune run (one at a time: `busy` while another runs) and answers as
+    /// `cleanup.pruneStatus`.
+    pub struct CleanupPruneParams {
+        /// At most 200, each with at most 256 folders.
+        pub worktrees: Vec<CleanupPruneTarget>,
+        /// Wait up to this long (ms, ≤ 20 000) for the run to end before answering.
+        pub wait_ms: Option<u32>,
+    }
+}
+
+wire_struct! {
+    pub struct CleanupPruneTarget {
+        pub path: String,
+        /// The repository the page listed it under (`CleanupWorktree.repoRoot`): a folder that is
+        /// another repository's checkout now is left (`worktree_changed`).
+        pub repo_root: Option<String>,
+        /// The folders confirmed, as the plan named them.
+        pub folders: Vec<CleanupPruneRef>,
+    }
+}
+
+wire_struct! {
+    pub struct CleanupPruneRef {
+        /// `CleanupRebuildFolder.path`.
+        pub path: String,
+        /// `CleanupRebuildFolder.id`.
+        pub id: String,
+        /// What the plan said deleting it frees (`CleanupRebuildFolder.bytes`): the run's progress
+        /// counts against it.
+        #[serde(default)]
+        pub bytes: u64,
+    }
+}
+
+wire_struct! {
+    /// `cleanup.pruneStatus`: the host's prune run, waited for up to `waitMs` (ms, ≤ 20 000) while
+    /// it runs.
+    pub struct CleanupPruneStatusParams {
+        pub wait_ms: Option<u32>,
+    }
+}
+
+wire_struct! {
+    /// The host's prune run: the one running, else the last one since the daemon started.
+    pub struct CleanupPruneStatus {
+        pub run: Option<CleanupPruneRun>,
+        /// Folders a prune set aside to delete and did not finish deleting (it was stopped, or
+        /// tf-hostd stopped or restarted mid-way): what is left of each, under another name in the
+        /// same folder, until removed (`cleanup.pruneLeftovers`). Listed from the host's record of
+        /// them, each still the folder it set aside.
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        #[ts(as = "Option<Vec<CleanupPruneLeftover>>", optional)]
+        pub leftovers: Vec<CleanupPruneLeftover>,
+    }
+}
+
+wire_struct! {
+    /// A folder a prune set aside and did not finish deleting (`CleanupPruneStatus.leftovers`).
+    /// Its old name is free: the next build or install makes the folder again there.
+    pub struct CleanupPruneLeftover {
+        /// The worktree (`CleanupPruneTarget.path`).
+        pub worktree: String,
+        /// The folder it was, below the worktree (`target`, `web/node_modules`).
+        pub path: String,
+        /// Its name now, in the same folder (`.teleflock-pruning.target.18c2f0a91b3`): what
+        /// `cleanup.pruneLeftovers` names.
+        pub name: String,
+        /// When the prune set it aside.
+        pub at: Millis,
+        /// About what is left of it: what it took when the prune was planned, less what went
+        /// (written every few seconds while it went: after the host restarted midway, a little
+        /// more may be gone).
+        pub bytes: u64,
+        /// What makes the folder again.
+        pub rebuild: Option<String>,
+    }
+}
+
+wire_struct! {
+    /// `cleanup.pruneLeftovers` (hosts ≥ 0.10.0): deletes what is left of folders a prune set aside
+    /// (`CleanupPruneLeftover.name`), each checked again to be the folder set aside, as a prune
+    /// run (one at a time: `busy` while another runs). Answers as `cleanup.pruneStatus`.
+    pub struct CleanupPruneLeftoversParams {
+        pub names: Vec<String>,
+        /// Wait up to this long (ms, ≤ 20 000) for the run to end before answering.
+        pub wait_ms: Option<u32>,
+    }
+}
+
+wire_struct! {
+    pub struct CleanupPruneRun {
+        pub started_at: Millis,
+        /// Absent while it runs.
+        pub finished_at: Option<Millis>,
+        /// What the confirmed folders took when they were planned.
+        pub planned: u64,
+        /// What it freed so far.
+        pub freed: u64,
+        /// One per worktree, in the order they are pruned.
+        pub worktrees: Vec<CleanupPruneResult>,
+        /// Stop was asked (`cleanup.pruneCancel`), set at once: it runs on until the folder being
+        /// deleted stops (within 64 entries), then ends. Once it ended: it stopped before it was
+        /// through, the folder being deleted then `stopped`, the ones not started yet `kept`
+        /// (absent when Stop came after its last folder).
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        #[ts(as = "Option<bool>", optional)]
+        pub stopped: bool,
+        /// It removes what earlier prunes left (`cleanup.pruneLeftovers`), not folders of a plan.
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        #[ts(as = "Option<bool>", optional)]
+        pub leftovers: bool,
+    }
+}
+
+wire_struct! {
+    /// One worktree of a prune run.
+    pub struct CleanupPruneResult {
+        pub path: String,
+        pub state: PruneState,
+        pub freed: u64,
+        /// Its confirmed folders, in the order they go.
+        pub folders: Vec<CleanupPruneFolderResult>,
+        /// Why it stayed (`busy`, `worktree_changed`, …): checked right before, nothing in it was
+        /// deleted.
+        pub error: Option<ApiError>,
+    }
+}
+
+wire_struct! {
+    pub struct CleanupPruneFolderResult {
+        pub path: String,
+        pub state: PruneState,
+        /// What deleting it freed (so far).
+        pub freed: u64,
+        /// Entries it could not delete (in use, no permission, a disk mounted inside).
+        #[serde(default)]
+        pub left: u32,
+        /// Why it stayed (`Kept`: replaced since the plan, no longer ignored by git, a link now, …),
+        /// was gone already, or what the first entry it left said.
+        pub note: Option<String>,
+    }
+}
+
+wire_enum! {
+    /// Where a worktree or folder of a prune run is.
+    pub enum PruneState {
+        /// Not started.
+        Waiting,
+        /// Being checked or deleted now.
+        Pruning,
+        /// Deleted (`left` says what stayed inside).
+        Done,
+        /// Left as it was: what was checked right before said no (`error`, `note`), or the run
+        /// was stopped before it started.
+        Kept,
+        /// Stopped while it was being deleted (`cleanup.pruneCancel`): partly deleted, what is
+        /// left of it set aside under another name (`note`, `CleanupPruneStatus.leftovers`).
+        Stopped,
     }
 }
 
@@ -786,6 +1100,43 @@ mod tests {
         let local: CleanupExpect = serde_json::from_value(serde_json::json!({ "head": "abc1234", "agents": 0 })).unwrap();
         assert!(local.pr.is_none() && local.automation_in_use.is_none() && local.repo_root.is_none());
         assert_eq!(serde_json::to_value(CleanupScanKind::Background).unwrap(), "background");
+    }
+
+    /// A 0.10.0 row's rebuildable folders and its last prune go out camelCase; older rows have
+    /// neither; a plan entry without folders (a worktree in use) parses with none.
+    #[test]
+    fn rebuildable_and_pruned_round_trip() {
+        let folder = CleanupRebuildFolder {
+            path: "web/node_modules".into(),
+            rebuild: Some("bun install".into()),
+            bytes: 12,
+            shared: 590,
+            files: 3,
+            partial: false,
+            id: Some("2049:77".into()),
+            no_manifest: false,
+            scanned_at: None,
+        };
+        let v = serde_json::to_value(&folder).unwrap();
+        assert_eq!((v["path"].as_str(), v["rebuild"].as_str(), v["shared"].as_u64(), v["id"].as_str()), (Some("web/node_modules"), Some("bun install"), Some(590), Some("2049:77")));
+        assert!(v.get("partial").is_none() && v.get("noManifest").is_none() && v.get("scannedAt").is_none(), "a complete measurement taken now, by a known tool, says nothing more");
+        assert_eq!(serde_json::from_value::<CleanupRebuildFolder>(v).unwrap(), folder);
+        let bare = serde_json::to_value(CleanupRebuildFolder { path: ".venv".into(), rebuild: None, no_manifest: true, scanned_at: Some(7), ..folder.clone() }).unwrap();
+        assert_eq!((bare["noManifest"].as_bool(), bare["scannedAt"].as_u64()), (Some(true), Some(7)));
+        let planned: CleanupPrunePlanned = serde_json::from_value(serde_json::json!({ "path": "/w", "error": { "code": "busy", "message": "cargo (pid 4) runs in it", "retryable": true } })).unwrap();
+        assert!(planned.folders.is_empty() && planned.kept.is_empty() && planned.bytes == 0 && !planned.partial);
+        let old: CleanupWorktree = serde_json::from_value(serde_json::json!({
+            "path": "/w", "missing": false, "orphanCommits": false, "agents": 0, "busy": false, "sizePartial": false
+        }))
+        .unwrap();
+        assert!(old.rebuildable.is_none() && old.pruned.is_none());
+        assert_eq!(serde_json::to_value(PruneState::Kept).unwrap(), "kept");
+        assert_eq!(serde_json::to_value(PruneState::Stopped).unwrap(), "stopped");
+        let status: CleanupPruneStatus = serde_json::from_value(serde_json::json!({})).unwrap();
+        assert!(status.run.is_none() && status.leftovers.is_empty());
+        assert!(serde_json::to_value(&status).unwrap().get("leftovers").is_none(), "no leftovers, no field");
+        let scan: CleanupScanParams = serde_json::from_value(serde_json::json!({ "refresh": false, "latest": true })).unwrap();
+        assert!(!scan.peek, "an app before 0.10.0 never peeks");
     }
 
     /// A 0.10.0 "Delete all" removal: `discard` with what was confirmed; the fields it leaves out

@@ -14,6 +14,7 @@ pub mod browser;
 pub mod chats;
 pub mod clients;
 pub mod daemon;
+pub mod devservers;
 pub mod feed;
 pub mod find;
 pub mod forge;

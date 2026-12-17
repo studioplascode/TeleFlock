@@ -36,6 +36,11 @@ const SYSTEM: Record<string, { title: string; detail: string; label: string }> =
     detail: "Turn on TeleFlock in System Settings → Privacy & Security → Microphone.",
     label: "Open System Settings",
   },
+  android: {
+    title: "Android blocks the microphone for TeleFlock.",
+    detail: "Allow it under Permissions → Microphone in TeleFlock's app info.",
+    label: "Open Android settings",
+  },
 };
 
 /** The block `access` reports for `scope`; null when nothing blocks the microphone or nothing is known (Linux, a refusal the system's setting doesn't explain). */
@@ -61,12 +66,7 @@ export function refusedBlock(access: DictationMicrophoneAccess): MicBlock | null
 /** Android: blocked for good (the prompt no longer shows) once RECORD_AUDIO is `denied`; the app's settings grant it. */
 export function androidMicBlock(state: AndroidMicPermission): MicBlock | null {
   if (state !== "denied") return null;
-  return {
-    by: "system",
-    title: "Android blocks the microphone for TeleFlock.",
-    detail: "Allow it under Permissions → Microphone in TeleFlock's app info.",
-    action: { label: "Open Android settings", run: "settings" },
-  };
+  return micBlock({ access: "denied", system: "android", settings: true, windowBlocked: false }, "engine");
 }
 
 /** Android refused once (or the prompt was dismissed): the next tap asks again. */

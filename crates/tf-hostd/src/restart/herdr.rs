@@ -88,6 +88,7 @@ pub fn resume_argv(paths: &Paths, agent_overlay: Option<&Path>, file: &str) -> V
         role_models: Default::default(),
         fallback_chains: Default::default(),
         auto_answer: None,
+        issues: Vec::new(),
     };
     let mut argv = vec!["omp".to_string()];
     argv.extend(omp_args(&spec, overlay.as_deref(), own.as_deref(), ext.as_deref(), Some(session)));

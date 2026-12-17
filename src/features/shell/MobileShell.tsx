@@ -45,6 +45,7 @@ function tabFor(r: Route): Tab {
     case "rules":
     case "accounts":
     case "cleanup":
+    case "pulls":
     case "wall":
       return "more";
     default:

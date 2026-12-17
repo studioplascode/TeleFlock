@@ -1,21 +1,10 @@
 import { describe, expect, test, vi } from "bun:test";
 import type { CleanupPr, CleanupReport, CleanupStorage, CleanupWorktree } from "@/core/gen";
+import { memoryLocalStorage } from "@/core/test/memoryLocalStorage";
 
 // The cache persists to localStorage, which bun doesn't provide: an in-memory stand-in, installed
 // before the module loads (it restores at load). It holds what an earlier run of the app kept.
-const mem: Record<string, string> = {};
-globalThis.localStorage = {
-  getItem: (k: string) => mem[k] ?? null,
-  setItem: (k: string, v: string) => {
-    mem[k] = v;
-  },
-  removeItem: (k: string) => {
-    delete mem[k];
-  },
-  clear: () => {},
-  key: () => null,
-  length: 0,
-} as Storage;
+const mem = memoryLocalStorage();
 
 const MB = 1024 * 1024;
 const pr: CleanupPr = { number: 7, url: "https://github.com/o/r/pull/7", title: "Fix", state: "MERGED", draft: false, closedAt: 50 };

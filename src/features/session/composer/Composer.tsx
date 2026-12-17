@@ -6,25 +6,26 @@ import { attachImages, dragHasFiles, IMAGES_TOO_LARGE, imageChars, MAX_PROMPT_IM
 import { attachUploads, detachDraftUploads, releaseUploads, removeDraftUpload, retryUploads, startUploads, type UploadRef, useDraftUploads, whenUploaded, withUploadRefs } from "@/core/draftUploads";
 import type { CommandInfo, ImageInput } from "@/core/gen";
 import { useHerdrDown, useHostName } from "@/features/hosts/HerdrControls";
-import { herdrNotRunning } from "@/features/hosts/herdrHealth";
-import { PHASE_TEXT } from "@/features/shell/status";
 import { openTerminal } from "@/features/board/agentActions";
-import { cn, contextLabel, contextPct, formatUsd, GlowBorder, IconButton, Kbd, Lightbox, LightboxTrigger, Spinner, spring, Textarea, toast } from "@/design";
+import { cn, GlowBorder, IconButton, Kbd, Lightbox, LightboxTrigger, Spinner, spring, Textarea, toast } from "@/design";
 import { useFirstUse } from "@/features/shell/hints";
 import { errorText, hostCall, usePending } from "../api";
 import { composerDraftKey, useSessionUi } from "../state";
-import { todoCounts } from "../tools/TodoList";
+import { PhoneTools } from "./PhoneTools";
 import { usePendingQueue, userRowsWithText } from "./queue";
 import { QueueStrip } from "./QueueStrip";
+import { sendBlock } from "./sendBlock";
 import { FeedbackStrip } from "@/features/prFeedback/FeedbackStrip";
 import { quickCommand } from "@/core/quickCommand";
 import { quickUnavailable, runRowsOf, usePendingRuns } from "./quick";
+import { sendOnce } from "./sendOnce";
 import { QuickCue } from "./QuickCue";
 import { RunStrip } from "./RunStrip";
 import { FreshStrip } from "./FreshStrip";
 import { isSlashDraft, runSlash, type SlashContext } from "./slash";
 import { ComposerPopup, useSlashPalette } from "./SlashPalette";
 import { useRamblerDictation } from "@/features/dictation/useRamblerDictation";
+import { lessonFor } from "@/features/dictation/dictionaryLedger";
 import { rememberTerms } from "@/features/dictation/vocabulary";
 import { PasteChips, PasteMenu } from "./PasteChips";
 import { hostKeepsSecrets } from "../secrets/secrets";
@@ -46,51 +47,6 @@ function SteerHint({ doneRef }: { doneRef: RefObject<(() => void) | null> }) {
   });
   if (!show) return null;
   return <div className="mb-1.5 px-2 text-2xs leading-snug text-mute">Steer lands mid-turn; a follow-up waits for the turn to end.</div>;
-}
-
-/**
- * Phone: context, todos and cost at a glance in the composer's icon row; opens the inspector sheet.
- * Short of room it gives way before any button does: its segments wrap onto a second line that the
- * button clips, so the cost goes first, then the todos (whole segments, never cut off), and the pill
- * (an inline background, cloned per line) hugs what is left.
- */
-function StatusPill({ agentKey }: { agentKey: string }) {
-  const agent = useAgent(agentKey);
-  const { meta } = useSession(agentKey);
-  const ctx = meta?.context ?? agent?.omp?.context;
-  const cost = meta?.cost ?? agent?.omp?.cost;
-  const todos = meta?.todos.length ? todoCounts(meta.todos) : agent?.omp?.todos;
-  const pct = ctx && contextPct(ctx);
-  return (
-    <button
-      type="button"
-      onClick={() => useSessionUi.getState().setSheet(agentKey, true)}
-      aria-label={`Inspector: context ${ctx ? (pct != null ? `${Math.round(pct)}% used` : `${contextLabel(ctx)} tokens`) : "unknown"}${cost ? `, ${formatUsd(cost.usd)} spent` : ""}${todos?.total ? `, ${todos.done} of ${todos.total} todos done` : ""}`}
-      className="pressable focus-ring block h-8 min-w-0 overflow-hidden rounded-full text-left text-[11px] leading-8 font-bold whitespace-normal text-ink-2 tabular"
-    >
-      {/* py: Manrope's 15px content area at 11px + 2 × 8.5px = the 32px row */}
-      <span className="box-decoration-clone rounded-full bg-ink/[0.05] px-2.5 py-[8.5px] shadow-hairline">
-        <span data-status={pct != null && pct >= 85 ? "error" : pct != null && pct >= 65 ? "needs-you" : undefined} className={cn("whitespace-nowrap", pct != null && pct >= 65 && "st-text")}>
-          ctx {ctx ? contextLabel(ctx) : "—"}
-        </span>
-        {todos?.total ? (
-          <>
-            <wbr />
-            <span className="whitespace-nowrap text-mute">
-              {" "}
-              · {todos.done}/{todos.total}
-            </span>
-          </>
-        ) : null}
-        {cost && (
-          <>
-            <wbr />
-            <span className="whitespace-nowrap text-mute"> · {formatUsd(cost.usd)}</span>
-          </>
-        )}
-      </span>
-    </button>
-  );
 }
 
 export interface ComposerProps {
@@ -131,6 +87,8 @@ export function Composer({ agentKey, mobile = false, className, autoFocus = fals
   /** The text box has focus: `1`–`9` send a suggested reply while it is empty (their badges show). */
   const [focused, setFocused] = useState(false);
   const [sending, run] = usePending();
+  /** A send on its way (from the tap or key until it is delivered or failed): the next one waits for it. */
+  const sendRunning = useRef(false);
   /** A send waiting for its files to finish uploading. */
   const [waitingUploads, setWaitingUploads] = useState(false);
   const uploadWait = useRef(false);
@@ -179,33 +137,11 @@ export function Composer({ agentKey, mobile = false, className, autoFocus = fals
   // A parked agent (pane closed when it was marked done) takes prompts: the host resumes it first.
   const resuming = useResuming(agentKey);
   // Not online: the transcript is the copy saved on this device, and every control needs the host.
-  const hostWait = useCore((s) => (s.status[hostId]?.phase === "online" ? null : `${s.profiles.find((p) => p.id === hostId)?.name ?? hostId} ${PHASE_TEXT[s.status[hostId]?.phase ?? "idle"]}`));
+  const phase = useCore((s) => s.status[hostId]?.phase);
   // herdr is down on the host: that is the reason, not the link to omp
   const herdr = useHerdrDown(hostId);
   const hostName = useHostName(hostId);
-  const disabledReason = !agent
-    ? "Agent not found"
-    : hostWait
-      ? hostWait
-      : herdr && !agent.parked
-        ? herdrNotRunning(hostName, herdr)
-        : agent.parked
-      ? resuming
-        ? "Resuming…"
-        : null
-      : agent.omp?.fresh?.restartingSince !== undefined
-        ? "Wait until it is back"
-        : agent.omp?.link !== "live"
-        ? "Not connected to this session"
-        : !caps
-          ? "Loading session…"
-          : !caps.prompt && !(working && (caps.steer || caps.followUp))
-            ? agent.needs?.answerable === false
-              ? "omp is showing a dialog only the terminal can answer"
-              : agent.needs
-                ? "Answer the question above first"
-                : "This session can't take prompts right now"
-            : null;
+  const disabledReason = sendBlock({ agent, hostName, phase, herdr, caps, resuming }, "composer") ?? null;
 
   // Dictation, tidied into a prompt by a model on the agent's host when Rambler is on (Settings → Dictation).
   const ramble = useRamblerDictation({
@@ -217,6 +153,8 @@ export function Composer({ agentKey, mobile = false, className, autoFocus = fals
     setText,
     field: ta,
     mobile,
+    // What dictation puts in is remembered with the draft, so the send learns the person's corrections (Your words).
+    box: draftKey,
   });
   const dictation = ramble.dictation;
 
@@ -337,7 +275,7 @@ export function Composer({ agentKey, mobile = false, className, autoFocus = fals
     undo.reset(rest);
   };
 
-  const send = async (followUp: boolean) => {
+  const sendNow = async (followUp: boolean) => {
     if (!text.trim() && images.length === 0 && uploads.length === 0) return;
     // Paste tokens become their text (or `<attachment>` block) first, as omp's editor does on submit.
     const prepared = await paste.prepare(text);
@@ -390,11 +328,6 @@ export function Composer({ agentKey, mobile = false, className, autoFocus = fals
       toast({ title: "The images are too large", description: `${IMAGES_TOO_LARGE} Remove some.`, status: "error" });
       return;
     }
-    // A send already waits for its uploads: another one would send them twice.
-    if (uploadWait.current) {
-      toast({ title: "Sending once the files are uploaded", status: "idle", duration: 2600 });
-      return;
-    }
     const typed = escaped ? full.slice(1) : body;
     // Uploads go as one line each with their path on the host, once uploaded (the agent reads them).
     const sentUploads = uploads.map((u) => u.id);
@@ -428,6 +361,8 @@ export function Composer({ agentKey, mobile = false, className, autoFocus = fals
     const pendingId = queuedKind
       ? usePendingQueue.getState().add(agentKey, { text: prompt, kind: queuedKind, before: userRowsWithText(getTranscript(agentKey).items, prompt) })
       : null;
+    // What the person corrected in dictated text, as the box holds it now (learned once the prompt is delivered).
+    const lesson = lessonFor(draftKey, text);
     const res = await run(hostCall(hostId, "agent.prompt", { agentId, text: prompt, images: imgs, delivery }, { failure: "Prompt not delivered" }));
     if (pendingId !== null) {
       if (res.ok) usePendingQueue.getState().sent(agentKey, pendingId);
@@ -438,7 +373,9 @@ export function Composer({ agentKey, mobile = false, className, autoFocus = fals
       if (agent?.parked) markResuming(agentKey, true);
       // Only what was sent: anything typed or attached while sending stays in the draft.
       takeSent();
-      // Its identifiers join the dictation vocabulary of this device (Rambler's "typed lately").
+      // Its corrections of dictated words join the person's words, its identifiers the dictation vocabulary of this
+      // device (Rambler's "typed lately").
+      lesson();
       rememberTerms(prompt);
       setImages((cur) => cur.filter((i) => !sentImages.includes(i)));
       // Sent: off the draft, their files stay on the host for the agent.
@@ -449,6 +386,11 @@ export function Composer({ agentKey, mobile = false, className, autoFocus = fals
       if (delivery === "followUp") steerDone.current?.();
     }
   };
+  // One send at a time: Enter again before the last one was delivered would send the prompt twice (the draft is
+  // cleared only then). While it waits for its uploads, say so.
+  const send = sendOnce(sendRunning, sendNow, () => {
+    if (uploadWait.current) toast({ title: "Sending once the files are uploaded", status: "idle", duration: 2600 });
+  });
 
   const abort = () => void run(hostCall(hostId, "agent.abort", { agentId }, { failure: "Stop failed" }));
 
@@ -678,7 +620,7 @@ export function Composer({ agentKey, mobile = false, className, autoFocus = fals
                   type="button"
                   aria-label="Remove image"
                   onClick={() => setImages((cur) => cur.filter((x) => x !== img))}
-                  className="pressable focus-ring absolute -top-1.5 -right-1.5 grid size-5 place-items-center rounded-full bg-tile-4 text-ink shadow-d1"
+                  className="pressable focus-ring absolute -top-1.5 -right-1.5 grid size-5 touch-hit-tight place-items-center rounded-full bg-tile-4 text-ink shadow-d1"
                 >
                   <X className="size-3" />
                 </button>
@@ -756,11 +698,18 @@ export function Composer({ agentKey, mobile = false, className, autoFocus = fals
           boxClassName={cn(
             "rounded-[22px] glass px-4 py-3 md:[@media(max-height:720px)]:py-2",
             mobile && "py-2 pr-2 pl-4 [&>div]:mt-1.5",
-            // one row: the text keeps room to type, the icon row (status pill first) gives way
-            inline && "flex-row items-center gap-1 py-1 pr-1 [&>div]:mt-0",
+            // One row: the text keeps TEXT_MIN of it to type in; the tools step back (PhoneTools) and the
+            // toolbar (the last div) shrinks rather than push the send and stop buttons out of the box.
+            inline && "flex-row items-center gap-1 py-1 pr-1 [&>div]:mt-0 [&>div:last-child]:min-w-0",
             !!disabledReason && "opacity-80",
           )}
-          className={cn("text-[14px]", mobile && "min-h-[1lh] text-[15px]", inline && "min-w-[30%] flex-1 overflow-hidden whitespace-nowrap")}
+          className={cn(
+            "text-[14px]",
+            // the padding makes the one line a 32 px tap target, the margin takes it back out of the layout
+            mobile && "-my-[5px] min-h-[1lh] py-[5px] text-[15px]",
+            // nothing typed: a placeholder too long for the row ends in an ellipsis (Chromium takes the field's)
+            inline && "min-w-[30%] flex-1 overflow-hidden text-ellipsis whitespace-nowrap placeholder:overflow-hidden placeholder:text-ellipsis placeholder:whitespace-nowrap",
+          )}
           footer={
             <>
               {/* No `accept`: any file attaches. On Android a list of image and video types opens the photo picker, which offers nothing else. */}
@@ -774,27 +723,40 @@ export function Composer({ agentKey, mobile = false, className, autoFocus = fals
                   e.target.value = "";
                 }}
               />
-              <IconButton label="Attach files" size={mobile ? "md" : "sm"} onClick={() => fileInput.current?.click()} disabled={!!disabledReason}>
-                <Paperclip />
-              </IconButton>
-              {hostKeepsSecrets(meta) && agent?.kind === "omp" && !agent.parked && (
-                <IconButton label="Send a secret" size={mobile ? "md" : "sm"} onClick={() => useSessionUi.getState().openDialog(agentKey, "secret")} disabled={!!disabledReason}>
-                  <Lock />
-                </IconButton>
-              )}
-              {dictation.supported && (
-                <IconButton
-                  label={dictation.listening ? "Stop dictation" : "Dictate"}
-                  size={mobile ? "md" : "sm"}
-                  variant={dictation.listening ? "sunset" : "ghost"}
-                  onClick={dictation.toggle}
+              {mobile ? (
+                <PhoneTools
+                  agentKey={agentKey}
+                  inline={inline}
                   disabled={!!disabledReason}
-                  className={cn(dictation.listening && "tf-loop animate-breathe [--tf-breath:1.1s]")}
-                >
-                  {dictation.listening ? <MicOff /> : <Mic />}
-                </IconButton>
+                  onAttach={() => fileInput.current?.click()}
+                  onSecret={hostKeepsSecrets(meta) && agent?.kind === "omp" && !agent.parked ? () => useSessionUi.getState().openDialog(agentKey, "secret") : null}
+                  dictation={dictation.supported ? { listening: dictation.listening, toggle: dictation.toggle } : null}
+                  readout={agent?.omp?.link === "live"}
+                />
+              ) : (
+                <>
+                  <IconButton label="Attach files" size="sm" onClick={() => fileInput.current?.click()} disabled={!!disabledReason}>
+                    <Paperclip />
+                  </IconButton>
+                  {hostKeepsSecrets(meta) && agent?.kind === "omp" && !agent.parked && (
+                    <IconButton label="Send a secret" size="sm" onClick={() => useSessionUi.getState().openDialog(agentKey, "secret")} disabled={!!disabledReason}>
+                      <Lock />
+                    </IconButton>
+                  )}
+                  {dictation.supported && (
+                    <IconButton
+                      label={dictation.listening ? "Stop dictation" : "Dictate"}
+                      size="sm"
+                      variant={dictation.listening ? "sunset" : "ghost"}
+                      onClick={dictation.toggle}
+                      disabled={!!disabledReason}
+                      className={cn(dictation.listening && "tf-loop animate-breathe [--tf-breath:1.1s]")}
+                    >
+                      {dictation.listening ? <MicOff /> : <Mic />}
+                    </IconButton>
+                  )}
+                </>
               )}
-              {mobile && agent?.omp?.link === "live" && <StatusPill agentKey={agentKey} />}
               {disabledReason ? (
                 inline ? null : (
                   <span className="flex min-w-0 items-center gap-1.5 truncate text-2xs font-semibold text-mute-2">

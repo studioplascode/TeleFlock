@@ -13,7 +13,7 @@
 //! Claude-Code-format plugins installed from a marketplace (`name@marketplace`).
 //!
 //! **Running sessions.** Installs, updates, removals and plugin switches answer with
-//! [`McpReload`](crate::McpReload): hostd runs omp's `/reload-plugins` (skills, commands, hooks,
+//! [`McpReload`](crate::McpReload): hostd runs omp's `/reload keep` (`/reload-plugins` before omp 19.7.1; skills, commands, hooks,
 //! tools, agents, MCP) in the running interactive sessions the change concerns, at once when idle,
 //! else when their turn ends. Skill switches need none: omp watches its config file and applies
 //! `disabledExtensions` to running sessions itself.

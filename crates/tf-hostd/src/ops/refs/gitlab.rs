@@ -4,13 +4,14 @@
 //! `detail`, each open merge request's head pipeline (its jobs counted as `gh.prStatus` counts
 //! them, `forge::gitlab::head_checks`) and approvals are read too.
 
+use std::collections::HashMap;
 use std::path::Path;
 
 use futures::StreamExt;
 use serde_json::Value;
 use tf_proto::{
     ApiError, ForgeComment, ForgeIssue, ForgeItem, ForgeItemKind, ForgeItemState, ForgeItemsParams,
-    ForgeLabel, ForgeReview, Millis,
+    ForgeLabel, ForgeReview, ForgeRole, Millis,
 };
 
 use super::{
@@ -307,7 +308,8 @@ pub(super) async fn list(
     Ok(items)
 }
 
-/// Issue `number` with its description and its newest notes (system notes left out).
+/// Issue `number` with its description and its newest notes (system notes left out), each author's
+/// role in the project as `members/all` says it (unknown when that read fails).
 pub(super) async fn issue(cwd: &Path, repo: &Repo, number: u32) -> Result<ForgeIssue, ApiError> {
     let project = repo.project_id();
     let issue_path = format!("projects/{project}/issues/{number}?with_labels_details=true");
@@ -328,7 +330,19 @@ pub(super) async fn issue(cwd: &Path, repo: &Repo, number: u32) -> Result<ForgeI
             e
         }
     })?;
-    parse_issue(repo, &issue, &notes?).ok_or_else(|| {
+    let notes = notes?;
+    let ids: Vec<u64> = std::iter::once(&issue)
+        .chain(shown_notes(&notes))
+        .filter_map(|v| v.pointer("/author/id").and_then(Value::as_u64))
+        .collect();
+    let roles = match ids.is_empty() {
+        true => None,
+        false => gl::api(cwd, &repo.host, &gl::members_path(&project, &ids), CALL_TIMEOUT)
+            .await
+            .ok()
+            .map(|m| gl::member_roles(&m)),
+    };
+    parse_issue(repo, &issue, &notes, roles.as_ref()).ok_or_else(|| {
         ApiError::new(
             "glab_error",
             "unexpected glab answer: no issue number or address",
@@ -336,8 +350,29 @@ pub(super) async fn issue(cwd: &Path, repo: &Repo, number: u32) -> Result<ForgeI
     })
 }
 
-/// An issue (`GET …/issues/:iid`) and its notes, newest first (`GET …/notes?sort=desc`).
-pub(super) fn parse_issue(repo: &Repo, issue: &Value, notes: &Value) -> Option<ForgeIssue> {
+/// The notes an issue's comments are: someone wrote them (system notes left out), the newest
+/// [`COMMENTS`], newest first as GitLab sends them.
+fn shown_notes(notes: &Value) -> impl Iterator<Item = &Value> {
+    notes
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter(|n| n.get("system").and_then(Value::as_bool) != Some(true))
+        .take(COMMENTS)
+}
+
+/// An issue (`GET …/issues/:iid`) and its notes, newest first (`GET …/notes?sort=desc`); `roles`
+/// the project's members among their authors (none there: no member), `None` when unknown.
+pub(super) fn parse_issue(
+    repo: &Repo,
+    issue: &Value,
+    notes: &Value,
+    roles: Option<&HashMap<u64, ForgeRole>>,
+) -> Option<ForgeIssue> {
+    let role = |v: &Value| -> Option<ForgeRole> {
+        let id = v.pointer("/author/id").and_then(Value::as_u64)?;
+        Some(roles?.get(&id).copied().unwrap_or(ForgeRole::None))
+    };
     let item = parse_item(issue, ForgeItemKind::Issue)?;
     let (body, mut cut) = clip_text(
         issue
@@ -352,17 +387,16 @@ pub(super) fn parse_issue(repo: &Repo, issue: &Value, notes: &Value) -> Option<F
         .flatten()
         .filter(|n| n.get("system").and_then(Value::as_bool) != Some(true))
         .collect();
-    let mut comments: Vec<ForgeComment> = all
-        .iter()
-        .take(COMMENTS)
+    let mut comments: Vec<ForgeComment> = shown_notes(notes)
         .map(|c| {
-            let (body, clipped) = clip_text(
-                c.get("body").and_then(Value::as_str).unwrap_or(""),
-                COMMENT_MAX,
-            );
+            let raw = c.get("body").and_then(Value::as_str).unwrap_or("");
+            let (body, clipped) = clip_text(raw, COMMENT_MAX);
             cut |= clipped;
             ForgeComment {
+                id: c.get("id").and_then(Value::as_u64).map(|id| id.to_string()),
+                rev: Some(crate::prfeedback::issues::rev(raw)),
                 author: c.get("author").and_then(|a| text(a, "username")),
+                role: role(c),
                 at: time(c, "created_at"),
                 body,
             }
@@ -384,10 +418,12 @@ pub(super) fn parse_issue(repo: &Repo, issue: &Value, notes: &Value) -> Option<F
     Some(ForgeIssue {
         repo: repo_ref(repo),
         more_comments: total.saturating_sub(comments.len()) as u32,
+        author_role: role(issue),
         item,
         body,
         comments,
         images,
         cut,
+        read_at: None,
     })
 }

@@ -9,7 +9,7 @@ import { hostTakesRoles, launchOverrides } from "@/features/agentRoles/roles";
 import { hostDecides, specAutoAnswer } from "@/features/autoAnswer/format";
 import type { FirstCommand } from "./commands";
 import { deleteEntryImages, loadEntryImages, saveEntryImages, sweepEntryImages } from "./images";
-import { type DispatchIssue, issuePrompt, issueSlug } from "./issues";
+import { agentIssue, type DispatchIssue, issuePrompt, issueSlug } from "./issues";
 import { type BranchSuggester, baseSlug, branchNamesTaken, commandSlug, commandTask, nameDispatch, resolveAgent, slimThreads, threadBase, uniqueSlug } from "./thread";
 
 /*
@@ -49,7 +49,10 @@ export interface DispatchOptions {
   model: string;
   thinking: ThinkingLevel | "default";
   plan: boolean;
-  /** Goal mode: the task is the agent's goal (`/goal set <task>`, hosts ≥ 0.9.1), so it keeps working until it is met; plan is off then. Absent = off. */
+  /**
+   * Goal mode: the task is the agent's goal (`/goal set <task>`, hosts ≥ 0.9.1), so it keeps working until it is met;
+   * plan is off then. A task on issues starts no goal (`dispatchTask`). Absent = off.
+   */
   goal?: boolean;
   /** The agent's own omp model roles; absent (options saved before them) = none. */
   roleModels?: Record<string, string>;
@@ -148,7 +151,7 @@ export interface DispatchEntry {
   hostId?: string;
   /** That host's checkout root of the repository (in place: the folder it runs in); absent = the thread's repo (a chat has none). */
   repo?: string;
-  /** Auto mode: why that host was picked ("least busy · 1 running · CPU 12%"). */
+  /** Auto mode: why that host was picked (`explainPick`: "least busy of 2: idle · CPU 12% (studio-pc: 1 running)"). */
   placed?: string;
   /** A chat (a `CHAT_REPO` thread): an omp agent in a folder its host makes for it; no repository, branch or base. */
   chat?: boolean;
@@ -449,27 +452,41 @@ function slot(key: string): Promise<() => void> {
   });
 }
 
-/** omp's `/goal set <objective>` for a task: one line, its whitespace and line breaks folded into single spaces (omp's composer takes one line). */
+/**
+ * omp's `/goal set <objective>` for a task: one line, its whitespace and line breaks folded into single spaces (omp's
+ * composer takes one line). Never a task on issues: their quoted text says whose words each line is by its lines,
+ * which folding would undo (`dispatchTask` leaves goal mode off for one).
+ */
 export function goalCommand(task: string): string {
   return `/goal set ${task.split(/\s+/).filter(Boolean).join(" ")}`;
 }
 
 /**
  * The text and comments of the issues a task works on, read now (`forge.issue`, hosts ≥ 0.10.0): where each was
- * found (`via`), else, or when that host can't read it now, on the task's own host in its checkout `cwd`.
+ * found (`via`), else, or when that host can't read it now, on the task's own host in its checkout `cwd`. Each
+ * answer must be of the repository the issue was found in: another checkout may be a fork's, where `#142` is
+ * another issue.
  */
 async function readIssues(issues: readonly DispatchIssue[], hostId: string, cwd: string | undefined): Promise<ForgeIssue[]> {
-  const read = (at: { hostId: string; cwd: string }, n: number) => core.host(at.hostId).call("forge.issue", { cwd: at.cwd, number: n });
+  const read = async (at: { hostId: string; cwd: string }, i: DispatchIssue): Promise<ForgeIssue> => {
+    const got = await core.host(at.hostId).call("forge.issue", { cwd: at.cwd, number: i.number });
+    if (got.repo.forge !== (i.forge ?? "github") || got.repo.name.toLowerCase() !== i.repo.toLowerCase()) {
+      throw apiError("issue_elsewhere", `Can't read ${i.id} of ${i.repo}: that checkout is of ${got.repo.name}`, {
+        hint: `Send it from a checkout of ${i.repo}`,
+      });
+    }
+    return got;
+  };
   return Promise.all(
     issues.map(async (i) => {
       const own = cwd ? { hostId, cwd } : null;
       const first = i.via ?? own;
       if (!first) throw apiError("invalid_params", `Can't read ${i.id}: the task has no checkout of ${i.repo}`);
       try {
-        return await read(first, i.number);
+        return await read(first, i);
       } catch (err) {
         if (!own || (first.hostId === own.hostId && first.cwd === own.cwd)) throw err;
-        return read(own, i.number);
+        return read(own, i);
       }
     }),
   );
@@ -486,14 +503,17 @@ async function specOf(e: DispatchEntry, hostId: string): Promise<AgentSpec> {
   const uploads = e.uploads ?? [];
   if (uploads.some((u) => !u.path)) throw apiError("uploads_missing", "The task's files didn't reach the host", { hint: "Retry uploads them again" });
   const typed = withUploadRefs(e.prompt.trim(), uploads.map((u) => ({ name: u.name, size: u.size, path: u.path ?? "", ...(u.kind ? { kind: u.kind } : {}), ...(u.ref ? { ref: u.ref } : {}) })));
-  // The issues it works on, read now (a retry reads them again): their text and comments follow the task.
-  const task = e.issues?.length ? issuePrompt(typed, await readIssues(e.issues, hostId, e.repo)) : typed;
+  // The issues it works on, read now (a retry reads them again): their text and comments follow the task,
+  // and the host keeps them with the agent, so their later comments reach it (PR feedback).
+  const read = e.issues?.length ? await readIssues(e.issues, hostId, e.repo) : [];
+  const task = read.length ? issuePrompt(typed, read) : typed;
   const images = e.images ? await loadEntryImages(e.id) : null;
   if (e.images && !images) {
     throw apiError("images_missing", "The task's images are no longer stored on this device", { hint: "Dismiss it and send the task again with its images" });
   }
   const framed = template?.prompt.trim() ? (task ? `${template.prompt.trim()}\n\n${task}` : template.prompt.trim()) : task;
-  const goalOn = !!e.options.goal && !e.command && !!framed;
+  // A task on issues never goes as a goal (`goalCommand`), whatever an entry from before says.
+  const goalOn = !!e.options.goal && !e.command && !!framed && !read.length;
   return {
     kind: "omp",
     name: e.name,
@@ -506,6 +526,7 @@ async function specOf(e: DispatchEntry, hostId: string): Promise<AgentSpec> {
     ...(images ? { images } : {}),
     ...launchOverrides(e.options.roleModels, e.options.fallbackChains, hostTakesRoles(getHostStates()[hostId]?.info)),
     ...specAutoAnswer(e.options.autoAnswer, hostDecides(getHostStates()[hostId]?.info)),
+    ...(read.length ? { issues: read.map(agentIssue) } : {}),
   };
 }
 
@@ -755,6 +776,10 @@ export function dispatchTask(args: {
   });
   const issues = args.command ? [] : [...(args.issues ?? [])];
   const named = { prompt: args.prompt, uploads, command: args.command?.line, issues };
+  // A command that picks the mode goes without the Plan option. A task on issues starts no goal: omp's `/goal set`
+  // takes one line, and their quoted text and comments, folded into it, would lose the lines that say whose words
+  // each one is (an outsider's comment could pass for the team's). The composer keeps the user's options.
+  const options = args.command?.replacesPlan ? { ...args.options, plan: false } : issues.length && !chat && args.options.goal ? { ...args.options, goal: false } : args.options;
   const name = uniqueSlug(fallbackSlug(named), reservedNames(args.hostId, taken));
   const suggest =
     args.suggest !== undefined
@@ -771,7 +796,7 @@ export function dispatchTask(args: {
     branch: chat || inPlace ? "" : name,
     name,
     ...(chat ? { chat: true } : inPlace ? { inPlace: true } : { base: args.base, ...(args.baseLabel ? { baseLabel: args.baseLabel } : {}) }),
-    options: args.command?.replacesPlan ? { ...args.options, plan: false } : args.options,
+    options,
     phase: suggest ? "naming" : "queued",
     hostId: args.hostId,
     ...(chat ? {} : { repo: args.repo }),

@@ -3,10 +3,10 @@ import { useState } from "react";
 import { navigate, useCore } from "@/core";
 import type { CleanupWorktree } from "@/core/gen";
 import { formatBytes } from "@/core/upload";
-import { Button, Spinner, StatusPill, Tile, Tooltip, cn, formatAge } from "@/design";
+import { Button, Spinner, StatusPill, Tile, Tooltip, cn } from "@/design";
 import { openPastSessions } from "@/features/history/PastSessionsDialog";
 import { agentStatus } from "@/features/session/api";
-import { classify, type WorktreeKind } from "./classify";
+import { ago, classify, type WorktreeKind } from "./classify";
 import { DeleteAllButton } from "./DeleteAllDialogs";
 import { type AgentGroup, ownerLabel } from "./groups";
 import { WorktreeRow } from "./WorktreeRow";
@@ -50,6 +50,8 @@ export function AgentSection({
   disabled,
   wait,
   forgetOff,
+  onPrune,
+  pruneOff,
 }: {
   hostId: string;
   group: AgentGroup;
@@ -80,6 +82,10 @@ export function AgentSection({
   wait?: string;
   /** Why its rows' Forget is off: the host's tf-hostd predates `forget`. */
   forgetOff?: string;
+  /** A row's Prune (hosts ≥ 0.10.0). */
+  onPrune?(w: CleanupWorktree): void;
+  /** Why its rows' Prune waits: a prune runs on the host. */
+  pruneOff?: string;
 }) {
   const [shown, setShown] = useState(GROUP_PAGE);
   const owner = group.owner;
@@ -155,7 +161,7 @@ export function AgentSection({
                   {n} worktree{n === 1 ? "" : "s"}
                 </b>
                 {group.bytes > 0 && ` · ${group.partial ? "≥ " : ""}${formatBytes(group.bytes)}`}
-                {group.usedAt !== undefined && ` · used ${formatAge(now - group.usedAt)}`}
+                {group.usedAt !== undefined && ` · used ${ago(now - group.usedAt)}`}
                 {multiRepo && repos && ` · ${repos}`}
                 {kinds.length > 0 && <span className="text-mute-2"> · {kinds.join(" · ")}</span>}
               </span>
@@ -197,6 +203,8 @@ export function AgentSection({
                   onDelete={() => onDelete(w)}
                   wait={wait}
                   forgetOff={forgetOff}
+                  onPrune={onPrune && (() => onPrune(w))}
+                  pruneOff={pruneOff}
                 />
               ))}
             </ol>

@@ -1,5 +1,6 @@
 import { create } from "zustand";
-import { persist } from "zustand/middleware";
+import { createJSONStorage, persist } from "zustand/middleware";
+import { deviceStorage } from "@/core/deviceStorage";
 import { DEFAULT_STALE_DAYS } from "./classify";
 import type { DiskSnooze } from "./disk";
 
@@ -31,6 +32,6 @@ export const useCleanupPrefs = create<CleanupPrefs>()(
       setGroupBy: (groupBy) => set({ groupBy }),
       snoozeDisk: (hostId, snooze) => set((s) => ({ diskSnooze: { ...s.diskSnooze, [hostId]: snooze } })),
     }),
-    { name: "tf.cleanup", partialize: ({ lastHost, staleDays, groupBy, diskSnooze }) => ({ lastHost, staleDays, groupBy, diskSnooze }) },
+    { name: "tf.cleanup", storage: createJSONStorage(() => deviceStorage), partialize: ({ lastHost, staleDays, groupBy, diskSnooze }) => ({ lastHost, staleDays, groupBy, diskSnooze }) },
   ),
 );

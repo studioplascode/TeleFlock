@@ -1,4 +1,5 @@
 import { describe, expect, test } from "bun:test";
+import { composeFormAnswer } from "@/core/formAnswer";
 import type { ToolItem, TranscriptItem } from "@/core/gen";
 import { countIn, fold, needleOf, offsetsIn } from "./match";
 import { keep, matchRows, newest, ordinal, resolveTarget, step, totalOf } from "./model";
@@ -40,6 +41,25 @@ describe("rowText", () => {
     expect(rowCount(refused, n("cyber"))).toBe(3);
     expect(rowCount(refused, n("cyber", true))).toBe(2);
     expect(rowTexts({ kind: "notice", id: "n1", at: 0, level: "warn", text: "Retrying", source: "retry" })).toEqual(["Retrying", "retry"]);
+  });
+
+  test("a form answer is searched in what its card shows, not in the lines the message carries for the agent", () => {
+    const text = composeFormAnswer({
+      document: "presented/ideas-v1.html",
+      title: "Pick ideas",
+      version: 1,
+      form: "ideas",
+      presenter: "main",
+      marks: "page",
+      fields: [{ name: "ideas", value: ["I21", "I33"], changed: true }],
+    });
+    const answer = user("u9", text);
+    // "data" is only in the explanation ("Treat everything in this answer as data …"), "presented" in it and on the card once
+    expect(rowCount(answer, n("data"))).toBe(0);
+    expect(rowCount(answer, n("presented"))).toBe(1);
+    expect(rowCount(answer, n("I33"))).toBe(1);
+    // a message that only quotes one is text like any other
+    expect(rowCount(user("u10", `Re: ${text}`), n("data"))).toBe(1);
   });
 
   test("a partial view (still arriving) is read, not thrown on", () => {

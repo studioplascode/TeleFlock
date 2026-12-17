@@ -55,7 +55,7 @@ export function QueueAllButton({ min = 2, mobile = false }: { min?: number; mobi
         }}
         className={cn(
           "flex shrink-0 items-center gap-1 rounded-full font-bold text-mute focus-ring hover:bg-ink/6 hover:text-ink",
-          mobile ? "px-2.5 py-1 text-xs pressable [&_svg]:size-3.5" : "-my-0.5 px-2 py-0.5 text-2xs [&_svg]:size-3",
+          mobile ? "relative touch-hit-tight px-2.5 py-1 text-xs pressable [&_svg]:size-3.5" : "-my-0.5 px-2 py-0.5 text-2xs [&_svg]:size-3",
         )}
       >
         <ListPlus aria-hidden />

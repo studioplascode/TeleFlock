@@ -2,12 +2,14 @@ import { type ReactNode, type RefObject, useEffect, useMemo, useRef, useState, u
 import { flushSync } from "react-dom";
 import { createRambler, type Rambler, type RambleResult, type RambleState, prewarmRamble, suggestRamble, useCore, usePrefs } from "@/core";
 import { type Dictation, useDictation } from "@/features/session/composer/useDictation";
+import { type Correction, countUse, keepAsSaid, keptOf, type MadeWord, replaceWords, useWords, weakenWord, wordsNow } from "./dictionary";
+import { dropStretch, extendStretch, forgetBox, type LedgerMade, markPutBack, newStretch, setStretch, type Stretch } from "./dictionaryLedger";
 import { joiner, replaceRange, type SetText, type TextField } from "./edit";
 import { MicBlockedCard } from "./MicBlocked";
 import { RamblerCard, RamblerDropped, RamblerResult } from "./RamblerCard";
 import { type ReplacementMarks, useReplacementMarks } from "./ReplacementMarks";
-import { findReplacements, followReplacements, type Replacement, revertAll } from "./replacements";
-import { primeVocabulary, rambleContext, rambleTerms, type VocabTarget, vocabularyNow } from "./vocabulary";
+import { findReplacements, findYours, followReplacements, type Replacement, revertAll } from "./replacements";
+import { primeVocabulary, rambleContext, rambleTerms, type VocabTarget, vocabularyNow, wordsContext, wordsVocabulary } from "./vocabulary";
 
 export interface RamblerDictationOptions {
   /** The host whose model tidies the dictation: the composer's agent, Dispatch's target. Unset: any online host. */
@@ -27,6 +29,11 @@ export interface RamblerDictationOptions {
   mobile: boolean;
   /** `sun`: the panel is drawn for the ask card's sunset background. */
   tone?: "sun";
+  /**
+   * The box's draft key: what dictation puts in is remembered under it (in memory, `./dictionaryLedger`), so the send
+   * learns the person's corrections (`lessonFor`, Your words). Unset: this box teaches nothing.
+   */
+  box?: string;
 }
 
 export interface RamblerDictation {
@@ -39,9 +46,10 @@ export interface RamblerDictation {
    */
   panel: ReactNode;
   /**
-   * The terms Rambler put in for other words, underlined in a text area (`backdrop` next to the box's other mirrors,
-   * `pointer` merged into its handlers): a click puts back what was said, and so does Ctrl+Z right after the fill
-   * (the fill is two edits: the words as said, then the terms).
+   * The terms Rambler and the person's own words put in for other words, underlined in a text area (`backdrop` next to
+   * the box's other mirrors, `pointer` merged into its handlers): a click puts back what was said (Rambler's then stays
+   * as said next time, one of the person's words counts it against itself), and so does Ctrl+Z right after a fill for
+   * Rambler's (the fill is two edits: the words as said, then the terms).
    */
   marks: ReplacementMarks;
 }
@@ -60,7 +68,12 @@ interface Fill {
   error: string | null;
   role: string;
   model?: string;
+  /** What the box remembers of this fill for learning, and the replacements in each version. */
+  stretch: Stretch | null;
+  made: { rewrite: LedgerMade[]; raw: LedgerMade[] };
 }
+
+const madeOf = (reps: readonly Replacement[]): LedgerMade[] => reps.map((r) => ({ heard: r.said, written: r.term, by: r.yours ? "words" : "rambler" }));
 
 const NONE: RambleState = { raw: "", thinking: false, error: null, since: null, progress: null };
 const noSubscribe = () => () => {};
@@ -92,8 +105,8 @@ export function useRamblerDictation(o: RamblerDictationOptions): RamblerDictatio
   const [replaced, setReplaced] = useState<Replacement[]>([]);
   /** Each session's vocabulary, as its call was given it. */
   const termsOf = useRef(new WeakMap<Rambler, string[]>());
-  /** The words of a session whose tidying was cancelled: in no box unless the person asks. */
-  const [dropped, setDropped] = useState<string | null>(null);
+  /** The words of a session whose tidying was cancelled (with what the person's words replaced in them): in no box unless the person asks. */
+  const [dropped, setDropped] = useState<{ text: string; yours: Correction[] } | null>(null);
   /** The session `onFinal` / `onEnd` talk to (state would lag a render behind a tap). */
   const live = useRef<Rambler | null>(null);
   const ending = useRef<Rambler | null>(null);
@@ -103,38 +116,83 @@ export function useRamblerDictation(o: RamblerDictationOptions): RamblerDictatio
   const [asked, setAsked] = useState(role);
   const latest = useRef(o);
   latest.current = o;
+  /** What this box remembers of the running dictation's phrases (Rambler off), for learning from the send. */
+  const stretch = useRef<Stretch | null>(null);
+  /** The replacements the person's words made in each Rambler session's transcript. */
+  const yoursOf = useRef(new WeakMap<Rambler, Correction[]>());
 
-  const append = (phrase: string) => {
-    if (phrase) latest.current.setText((t) => `${t}${joiner(t)}${phrase}`);
+  const append = (phrase: string, made: readonly MadeWord[] = []) => {
+    if (!phrase) return;
+    const { setText, text, box, target } = latest.current;
+    const at = text.length + joiner(text).length;
+    setText((t) => `${t}${joiner(t)}${phrase}`);
+    if (made.length) setReplaced((cur) => [...followReplacements(text, cur), ...made.map((m) => ({ start: at + m.start, end: at + m.end, term: m.written, said: m.heard, yours: true as const }))]);
+    if (!box) return;
+    stretch.current = extendStretch(
+      box,
+      target,
+      stretch.current,
+      phrase,
+      made.map((m): LedgerMade => ({ heard: m.heard, written: m.written, by: "words" })),
+    );
   };
 
-  /** `terms`: the vocabulary the rewrite was made with (its replacements are found and underlined). */
-  const apply = (res: RambleResult, terms: readonly string[] = []) => {
-    const { field, setText, mobile, text } = latest.current;
+  /** A recognised utterance: the person's words written in, then to Rambler's transcript or the box. */
+  const heard = (phrase: string) => {
+    const r = replaceWords(phrase);
+    countUse(r.made);
+    const s = live.current;
+    if (!s) {
+      append(r.text, r.made);
+      return;
+    }
+    s.push(r.text);
+    if (r.made.length) yoursOf.current.set(s, [...(yoursOf.current.get(s) ?? []), ...r.made.map(({ heard: h, written }) => ({ heard: h, written }))]);
+  };
+
+  /**
+   * `terms`: the vocabulary the rewrite was made with (its replacements are found and underlined); `yours`: what the
+   * person's words replaced in the transcript (underlined where the fill still has them). A replacement the person
+   * kept as said before is put back at once: Rambler was told, this makes sure.
+   */
+  const apply = (res: RambleResult, terms: readonly string[] = [], yours: readonly Correction[] = []) => {
+    const { field, setText, mobile, text, box, target } = latest.current;
     if (!res.text) return;
     const before = text;
     const gap = joiner(before);
     const start = before.length + gap.length;
-    const reps = res.cleaned && terms.length ? findReplacements(res.text, res.raw, terms) : [];
+    let shown = res.text;
+    let reps = res.cleaned && terms.length ? findReplacements(shown, res.raw, terms) : [];
+    const kept = keptOf(wordsNow().entries);
+    const putBack = reps.filter((r) => kept(r.said, r.term));
+    if (putBack.length) {
+      shown = revertAll(shown, putBack);
+      reps = findReplacements(shown, res.raw, terms);
+    }
+    const mine = findYours(shown, yours, reps);
     if (reps.length) {
       // Two edits, two undo steps: the words as said, then the terms over them (Ctrl+Z puts the words back first).
-      const said = revertAll(res.text, reps);
+      const said = revertAll(shown, reps);
       flushSync(() => replaceRange(field.current, setText, before.length, before.length, gap + said, !mobile));
-      replaceRange(field.current, setText, start, start + said.length, res.text, !mobile);
+      replaceRange(field.current, setText, start, start + said.length, shown, !mobile);
     } else {
-      replaceRange(field.current, setText, before.length, before.length, gap + res.text, !mobile);
+      replaceRange(field.current, setText, before.length, before.length, gap + shown, !mobile);
     }
-    setReplaced(reps.map((r) => ({ ...r, start: r.start + start, end: r.end + start })));
+    setReplaced([...reps, ...mine].sort((a, b) => a.start - b.start).map((r) => ({ ...r, start: r.start + start, end: r.end + start })));
+    const other = res.cleaned && res.raw !== shown ? res.raw : null;
+    const made = { rewrite: madeOf([...reps, ...mine]), raw: other === null ? [] : madeOf(findYours(other, yours, [])) };
     setFill({
       start,
       gap: gap.length,
       cleaned: res.cleaned,
-      shown: res.text,
-      other: res.cleaned && res.raw !== res.text ? res.raw : null,
+      shown,
+      other,
       usingRaw: false,
       error: res.error,
       role: res.role ?? asked,
       ...(res.model ? { model: res.model } : {}),
+      stretch: box ? newStretch(box, target, shown, made.rewrite) : null,
+      made,
     });
   };
 
@@ -151,10 +209,10 @@ export function useRamblerDictation(o: RamblerDictationOptions): RamblerDictatio
       setFinishing(false);
       if (discard.current === s) {
         discard.current = null;
-        setDropped(res.raw || null);
+        setDropped(res.raw ? { text: res.raw, yours: yoursOf.current.get(s) ?? [] } : null);
         return;
       }
-      apply(res, termsOf.current.get(s));
+      apply(res, termsOf.current.get(s), yoursOf.current.get(s));
     });
   };
 
@@ -174,10 +232,22 @@ export function useRamblerDictation(o: RamblerDictationOptions): RamblerDictatio
   }, [targetKey]);
 
   const dictation = useDictation(
-    (phrase) => (live.current ? live.current.push(phrase) : append(phrase)),
+    (phrase) => heard(phrase),
     () => end(),
-    () => (latest.current.target ? vocabularyNow(latest.current.target) : null),
+    () => (latest.current.target ? vocabularyNow(latest.current.target) : wordsVocabulary()),
   );
+  // The words still being recognised get the person's words too (the list is followed, so a change shows at once).
+  const words = useWords();
+  const interim = useMemo(() => replaceWords(dictation.interim, words).text, [dictation.interim, words]);
+
+  // The box was emptied (sent, or the person deleted everything): what dictation put in is gone from it.
+  const empty = !o.text.trim();
+  const busy = dictation.listening || finishing;
+  useEffect(() => {
+    if (!empty || busy) return;
+    stretch.current = null;
+    if (latest.current.box) forgetBox(latest.current.box);
+  }, [empty, busy, o.box]);
 
   // The microphone could not start (blocked, no engine): nothing will ever end this session.
   const micBlocked = dictation.blocked !== null;
@@ -195,7 +265,9 @@ export function useRamblerDictation(o: RamblerDictationOptions): RamblerDictatio
 
   const toggle = () => {
     if (finishing) return;
-    if (!dictation.listening && enabled && host && dictation.supported) {
+    // Each dictation is a stretch of its own.
+    if (!dictation.listening) stretch.current = null;
+    if (!dictation.listening && enabled && host && dictation.supported && !dictation.needsModel) {
       const id = host;
       const target = latest.current.target;
       const next: Rambler = createRambler({
@@ -203,15 +275,12 @@ export function useRamblerDictation(o: RamblerDictationOptions): RamblerDictatio
         // The host starts omp for this role now and keeps it while the person speaks: the call after the stop costs the model's time only.
         warm: () => prewarmRamble(id, { role }),
         ...(latest.current.about ? { about: latest.current.about } : {}),
-        ...(target
-          ? {
-              context: async () => {
-                const c = await rambleContext(target);
-                termsOf.current.set(next, rambleTerms(c));
-                return c;
-              },
-            }
-          : {}),
+        // The target's words and work; without a target, the person's own words still go.
+        context: async () => {
+          const c = target ? await rambleContext(target) : wordsContext();
+          termsOf.current.set(next, rambleTerms(c));
+          return c;
+        },
       });
       live.current?.cancel();
       live.current = next;
@@ -231,19 +300,22 @@ export function useRamblerDictation(o: RamblerDictationOptions): RamblerDictatio
     const { field, setText, mobile } = latest.current;
     const next = shownFill.other;
     replaceRange(field.current, setText, shownFill.start, shownFill.start + shownFill.shown.length, next, !mobile);
+    // The whole version is swapped: that teaches nothing about any one word, the box just holds the other one now.
+    if (shownFill.stretch) setStretch(shownFill.stretch, next, shownFill.usingRaw ? shownFill.made.rewrite : shownFill.made.raw);
     setFill({ ...shownFill, shown: next, other: shownFill.shown, usingRaw: !shownFill.usingRaw });
   };
   const undo = () => {
     if (!shownFill) return;
-    const { field, setText, mobile } = latest.current;
+    const { field, setText, mobile, box } = latest.current;
     replaceRange(field.current, setText, shownFill.start - shownFill.gap, shownFill.start + shownFill.shown.length, "", !mobile);
+    if (box && shownFill.stretch) dropStretch(box, shownFill.stretch);
     setFill(null);
   };
 
   const putDropped = () => {
     if (!dropped) return;
     setDropped(null);
-    apply({ text: dropped, raw: dropped, cleaned: false, error: null });
+    apply({ text: dropped.text, raw: dropped.text, cleaned: false, error: null }, [], dropped.yours);
   };
 
   // The replaced terms still in the box, where they are now: one the person edited, or put back, is gone.
@@ -251,16 +323,20 @@ export function useRamblerDictation(o: RamblerDictationOptions): RamblerDictatio
   const revertMark = (i: number) => {
     const m = shownMarks[i];
     if (!m) return;
-    const { field, setText, mobile } = latest.current;
+    const { field, setText, mobile, box } = latest.current;
     replaceRange(field.current, setText, m.start, m.end, m.said, !mobile);
+    // One word put back by hand: Rambler's term stays as said next time; one of the person's words counts it against itself.
+    if (m.yours) weakenWord(m.said, m.term);
+    else keepAsSaid(m.said, m.term);
+    if (box) markPutBack(box, m.term, m.said);
   };
-  const marks = useReplacementMarks(o.field as RefObject<HTMLTextAreaElement | null>, o.text, shownMarks, revertMark);
+  const marks = useReplacementMarks(o.field as RefObject<HTMLTextAreaElement | null>, o.text, shownMarks, revertMark, words.learn);
 
   const panel: ReactNode =
     session && (dictation.listening || finishing) ? (
       <RamblerCard
         state={state}
-        interim={dictation.interim}
+        interim={interim}
         listening={dictation.listening}
         role={asked}
         onUseRaw={() => stopTidying(true)}
@@ -288,5 +364,5 @@ export function useRamblerDictation(o: RamblerDictationOptions): RamblerDictatio
       <RamblerDropped onUseRaw={putDropped} onDismiss={() => setDropped(null)} mobile={o.mobile} tone={o.tone} />
     ) : null;
 
-  return { dictation: { ...dictation, toggle, interim: session ? "" : dictation.interim }, panel, marks };
+  return { dictation: { ...dictation, toggle, interim: session ? "" : interim }, panel, marks };
 }

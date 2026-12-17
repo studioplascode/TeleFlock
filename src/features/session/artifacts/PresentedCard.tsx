@@ -3,15 +3,22 @@ import { useContext } from "react";
 import type { PresentedArtifact, ToolItem } from "@/core/gen";
 import { cn, useIsMobile } from "@/design";
 import { SessionCtx } from "../context";
+import { IrcSelfCtx } from "../irc/IrcBubble";
 import { formatBytes } from "./artifacts";
 import { KIND_ICON, KIND_TONE } from "./ArtifactView";
 import { KIND_LABEL } from "./kinds";
 import type { DocRef } from "./load";
 import { openDoc, useShownInSplit } from "./viewer";
 
-/** The document a `present` row shows, as the viewer opens it. */
-export function presentedDoc(agentKey: string, a: PresentedArtifact): DocRef {
-  return { agentKey, kind: "local", name: a.name, as: a.kind, title: a.title, language: a.language };
+/**
+ * The document a `present` row shows, as the viewer opens it. Who presented it is what the bridge
+ * recorded with it (bridge ≥ 2.10.0); a row from an older bridge says it by the transcript that
+ * has it: a subagent's (`shownIn`, its name), else the session's agent's own.
+ */
+export function presentedDoc(agentKey: string, a: PresentedArtifact, shownIn?: string): DocRef {
+  const presenter = a.presenter ?? (shownIn ? "subagent" : "main");
+  const by = presenter === "subagent" ? (a.by ?? shownIn) : undefined;
+  return { agentKey, kind: "local", name: a.name, as: a.kind, title: a.title, language: a.language, presenter: presenter === "subagent" && !by ? undefined : presenter, by };
 }
 
 /**
@@ -20,6 +27,8 @@ export function presentedDoc(agentKey: string, a: PresentedArtifact): DocRef {
  */
 export function PresentedCard({ item, artifact }: { item: ToolItem; artifact: PresentedArtifact }) {
   const session = useContext(SessionCtx);
+  // In a subagent's transcript: that subagent's row (what an older bridge's row says of who presented it).
+  const by = useContext(IrcSelfCtx) ?? undefined;
   const mobile = useIsMobile();
   const shown = useShownInSplit(session?.key, artifact.name);
   const Icon = KIND_ICON[artifact.kind];
@@ -29,7 +38,7 @@ export function PresentedCard({ item, artifact }: { item: ToolItem; artifact: Pr
       type="button"
       data-presented={artifact.slug}
       disabled={!session}
-      onClick={() => session && openDoc(presentedDoc(session.key, artifact), mobile)}
+      onClick={() => session && openDoc(presentedDoc(session.key, artifact, by), mobile)}
       aria-label={`Open ${artifact.title} (${facts})`}
       title={item.intent ?? artifact.source ?? artifact.url}
       className={cn(

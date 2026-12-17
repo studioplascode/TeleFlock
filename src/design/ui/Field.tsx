@@ -26,7 +26,7 @@ export function Input({ leading, trailing, boxClassName, className, invalid, ...
       <input
         aria-invalid={invalid || undefined}
         data-autofocus={rest.autoFocus || undefined}
-        className={cn("h-full min-w-0 flex-1 bg-transparent outline-none placeholder:text-mute-2 focus-visible:outline-none", className)}
+        className={cn("h-full min-w-0 flex-1 bg-transparent outline-none placeholder:text-mute-2 placeholder-shown:text-ellipsis focus-visible:outline-none", className)}
         {...rest}
       />
       {trailing}
@@ -58,7 +58,8 @@ export function Textarea({ maxHeight = 240, boxClassName, className, invalid, fo
         aria-invalid={invalid || undefined}
         data-autofocus={rest.autoFocus || undefined}
         className={cn(
-          "min-h-[1.5lh] w-full resize-none bg-transparent leading-normal outline-none [field-sizing:content] placeholder:text-mute-2 focus-visible:outline-none",
+          // a tap target: 32 px tall at least on a touch screen, as fields are
+          "min-h-[1.5lh] w-full resize-none bg-transparent leading-normal outline-none [field-sizing:content] placeholder:text-mute-2 focus-visible:outline-none [@media(hover:none)]:min-h-[max(1.5lh,32px)]",
           // Positioned: it paints over the backdrop, which is positioned too.
           backdrop !== undefined && "relative",
           className,

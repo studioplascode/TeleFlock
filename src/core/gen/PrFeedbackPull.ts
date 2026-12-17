@@ -24,4 +24,9 @@ paused?: boolean,
 /**
  * Why the watch's last look at it failed.
  */
-error?: string, };
+error?: string, 
+/**
+ * An issue the agent was started from, followed for its new comments (`number` is the
+ * issue's), not a pull request.
+ */
+issue?: boolean, };

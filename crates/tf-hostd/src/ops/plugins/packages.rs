@@ -64,7 +64,7 @@ fn scope_args(scope: Option<InstallScope>) -> [&'static str; 2] {
 }
 
 /// Runs `omp plugin <args>` and answers with the list of `cwd`. When it changed something, the
-/// sessions it concerns reload (`/reload-plugins`); `plugin` (absent: every marketplace plugin
+/// sessions it concerns reload (`/reload keep`, `/reload-plugins` before omp 19.7.1); `plugin` (absent: every marketplace plugin
 /// with an update) decides whether the change also needs a restart (a package plugin's code).
 async fn change(
     ctx: &Ctx,

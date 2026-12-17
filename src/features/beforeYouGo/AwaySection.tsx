@@ -59,7 +59,7 @@ export function AwaySection(p: {
           type="time"
           value={clock(p.until)}
           aria-label="Away until"
-          boxClassName="h-8 w-[104px]"
+          boxClassName="h-8 w-[120px]"
           onChange={(e) => {
             const at = nextAt(e.target.value, Date.now());
             if (at !== null) p.setUntil(at);

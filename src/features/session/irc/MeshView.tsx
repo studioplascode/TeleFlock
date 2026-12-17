@@ -1,7 +1,7 @@
 import { ArrowLeft, CircleX, ExternalLink, Hourglass, Network, RefreshCw, Reply } from "lucide-react";
 import { type CSSProperties, useEffect, useMemo, useRef, useState } from "react";
 import type { AgentMeshView, MeshMessage } from "@/core/gen";
-import { AgentGlyph, agentGlyphTheme, Button, cn, CountBadge, formatAge, Spinner, Tabs, TabsContent, TabsList, TabsTrigger, Tooltip, useIsMobile, useNow, useWindowVisible } from "@/design";
+import { AgentGlyph, agentGlyphTheme, Button, cn, CountBadge, formatAge, Spinner, Tabs, TabsContent, TabsList, TabsTrigger, Tooltip, useIsMobile, useNow, useTextZoom, useWindowVisible } from "@/design";
 import { openAgent } from "@/features/board/agentActions";
 import { useHostName } from "@/features/hosts/HerdrControls";
 import { FullscreenFrame } from "@/features/shell/FullscreenFrame";
@@ -355,6 +355,8 @@ function Instances({ view, names, mobile }: { view?: AgentMeshView; names: Names
 /** A box's glyph, gaps, padding and border around its name; its height; the longest name it shows before cutting it. */
 const BOX_PAD = 58;
 const BOX_H = 46;
+/** Of BOX_H, the two lines of text (17 + 15 px), which Android's text zoom grows. */
+const BOX_TEXT_H = 32;
 const NAME_MAX = 168;
 
 /**
@@ -368,6 +370,8 @@ function Graph({ view, names, mobile, onThread }: { view: AgentMeshView; names: 
   const canvasRef = useRef<HTMLDivElement>(null);
   const size = useBoxSize(canvasRef);
   const font = useFontFamily(canvasRef);
+  // Android's text zoom grows the boxes' text, not the canvas's.
+  const zoom = useTextZoom();
   const [pinned, setPinned] = useState<string | null>(null);
   const [hover, setHover] = useState<string | null>(null);
   const { nodes, edges } = useMemo(() => meshGraph(view), [view]);
@@ -379,11 +383,11 @@ function Graph({ view, names, mobile, onThread }: { view: AgentMeshView; names: 
     const boxes = nodes.map((n) => {
       const l = labels.get(n.key);
       // The app's digits are tabular: as wide as a 0, which the canvas's proportional ones are not.
-      const text = l ? Math.max(textWidth(l.name, `800 13px ${family}`), textWidth(l.counts.replace(/\d/g, "0"), `600 11.5px ${family}`)) : 0;
-      return { key: n.key, w: Math.ceil(Math.min(NAME_MAX, text)) + BOX_PAD, h: BOX_H };
+      const text = l ? Math.max(textWidth(l.name, `800 13px ${family}`), textWidth(l.counts.replace(/\d/g, "0"), `600 11.5px ${family}`)) * zoom : 0;
+      return { key: n.key, w: Math.ceil(Math.min(NAME_MAX, text)) + BOX_PAD, h: BOX_H - BOX_TEXT_H + Math.ceil(BOX_TEXT_H * zoom) };
     });
     return meshLayout(boxes, edges, size.w, size.h);
-  }, [nodes, edges, labels, font, size.w, size.h]);
+  }, [nodes, edges, labels, font, zoom, size.w, size.h]);
   const hot = pinned ?? hover;
   const lit = (e: MeshEdge) => e.from === hot || e.to === hot;
   // The lit arrows over the others.

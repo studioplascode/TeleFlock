@@ -1,5 +1,6 @@
 import { create } from "zustand";
-import { persist } from "zustand/middleware";
+import { createJSONStorage, persist } from "zustand/middleware";
+import { deviceStorage } from "@/core/deviceStorage";
 
 export type MotionPreference = "system" | "full" | "reduced";
 
@@ -54,7 +55,7 @@ export const useMotionPreference = create<MotionPreferenceState>()(
         if (!same) set({ power });
       },
     }),
-    { name: "tf.motion" },
+    { name: "tf.motion", storage: createJSONStorage(() => deviceStorage) },
   ),
 );
 

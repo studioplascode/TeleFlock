@@ -355,6 +355,53 @@ pub async fn mr(
     .await
 }
 
+/// A member's role as `members/all` answers it, by `access_level`: 50 and above owner, 40
+/// maintainer, 30 developer, 20 reporter, 15 planner, 10 guest; below (minimal access), a
+/// membership not active yet (awaiting a seat, an invitation not accepted), or a user who isn't
+/// active (`state`: blocked, banned, deactivated; GitLab always says it): none.
+pub fn member_role(member: &Value) -> tf_proto::ForgeRole {
+    use tf_proto::ForgeRole as R;
+    let active = member.get("state").and_then(Value::as_str) == Some("active");
+    if !active
+        || member
+            .get("membership_state")
+            .and_then(Value::as_str)
+            .is_some_and(|s| s != "active")
+    {
+        return R::None;
+    }
+    match member.get("access_level").and_then(Value::as_u64).unwrap_or(0) {
+        50.. => R::Owner,
+        40..=49 => R::Maintainer,
+        30..=39 => R::Developer,
+        20..=29 => R::Reporter,
+        15..=19 => R::Planner,
+        10..=14 => R::Guest,
+        _ => R::None,
+    }
+}
+
+/// Who among the users `ids` has a role in the project (`project` its encoded path), its groups'
+/// members included: `members/all` filtered to them (sorted, each once; at most 100).
+pub fn members_path(project: &str, ids: &[u64]) -> String {
+    let mut ids = ids.to_vec();
+    ids.sort_unstable();
+    ids.dedup();
+    ids.truncate(100);
+    let filter: String = ids.iter().map(|id| format!("user_ids%5B%5D={id}&")).collect();
+    format!("projects/{project}/members/all?{filter}per_page=100")
+}
+
+/// The roles a [`members_path`] answer gives, by user id: whoever it leaves out is no member.
+pub fn member_roles(members: &Value) -> HashMap<u64, tf_proto::ForgeRole> {
+    members
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(|m| Some((m.get("id")?.as_u64()?, member_role(m))))
+        .collect()
+}
+
 /// The check counts of a merge request's head pipeline (`None` without one).
 pub async fn head_checks(
     cwd: &Path,

@@ -3,19 +3,26 @@ import { apiError } from "../errors";
 import type { DemoClock } from "./clock";
 
 /*
- * The demo's on-device dictation (`dictation.*`, docs/architecture.md §5.2 and §6.16), as the desktop
- * app core answers it: the real catalog (tf-dictation catalog.rs), downloads that take a few seconds
+ * The demo's on-device dictation (`dictation.*`, docs/architecture.md §5.2 and §6.16), as the app
+ * core answers it: the real catalog (tf-dictation catalog.rs), downloads that take a few seconds
  * (progress, cancel, resume), delete, the chosen model, language and microphone, and live sessions
  * that "hear" a canned ramble in the chosen language (English unless it is German): words arrive as
  * partials, each utterance ends as a final, Stop finishes the one being spoken. Nothing is kept
- * across reloads. A phone (Android user agent) answers `unsupported`, as the Android app core does.
+ * across reloads. A phone (Android user agent) answers as the Android app core does: device `phone`,
+ * Parakeet recommended with 8 GB of memory (the page's `navigator.deviceMemory`, which Chrome caps
+ * at 8), else Canary 180M Flash; Android decides about the microphone.
  *
- * Demo knob (the page's URL): `?demo&mic=denied`: the system blocks the microphone for TeleFlock
- * (Windows' privacy setting; macOS' on a Mac user agent). The recommended model is installed and
- * chosen, so a composer's mic is there, and a tap on it is refused as the desktop app's is; Open
- * Windows settings stands for turning the switch on there, so the next check finds it allowed.
- * `?demo&mic=webview`: TeleFlock's window remembers a Block for its page's microphone (WebView2's
- * own prompt, Windows), which Allow the microphone lifts.
+ * Demo knobs (the page's URL): `?demo&mic=denied`: the system blocks the microphone for TeleFlock
+ * (Windows' privacy setting; macOS' on a Mac user agent; Android's permission on a phone). The
+ * recommended model is installed and chosen, so a composer's mic is there, and a tap on it is
+ * refused as the app's is; Open Windows settings stands for turning the switch on there, so the next
+ * check finds it allowed. `?demo&mic=webview`: TeleFlock's window remembers a Block for its page's
+ * microphone (WebView2's own prompt, Windows), which Allow the microphone lifts.
+ * `?demo&engine=unavailable`: the speech engine can't run on this device (the Android app when its
+ * libraries didn't load): Settings says why, the mic keeps the system's recognition.
+ * `?demo&model=chosen`: the recommended model is installed and chosen, so every mic hears the canned
+ * ramble from the start, in every engine (a page without the Web Speech API otherwise starts with a mic
+ * that asks for a model).
  */
 
 /** `?demo&mic=denied` | `?demo&mic=webview`. */
@@ -24,20 +31,39 @@ export type DemoMicKnob = "denied" | "webview" | null;
 export interface DemoDictationEnv {
   clock: DemoClock;
   emit(e: AppEvent): void;
-  /** The page runs on a phone: no on-device engine there (the Android app uses its system recognizer). */
+  /** The page runs on a phone: the Android app core's answers. */
   phone: boolean;
+  /** The phone's memory in GB; the page's `navigator.deviceMemory` when absent. */
+  memory?: number;
   /** Demo knob (`?demo&mic=…`); read from the page URL when absent. */
   mic?: DemoMicKnob;
+  /** Demo knob (`?demo&engine=unavailable`): the engine can't run here; read from the page URL when absent. */
+  engineUnavailable?: boolean;
+  /** Demo knob (`?demo&model=chosen`): the recommended model is installed and chosen; read from the page URL when absent. */
+  modelChosen?: boolean;
 }
 
-function readKnob(): DemoMicKnob {
+function readParam(name: string): string | null {
   try {
-    const v = typeof location === "undefined" ? null : new URLSearchParams(location.search).get("mic");
-    return v === "denied" || v === "webview" ? v : null;
+    return typeof location === "undefined" ? null : new URLSearchParams(location.search).get(name);
   } catch {
     return null;
   }
 }
+
+function readKnob(): DemoMicKnob {
+  const v = readParam("mic");
+  return v === "denied" || v === "webview" ? v : null;
+}
+
+/** The page's memory in GB (Chrome: 0.25 to 8, rounded); unknown elsewhere. */
+function pageMemory(): number | undefined {
+  const m = typeof navigator === "undefined" ? undefined : (navigator as Navigator & { deviceMemory?: number }).deviceMemory;
+  return typeof m === "number" && m > 0 ? m : undefined;
+}
+
+/** What the Android app core says when the engine's libraries didn't load (tf-dictation `LoadError`). */
+const UNAVAILABLE = 'its libraries didn\'t load (dlopen failed: library "libonnxruntime.so" not found)';
 
 /** What the desktop app core answers when the system refuses the microphone (tf-client `dictation/voice.rs`). */
 const REFUSALS = {
@@ -46,9 +72,13 @@ const REFUSALS = {
     hint: "Turn on Let desktop apps access your microphone, and TeleFlock where it is listed, in Settings → Privacy & security → Microphone.",
   },
   macos: { message: "Microphone access denied: macOS keeps the microphone from TeleFlock", hint: "Allow TeleFlock in System Settings → Privacy & Security → Microphone." },
+  android: { message: "Microphone access denied: TeleFlock may not use the microphone (RECORD_AUDIO)", hint: undefined },
 };
 
-type CatalogModel = Omit<DictationModel, "phase" | "downloaded" | "error" | "recommended"> & { desktop: boolean };
+type CatalogModel = Omit<DictationModel, "phase" | "downloaded" | "error" | "recommended">;
+
+const PARAKEET = "parakeet-tdt-0.6b-v3";
+const CANARY = "canary-180m-flash";
 
 const EU25 = ["en", "de", "fr", "es", "it", "pt", "nl", "pl", "cs", "sk", "sl", "hr", "bg", "ro", "hu", "da", "sv", "fi", "et", "lv", "lt", "el", "uk", "ru", "mt"];
 const WHISPER = [...EU25, "tr", "ja", "zh", "ko"];
@@ -58,7 +88,7 @@ const CATALOG: CatalogModel[] = [
   {
     id: "parakeet-tdt-0.6b-v3",
     name: "Parakeet TDT 0.6B v3",
-    summary: "NVIDIA's multilingual dictation model: accurate and very fast on a computer. Can drift into English on German with many English words.",
+    summary: "NVIDIA's multilingual dictation model: accurate and very fast. Can drift into English on German with many English words.",
     languages: "25 European languages, detected automatically",
     languageCodes: EU25,
     autoLanguage: true,
@@ -68,7 +98,7 @@ const CATALOG: CatalogModel[] = [
     speed: 4,
     accuracy: 4,
     notes: "Fastest of the accurate ones: a sentence in 0.3–0.7 s on a desktop CPU. 2 % of words wrong in English and German dictation, 14 % in German full of English terms.",
-    desktop: true,
+    hotwords: true,
   },
   {
     id: "canary-180m-flash",
@@ -83,7 +113,7 @@ const CATALOG: CatalogModel[] = [
     speed: 4,
     accuracy: 4,
     notes: "A sentence in 0.5–1 s on a desktop CPU. 5 % of words wrong in English read speech, 7 % in German; drops more in German mixed with English terms.",
-    desktop: false,
+    hotwords: false,
   },
   {
     id: "whisper-turbo",
@@ -98,7 +128,7 @@ const CATALOG: CatalogModel[] = [
     speed: 2,
     accuracy: 5,
     notes: "The fewest mistakes in German read speech (4 %), but each utterance costs a full 30 s Whisper window: seconds per sentence on a CPU.",
-    desktop: false,
+    hotwords: false,
   },
   {
     id: "whisper-small",
@@ -113,7 +143,7 @@ const CATALOG: CatalogModel[] = [
     speed: 2,
     accuracy: 3,
     notes: "A sentence in 4–5 s on a desktop CPU. 5 % of words wrong in English read speech, 10 % in German.",
-    desktop: false,
+    hotwords: false,
   },
   {
     id: "whisper-base",
@@ -128,7 +158,7 @@ const CATALOG: CatalogModel[] = [
     speed: 4,
     accuracy: 2,
     notes: "A sentence in 1–1.5 s on a desktop CPU. 7 % of words wrong in English read speech, 27 % in German.",
-    desktop: false,
+    hotwords: false,
   },
   {
     id: "moonshine-base-en",
@@ -143,7 +173,7 @@ const CATALOG: CatalogModel[] = [
     speed: 5,
     accuracy: 3,
     notes: "A sentence in about 0.3 s on a desktop CPU; 8 % of words wrong in English read speech. English only.",
-    desktop: false,
+    hotwords: false,
   },
 ];
 
@@ -173,6 +203,8 @@ const MICROPHONES: DictationMicrophone[] = [
   { id: "demo:default", name: "Built-in microphone", default: true },
   { id: "demo:usb", name: "USB headset", default: false },
 ];
+/** Android routes the microphone itself (tf-dictation `mic.rs`). */
+const PHONE_MICROPHONES: DictationMicrophone[] = [{ id: "default", name: "The phone's microphone", default: true }];
 
 /** Download speed of the demo (bytes per second): Parakeet takes about 8 s. */
 const BYTES_PER_SECOND = 80_000_000;
@@ -228,34 +260,44 @@ export class DemoDictation {
   private language = "auto";
   private microphone: DictationMicrophone | null = null;
   private readonly sessions = new Map<string, Live>();
-  /** Who decides about the microphone: the desktop app's system (`?demo&mic=…` shows Windows' unless on a Mac). */
-  private readonly system: "windows" | "macos" | "linux";
+  /** Who decides about the microphone: the app's system (`?demo&mic=…` shows Windows' unless on a Mac or a phone). */
+  private readonly system: "windows" | "macos" | "linux" | "android";
   /** The system blocks the microphone for TeleFlock (`?demo&mic=denied`). */
   private micDenied: boolean;
   /** The window remembers a Block for its page's microphone (`?demo&mic=webview`). */
   private windowBlocked: boolean;
+  /** The model recommended here: Parakeet on desktops and phones with 8 GB, else Canary. */
+  private readonly recommended: string;
+  /** Why the engine can't run here (`?demo&engine=unavailable`). */
+  private readonly unavailable: string | null;
 
   constructor(private readonly env: DemoDictationEnv) {
     const knob = env.mic === undefined ? readKnob() : env.mic;
     const ua = typeof navigator === "undefined" ? "" : navigator.userAgent;
-    this.system = /Macintosh|Mac OS X/.test(ua) ? "macos" : knob !== null || /Windows/.test(ua) ? "windows" : "linux";
+    this.system = env.phone ? "android" : /Macintosh|Mac OS X/.test(ua) ? "macos" : knob !== null || /Windows/.test(ua) ? "windows" : "linux";
     this.micDenied = knob === "denied";
-    this.windowBlocked = knob === "webview";
-    if (this.micDenied) {
-      // The mic is there: a speech model is chosen, so the tap reaches the refusal.
-      const recommended = CATALOG.find((m) => m.desktop);
-      if (recommended) this.installed.add(recommended.id);
-      this.selected = recommended?.id ?? null;
+    this.windowBlocked = knob === "webview" && this.system === "windows";
+    const memory = env.memory ?? pageMemory();
+    this.recommended = !env.phone || (memory !== undefined && memory >= 8) ? PARAKEET : CANARY;
+    this.unavailable = (env.engineUnavailable ?? readParam("engine") === "unavailable") ? UNAVAILABLE : null;
+    if (this.micDenied || (env.modelChosen ?? readParam("model") === "chosen")) {
+      // A speech model is chosen: the mic dictates with it (with `mic=denied`, the tap reaches the refusal).
+      this.installed.add(this.recommended);
+      this.selected = this.recommended;
     }
   }
 
   call(method: string, p: Record<string, unknown>): unknown {
-    if (this.env.phone) throw apiError("unsupported", `${method}: this TeleFlock has no on-device speech engine (the desktop app has it; Android uses its own speech recognizer)`);
     const modelId = typeof p.modelId === "string" ? p.modelId : "";
     switch (method) {
       case "dictation.models":
         return this.state();
       case "dictation.install":
+        // As the app core: a model nothing can run here is not downloaded.
+        if (this.unavailable) {
+          this.changed();
+          throw apiError("engine_unavailable", `The speech engine can't run on this device: ${this.unavailable}`, { hint: "Dictation keeps using Android's speech recognizer." });
+        }
         this.install(this.model(modelId));
         return this.state();
       case "dictation.cancelInstall":
@@ -279,7 +321,7 @@ export class DemoDictation {
         return this.state();
       }
       case "dictation.microphones":
-        return { microphones: MICROPHONES };
+        return { microphones: this.env.phone ? PHONE_MICROPHONES : MICROPHONES };
       case "dictation.setMicrophone": {
         const id = typeof p.id === "string" ? p.id : null;
         const mic = id === null ? null : MICROPHONES.find((m) => m.id === id);
@@ -314,13 +356,13 @@ export class DemoDictation {
   }
 
   state(): DictationState {
-    const models: DictationModel[] = CATALOG.map(({ desktop, ...m }) => {
+    const models: DictationModel[] = CATALOG.map((m) => {
       const dl = this.downloads.get(m.id);
       const partial = this.partial.get(m.id);
       const error = this.errors.get(m.id);
       return {
         ...m,
-        recommended: desktop,
+        recommended: m.id === this.recommended,
         phase: dl ? "downloading" : this.installed.has(m.id) ? "installed" : "available",
         ...(dl ? { downloaded: dl.done } : partial ? { downloaded: partial } : {}),
         ...(error ? { error } : {}),
@@ -328,8 +370,9 @@ export class DemoDictation {
     });
     const languages = Object.entries(LANGUAGE_NAMES).map(([code, name]) => ({ code, name }));
     return {
-      supported: true,
-      device: "desktop",
+      supported: this.unavailable === null,
+      ...(this.unavailable ? { unavailable: this.unavailable } : {}),
+      device: this.env.phone ? "phone" : "desktop",
       models,
       ...(this.selected && this.installed.has(this.selected) ? { selected: this.selected } : {}),
       language: this.language,
@@ -339,7 +382,7 @@ export class DemoDictation {
     };
   }
 
-  /** `dictation.microphoneAccess` as the desktop app answers it (its shell adds the settings page and the window). */
+  /** `dictation.microphoneAccess` as the app answers it (the desktop shell adds the settings page and the window; the Android app asks its plugin). */
   private access(): DictationMicrophoneAccess {
     const access = this.system === "linux" ? "unknown" : this.micDenied ? "denied" : "granted";
     return { access, system: this.system, settings: this.system !== "linux", windowBlocked: this.windowBlocked };
@@ -397,7 +440,7 @@ export class DemoDictation {
     this.errors.delete(m.id);
     if (chosen) {
       const rest = CATALOG.filter((c) => this.installed.has(c.id));
-      this.selected = (rest.find((c) => c.desktop) ?? rest[0])?.id ?? null;
+      this.selected = (rest.find((c) => c.id === this.recommended) ?? rest[0])?.id ?? null;
     }
     this.changed();
   }
@@ -412,7 +455,7 @@ export class DemoDictation {
     }
     if (this.micDenied && this.system !== "linux") {
       const refusal = REFUSALS[this.system];
-      throw apiError("permission", refusal.message, { hint: refusal.hint });
+      throw apiError("permission", refusal.message, refusal.hint ? { hint: refusal.hint } : {});
     }
     for (const other of [...this.sessions.values()]) this.stop(other.id, false);
     const lang = this.language === "de" ? "de" : "en";

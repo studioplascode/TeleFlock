@@ -100,6 +100,8 @@ export function BottomSheet({ open, onOpenChange, title, description, footer, ch
               }}
             >
               <motion.div
+                // toasts stay in front, moved to the top edge (Toaster)
+                data-toasts="top"
                 className={cn(
                   "fixed inset-x-0 bottom-[var(--kb-inset,0px)] z-modal mx-auto flex w-full max-w-[640px] flex-col rounded-t-sheet bg-[linear-gradient(180deg,var(--color-sheet-1),var(--color-sheet-2))] shadow-[0_-24px_60px_rgb(0_0_0/0.65),inset_0_1px_0_rgb(255_255_255/0.09)] outline-none",
                   className,

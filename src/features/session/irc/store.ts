@@ -3,7 +3,7 @@ import { create } from "zustand";
 import { core, parseAgentKey, toApiError, useAgent, useCore, useIrcEntries, useSession } from "@/core";
 import type { MeshPeer } from "@/core/gen";
 import { useWindowVisible } from "@/design";
-import { versionBelow } from "@/features/hosts/kinds";
+import { versionBelow } from "@/features/hosts/version";
 import { type BoardMessage, type ChatLog, fromTranscript, logEntryOf, mergeChatPage, type QueueWatch, RECEIVED_MIN_HOSTD, type SentRow, unreadCount } from "./chat";
 import { readMark, seenScope, useIrcSeen } from "./seen";
 

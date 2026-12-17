@@ -188,6 +188,9 @@ describe("inline markup", () => {
 
   test("escapes, soft breaks and hard breaks", () => {
     expect(parseInline("a\\*b\\_c \\\\ d \\q")).toEqual([t("a*b_c \\ d \\q")]);
+    // an escaped `_` or `*` inside emphasis is text, never its end; an escaped backslash before one isn't an escape
+    expect(parseInline("_use \\_ or \\* here_ and *x\\* y*")).toEqual([em(t("use _ or * here")), t(" and "), em(t("x* y"))]);
+    expect(parseInline("_a\\\\_ b")).toEqual([em(t("a\\")), t(" b")]);
     expect(parseInline("first  \nsecond\\\nthird\nfourth")).toEqual([t("first"), br, t("second"), br, t("third fourth")]);
   });
 

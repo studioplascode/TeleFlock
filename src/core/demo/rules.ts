@@ -13,7 +13,7 @@
  *   standing in for omp's YAML; a save is checked the way tf-hostd's helper checks it (types,
  *   text, conditions that compile) and answers its warnings.
  * - `rules.list` takes ~1.5 s (a throwaway omp), a save ~3 s. Changes answer the new list and what
- *   `/reload-plugins` did to the host's live omp sessions (a project's change: those in its folder).
+ *   the plugins reload (`/reload keep`) did to the host's live omp sessions (a project's change: those in its folder).
  * - Another device saved `api-errors` right after it was listed: the first change of it answers
  *   `conflict` (Load theirs shows that device's version; Overwrite goes through).
  * - `/omfg <complaint>` in a demo session (`omfgSteps`): a rule forged from the complaint, shown in
@@ -33,7 +33,7 @@ export interface RulesHostEnv {
   supported: boolean;
   clock: DemoClock;
   home: string;
-  /** The host's agents: live omp ones are the sessions `/reload-plugins` reaches. */
+  /** The host's agents: live omp ones are the sessions the plugins reload reaches. */
   agents(): Agent[];
   ompVersion(): string | undefined;
   /** Demo knob (`?demo&rules=…`); read from the page URL when absent. */

@@ -13,8 +13,8 @@
 //!   and the text written next to it and renamed over it. Switches write omp's
 //!   `disabledExtensions` (`rule:<name>`, as omp's `/extensions` dashboard does) and `ttsr.*`
 //!   through `omp config set`.
-//! - **Running sessions** get file and `ttsr.*` changes through omp's `/reload-plugins`
-//!   (`ops/mcp/reload.rs`): it rediscovers the rules, so trigger rules apply at once and the rest
+//! - **Running sessions** get file and `ttsr.*` changes through omp's `/reload keep`
+//!   (`/reload-plugins` before omp 19.7.1; `ops/mcp/reload.rs`): it rediscovers the rules, so trigger rules apply at once and the rest
 //!   reach a session's prompt when omp next rebuilds it. omp applies `disabledExtensions` itself
 //!   (it watches its config file).
 

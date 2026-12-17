@@ -1,7 +1,7 @@
 import { FolderGit2, FolderOpen } from "lucide-react";
-import type { CSSProperties } from "react";
+import { type CSSProperties, useRef } from "react";
 import { useCore } from "@/core";
-import { agentGlyphTheme, cn } from "@/design";
+import { agentGlyphTheme, cn, readableText, useStepFit } from "@/design";
 import { ChatTag } from "@/features/chats/ChatTag";
 import { basename, tildify } from "@/features/workspace/shared/paths";
 
@@ -37,7 +37,7 @@ export interface RepoTagProps {
 /**
  * Where an agent works, the same on every agent surface: a chip with the repo icon and name in the repo's
  * accent (a neutral folder chip when the agent isn't in a git repo), then the branch as secondary text.
- * The branch gives way first when the line runs out of room. A chat gets the "Chat" chip (`ChatTag`).
+ * The branch gives way first when the line runs out of room (`Branch`). A chat gets the "Chat" chip (`ChatTag`).
  */
 export function RepoTag({ hostId, repo, branch, cwd, chat = false, sunset = false, className }: RepoTagProps) {
   const home = useCore((s) => (repo ? undefined : s.hosts[hostId]?.state.info.home));
@@ -71,7 +71,18 @@ export function RepoTag({ hostId, repo, branch, cwd, chat = false, sunset = fals
           <span className="truncate">{name.name}</span>
         </span>
       )}
-      {branch && <span className="min-w-0 truncate font-mono text-2xs text-mute-2">{branch}</span>}
+      {branch && <Branch name={branch} />}
+    </span>
+  );
+}
+
+/** The branch after the repo chip: it truncates, and where less than four characters of it would show (a stub, "f" of feat/pricing) it goes, its room kept. */
+function Branch({ name }: { name: string }) {
+  const ref = useRef<HTMLSpanElement>(null);
+  const gone = useStepFit(ref, 1, readableText(4), name) === 1;
+  return (
+    <span ref={ref} className={cn("min-w-0 truncate font-mono text-2xs text-mute-2", gone && "invisible")}>
+      {name}
     </span>
   );
 }

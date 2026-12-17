@@ -129,7 +129,16 @@ export function toastAnchorsChanged(): void {
  * the stack and floating bars that publish `--tf-toast-lift`; swipe right.
  * Phone: one compact banner in the thumb zone, just above the tab bar / bottom controls (title and text up to two
  * lines each, action on the right), with a "+N" mark when more are waiting (they show as it goes); at the top
- * edge while a sheet is open (the sheet owns the bottom). Swipe down to dismiss.
+ * edge while a bottom sheet is open (the sheet owns the bottom; its top is only a grab handle and a title).
+ * Swipe down to dismiss.
+ *
+ * Toasts never cover what the user opened: while a dialog, popover, menu or select is open, they drop from the
+ * top layer to just above the dimmed page, so the open surface, its title bar and its actions stay in front and
+ * the toasts stay readable and usable beside it. On a computer a modal dialog also sends the stack back down to
+ * the corner: the composer it otherwise clears is inert under the scrim, and a centered dialog leaves the corner
+ * free. An overlay opts out with `data-toasts`: `top` for the phone's bottom sheet (the banner moves above it,
+ * see above), `front` for a frame that fills the screen (behind it toasts would be gone; its controls are in its
+ * title row, away from the toasts).
  */
 export function Toaster() {
   const toasts = useToastStore((s) => s.toasts);
@@ -222,15 +231,17 @@ export function Toaster() {
       <RadixToast.Viewport
         style={bottom !== null ? ({ "--tf-toast-bottom": `${bottom}px` } as CSSProperties) : undefined}
         className={cn(
-          "fixed z-toast flex flex-col gap-2 outline-none",
+          // Under an open dialog, popover, menu or select (z-overlay is its scrim), unless it opts out (see above).
+          "fixed z-toast flex flex-col gap-2 outline-none [body:has(:is([role=dialog],[role=menu],[role=listbox])[data-state=open]:not([data-toasts]))_&]:z-[calc(var(--z-overlay)+1)]",
           // Phone: above the bottom controls (--tf-toast-bottom, measured from the screen top so it already clears the
-          // safe area), else above the safe-area edge. While a sheet/dialog is open it owns the bottom, so the banner
-          // moves to the safe-area top edge; z-toast keeps it above the sheet either way.
+          // safe area), else above the safe-area edge. While a bottom sheet is open it owns the bottom, so the banner
+          // moves to the safe-area top edge, in front of the sheet's grab handle and title.
           // Desktop: above a composer under the stack (--tf-toast-bottom) or a floating bar along the bottom edge that
-          // publishes --tf-toast-lift (board selection bar), whichever is higher.
+          // publishes --tf-toast-lift (board selection bar), whichever is higher; in the corner under a modal dialog (not
+          // a popover, which leaves the page usable).
           mobile
-            ? "inset-x-2.5 bottom-[var(--tf-toast-bottom,calc(12px+env(safe-area-inset-bottom)))] transition-[bottom] duration-200 [body:has([role=dialog][data-state=open])_&]:top-[max(8px,env(safe-area-inset-top))] [body:has([role=dialog][data-state=open])_&]:bottom-auto"
-            : "right-5 bottom-[max(calc(20px+var(--tf-toast-lift,0px)),var(--tf-toast-bottom,0px))] w-[380px] max-w-[calc(100vw-40px)] transition-[bottom] duration-300",
+            ? "inset-x-2.5 bottom-[var(--tf-toast-bottom,calc(12px+env(safe-area-inset-bottom)))] transition-[bottom] duration-200 [body:has([data-toasts=top][data-state=open])_&]:top-[max(8px,env(safe-area-inset-top))] [body:has([data-toasts=top][data-state=open])_&]:bottom-auto"
+            : "right-5 bottom-[max(calc(20px+var(--tf-toast-lift,0px)),var(--tf-toast-bottom,0px))] w-[380px] max-w-[calc(100vw-40px)] transition-[bottom] duration-300 [body:has([role=dialog][data-state=open]:not([data-toasts],[data-radix-popper-content-wrapper]>*))_&]:bottom-5",
         )}
       />
     </RadixToast.Provider>

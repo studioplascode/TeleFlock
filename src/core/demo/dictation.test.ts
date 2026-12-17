@@ -3,10 +3,10 @@ import type { AppEvent, DictationEvent, DictationModel, DictationState } from "@
 import { ManualClock } from "./clock";
 import { DEMO_SPEECH, DemoDictation, type DemoMicKnob } from "./dictation";
 
-function demo(phone = false, mic: DemoMicKnob = null) {
+function demo(phone = false, mic: DemoMicKnob = null, extra: { memory?: number; engineUnavailable?: boolean } = {}) {
   const clock = new ManualClock();
   const events: AppEvent[] = [];
-  const dictation = new DemoDictation({ clock, emit: (e) => events.push(e), phone, mic });
+  const dictation = new DemoDictation({ clock, emit: (e) => events.push(e), phone, mic, engineUnavailable: false, ...extra });
   const state = () => dictation.call("dictation.models", {}) as DictationState;
   const model = (id: string): DictationModel | undefined => state().models.find((m) => m.id === id);
   /** What session `id` reported, in order. */
@@ -94,11 +94,52 @@ describe("demo on-device dictation: models", () => {
     expect(state().selected).toBeUndefined();
   });
 
-  test("a phone has no on-device engine: every method answers unsupported, as the Android app core does", () => {
-    const { dictation } = demo(true);
-    for (const method of ["dictation.models", "dictation.install", "dictation.start"]) {
-      expect(refusal(() => dictation.call(method, { modelId: "canary-180m-flash", session: "a" }))).toMatchObject({ code: "unsupported" });
+  test("a phone answers as the Android app core: Parakeet recommended with 8 GB of memory, Canary below or when unknown", () => {
+    const big = demo(true, null, { memory: 8 });
+    expect(big.state()).toMatchObject({ supported: true, device: "phone" });
+    expect(big.state().models.filter((m) => m.recommended).map((m) => m.id)).toEqual(["parakeet-tdt-0.6b-v3"]);
+    for (const memory of [4, undefined]) {
+      const small = demo(true, null, memory === undefined ? {} : { memory });
+      expect(small.state().models.filter((m) => m.recommended).map((m) => m.id)).toEqual(["canary-180m-flash"]);
     }
+    // Only Parakeet takes the flock's words as hotwords, on a phone as on a desktop.
+    expect(big.state().models.filter((m) => m.hotwords).map((m) => m.id)).toEqual(["parakeet-tdt-0.6b-v3"]);
+    // Android routes the microphone itself and decides about it.
+    expect(big.dictation.call("dictation.microphones", {})).toEqual({ microphones: [{ id: "default", name: "The phone's microphone", default: true }] });
+    expect(big.dictation.call("dictation.microphoneAccess", {})).toMatchObject({ system: "android", windowBlocked: false });
+  });
+
+  test("System stays until a model is installed: a phone dictates on the device once one is downloaded, and hears the canned ramble", () => {
+    const { dictation, state, install, heard, clock } = demo(true, null, { memory: 8 });
+    expect(state().selected).toBeUndefined();
+    expect(refusal(() => dictation.call("dictation.start", { session: "a" }))).toMatchObject({ code: "no_model" });
+    install("canary-180m-flash");
+    expect(state().selected).toBe("canary-180m-flash");
+    dictation.call("dictation.start", { session: "a" });
+    clock.advance(10_000);
+    expect(heard("a").filter((e) => e.type === "final").length).toBeGreaterThan(0);
+  });
+
+  test("an engine that can't run here says why, downloads nothing and keeps the system's recognition", () => {
+    const { dictation, state, model, clock, events } = demo(true, null, { memory: 8, engineUnavailable: true });
+    expect(state()).toMatchObject({ supported: false, unavailable: expect.stringContaining("libonnxruntime.so") });
+    expect(refusal(() => dictation.call("dictation.install", { modelId: "parakeet-tdt-0.6b-v3" }))).toMatchObject({
+      code: "engine_unavailable",
+      hint: "Dictation keeps using Android's speech recognizer.",
+    });
+    clock.advance(20_000);
+    expect(model("parakeet-tdt-0.6b-v3")).toMatchObject({ phase: "available" });
+    expect(model("parakeet-tdt-0.6b-v3")?.downloaded).toBeUndefined();
+    // Settings hears it again with the state.
+    expect(events.at(-1)).toEqual({ type: "dictation", state: state() });
+  });
+
+  test("mic=denied on a phone: the tap is refused as Android refuses it", () => {
+    const { dictation, state } = demo(true, "denied", { memory: 8 });
+    expect(state().selected).toBe("parakeet-tdt-0.6b-v3");
+    expect(dictation.call("dictation.microphoneAccess", {})).toMatchObject({ access: "denied", system: "android" });
+    // No hint: the notice says where Android's permission is.
+    expect(refusal(() => dictation.call("dictation.start", { session: "s" }))).toMatchObject({ code: "permission", hint: undefined });
   });
 });
 

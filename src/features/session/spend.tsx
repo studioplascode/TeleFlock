@@ -187,7 +187,14 @@ export function SpendTile({ cost }: { cost?: CostInfo }) {
           const usd = split[s.key];
           const shares = sharesOf(split.models, s.key);
           return (
-            <SpenderRow key={s.key} spender={s} shares={shares} figure={usd} format={formatUsdPart} className="grid w-full grid-cols-[auto_6.5rem_1fr_auto] items-center gap-x-2 text-[11.5px]">
+            // stacked 6 px apart: on touch each row is 26 px tall (+3 px of area each side), so the areas meet without overlapping
+            <SpenderRow
+              key={s.key}
+              spender={s}
+              shares={shares}
+              figure={usd}
+              format={formatUsdPart}
+              className="relative grid w-full touch-hit-tight grid-cols-[auto_6.5rem_1fr_auto] items-center gap-x-2 text-[11.5px] [@media(hover:none)]:min-h-[26px]">
               <span className={cn("size-2 rounded-full", s.dot)} />
               <span className="truncate font-semibold text-ink-2">{shares.length ? s.label : s.term}</span>
               <span className="relative h-1 overflow-hidden rounded-full bg-ink/6">

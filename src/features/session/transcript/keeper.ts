@@ -9,11 +9,13 @@
  * inside it below that edge, each with where it sits in the list's content. A row sits where the
  * virtualiser puts it once it has measured the rows above it: the first rendered row's place, then
  * each one a gap below the one before, whole pixels (`layout`), so a row's content changing moves
- * the rows below it at once, not a frame later when the virtualiser has measured it. Content
- * positions don't change when the list scrolls, only when something above them changes size, so a
- * probe's move is a layout change and never the reader's scroll. After every change (a row measured,
- * a render, the content resized, a scroll event, the glide) it scrolls by what the probes moved, in
- * the same frame, before the browser paints:
+ * the rows below it at once, not a frame later when the virtualiser has measured it. In content
+ * pixels: a scaled view (its entrance animation) scales its boxes on screen, not the virtualiser's
+ * sizes or the scroll position, so a view scaling in moves no probe. Content positions don't change
+ * when the list scrolls, only when something above them changes size, so a probe's move is a layout
+ * change and never the reader's scroll. After every change (a row measured, a render, the content
+ * resized, a scroll event, the glide) it scrolls by what the probes moved, in the same frame, before
+ * the browser paints:
  * - reading (scrolled up): by the move of what the reader's eye is on, so it stays put: the first row
  *   whose top is in the view's upper half (on whole pixels, it holds exactly), else the block at the
  *   view's top in the row that fills it;
@@ -30,7 +32,13 @@
  * where they left it and never drifts. Until they scroll: what they see then is the reference, and a
  * fraction owed from before is dropped. And it holds the content at least as tall as the bottom of
  * the view (`min-height`): rows shrinking under the view leave room there instead of the browser
- * pulling the view up to the new end.
+ * pulling the view up to the new end. Following the bottom, that floor reaches no further than the
+ * rows do as they are (`end`): a view a write took past them (the list's height still on its
+ * estimates, a session opening) is not held in empty room but settles on the rows' end as they
+ * measure in. Nor does a correction carry it along there: rows above it measuring in move it with
+ * them, down or up, and for a view past the floor the floor follows only as far as the rows reach
+ * (room it holds, a row on screen having shrunk, it carries along). And the floor comes down with a
+ * view that moved up (a row above it shrank), so the glide never follows into room below the rows.
  */
 
 /**
@@ -87,6 +95,12 @@ export interface KeptView<P> {
   look(): Placed<P>[];
   /** Where each of `probes` sits now, null for one that is gone. */
   where(probes: readonly P[]): (number | null)[];
+  /**
+   * Where the content ends with its rows as they are (px, where the probes sit): below the last row
+   * and what follows the rows, not the list's own height, which holds estimates for rows not
+   * measured yet. Null while the last row isn't rendered.
+   */
+  end(): number | null;
   /** Holds the content at least `px` tall. */
   floor(px: number): void;
 }
@@ -117,18 +131,24 @@ export class ScrollKeeper<P> {
     const before = this.view.scrollTop;
     // The view where the keeper left it: nobody else scrolled (the reader, the browser at an edge).
     const still = Math.abs(before - this.looked) < 0.5;
-    const want = correction(this.probes, now, before, this.view.height, this.following(), still) + (still ? this.rest : 0);
+    const following = this.following();
+    // Following with the view's bottom past the floor: in room only the list's estimates made (the list
+    // went to its end, past the rows, as a session opened), not room the floor holds.
+    const past = following && before + this.view.height > this.floored;
+    const want = correction(this.probes, now, before, this.view.height, following, still) + (still ? this.rest : 0);
     if (Math.abs(want) >= 0.01) {
-      this.wrote = this.put(before + want, want > 0);
+      this.wrote = this.put(before, want, past);
       const done = this.wrote - before;
-      // What the browser's scroll step left out carries over; what the list's top refused does not.
-      this.rest = Math.abs(want - done) < 1 ? want - done : 0;
+      // What the browser's scroll step left out carries over; what the list's top refused does not, nor
+      // anything of a correction past the floor (the view settles on the rows' end).
+      this.rest = !past && Math.abs(want - done) < 1 ? want - done : 0;
     } else this.rest = want;
-    this.look(scrolled);
+    this.look(scrolled, past);
   }
 
-  /** Scrolls to `to` (`down`: further down the list); where the view is then. */
-  private put(to: number, down: boolean): number {
+  /** Scrolls by `by` from `from`, where the view is (`past` the floor: `keep`); where the view is then. */
+  private put(from: number, by: number, past: boolean): number {
+    const to = from + by;
     this.view.scrollTop = to;
     let at = this.view.scrollTop;
     if (Math.abs(at - to) > 0.5) {
@@ -136,10 +156,13 @@ export class ScrollKeeper<P> {
       // Short of the nearest whole pixel going down: the list is not tall enough for it yet (rows grew
       // at the bottom before the virtualiser makes it taller, later in the frame, or into the room the
       // floor holds), by as little as a pixel, or the browser dropped the fraction (WebKit). The floor
-      // makes the room, the nearest whole pixel goes in.
-      if (down && at < near) {
-        this.floored = Math.ceil(to + this.view.height);
-        this.view.floor(this.floored);
+      // makes the room, the nearest whole pixel goes in. Past the floor, no further than the rows reach:
+      // rows above measuring in carry the view down with them, and holding it where they put it would
+      // keep the room the estimates made in view for good; it settles on the rows' end instead.
+      if (by > 0 && at < near) {
+        let px = Math.ceil(to + this.view.height);
+        if (past) px = Math.min(px, Math.max(this.floored, Math.ceil(this.view.end() ?? this.floored)));
+        this.setFloor(px);
       }
       this.view.scrollTop = near;
       at = this.view.scrollTop;
@@ -155,14 +178,32 @@ export class ScrollKeeper<P> {
     this.look(false);
   }
 
-  private look(lower: boolean): void {
+  /** Looks at the probes from where the view is now; `past`: the view was past the floor before (`keep`). */
+  private look(lower: boolean, past = false): void {
+    const was = this.looked;
     this.probes = this.view.look();
     this.looked = this.view.scrollTop;
     const bottom = Math.ceil(this.view.scrollTop + this.view.height);
-    if (bottom > this.floored || (lower && bottom !== this.floored)) {
-      this.floored = bottom;
-      this.view.floor(bottom);
+    const following = this.following();
+    if (bottom > this.floored) {
+      // Following, the floor reaches only as far as the rows do: past them it would hold room in view
+      // that no row ever fills (rows measuring shorter than the list's estimates). None while the last
+      // row isn't rendered: the view went to the end on the list's estimates, its rows are on their way.
+      const end = following ? this.view.end() : null;
+      const to = !following ? bottom : end === null ? this.floored : Math.min(bottom, Math.ceil(end));
+      if (to > this.floored) this.setFloor(to);
+    } else if (bottom < this.floored && (lower || (following && this.looked < was - 0.5))) {
+      // Down from a scroll event, or with a following view that moved up: room left below the view
+      // would only draw the glide into it. A view that was past the floor (rows above it shrank and it
+      // moved up with them) holds none of the room the estimates made: no further than the rows reach.
+      const end = past ? this.view.end() : null;
+      this.setFloor(end === null ? bottom : Math.min(bottom, Math.ceil(end)));
     }
+  }
+
+  private setFloor(px: number): void {
+    this.floored = px;
+    this.view.floor(px);
   }
 
   /** Whether a scroll event at `top` is the list's own write rather than the reader's. */
@@ -202,39 +243,55 @@ function blockBelow(row: Element, top: number): Element | null {
   return deepest;
 }
 
-/** Each rendered row: where it sits in the list's content (px) and its box. */
-type Layout = Map<Element, { y: number; box: DOMRect }>;
+/**
+ * `px` on the nearest layout unit (1/64 px in both engines): where things sit in the content is whole
+ * layout units, what a scaled view's boxes give for it only nearly (a whole pixel more where it is
+ * rounded up).
+ */
+const unit = (px: number): number => Math.round(px * 64) / 64;
+
+/**
+ * Each rendered row (`at`): where it sits in the list's content (px) and its box; and the client px
+ * a content px takes (`s`: below 1 while the view is scaled, as its entrance animation does).
+ */
+interface Layout {
+  at: Map<Element, { y: number; box: DOMRect }>;
+  s: number;
+}
 
 /**
  * The keeper's view of a transcript list: the scroller, its content (floored), the virtual rows'
  * container and the gap the virtualiser leaves between rows.
  */
-export function domView(scroller: HTMLElement, content: HTMLElement, rows: () => HTMLElement | null, gap: () => number): KeptView<Element> {
+export function domView(scroller: HTMLElement, content: HTMLElement, rows: () => HTMLElement | null, gap: () => number, count: () => number): KeptView<Element> {
   /**
    * Where each rendered row sits once the virtualiser has measured the rows above it: the first one
    * where it is, the next ones a gap below the one before (heights in whole pixels, as the
-   * virtualiser measures them).
+   * virtualiser measures them). In content px: client boxes are scaled with the view (its entrance
+   * animation), the virtualiser's sizes and the scroll position are not, and the list's height is
+   * whole content px.
    */
   const layout = (): Layout => {
-    const at: Layout = new Map();
+    const at: Layout["at"] = new Map();
     const list = rows();
-    if (!list) return at;
-    const origin = scroller.getBoundingClientRect().top - scroller.scrollTop;
+    if (!list) return { at, s: 1 };
+    const s = list.offsetHeight > 0 ? list.getBoundingClientRect().height / list.offsetHeight : 1;
+    const top = scroller.getBoundingClientRect().top;
     const space = gap();
     let y: number | null = null;
     for (const row of list.children) {
       const box = row.getBoundingClientRect();
-      y ??= box.top - origin;
+      y ??= unit((box.top - top) / s + scroller.scrollTop);
       at.set(row, { y, box });
-      y += Math.round(box.height) + space;
+      y += Math.round(box.height / s) + space;
     }
-    return at;
+    return { at, s };
   };
-  /** Where `probe` sits by `at`: a row, or a block in one (its place in its row's box). */
-  const place = (at: Layout, probe: Element): number | null => {
+  /** Where `probe` sits by the layout: a row, or a block in one (its place in its row's box). */
+  const place = ({ at, s }: Layout, probe: Element): number | null => {
     const row = at.get(probe) ?? (probe.isConnected ? at.get(probe.closest("[data-row-id]") as Element) : undefined);
     if (!row) return null;
-    return at.has(probe) ? row.y : row.y + probe.getBoundingClientRect().top - row.box.top;
+    return at.has(probe) ? row.y : row.y + unit((probe.getBoundingClientRect().top - row.box.top) / s);
   };
   return {
     get scrollTop() {
@@ -247,25 +304,37 @@ export function domView(scroller: HTMLElement, content: HTMLElement, rows: () =>
       return scroller.clientHeight;
     },
     look() {
-      const at = layout();
+      const { at, s } = layout();
       const top = scroller.scrollTop;
       const out: Placed<Element>[] = [];
       for (const [row, { y, box }] of at) {
         if (box.height === 0) continue;
-        const h = Math.round(box.height);
+        const h = Math.round(box.height / s);
         out.push({ probe: row, y, h });
         // The row across the view's top edge: the block in it the reader's eye is on when no row's
         // top is in the view's upper half (a row filling most of the view).
         if (y < top && y + h > top) {
-          const b = blockBelow(row, box.top + top - y);
-          if (b) out.push({ probe: b, y: y + b.getBoundingClientRect().top - box.top });
+          const b = blockBelow(row, box.top + (top - y) * s);
+          if (b) out.push({ probe: b, y: y + unit((b.getBoundingClientRect().top - box.top) / s) });
         }
       }
       return out;
     },
     where(probes) {
-      const at = layout();
-      return probes.map((p) => place(at, p));
+      const l = layout();
+      return probes.map((p) => place(l, p));
+    },
+    end() {
+      const list = rows();
+      const last = list?.lastElementChild;
+      if (!list || !(last instanceof HTMLElement) || Number(last.dataset.index) !== count() - 1) return null;
+      const { at, s } = layout();
+      const row = at.get(last);
+      if (!row) return null;
+      // What follows the rows in the content (the footer) and the content's padding below it.
+      const after = content.lastElementChild;
+      const below = after && after !== list ? unit((after.getBoundingClientRect().bottom - list.getBoundingClientRect().bottom) / s) : 0;
+      return row.y + Math.round(row.box.height / s) + below + (Number.parseFloat(getComputedStyle(content).paddingBottom) || 0);
     },
     floor(px) {
       content.style.minHeight = `${px}px`;

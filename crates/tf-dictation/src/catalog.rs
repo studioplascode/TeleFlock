@@ -2,6 +2,8 @@
 //! repository commit, size and sha256. Measurements behind the notes: docs/architecture.md
 //! §6.16 (a Ryzen 7 5800X, 4 threads; FLEURS read speech and synthetic dictation).
 
+use std::sync::LazyLock;
+
 /// How sherpa-onnx loads a model (its file names follow from it).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Kind {
@@ -49,6 +51,40 @@ impl DeviceClass {
     }
 }
 
+/// What a recommendation is for: the kind of device and, on a phone, how much memory it has.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Device {
+    pub class: DeviceClass,
+    /// The memory the system has (`MemTotal`), in bytes; read on phones only (`None`: unknown).
+    pub memory: Option<u64>,
+}
+
+/// A phone with at least this much memory (`MemTotal`) is recommended Parakeet, which needs about
+/// 1.1 GB while loaded: phones sold with 8 GB report 7–7.7 GiB (the kernel, the modem and the GPU
+/// keep the rest), 6 GB ones 5.3–5.7 GiB. Smaller phones, and phones whose memory can't be read,
+/// are recommended Canary 180M Flash (about 450 MB).
+pub const PARAKEET_PHONE_MEMORY: u64 = 13 << 29; // 6.5 GiB
+
+impl Device {
+    /// This device; a phone's memory is read from `/proc/meminfo` once.
+    pub fn current() -> Self {
+        static MEMORY: LazyLock<Option<u64>> = LazyLock::new(|| std::fs::read_to_string("/proc/meminfo").ok().as_deref().and_then(mem_total));
+        let class = DeviceClass::current();
+        let memory = match class {
+            DeviceClass::Phone => *MEMORY,
+            DeviceClass::Desktop => None,
+        };
+        Self { class, memory }
+    }
+}
+
+/// `MemTotal` of a `/proc/meminfo` text, in bytes (the kernel writes it in kB).
+pub fn mem_total(meminfo: &str) -> Option<u64> {
+    let mut fields = meminfo.lines().find_map(|l| l.strip_prefix("MemTotal:"))?.split_whitespace();
+    let kb: u64 = fields.next()?.parse().ok()?;
+    (fields.next() == Some("kB")).then_some(kb)?.checked_mul(1024)
+}
+
 #[derive(Debug)]
 pub struct Model {
     pub id: &'static str,
@@ -69,7 +105,6 @@ pub struct Model {
     pub speed: u8,
     pub accuracy: u8,
     pub notes: &'static str,
-    pub recommended: &'static [DeviceClass],
     /// Hotwords can bias it: the vocabulary they are encoded with.
     pub vocab: Option<Vocab>,
 }
@@ -88,8 +123,8 @@ impl Model {
         self.vocab.as_ref().map(|v| format!("https://huggingface.co/{}/resolve/{}/{}", self.repo, v.commit, v.file.name))
     }
 
-    pub fn recommended_for(&self, device: DeviceClass) -> bool {
-        self.recommended.contains(&device)
+    pub fn recommended_for(&self, device: Device) -> bool {
+        recommended(device).id == self.id
     }
 
     /// Listens for a chosen language (Whisper keeps to it, Canary needs one); the others detect
@@ -129,7 +164,7 @@ pub const CATALOG: &[Model] = &[
     Model {
         id: "parakeet-tdt-0.6b-v3",
         name: "Parakeet TDT 0.6B v3",
-        summary: "NVIDIA's multilingual dictation model: accurate and very fast on a computer. Can drift into English on German with many English words.",
+        summary: "NVIDIA's multilingual dictation model: accurate and very fast. Can drift into English on German with many English words.",
         languages: "25 European languages, detected automatically",
         language_codes: &[
             "en", "de", "fr", "es", "it", "pt", "nl", "pl", "cs", "sk", "sl", "hr", "bg", "ro", "hu", "da", "sv", "fi", "et", "lv", "lt", "el", "uk", "ru", "mt",
@@ -148,7 +183,6 @@ pub const CATALOG: &[Model] = &[
         speed: 4,
         accuracy: 4,
         notes: "Fastest of the accurate ones: a sentence in 0.3–0.7 s on a desktop CPU. 2 % of words wrong in English and German dictation, 14 % in German full of English terms.",
-        recommended: &[DeviceClass::Desktop],
         // The model's own tokenizer (`tokens.txt` is the same file at both commits).
         vocab: Some(Vocab {
             file: File { name: "bpe.vocab", size: 117_408, sha256: "41d5e71b3591642eff088151efd7acd4e750124cc0054c8ba9fa3245187a4804" },
@@ -174,7 +208,6 @@ pub const CATALOG: &[Model] = &[
         speed: 4,
         accuracy: 4,
         notes: "A sentence in 0.5–1 s on a desktop CPU. 5 % of words wrong in English read speech, 7 % in German; drops more in German mixed with English terms.",
-        recommended: &[DeviceClass::Phone],
         vocab: None,
     },
     Model {
@@ -196,7 +229,6 @@ pub const CATALOG: &[Model] = &[
         speed: 2,
         accuracy: 5,
         notes: "The fewest mistakes in German read speech (4 %), but each utterance costs a full 30 s Whisper window: seconds per sentence on a CPU.",
-        recommended: &[],
         vocab: None,
     },
     Model {
@@ -218,7 +250,6 @@ pub const CATALOG: &[Model] = &[
         speed: 2,
         accuracy: 3,
         notes: "A sentence in 4–5 s on a desktop CPU. 5 % of words wrong in English read speech, 10 % in German.",
-        recommended: &[],
         vocab: None,
     },
     Model {
@@ -240,7 +271,6 @@ pub const CATALOG: &[Model] = &[
         speed: 4,
         accuracy: 2,
         notes: "A sentence in 1–1.5 s on a desktop CPU. 7 % of words wrong in English read speech, 27 % in German.",
-        recommended: &[],
         vocab: None,
     },
     Model {
@@ -262,7 +292,6 @@ pub const CATALOG: &[Model] = &[
         speed: 5,
         accuracy: 3,
         notes: "A sentence in about 0.3 s on a desktop CPU; 8 % of words wrong in English read speech. English only.",
-        recommended: &[],
         vocab: None,
     },
 ];
@@ -271,9 +300,15 @@ pub fn find(id: &str) -> Option<&'static Model> {
     CATALOG.iter().find(|m| m.id == id)
 }
 
-/// The model to suggest first on this kind of device.
-pub fn recommended(device: DeviceClass) -> &'static Model {
-    CATALOG.iter().find(|m| m.recommended_for(device)).unwrap_or(&CATALOG[0])
+/// The model to suggest first on `device`: Parakeet on desktops and on phones with
+/// [`PARAKEET_PHONE_MEMORY`] (the one model that takes hotwords), else Canary 180M Flash.
+pub fn recommended(device: Device) -> &'static Model {
+    let big = match device.class {
+        DeviceClass::Desktop => true,
+        DeviceClass::Phone => device.memory.is_some_and(|m| m >= PARAKEET_PHONE_MEMORY),
+    };
+    let id = if big { "parakeet-tdt-0.6b-v3" } else { "canary-180m-flash" };
+    CATALOG.iter().find(|m| m.id == id).unwrap_or(&CATALOG[0])
 }
 
 /// Every language some model knows, `auto` first, for Settings.
@@ -355,13 +390,41 @@ mod tests {
         }
     }
 
+    const GIB: u64 = 1 << 30;
+
+    fn phone(memory: Option<u64>) -> Device {
+        Device { class: DeviceClass::Phone, memory }
+    }
+
     #[test]
-    fn each_device_class_has_one_recommendation() {
-        for d in [DeviceClass::Desktop, DeviceClass::Phone] {
+    fn phones_with_8_gb_are_recommended_parakeet_smaller_ones_canary() {
+        let desktop = Device { class: DeviceClass::Desktop, memory: None };
+        assert_eq!(recommended(desktop).id, "parakeet-tdt-0.6b-v3");
+        // MemTotal as phones report it: 12 GB, 8 GB (a Pixel 7: 7,642,476 kB; a phone keeping more
+        // for its modem and GPU: 7.0 GiB) → the model that takes the flock's words as hotwords.
+        for kb in [11_534_336u64, 7_642_476, 7_340_032] {
+            assert_eq!(recommended(phone(Some(kb * 1024))).id, "parakeet-tdt-0.6b-v3", "{kb} kB");
+        }
+        // 6 GB (5.5 GiB), 4 GB, or memory that couldn't be read → the light one.
+        for memory in [Some(5_767_168u64 * 1024), Some(3 * GIB + GIB / 2), None] {
+            assert_eq!(recommended(phone(memory)).id, "canary-180m-flash", "{memory:?}");
+        }
+        assert!(recommended(phone(None)).ram_mb * 2 < recommended(desktop).ram_mb);
+        // Exactly one model is recommended for any device.
+        for d in [desktop, phone(Some(8 * GIB)), phone(Some(4 * GIB)), phone(None)] {
             assert_eq!(CATALOG.iter().filter(|m| m.recommended_for(d)).count(), 1, "{d:?}");
         }
-        // Light on phones: the phone pick is smaller than the desktop pick.
-        assert!(recommended(DeviceClass::Phone).size() < recommended(DeviceClass::Desktop).size());
+    }
+
+    #[test]
+    fn memory_is_read_from_meminfo() {
+        let meminfo = "MemTotal:        7642476 kB\nMemFree:          301012 kB\nMemAvailable:    3211628 kB\n";
+        assert_eq!(mem_total(meminfo), Some(7_642_476 * 1024));
+        // A line it doesn't start a field with, another unit, or no number: unknown.
+        assert_eq!(mem_total("MemFree: 1 kB\nSwapTotal: 2 kB\n"), None);
+        assert_eq!(mem_total("MemTotal: 7642476 MB\n"), None);
+        assert_eq!(mem_total("MemTotal: lots kB\n"), None);
+        assert_eq!(mem_total(""), None);
     }
 
     #[test]

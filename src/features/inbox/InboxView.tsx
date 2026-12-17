@@ -62,7 +62,7 @@ export function InboxView() {
   const subtitle = [
     keys.length > 0 ? `${keys.length} waiting` : "Nothing waiting",
     ...(reviews > 0 ? [`${reviews} pull request set${reviews === 1 ? "" : "s"} to review`] : []),
-    ...(feedback > 0 ? [`${feedback} PR comment${feedback === 1 ? "" : "s"}`] : []),
+    ...(feedback > 0 ? [`${feedback} comment${feedback === 1 ? "" : "s"} for agents`] : []),
     ...(decided > 0 ? [`${decided} decided for you`] : []),
     updates.length > 0 ? `${updates.length} update${updates.length === 1 ? "" : "s"}` : "no updates",
   ].join(" · ");

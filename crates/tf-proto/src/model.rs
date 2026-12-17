@@ -250,6 +250,13 @@ wire_struct! {
         /// "main moved under you", the ignore list and the ignored pairs; `rev` says when to read
         /// `radar.get` again. Absent from older daemons, so apps show no radar for their agents.
         pub radar: Option<crate::radar::RadarInfo>,
+        /// MCP sign-ins TeleFlock completed on this host since tf-hostd started (§3.15 "Failed
+        /// calls", hosts ≥ 0.10.0): the newest per definition, oldest first (≤ 32). A failed
+        /// MCP call's card counts a sign-in made elsewhere only from here. Carried in `HostInfo`
+        /// so every device hears of it at once and older apps ignore it.
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        #[ts(as = "Option<Vec<crate::mcp::McpSignIn>>", optional)]
+        pub mcp_sign_ins: Vec<crate::mcp::McpSignIn>,
     }
 }
 
@@ -528,6 +535,12 @@ wire_struct! {
     pub struct QueueInfo {
         pub steering: Vec<String>,
         pub follow_up: Vec<String>,
+        /// Messages tf-hostd sends once the session's MCP reload ran, oldest first (a failed MCP
+        /// call's "Tell the agent to retry" while the reload waits for the turn to end:
+        /// `mcp.reloadSession {followUp}`; hosts ≥ 0.10.0, absent when none). They go after
+        /// everything above, so `agent.dequeue` pulls the newest back first. Stopping the agent,
+        /// marking it done or prompting it drops them (the reload stays), and so does 15 minutes.
+        pub after_reload: Option<Vec<String>>,
     }
 }
 
@@ -635,7 +648,48 @@ wire_struct! {
         /// host's `ToolUpdates.restartIdle` is on; a message to a busy agent goes the normal way.
         /// Absent otherwise, and from older hosts.
         pub fresh: Option<FreshOmp>,
+        /// The dev servers its omp session started that listen now (§3.48, hosts ≥ 0.10.0): the
+        /// commands omp's daemon runs for it (`bash` with a `name`, processes adopted with `o2ctl
+        /// services add`) with a TCP port the host's `127.0.0.1` or `[::1]` reaches as theirs,
+        /// what the card's preview chip opens. At most [`DevServer::MAX_PER_AGENT`], the likeliest
+        /// page first. Absent while none listens, and from older hosts.
+        pub dev_servers: Option<Vec<DevServer>>,
     }
+}
+
+wire_struct! {
+    /// [`OmpInfo::dev_servers`]: one dev server of an agent's omp session.
+    pub struct DevServer {
+        /// omp's name for the service (`web`: the `bash` tool's `name`).
+        pub name: String,
+        /// The ports it listens on, the one Preview opens first: the port of the loopback address
+        /// its ready line names (`Local: http://127.0.0.1:5173/`) when it listens there, else the
+        /// lowest. Never empty; at most [`DevServer::MAX_PORTS`].
+        pub ports: Vec<u16>,
+        /// Of `ports`, those the host reaches as this server's at its IPv6 loopback `[::1]` only
+        /// (it listens on `::1` or an IPv6-only wildcard, and the host's `127.0.0.1` is free or
+        /// answered by another process): the preview tunnels to `::1` for these, to `127.0.0.1`
+        /// for the rest. Never `localhost`, which either may answer.
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        #[ts(as = "Option<Vec<u16>>", optional)]
+        pub ipv6_ports: Vec<u16>,
+        /// The path of that address when it is not `/` (`/admin/`): the preview opens there.
+        pub path: Option<String>,
+        /// When it became ready (else when it started), host time.
+        pub since: Millis,
+        /// Why the host can't confirm that this server is what listens on its ports
+        /// ([`Service::ports_unconfirmed`](crate::Service::ports_unconfirmed): read from its ready
+        /// line alone): the chip opens the preview and says this, but the page is not taken as the
+        /// agent's (no Send to agent). Absent when the host's socket table confirmed them.
+        pub unconfirmed: Option<String>,
+    }
+}
+
+impl DevServer {
+    /// Dev servers listed per agent.
+    pub const MAX_PER_AGENT: usize = 4;
+    /// Ports listed per dev server.
+    pub const MAX_PORTS: usize = 8;
 }
 
 wire_struct! {

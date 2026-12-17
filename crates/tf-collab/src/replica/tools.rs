@@ -7,7 +7,7 @@
 use serde::Deserialize as _;
 use serde_json::Value;
 use tf_proto::{
-    AskQuestion, AskView, BashView, ContextUsage, DiffView, FileDiff, FileStatus, ImageView, PresentKind, PresentedArtifact, ReadView,
+    AskQuestion, AskView, BashView, ContextUsage, DiffView, FileDiff, FileStatus, ImageView, PresentKind, PresentedArtifact, Presenter, ReadView,
     SearchHit, SearchView, ShellScript, Subagent, SubagentStatus, TaskView, TodoPhase, TodoStatus, TodoTask, TodoView, ToolCommand,
     ToolStatus, ToolView, WebSource, WebView,
 };
@@ -87,9 +87,11 @@ fn sole_invocation(command: &str, tool: &str) -> bool {
 fn tool_commands(command: &str, details: Option<&Value>, output: &str) -> Option<Vec<ToolCommand>> {
     let list = details?.get("toolCommands")?.as_array().filter(|l| !l.is_empty())?;
     let sole = matches!(list.as_slice(), [only] if s(only, "mode") == Some("execute") && s(only, "tool").is_some_and(|t| sole_invocation(command, t)));
+    let failures = super::mcp_failure::command_failures(list, output, super::mcp_failure::cut(details, output));
     let commands = list
         .iter()
-        .filter_map(|d| {
+        .zip(failures)
+        .filter_map(|(d, mcp)| {
             let tool = s(d, "tool").filter(|t| !t.is_empty())?.to_owned();
             let help = s(d, "mode") == Some("help");
             let exit_code = d.get("exitCode").and_then(Value::as_i64).unwrap_or(0) as i32;
@@ -101,7 +103,7 @@ fn tool_commands(command: &str, details: Option<&Value>, output: &str) -> Option
                 let result = serde_json::json!({ "content": content, "details": d.get("inner").cloned().unwrap_or(Value::Null) });
                 view(&tool, &args, Some(&result), Some(exit_code != 0))
             };
-            Some(ToolCommand { label: command_label(&tool), tool, help, exit_code, args, view, sole: sole.then_some(true) })
+            Some(ToolCommand { label: command_label(&tool), tool, help, exit_code, args, view, sole: sole.then_some(true), mcp })
         })
         .collect::<Vec<_>>();
     (!commands.is_empty()).then_some(commands)
@@ -311,6 +313,14 @@ pub(crate) fn presented(name: &str, details: Option<&Value>) -> Option<Presented
     }
     // The bridge's kinds are the protocol's wire names (tf-proto `PresentKind`); any other is no artifact.
     let kind = PresentKind::deserialize(d.get("kind")?).ok()?;
+    // Who presented it (bridge ≥ 2.10.0): a subagent only with its id; anything else is not known.
+    let presenter = d.get("presenter").and_then(|p| Presenter::deserialize(p).ok());
+    let by = non_empty(d, "by").map(|b| clip(first_line(b), 100));
+    let (presenter, by) = match presenter {
+        Some(Presenter::Subagent) if by.is_some() => (presenter, by),
+        Some(Presenter::Main) => (presenter, None),
+        _ => (None, None),
+    };
     Some(PresentedArtifact {
         title: non_empty(d, "title").map(|t| clip(first_line(t), 200)).unwrap_or_else(|| slug.to_owned()),
         kind,
@@ -322,6 +332,8 @@ pub(crate) fn presented(name: &str, details: Option<&Value>) -> Option<Presented
         language: non_empty(d, "language").map(|l| clip(l, 40)),
         source: non_empty(d, "source").map(|p| clip(p, 1024)),
         assets: u(d, "assets").and_then(|n| u32::try_from(n).ok()).unwrap_or(0),
+        presenter,
+        by,
     })
 }
 
@@ -796,6 +808,19 @@ mod tests {
         let code = json!({ "title": "fix", "kind": "code", "name": "presented/fix-v1.rs", "slug": "fix", "version": 1, "size": 9, "language": "rust" });
         let c = presented("present", Some(&code)).unwrap();
         assert_eq!((c.kind, c.language.as_deref(), c.source, c.assets), (PresentKind::Code, Some("rust"), None, 0));
+        // who presented it (bridge ≥ 2.10.0), as recorded; an older bridge's row doesn't say
+        assert_eq!((a.presenter, a.by.as_deref()), (None, None));
+        let by = |p: serde_json::Value, b: serde_json::Value| {
+            let mut x = d.clone();
+            x["presenter"] = p;
+            x["by"] = b;
+            presented("present", Some(&x)).map(|a| (a.presenter, a.by))
+        };
+        assert_eq!(by(json!("main"), json!(null)), Some((Some(Presenter::Main), None)));
+        assert_eq!(by(json!("main"), json!("Scout")), Some((Some(Presenter::Main), None)), "the main agent has no subagent");
+        assert_eq!(by(json!("subagent"), json!("Scout\nline 2")), Some((Some(Presenter::Subagent), Some("Scout".into()))));
+        assert_eq!(by(json!("subagent"), json!("")), Some((None, None)), "a subagent nobody named is not known");
+        assert_eq!(by(json!("someone"), json!("Scout")), Some((None, None)), "an unknown presenter is not known");
         // anything else stays a generic row
         assert_eq!(presented("write", Some(&d)), None, "another tool");
         assert_eq!(presented("present", None), None);

@@ -69,7 +69,7 @@ describe("demo jobs", () => {
     let now = 1_000;
     const cards: Array<JobsSummary | undefined> = [];
     const agent = { id: "a1", kind: "omp", column: "running", omp: { link: "live" } };
-    const demo = new DemoJobs({ now: () => now, agents: () => [agent as never], setJobs: (_id, s) => cards.push(s) });
+    const demo = new DemoJobs({ now: () => now, agents: () => [agent as never], setJobs: (_id, s) => cards.push(s), setDevServers: () => {} });
     demo.tick();
     now += 30_000;
     demo.tick();

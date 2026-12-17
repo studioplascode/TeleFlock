@@ -17,11 +17,17 @@ use crate::{
 /// The Silero VAD model, embedded (build.rs fetched it, sha256-pinned).
 pub const SILERO_VAD: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/silero_vad.onnx"));
 
-/// `sherpa-onnx <version>`.
+/// `sherpa-onnx <version>`: the linked library's own; the Android app's the pinned one it carries
+/// (asking the library would open it).
 pub fn version() -> String {
-    // SAFETY: a static NUL-terminated string owned by the library.
-    let v = unsafe { CStr::from_ptr(sys::SherpaOnnxGetVersionStr()) };
-    format!("sherpa-onnx {}", v.to_string_lossy())
+    #[cfg(target_os = "android")]
+    return format!("sherpa-onnx {}", env!("TF_SHERPA_ONNX_VERSION"));
+    #[cfg(not(target_os = "android"))]
+    {
+        // SAFETY: a static NUL-terminated string owned by the library.
+        let v = unsafe { CStr::from_ptr(sys::SherpaOnnxGetVersionStr()) };
+        format!("sherpa-onnx {}", v.to_string_lossy())
+    }
 }
 
 /// C strings a config points at; they must outlive the create call only (the library copies).
@@ -68,6 +74,7 @@ impl Recognizer {
     /// = let the model detect it, where it can). [`Search::Hotwords`] needs a NeMo transducer
     /// whose vocabulary is in `dir` (sherpa-onnx ends the process when that file is missing).
     pub fn load(model: &Model, dir: &Path, language: Option<&str>, threads: usize, search: Search) -> Result<Self, VoiceError> {
+        sys::usable()?;
         let mut s = Strings::default();
         // SAFETY: an all-zero config is the documented "unset" state of every field.
         let mut c: sys::OfflineRecognizerConfig = unsafe { std::mem::zeroed() };
@@ -218,6 +225,7 @@ unsafe impl Send for Vad {}
 impl Vad {
     /// `model`: the Silero model file.
     pub fn new(model: &Path, opts: VadOpts) -> Result<Self, VoiceError> {
+        sys::usable()?;
         let mut s = Strings::default();
         // SAFETY: all-zero = unset, as for the recognizer.
         let mut c: sys::VadModelConfig = unsafe { std::mem::zeroed() };

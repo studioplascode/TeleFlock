@@ -2,6 +2,11 @@
 import type { Forge } from "./Forge";
 
 /**
- * `prFeedback.pause`: pause or resume auto-send for one pull request.
+ * `prFeedback.pause`: pause or resume auto-send for one pull request, or (`issue`) for the
+ * comments of an issue `agentId` was started from.
  */
-export type PrFeedbackPauseParams = { repo: string, forge?: Forge, number: number, paused: boolean, };
+export type PrFeedbackPauseParams = { repo: string, forge?: Forge, number: number, paused: boolean, issue?: boolean, 
+/**
+ * The agent an issue's auto-send is paused for (`issue`; absent: each agent started from it).
+ */
+agentId?: string, };

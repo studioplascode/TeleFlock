@@ -18,16 +18,52 @@ others leave on the pull requests agents opened reach the agent that made them. 
    and while gh (glab) can't say which account that is, nothing is admitted until it can.
 3. **A live agent** shows what arrived as chips above its composer, `💬 @alice · src/url.ts:42`: Send hands it
    over as one follow-up, Edit takes that message into the composer, Dismiss puts it aside; Send all when several
-   wait. The board card shows `💬 2`, and a notification offers Send · Dismiss.
+   wait. A tap on a chip opens its details with **Full text**: exactly the message Send hands over, as plain text,
+   so what GitHub's page hides (image alt text, `$\color{white}…$`, a link's address) is read before it goes. The
+   board card shows `💬 2`, and a notification offers Send · Dismiss.
 4. **A parked or Done agent** gets an item in the Inbox's "PR feedback" and a notification with **Revive &
-   address**: the agent resumes with the comments.
+   address**: the agent resumes with the comments. An Inbox row lists at most six comments, and its Send, Full text
+   and Dismiss take exactly those; Send asks first when one of them is untrusted.
 5. **Auto-send** hands feedback from people with write access (GitHub's permission check: admin, maintain or
    write, whatever their association; GitLab Developer and above with an active membership) and listed bots to a
    live agent by itself, as a follow-up, one message per round, up to the repository's rounds per pull request.
    Never to an agent the user is done with (parked or marked done): that waits for Revive & address. Past the
    rounds, or while paused (the strip's Pause), it waits and the agent's card asks in Needs you (Send all ·
    Dismiss); the card sends exactly what it shows, and an answer to it after more arrived is refused. A Send by the
-   user starts the count over. Anyone else's feedback always needs a tap, and the agent gets it marked untrusted.
+   user starts the count over. What it can't hand over (the agent waits for an answer, restarts) waits for you after
+   three failed tries or two minutes, with a notification saying why. Anyone else's feedback always needs a tap,
+   and the agent gets it marked untrusted.
+6. **Issue comments.** An agent started from an issue (Dispatch's `#` picker, Start one per issue, `#123` typed in a
+   task; an automation run on an issue event) keeps it on its host, through restarts and resumes. While its
+   repository is watched (and its **Issue comments** switch is on, the default), the issue's new comments and edits
+   of the ones the agent has reach it the same way, while it runs and for a day after it is done: `💬 @you · 23:31`
+   chips (one author's comments a few minutes apart are one chip), a notification once a batch goes still, Revive &
+   send in the Inbox for a Done agent. What the task's first prompt carried never comes again. One conditional request
+   per issue per round (GitHub's 304 costs no rate limit), back to the issue's high-water mark: a flood of comments
+   longer than one round's reads goes on the next round (and starts over when more were deleted meanwhile than a
+   page holds), and never closes the window for what comes after it; GitLab issue notes through `glab api`, newest
+   updated first, back to the same mark.
+7. **Whose a comment is.** The account gh or glab is signed in with is yours, and every agent on the host posts with
+   it too, so its comments show as `@you` ("Posted with your gh account, by you or one of your agents: it goes only
+   when you send it") and are never called your own words to an agent. tf-hostd reads what every agent (and
+   subagent) on the host posted, once a round: the result of a posting call names the comment it made, so an agent's
+   own post never comes back to it, and another agent's shows as `💬 posted by ana`, untrusted, sent only by tap. A
+   call counts only when it went through, on the comment's forge host, and started before the comment was written: a
+   later call echoing your comment's link never makes it an agent's. A posting call that carried a comment's whole
+   text makes it a suspected own post, waiting hidden behind "Looks like an agent's own post · Show". The rest is
+   trusted and Send-ready, but never goes by itself, auto-send on or not: posts through `gh api graphql`, scripts,
+   other hosts or CI with your token use the same account, so who wrote it can't be told for certain. Writers' and
+   listed bots' comments are trusted too (a GitLab bot only when GitLab itself calls it one); everyone else's needs a
+   tap and reaches the agent marked untrusted. Every comment loses its hidden text first (invisible characters, HTML
+   comments, Markdown comments such as `[//]: # (…)`). Notifications of untrusted comments offer Open only, a
+   Needs-you card never sends them, and Send all sends exactly the chips shown. A flood of outsiders' comments puts
+   aside only their own oldest ("12 older outsider comments set aside"). On pull requests the account's comments stay
+   left out, as before.
+8. **What auto-send will take** shows in the strip with when it goes ("goes by itself in ≈3 min"; "auto-send is
+   retrying" once a delivery failed) and Pause in place of Send; it isn't counted as waiting for you anywhere (Send
+   all, the card's 💬, the Inbox). Switching PR feedback, the
+   repository, its issue comments or auto-send off lets go of it: it waits for your Send and is announced, never held.
+   Chips name their pull request or issue (`#412`) when the strip holds more than one.
 
 ## Why this shape (research)
 
@@ -45,11 +81,14 @@ others leave on the pull requests agents opened reach the agent that made them. 
 - `model.ts` (pure: chip words, auto-send line, trust note, the Inbox's groups; tests `model.test.ts`).
 - `api.ts`: `useAgentFeedback`, Send / Edit / Dismiss / Pause (handled feedback marks its notifications read).
 - `FeedbackStrip.tsx` (above the composer, live and parked sessions), `FeedbackChip.tsx` (board card),
-  `InboxSection.tsx` (Inbox), `PrFeedbackSettings.tsx` (Settings).
+  `InboxSection.tsx` (Inbox), `FullText.tsx` (the message as the agent gets it), `PrFeedbackSettings.tsx` (Settings).
 
 Demo (`src/core/demo/prFeedback.ts`, `?demo`, host forge): reconnect has two review comments and a stranger's
-(untrusted) as chips; gobump (Done) has a comment with Revive & address in the Inbox and its notification.
+(untrusted) as chips; gobump (Done) has a comment with Revive & address in the Inbox and its notification; kanban,
+dispatched from issue #412, has your comment there and an outsider's; docs (Done) has a comment on its issue #133
+with Revive & send.
 
-Tests: `bun test src/features/prFeedback src/core/demo/prFeedback.test.ts`, `cargo test -p tf-hostd --lib prfeedback`,
+Tests: `bun test src/features/prFeedback src/core/demo/prFeedback.test.ts src/features/inbox`, `cargo test -p tf-hostd --lib prfeedback`,
 `cargo test -p tf-proto --lib prfeedback`. Lab: `scripts/lab/prfeedback/setup.sh <lab> <relay port>`, then the
-`drive.ts` line it prints (architecture §3.46 lists its checks); stop with `scripts/lab/stop <lab> --purge`.
+`drive.ts` line it prints, with `issues` for the issue comments (architecture §3.46 lists its checks); stop with
+`scripts/lab/stop <lab> --purge`.

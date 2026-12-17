@@ -130,7 +130,8 @@ export function ToolUpdatesRow({ hostId }: { hostId: string }) {
       </div>
       <div className="flex min-w-0 flex-wrap items-center gap-x-3 gap-y-1 text-mute-2">
         <label className="inline-flex cursor-pointer items-center gap-2 font-semibold text-ink-2">
-          <Switch checked={tools.auto} disabled={pending === "auto"} onCheckedChange={(on) => void setAuto(on)} label="Update omp and herdr automatically" />
+          {/* tight: Check now is 8 px above; the label's text is part of the target */}
+          <Switch checked={tools.auto} disabled={pending === "auto"} onCheckedChange={(on) => void setAuto(on)} label="Update omp and herdr automatically" className="touch-hit-tight" />
           Auto-updates {tools.auto ? "on" : "off"}
         </label>
         <span>

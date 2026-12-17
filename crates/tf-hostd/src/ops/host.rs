@@ -675,6 +675,7 @@ pub async fn resume(ctx: &Ctx, p: ResumeParams) -> Result<Started, ApiError> {
         role_models: Default::default(),
         fallback_chains: Default::default(),
         auto_answer: None,
+        issues: Vec::new(),
     };
     crate::ops::agent::start_agent(ctx, p.target, &spec, Some(crate::ops::agent::SessionArg::Resume(&file_s))).await
 }
@@ -1373,6 +1374,8 @@ pub async fn probe_info(ctx: &Ctx) -> HostInfo {
         pr_feedback: None,
         // Kept by the state store (`set_info`): the collision radar (`crate::radar`).
         radar: None,
+        // Kept by the state store (`set_info`): the MCP sign-ins TeleFlock completed (`ops::mcp`).
+        mcp_sign_ins: Vec::new(),
     }
 }
 

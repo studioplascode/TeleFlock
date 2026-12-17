@@ -5,7 +5,7 @@
  * summary chips show. No React, no I/O (tested in roles.test.ts).
  */
 import type { AgentSpec, HostInfo, ModelInfo, ThinkingLevel } from "@/core/gen";
-import { versionBelow } from "@/features/hosts/kinds";
+import { versionBelow } from "@/features/hosts/version";
 import { formatRoleSelector, parseRoleSelector, ROLE_NAME, roleRecord } from "@/features/ompSettings/model";
 
 export type RoleMap = Record<string, string>;

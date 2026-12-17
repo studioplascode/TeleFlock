@@ -222,7 +222,7 @@ Android only (Kotlin plugin `src-tauri/plugins/teleflock-android`, capability `t
 | `invoke("plugin:teleflock-android\|share_image", { name, data, text? })` | `name`: file name; `data`: PNG, base64; `text`: caption | `void` once the system share sheet opened (the PNG goes to `<cache>/shared/`, offered read-only through the app's FileProvider); rejects `SHARE_FAILED`. Flock Wrapped's **Share…**: the WebView has no downloads or Web Share |
 | `invoke("plugin:teleflock-android\|stage_file", { name, data, first? })` | `name`: the file's name; `data`: its next piece, base64; `first`: the first piece (the file starts over, any other staged file goes) | `{ size }` staged so far (in `<cache>/saving/<name>`, the name reduced to a file name); rejects `SAVE_FAILED` (a later piece of a file never started, bad base64, a full disk) |
 | `invoke("plugin:teleflock-android\|save_file", { name, mime? })` | a file staged with `stage_file`; `mime`: its type for the picker | `{ saved: true }` once the system's save dialog (`ACTION_CREATE_DOCUMENT`: Downloads, any folder or drive; no storage permission) picked a place and the file is written there (off the main thread; the staged copy goes), `{ saved: false }` when the user backed out; rejects `SAVE_FAILED`, `NO_HANDLER`. `saveBlob` (`src/design/lib/download.ts`) stages 1 MiB at a time, one save after another: Save of presented documents and diagrams, since the WebView has no downloads |
-| `invoke("plugin:teleflock-android\|open_preview", { url, title?, subtitle? })` | `url`: a preview tunnel's page, `http(s)://127.0.0.1\|localhost[:port]/…`; `title`, `subtitle`: the window's two lines | `void` once the preview window opened; rejects `BAD_URL` for any other address. `showPreview` (`src/features/preview/store.ts`) sends every live tunnel there in the Android app, on any layout; only the demo host's `blob:` documents stay in the sheet |
+| `invoke("plugin:teleflock-android\|open_preview", { url, title?, subtitle? })` | `url`: a preview tunnel's page, `http(s)://127.0.0.1[:port]/…`; `title`, `subtitle`: the window's two lines | `void` once the preview window opened; rejects `BAD_URL` for any other address. `showPreview` (`src/features/preview/store.ts`) sends every live tunnel there in the Android app, on any layout; only the demo host's `blob:` documents stay in the sheet |
 
 Dictation (`Dictation.kt`, used by `src/features/session/composer/useDictation.ts` instead of the
 Web Speech API, which Android's WebView lacks): `android.speech.SpeechRecognizer` (free-form, the
@@ -242,10 +242,13 @@ Preview window (`PreviewActivity.kt`, `PreviewLinks.kt`): on Android every frame
 gets Tauri's IPC and calls in the name of the top page (docs/architecture.md §8, "Framed content"),
 so a tunnel's page opens in an activity of its own (not exported; the application's theme; rotation
 doesn't reload it) whose WebView is a plain one: no `ipc` bridge object, no document-start
-scripts, no request interception. Loopback pages (`127.0.0.1`, `localhost`, the hosts the network
-security config lets through in clear text) and their `blob:` documents stay in it; other http(s)
-links open in the browser when tapped (`hasGesture`), a page redirecting by itself goes nowhere;
-other schemes (`intent:`, `file:`, `content:`, `javascript:` …) go nowhere. Downloads and **Open in
+scripts, no request interception. It opens a page at `127.0.0.1` (where tunnels listen; `localhost`
+may be `::1`) and keeps to that tunnel: pages of the same scheme and port and their `blob:` documents
+stay in it; other http(s) links (another loopback port, `localhost` too) open in the browser when
+tapped (`hasGesture`), a page redirecting by itself goes nowhere and a toast names the site; one that
+commits anyway (a form POST) is replaced by `about:blank`, then the tunnel's last page loads again
+(docs/architecture.md §6.37); other schemes (`intent:`, `file:`, `content:`, `javascript:` …) go nowhere.
+Send to agent captures only a page of that tunnel (`PreviewLinks.sameTunnel`). Downloads and **Open in
 browser** hand the http(s) address to the browser; camera, microphone and location requests are
 denied; an upload field opens the system file picker; back steps through the page's history, then
 closes the window. A renderer crash closes the window. JVM unit tests:
@@ -402,12 +405,15 @@ The tray's comet and the taskbar's marquee follow the level in force (`watch_mot
 `Settings` and `Power` events through `tf_client::power::motion`), so Calm on battery stops them
 when the charger comes out.
 
-## Dictation on desktops
+## Dictation on the device
 
-The shell builds tf-client with `voice` on Windows, macOS and Linux (`Cargo.toml`), so `dictation.*` and its
-events go through `core_call` / `core_events` like every app method (docs/architecture.md §6.16); the speech
-engine is linked into the binary (docs/build.md §10.5), the models are downloaded in Settings → Dictation. The
-page's `useDictation` uses it once a speech model is chosen, else the webview's Web Speech API where it has one.
+The shell builds tf-client with `voice` everywhere (`Cargo.toml`), so `dictation.*` and its events go through
+`core_call` / `core_events` like every app method (docs/architecture.md §6.16); the models are downloaded in
+Settings → Dictation. Desktops link the speech engine into the binary (docs/build.md §10.5); the Android app
+carries it as two shared libraries that `build.rs` puts in the APK's `jniLibs` and opens them at the first use
+(never a `NEEDED` library of `libteleflock_lib.so`), and captures the microphone in Kotlin (`Microphone.kt`,
+`src/phone_mic.rs`). The page's `useDictation` uses the engine once a speech model is chosen, else the webview's
+Web Speech API where it has one, or Android's recognizer (`Dictation.kt`, below).
 Microphone access:
 - macOS: `Info.plist` (merged into the bundle's by the bundler) holds `NSMicrophoneUsageDescription` (and
   `NSSpeechRecognitionUsageDescription` for the webview's speech recognition); `Entitlements.plist`
@@ -417,7 +423,7 @@ Microphone access:
 - Windows: a refusal points at Settings → Privacy & security → Microphone → Let desktop apps access your microphone.
 - Linux: ALSA (`libasound2`, a package dependency).
 
-The Android app keeps `Dictation.kt` (above): tf-dictation is not built for it.
+The Android app keeps `Dictation.kt` (above) for System, the mic's source until a speech model is chosen.
 
 ## Layout
 

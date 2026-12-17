@@ -65,7 +65,8 @@ export function SecretSendContent({ agentKey, close }: { agentKey: string; close
         <Field label="Value" error={tried ? (valueError ?? undefined) : undefined}>
           {(id) => <SecretField id={id} value={value} onChange={setValue} multiline={multiline} onSubmit={() => void send()} />}
         </Field>
-        <label className="-mt-2 flex items-center gap-2 text-xs font-semibold text-mute">
+        {/* On a touch screen the row is the checkbox's target, 32 px tall: its text stays where it is (the margins take the growth back). */}
+        <label className="-mt-2 flex items-center gap-2 text-xs font-semibold text-mute [@media(hover:none)]:-mt-4 [@media(hover:none)]:-mb-2 [@media(hover:none)]:min-h-8">
           <input type="checkbox" checked={multiline} onChange={(e) => setMultiline(e.target.checked)} className="accent-accent" />
           Several lines (a key file, a certificate)
         </label>

@@ -177,6 +177,8 @@ export const WORKSPACES: WorkspaceDef[] = [
   { id: "w13", repo: "api-gateway", branch: "chore/go-1.25", worktree: true, order: 6.5 },
   { id: "w3", repo: "marketing-site", branch: "main", worktree: false, order: 7 },
   { id: "w9", repo: "marketing-site", branch: "redesign/hero", worktree: true, order: 8 },
+  // pricing's (mcpFailures.ts): its last turn failed on two MCP servers.
+  { id: "w19", repo: "marketing-site", branch: "feat/pricing-cards", worktree: true, order: 8.2 },
   { id: "w14", repo: "marketing-site", branch: "chore/deps", worktree: true, order: 8.5, shellOnly: true },
   { id: "w10", repo: "infra", branch: "main", worktree: false, order: 9 },
   { id: "w11", repo: "infra", branch: "ci/bun-cache", worktree: true, order: 10 },
@@ -320,7 +322,7 @@ export const AGENTS: AgentDef[] = [
   {
     id: "docs", kind: "omp", workspace: "w1", column: "done", model: "sonnet-5", thinking: "low", since: 7200, age: 9000, ctxPct: 33, cost: 0.94,
     title: "README and architecture overview", line: "merged #139 · 2h ago",
-    recap: "README, the architecture overview and the migration notes are merged in #139. The Q3 revenue report is at version 2, with the regional breakdown; nothing else is open.",
+    recap: "README, the architecture overview and the migration notes are merged in #139, and the Q3 revenue report is at version 2. Waiting for your picks: the round 2 ideas are in a page to tick the ones to build.",
     files: [],
   },
   {

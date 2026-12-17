@@ -1217,4 +1217,69 @@ mod tests {
             StopMode::ClosePane
         );
     }
+
+    /// A path only named like a folder a prune sets aside is the user's: a change to a file git
+    /// tracks under `.teleflock-pruning.notes/`, a new one staged there, and an untracked folder
+    /// so named that no ledger lists are uncommitted changes, which Delete all confirms, and one
+    /// more since refuses it with nothing deleted. Only the untracked folder the daemon's ledger
+    /// lists as set aside in that worktree, still that folder, is no change of the user's.
+    #[tokio::test]
+    async fn changes_named_like_a_folder_set_aside_are_confirmed() {
+        use crate::ops::cleanup::{aside, delete, prune};
+        let repo = Repo::new();
+        let board = Board::default();
+        let notes = ".teleflock-pruning.notes";
+        std::fs::create_dir_all(repo.root.join(notes)).unwrap();
+        std::fs::write(repo.root.join(notes).join("x"), "1\n").unwrap();
+        sh(&repo.root, &["add", "--", ".teleflock-pruning.notes/x"]);
+        sh(&repo.root, &["commit", "-q", "-m", "notes"]);
+        let wt = repo.add("da-notes");
+        std::fs::write(wt.join(notes).join("x"), "2\n").unwrap();
+        std::fs::write(wt.join(notes).join("new"), "new\n").unwrap();
+        sh(&wt, &["add", "--", ".teleflock-pruning.notes/new"]);
+        let stray = wt.join(".teleflock-pruning.target.0badc0de");
+        std::fs::create_dir_all(&stray).unwrap();
+        std::fs::write(stray.join("y"), "y\n").unwrap();
+        // What a prune set aside here, as the daemon's ledger lists it.
+        let name = aside::name_for("node_modules");
+        let set = wt.join(&name);
+        std::fs::create_dir_all(set.join("pkg")).unwrap();
+        std::fs::write(set.join("pkg/i.js"), "x\n").unwrap();
+        let id = delete::id_of(&set, &std::fs::symlink_metadata(&set).unwrap()).unwrap();
+        let tomb = aside::Tomb {
+            worktree: std::fs::canonicalize(&wt).unwrap().display().to_string(),
+            path: "node_modules".into(),
+            name,
+            id,
+            at: 1,
+            bytes: 2,
+            rebuild: None,
+        };
+        prune::daemon_ledger().add(tomb).unwrap();
+
+        let confirmed = repo.confirm(&wt, &board).await;
+        assert_eq!(
+            confirmed.1.dirty,
+            Some(3),
+            "the tracked file changed, the new one staged, the folder only named like one"
+        );
+        std::fs::write(wt.join(notes).join("later"), "later\n").unwrap();
+        let err = repo.delete(&wt, &confirmed, &board).await.unwrap_err();
+        assert!(
+            err.code == "worktree_changed"
+                && err
+                    .message
+                    .contains("4 uncommitted changes now (3 when you confirmed)"),
+            "{}",
+            err.message
+        );
+        assert!(
+            wt.join(notes).join("later").exists() && repo.listed(&wt).await,
+            "nothing deleted"
+        );
+        let again = repo.confirm(&wt, &board).await;
+        assert_eq!(again.1.dirty, Some(4));
+        repo.delete(&wt, &again, &board).await.unwrap();
+        assert!(!wt.exists() && !repo.listed(&wt).await);
+    }
 }

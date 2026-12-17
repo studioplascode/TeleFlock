@@ -21,7 +21,13 @@ export function useCopy(text: string | (() => string)): { copied: boolean; copy:
 
 /** The header button of a code block or figure: icon + label, shown on hover (always on touch). */
 export const HEADER_BUTTON =
-  "pressable focus-ring flex items-center gap-1 rounded-xs px-1.5 py-0.5 text-mute opacity-0 transition-opacity group-hover/code:opacity-100 hover:text-ink focus-visible:opacity-100 [@media(pointer:coarse)]:opacity-100";
+  "pressable focus-ring relative flex touch-hit-tight items-center gap-1 rounded-xs px-1.5 py-0.5 text-mute opacity-0 transition-opacity group-hover/code:opacity-100 hover:text-ink focus-visible:opacity-100 [@media(pointer:coarse)]:opacity-100";
+
+/**
+ * The height of a code block's or figure's header row on a touch screen: 32 px inside its bottom border, so the 32 px hit
+ * areas of its buttons (touch-hit-tight) stay inside the frame, which clips them (overflow-hidden, for its rounded corners).
+ */
+export const HEADER_ROW_TOUCH = "[@media(hover:none)]:h-[33px]";
 
 const PRE = "overflow-x-auto px-3 py-2.5 font-mono text-[12px] leading-[1.6] text-ink-2 max-md:px-2.5 max-md:py-2 max-md:text-[11.5px] max-md:leading-[1.55]";
 
@@ -58,7 +64,7 @@ export function CodeBlock({
   const { copied, copy } = useCopy(code);
   return (
     <div className={cn("group/code relative my-2.5 overflow-hidden rounded-md bg-bg-deep/80 shadow-[inset_0_0_0_1px_color-mix(in_srgb,var(--color-ink)_7%,transparent)]", className)}>
-      <div className="flex h-7 items-center gap-2 border-b border-line px-3 text-2xs text-mute-2 max-md:h-6 max-md:px-2.5">
+      <div className={cn("flex h-7 items-center gap-2 border-b border-line px-3 text-2xs text-mute-2 max-md:h-6 max-md:px-2.5", HEADER_ROW_TOUCH)}>
         <span data-find-skip className="shrink-0 font-mono font-semibold tracking-wide">
           {lang || "text"}
         </span>

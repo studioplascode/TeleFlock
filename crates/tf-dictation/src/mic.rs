@@ -3,11 +3,13 @@
 //! consumer and closes after the last one.
 //!
 //! Source: the input device chosen with [`set_device`] (Settings → Dictation → Microphone), else
-//! the system default, through cpal (ALSA, CoreAudio, WASAPI); [`devices`] lists them. Android
-//! builds of the app keep the system speech recognizer and don't build this crate. Debug builds
-//! play WAV files in real time instead, silence after their end, for labs and tests without a
-//! sound card: `TF_DICTATION_FAKE_MIC` (one path, or several joined like `PATH`: each capture
-//! plays the next one) or [`set_fake`].
+//! the system default, through cpal (ALSA, CoreAudio, WASAPI); [`devices`] lists them. The Android
+//! app captures in Kotlin instead (`AudioRecord`, the voice recognition source) and feeds the audio
+//! in ([`set_external`], [`external_audio`]): cpal's AAudio backend needs Android 8 and links
+//! `libaaudio.so`, without which the app couldn't start on Android 7. Debug builds play WAV files
+//! in real time instead, silence after their end, for labs and tests without a sound card:
+//! `TF_DICTATION_FAKE_MIC` (one path, or several joined like `PATH`: each capture plays the next
+//! one) or [`set_fake`].
 //!
 //! A capture the system refuses fails with [`VoiceError::Permission`], told apart from a missing
 //! or failing device ([`NoDevice`](VoiceError::NoDevice)); [`access`] reads the system's answer
@@ -31,7 +33,7 @@ pub use access::{Access, access};
 pub enum Chunk {
     Audio(Arc<[f32]>),
     /// The capture ended for every consumer: the device went away or failed (the error), or the
-    /// app left the front (Android: none).
+    /// app left the front (Android: no error).
     Ended(Option<VoiceError>),
 }
 
@@ -91,7 +93,8 @@ pub fn devices() -> Result<Vec<Microphone>, VoiceError> {
 }
 
 /// The device captures open from now on (a capture already running keeps its device). `None`:
-/// the system default; a device that is gone also falls back to it.
+/// the system default; a device that is gone also falls back to it. Android routes the
+/// microphone itself: kept, not used.
 pub fn set_device(id: Option<String>) {
     *DEVICE.lock().unwrap_or_else(|e| e.into_inner()) = id;
 }
@@ -201,15 +204,142 @@ pub fn set_fake(files: Option<Vec<std::path::PathBuf>>) {
     *fake::FILES.lock().unwrap_or_else(|e| e.into_inner()) = files;
 }
 
-/// Signals a capture thread to finish (dropping its stream there).
+/// Signals a capture thread to finish (dropping its stream there): cpal's, the fake's.
+#[cfg(any(debug_assertions, not(target_os = "android")))]
 struct ThreadCapture(Sender<()>);
 
+#[cfg(any(debug_assertions, not(target_os = "android")))]
 impl Capture for ThreadCapture {
     fn stop(self: Box<Self>) {
         let _ = self.0.send(());
     }
 }
 
+/// The Android app's capture: started and stopped through it, its audio fed back by the app shell
+/// (`RustBridge.onMicAudio` → [`external_audio`]).
+#[cfg(target_os = "android")]
+pub use external::ExternalMic;
+
+/// Registers the app shell's capture (the Android app: `AudioRecord` in Kotlin), once at start-up.
+#[cfg(target_os = "android")]
+pub fn set_external(mic: Box<dyn ExternalMic>) {
+    device::FEED.set(mic);
+}
+
+/// 16-bit PCM at `rate` from the app shell's capture `id`; a stopped capture's late audio is dropped.
+#[cfg(target_os = "android")]
+pub fn external_audio(id: u64, rate: u32, pcm: &[i16]) {
+    device::FEED.audio(hub(), id, rate, pcm);
+}
+
+/// The app shell's capture `id` ended by itself (`error`: why; none: the app left the front): every
+/// consumer is told.
+#[cfg(target_os = "android")]
+pub fn external_ended(id: u64, error: Option<String>) {
+    device::FEED.ended(hub(), id, error);
+}
+
+/// A capture the app shell runs and feeds in, told apart by ids so a stopped capture's last audio
+/// or end never reaches the next one.
+#[cfg(any(target_os = "android", test))]
+mod external {
+    use std::sync::{
+        OnceLock,
+        atomic::{AtomicU64, Ordering},
+    };
+
+    use super::{Capture, Hub};
+    use crate::VoiceError;
+
+    /// Starts and stops the app shell's capture.
+    pub trait ExternalMic: Send + Sync {
+        /// Starts capture `id`, checking the system's permission first (a refusal is
+        /// [`VoiceError::Permission`]); its audio comes in under `id` until it stops.
+        fn start(&self, id: u64) -> Result<(), VoiceError>;
+        /// Stops capture `id`; only signals it (it may be called from the capture's own thread).
+        fn stop(&self, id: u64);
+    }
+
+    pub(super) struct Feed {
+        mic: OnceLock<Box<dyn ExternalMic>>,
+        /// The capture running (0: none).
+        current: AtomicU64,
+        last: AtomicU64,
+    }
+
+    impl Feed {
+        pub(super) const fn new() -> Self {
+            Self { mic: OnceLock::new(), current: AtomicU64::new(0), last: AtomicU64::new(0) }
+        }
+
+        pub(super) fn set(&self, mic: Box<dyn ExternalMic>) {
+            if self.mic.set(mic).is_err() {
+                log::warn!("tf-dictation: a microphone capture was registered twice; keeping the first");
+            }
+        }
+
+        pub(super) fn start(&'static self) -> Result<Box<dyn Capture>, VoiceError> {
+            let mic = self.mic.get().ok_or_else(|| VoiceError::NoDevice("this app has no microphone capture".into()))?;
+            let id = self.last.fetch_add(1, Ordering::Relaxed) + 1;
+            // Current before it starts: its first audio may come before `start` returns.
+            self.current.store(id, Ordering::Release);
+            if let Err(e) = mic.start(id) {
+                let _ = self.current.compare_exchange(id, 0, Ordering::AcqRel, Ordering::Acquire);
+                return Err(e);
+            }
+            Ok(Box::new(Running { feed: self, id }))
+        }
+
+        pub(super) fn audio(&self, hub: &Hub, id: u64, rate: u32, pcm: &[i16]) {
+            if id == 0 || rate == 0 || self.current.load(Ordering::Acquire) != id {
+                return;
+            }
+            // Mono: the app shell captures one channel.
+            let mono: Vec<f32> = pcm.iter().map(|&s| f32::from(s) / 32768.0).collect();
+            hub.deliver(rate, &mono);
+        }
+
+        pub(super) fn ended(&self, hub: &Hub, id: u64, error: Option<String>) {
+            if id != 0 && self.current.compare_exchange(id, 0, Ordering::AcqRel, Ordering::Acquire).is_ok() {
+                hub.end(error.map(VoiceError::NoDevice));
+            }
+        }
+    }
+
+    struct Running {
+        feed: &'static Feed,
+        id: u64,
+    }
+
+    impl Capture for Running {
+        fn stop(self: Box<Self>) {
+            let _ = self.feed.current.compare_exchange(self.id, 0, Ordering::AcqRel, Ordering::Acquire);
+            if let Some(mic) = self.feed.mic.get() {
+                mic.stop(self.id);
+            }
+        }
+    }
+}
+
+/// The Android app's microphone: whatever Android routes to the voice recognition source (the
+/// phone's own, a wired or USB headset's), captured by the app shell.
+#[cfg(target_os = "android")]
+mod device {
+    use super::{Capture, Hub, Microphone, external::Feed};
+    use crate::VoiceError;
+
+    pub(super) static FEED: Feed = Feed::new();
+
+    pub(super) fn list() -> Result<Vec<Microphone>, VoiceError> {
+        Ok(vec![Microphone { id: "default".into(), name: "The phone's microphone".into(), default: true }])
+    }
+
+    pub(super) fn start(_hub: &'static Hub) -> Result<Box<dyn Capture>, VoiceError> {
+        FEED.start()
+    }
+}
+
+#[cfg(not(target_os = "android"))]
 mod device {
     use std::sync::mpsc;
 
@@ -435,6 +565,79 @@ mod tests {
         // Nothing left to deliver to.
         hub.deliver(16_000, &[0.5; 160]);
         assert!(a.try_recv().is_err());
+    }
+
+    /// The Android app's capture (`AudioRecord` in Kotlin): audio of the capture running reaches
+    /// every consumer; a stopped capture's late audio and end go nowhere, so they never cut the
+    /// next capture short; a refusal starts nothing.
+    #[test]
+    fn the_app_shells_capture_feeds_only_the_capture_running() {
+        use std::sync::atomic::{AtomicBool, Ordering};
+
+        #[derive(Default)]
+        struct Shell {
+            started: Mutex<Vec<u64>>,
+            stopped: Mutex<Vec<u64>>,
+            refuse: AtomicBool,
+        }
+        struct Handle(Arc<Shell>);
+        impl external::ExternalMic for Handle {
+            fn start(&self, id: u64) -> Result<(), VoiceError> {
+                if self.0.refuse.load(Ordering::SeqCst) {
+                    return Err(VoiceError::Permission("RECORD_AUDIO is not granted".into()));
+                }
+                self.0.started.lock().unwrap().push(id);
+                Ok(())
+            }
+            fn stop(&self, id: u64) {
+                self.0.stopped.lock().unwrap().push(id);
+            }
+        }
+        static FEED: external::Feed = external::Feed::new();
+        let hub = &Hub::default();
+        let shell = Arc::new(Shell::default());
+        FEED.set(Box::new(Handle(Arc::clone(&shell))));
+        let started = || *shell.started.lock().unwrap().last().unwrap();
+        let heard = |rx: &Receiver<Chunk>| -> Vec<f32> {
+            let mut out = Vec::new();
+            while let Ok(Chunk::Audio(c)) = rx.try_recv() {
+                out.extend_from_slice(&c);
+            }
+            out
+        };
+
+        shell.refuse.store(true, Ordering::SeqCst);
+        assert!(matches!(FEED.start(), Err(VoiceError::Permission(_))));
+        assert!(shell.started.lock().unwrap().is_empty());
+        shell.refuse.store(false, Ordering::SeqCst);
+
+        let (tx, rx) = mpsc::channel();
+        hub.lock().subs = vec![(0, tx)];
+        let first = FEED.start().unwrap();
+        let id = started();
+        FEED.audio(hub, id, 48_000, &[16_384; 4_800]);
+        let got = heard(&rx);
+        assert!((1_590..=1_600).contains(&got.len()), "{} samples", got.len());
+        assert!(got[800..].iter().all(|s| (s - 0.5).abs() < 0.01), "16-bit PCM becomes samples of -1..1");
+
+        first.stop();
+        assert_eq!(*shell.stopped.lock().unwrap(), [id]);
+        FEED.audio(hub, id, 48_000, &[16_384; 4_800]);
+        FEED.ended(hub, id, Some("AudioRecord.read failed (-3)".into()));
+        assert!(rx.try_recv().is_err(), "a stopped capture's audio and end must go nowhere");
+
+        let _second = FEED.start().unwrap();
+        let next = started();
+        assert_ne!(next, id);
+        FEED.audio(hub, id, 48_000, &[16_384; 4_800]);
+        assert!(heard(&rx).is_empty(), "audio of the stopped capture");
+        FEED.audio(hub, next, 48_000, &[16_384; 4_800]);
+        assert!(!heard(&rx).is_empty());
+        // The app leaving the front ends it for every consumer, with no error; once.
+        FEED.ended(hub, next, None);
+        assert!(matches!(rx.try_recv(), Ok(Chunk::Ended(None))));
+        FEED.ended(hub, next, None);
+        assert!(rx.try_recv().is_err());
     }
 
     /// A lab plays several recordings, one per dictation session: each capture takes the next

@@ -1,6 +1,7 @@
 import { type CSSProperties, useEffect, useState } from "react";
 import { cn } from "../lib/cn";
 import { formatInt } from "../lib/format";
+import { useTextZoom } from "../lib/textZoom";
 
 export interface NumberTickerProps {
   value: number;
@@ -20,9 +21,11 @@ function emWidth(chars: string[]): number {
 
 /**
  * Rolling odometer digits for cost / tokens. Columns are keyed from the right so units stay put.
- * Publishes `--fit-em` (the text's approximate width in em) for the `text-hero-fit` utility.
+ * Publishes `--fit-em`, the text's approximate width in em, for the `text-hero-fit` utility; Android's text
+ * zoom grows the text, not em, so it is in the width.
  */
 export function NumberTicker({ value, format = formatInt, className }: NumberTickerProps) {
+  const zoom = useTextZoom();
   const text = format(value);
   const [mounted, setMounted] = useState(false);
   useEffect(() => {
@@ -31,7 +34,7 @@ export function NumberTicker({ value, format = formatInt, className }: NumberTic
   }, []);
   const chars = [...text];
   return (
-    <span className={cn("tf-ticker", className)} style={{ "--fit-em": emWidth(chars).toFixed(2) } as CSSProperties}>
+    <span className={cn("tf-ticker", className)} style={{ "--fit-em": (emWidth(chars) * zoom).toFixed(2) } as CSSProperties}>
       <span className="sr-only">{text}</span>
       {chars.map((ch, i) => {
         const key = chars.length - i;

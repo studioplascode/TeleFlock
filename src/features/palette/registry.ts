@@ -1,6 +1,7 @@
 import { type ReactNode, useEffect, useId } from "react";
 import { create } from "zustand";
-import { persist } from "zustand/middleware";
+import { createJSONStorage, persist } from "zustand/middleware";
+import { deviceStorage } from "@/core/deviceStorage";
 
 /** A command contributed to the palette by any feature. */
 export interface PaletteCommand {
@@ -60,6 +61,6 @@ export const useRecents = create<Recents>()(
       ids: [],
       push: (id) => set((s) => ({ ids: [id, ...s.ids.filter((x) => x !== id)].slice(0, MAX_RECENTS) })),
     }),
-    { name: "tf.palette.recents" },
+    { name: "tf.palette.recents", storage: createJSONStorage(() => deviceStorage) },
   ),
 );

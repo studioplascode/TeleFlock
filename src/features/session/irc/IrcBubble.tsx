@@ -117,7 +117,7 @@ function PeerName({ peer, sub, onOpen, className }: { peer: string; sub?: Subage
   const label = peer === "all" ? "everyone" : (sub?.name ?? peer);
   if (!sub || !onOpen) return <b className={cn("font-extrabold text-ink", className)}>{label}</b>;
   return (
-    <button type="button" onClick={onOpen} className={cn("focus-ring rounded-[4px] font-extrabold text-ink underline-offset-2 hover:underline", className)} title={`Open ${label}`}>
+    <button type="button" onClick={onOpen} className={cn("focus-ring relative touch-hit-tight rounded-[4px] font-extrabold text-ink underline-offset-2 hover:underline", className)} title={`Open ${label}`}>
       {label}
     </button>
   );
@@ -133,7 +133,7 @@ function MeshPeerName({ who, agentKey }: { who: PeerWho; agentKey: string }) {
   return (
     <>
       {open ? (
-        <button type="button" onClick={() => openAgent(open)} className="focus-ring rounded-[4px] font-extrabold text-ink underline-offset-2 hover:underline" title={`Open ${who.name}`}>
+        <button type="button" onClick={() => openAgent(open)} className="focus-ring relative touch-hit-tight rounded-[4px] font-extrabold text-ink underline-offset-2 hover:underline" title={`Open ${who.name}`}>
           {name}
         </button>
       ) : (
@@ -149,7 +149,7 @@ function MeshPeerName({ who, agentKey }: { who: PeerWho; agentKey: string }) {
             const { hostId, agentId } = parseAgentKey(agentKey);
             openMesh(hostId, { pid: who.pid, withAgent: agentId });
           }}
-          className="focus-ring grid size-5 place-items-center rounded-[6px] text-mute hover:bg-ink/6 hover:text-ink"
+          className="focus-ring relative grid size-5 touch-hit-tight place-items-center rounded-[6px] text-mute hover:bg-ink/6 hover:text-ink"
           aria-label={`Conversations with ${who.name}`}
         >
           <Network className="size-3" />
@@ -190,7 +190,9 @@ export function IrcBubble({ entry, withPrev = false, withNext = false }: { entry
   const peerLabel = mesh ? <MeshPeerName who={mesh} agentKey={key} /> : <PeerName peer={m.peer} sub={sub} onOpen={open} />;
 
   const header: ReactNode = (
-    <div className="flex min-w-0 flex-wrap items-center gap-x-1.5 gap-y-0.5 pl-1 text-[11px] font-semibold text-mute">
+    // max-w-full: in its `items-start` column the row is as wide as its content, the delivery note's whole
+    // unbroken line included; capped, the note wraps under and truncates instead of running past the screen.
+    <div className="flex max-w-full min-w-0 flex-wrap items-center gap-x-1.5 gap-y-0.5 pl-1 text-[11px] font-semibold text-mute">
       <Tooltip content={out ? `${self} sent this to another agent (omp agent chat)` : `${self} got this from another agent (omp agent chat)`}>
         <span className={cn("flex items-center gap-1 text-[10px] font-extrabold tracking-[0.08em] uppercase", out ? "text-accent-hi" : "text-mute-2")}>
           {out ? <ArrowUpRight className="size-3" /> : <ArrowDownLeft className="size-3" />}
@@ -238,7 +240,7 @@ export function IrcBubble({ entry, withPrev = false, withNext = false }: { entry
         {m.text.trim() ? <Markdown text={m.text} className="text-[13px] text-ink" /> : <span className="text-xs text-mute-2 italic">(empty)</span>}
       </div>
       {long && (
-        <button type="button" onClick={() => setExpanded((e) => !e)} className="focus-ring mt-1 flex items-center gap-1 rounded-[6px] text-[11px] font-bold text-accent-hi hover:underline">
+        <button type="button" onClick={() => setExpanded((e) => !e)} className="focus-ring relative mt-1 flex touch-hit items-center gap-1 rounded-[6px] text-[11px] font-bold text-accent-hi hover:underline">
           <ChevronDown className={cn("size-3 transition-transform", expanded && "rotate-180")} />
           {expanded ? "Show less" : "Show all"}
         </button>
@@ -250,7 +252,7 @@ export function IrcBubble({ entry, withPrev = false, withNext = false }: { entry
   const glyph = out ? (
     <AgentGlyph name={self} size={28} className="mt-[18px]" />
   ) : open ? (
-    <button type="button" onClick={open} className="focus-ring pressable mt-[18px] rounded-[9px]" aria-label={`Open ${peerName}`}>
+    <button type="button" onClick={open} className="focus-ring pressable relative mt-[18px] touch-hit rounded-[9px]" aria-label={`Open ${peerName}`}>
       <AgentGlyph name={peerGlyph} size={28} status={sub ? SUB_STATUS[sub.status] : undefined} />
     </button>
   ) : (

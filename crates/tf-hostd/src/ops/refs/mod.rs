@@ -547,14 +547,17 @@ async fn issue(p: &ForgeIssueParams) -> Result<ForgeIssue, ApiError> {
         return Err(rate_limited(repo.forge, until));
     }
     let cwd = Path::new(&p.cwd);
+    // Whatever was written after the read began may be missing from it: new to the task's agent.
+    let started = crate::util::now_ms();
     let read = match repo.forge {
         Forge::Github => github::issue(cwd, &repo, p.number).await,
         Forge::Gitlab => gitlab::issue(cwd, &repo, p.number).await,
     };
     match read {
-        Ok(issue) => {
+        Ok(mut issue) => {
             CACHE.answered(&repo.host);
             CACHE.learn(&repo_key(&repo), &issue.item);
+            issue.read_at = Some(started);
             Ok(issue)
         }
         Err(e) => Err(match CACHE.failed(&repo.host, &e) {

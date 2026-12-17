@@ -2,11 +2,17 @@
 import type { ForgeComment } from "./ForgeComment";
 import type { ForgeItem } from "./ForgeItem";
 import type { ForgeRepoRef } from "./ForgeRepoRef";
+import type { ForgeRole } from "./ForgeRole";
 
 /**
  * An issue's text, read for a task that works on it.
  */
 export type ForgeIssue = { repo: ForgeRepoRef, item: ForgeItem, 
+/**
+ * The issue's author's role in the repository (hosts ≥ 0.10.0; absent when the forge
+ * didn't say).
+ */
+authorRole?: ForgeRole, 
 /**
  * Its description as written (Markdown), at most 20 000 characters.
  */
@@ -28,4 +34,9 @@ images: Array<string>,
 /**
  * The description or a comment was cut at its limit.
  */
-cut: boolean, };
+cut: boolean, 
+/**
+ * When tf-hostd read it from the forge (host clock; a cached answer: when it was read):
+ * comments written after it are new to a task sent with it.
+ */
+readAt?: number, };

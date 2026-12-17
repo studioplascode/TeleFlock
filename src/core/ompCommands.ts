@@ -1,5 +1,5 @@
 /**
- * omp's builtin slash commands (omp `slash-commands/builtin-*.ts`, checked against omp 19.7.0;
+ * omp's builtin slash commands (omp `slash-commands/builtin-*.ts`, checked against omp 19.7.1;
  * `docs/research/omp.md` §1.3), with how TeleFlock runs each one remotely. hostd keeps the same
  * name list in `crates/tf-hostd/src/inject.rs` (`CATALOG`, with the omp each newer one needs in
  * `SINCE`): keep them in sync.
@@ -364,10 +364,22 @@ export const OMP_COMMANDS: OmpCommand[] = [
   { name: "retry", description: "Retry the last failed turn", mode: "direct", notFirst: "history", group: "Context" },
   {
     name: "refresh",
-    description: "Apply held context changes now (tools, MCP, skills, settings); breaks the prompt cache once (omp ≥ 19.7)",
+    description: "Apply held context changes now (tools, MCP, skills, settings); breaks the prompt cache once (omp ≥ 19.7; from 19.7.1 /reload's alias)",
     mode: "direct",
     notFirst: "history",
     group: "Context",
+  },
+  {
+    name: "reload",
+    args: "[tree] [keep]",
+    description: "Reload prompt files, rules, skills, agents, commands and MCP and apply them now; breaks the prompt cache once (omp ≥ 19.7.1)",
+    mode: "direct",
+    notFirst: "history",
+    group: "Context",
+    subs: [
+      { name: "tree", description: "Also reload every live subagent below this session" },
+      { name: "keep", description: "Reload without breaking the prompt cache; changes apply at the next prompt refresh" },
+    ],
   },
   { name: "context", description: "Estimated context usage breakdown", mode: "report", group: "Context" },
   {
@@ -527,7 +539,7 @@ export const OMP_COMMANDS: OmpCommand[] = [
       { name: "disable", args: "<plugin>", description: "Disable a plugin" },
     ],
   },
-  { name: "reload-plugins", description: "Reload skills, commands, hooks, tools, agents, MCP", mode: "direct", notFirst: "host", group: "Tools" },
+  { name: "reload-plugins", description: "Reload skills, commands, hooks, tools, agents, MCP (omp ≤ 19.7.0; from 19.7.1 /reload keep)", mode: "direct", notFirst: "host", group: "Tools" },
 
   // ── info and dashboards ──
   {
@@ -553,6 +565,7 @@ export const OMP_COMMANDS: OmpCommand[] = [
     ],
   },
   { name: "hotkeys", description: "omp TUI keyboard shortcuts", mode: "report", group: "Info" },
+  { name: "wrapped", args: "[year]", description: "Your year in omp: a card-by-card recap with a soundtrack (omp ≥ 19.7.1)", mode: "terminal", group: "Info" },
   { name: "stats", args: "[--port <port>] [--host <host>]", description: "Launch the stats dashboard on the host", mode: "report", group: "Info" },
   { name: "perf", args: "[days]", description: "CPU sampling report: top CPU eaters and worst stalls (dev.perfSampling, omp ≥ 19.4.10)", mode: "report", group: "Info" },
   { name: "trace", description: "Open this session's trace in the stats dashboard", mode: "terminal", group: "Info" },

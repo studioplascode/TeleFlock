@@ -3,10 +3,18 @@
 //! An HTML artifact cannot run in an `srcdoc` frame of the app's page: that frame inherits the
 //! app's CSP, which blocks inline scripts. The page stages the document here instead
 //! (`doc_stage`) and frames the URL it gets back; the `tfdoc` protocol answers that URL with the
-//! document under a policy of its own (the artifact policy plus `sandbox allow-scripts`: an
-//! opaque origin, nothing over the network). `doc_release` drops a document the page no longer
+//! document under a policy of its own (the artifact policy plus `sandbox allow-scripts
+//! allow-forms`: an opaque origin, nothing over the network, forms only to the page's own prelude,
+//! as `form-action 'none'` refuses every target). `doc_release` drops a document the page no longer
 //! shows. `doc_open` (desktop) writes a document to a private temporary file and opens it with
 //! the OS default app.
+//!
+//! The Android app shows pages without scripts in `srcdoc` frames; their forms submit to this
+//! protocol's form endpoint, `http://tfdoc.localhost/form/<token>/<n>?<query>` (the app's
+//! `androidPage.ts`, a token per page it builds), the one place their policies let them go. The
+//! WebView hands it here before any network; it answers 204, so the frame keeps its page, and the
+//! app's page hears the query as [`FORM_EVENT`] (the token names the page; the user confirms
+//! before anything is sent).
 
 use std::collections::VecDeque;
 use std::hash::{BuildHasher, RandomState};
@@ -15,7 +23,7 @@ use std::sync::{Arc, LazyLock, Mutex, MutexGuard};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use tauri::http::{Method, Request, Response, StatusCode, header};
-use tauri::{Manager, Runtime, State, UriSchemeContext, UriSchemeResponder};
+use tauri::{Emitter as _, Manager, Runtime, State, UriSchemeContext, UriSchemeResponder};
 
 /// URI scheme of staged documents.
 pub const SCHEME: &str = "tfdoc";
@@ -28,12 +36,13 @@ const BASE: &str = "http://tfdoc.localhost/";
 #[cfg(not(any(windows, target_os = "android")))]
 const BASE: &str = "tfdoc://localhost/";
 
-/// The artifact wrapper's policy, verbatim, plus `sandbox allow-scripts`.
+/// The artifact wrapper's policy, verbatim, plus `sandbox allow-scripts allow-forms` (the frames'
+/// own sandbox, `sandbox.ts` `FRAME_SANDBOX`: a frame can't allow its child forms it lacks itself).
 const CSP: &str = "default-src 'none'; script-src 'unsafe-inline' 'unsafe-eval' data: blob:; \
     style-src 'unsafe-inline' data: blob:; img-src data: blob:; font-src data: blob:; \
     media-src data: blob:; worker-src data: blob:; frame-src 'none'; child-src 'none'; \
     connect-src 'none'; object-src 'none'; form-action 'none'; base-uri 'none'; \
-    manifest-src 'none'; sandbox allow-scripts";
+    manifest-src 'none'; sandbox allow-scripts allow-forms";
 
 /// Documents staged at most; one more evicts the oldest.
 const MAX_DOCS: usize = 12;
@@ -137,6 +146,59 @@ fn is_token(s: &str) -> bool {
     s.len() == 32 && s.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
 }
 
+/// Path of the form endpoint: `/form/<token>/<n>`.
+const FORM_PATH: &str = "/form/";
+/// The event the app's page hears a form submission on (`native.ts` `onFormSubmit`).
+const FORM_EVENT: &str = "tf-doc-form";
+/// The longest URL Android's WebView hands this protocol: wry makes an `http` request of it first,
+/// and `http` 1.x refuses a URI over `u16::MAX - 1` bytes; a longer one wry answers with nothing,
+/// and the WebView loads it itself, over the network, ending on an error page. The app's page
+/// therefore keeps each form within 60 KiB of query (`androidPage.ts`: `maxlength` on its text
+/// fields; a form that could send more can't be sent from the phone, and says so).
+const URI_MAX: usize = 65_534;
+/// The longest query passed on (a form's values, URL-encoded): what [`URI_MAX`] leaves after the
+/// longest form URL's path (`http://tfdoc.localhost/form/<token>/9999?`). A longer one that still
+/// reached here is reported without it, and the page says the form is too large to send.
+const FORM_QUERY_MAX: usize = URI_MAX - "http://tfdoc.localhost/form/".len() - 32 - "/9999?".len();
+
+/// A form a page submitted to the form endpoint.
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize)]
+struct FormHit {
+    /// The frame's token (the app's, 32 lowercase hex digits).
+    token: String,
+    /// The form's place among the page's forms.
+    index: u16,
+    /// The query the WebView built; `None` when it was longer than [`FORM_QUERY_MAX`].
+    #[serde(skip_serializing_if = "Option::is_none")]
+    query: Option<String>,
+}
+
+/// The submission a request for `path` with `query` is: `/form/<token>/<n>` (`n` at most 9999),
+/// else `None`.
+fn form_hit(path: &str, query: Option<&str>) -> Option<FormHit> {
+    let (token, index) = path.strip_prefix(FORM_PATH)?.split_once('/')?;
+    if !is_token(token) || index.is_empty() || index.len() > 4 || !index.bytes().all(|b| b.is_ascii_digit()) {
+        return None;
+    }
+    let query = query.unwrap_or_default();
+    Some(FormHit { token: token.to_owned(), index: index.parse().ok()?, query: (query.len() <= FORM_QUERY_MAX).then(|| query.to_owned()) })
+}
+
+/// The form endpoint's answer: 204 to `GET` (the frame that submitted stays on its page), else 405.
+fn form_response(method: &Method) -> Response<Vec<u8>> {
+    let status = if method == Method::GET { StatusCode::NO_CONTENT } else { StatusCode::METHOD_NOT_ALLOWED };
+    let mut builder = Response::builder()
+        .status(status)
+        .header(header::CONTENT_TYPE, "text/plain; charset=utf-8")
+        .header(header::CACHE_CONTROL, "no-store")
+        .header(header::X_CONTENT_TYPE_OPTIONS, "nosniff")
+        .header(header::REFERRER_POLICY, "no-referrer");
+    if status == StatusCode::METHOD_NOT_ALLOWED {
+        builder = builder.header(header::ALLOW, "GET");
+    }
+    builder.body(Vec::new()).expect("static status and headers")
+}
+
 /// The protocol's answer to a `method` request whose path names `doc` (`None`: no staged
 /// document): the document for `GET`, else 404 or 405 as text. Every answer carries the policy.
 fn response(method: &Method, doc: Option<&[u8]>) -> Response<Vec<u8>> {
@@ -161,8 +223,19 @@ fn response(method: &Method, doc: Option<&[u8]>) -> Response<Vec<u8>> {
 
 /// The `tfdoc` protocol (every webview): `GET /<token>` answers the document staged under that
 /// token. The lookup is a clone of an `Arc`; the copy into the response is made on the blocking
-/// pool, off the webview thread that calls this.
+/// pool, off the webview thread that calls this. `GET /form/<token>/<n>?<query>` is the form
+/// endpoint (see the module docs).
 pub fn serve<R: Runtime>(ctx: UriSchemeContext<'_, R>, request: Request<Vec<u8>>, responder: UriSchemeResponder) {
+    if request.uri().path().starts_with(FORM_PATH) {
+        if request.method() == Method::GET
+            && let Some(hit) = form_hit(request.uri().path(), request.uri().query())
+            && let Err(e) = ctx.app_handle().emit(FORM_EVENT, hit)
+        {
+            log::warn!("docs: a form submission couldn't reach the page: {e}");
+        }
+        responder.respond(form_response(request.method()));
+        return;
+    }
     let doc = ctx.app_handle().try_state::<Docs>().and_then(|docs| docs.find(request.uri().path()));
     let method = request.method().clone();
     tauri::async_runtime::spawn_blocking(move || responder.respond(response(&method, doc.as_deref().map(Vec::as_slice))));
@@ -506,6 +579,53 @@ mod tests {
     }
 
     #[test]
+    fn the_form_endpoint_hears_its_own_paths_only_and_keeps_the_frame() {
+        let t = "0123456789abcdef0123456789abcdef";
+        let query = "ideas=I21&ideas=I+33+%C3%BC&notes=line1%0D%0Aline2&build=go";
+        assert_eq!(form_hit(&format!("/form/{t}/0"), Some(query)), Some(FormHit { token: t.into(), index: 0, query: Some(query.into()) }));
+        // An empty form submits an empty query.
+        assert_eq!(form_hit(&format!("/form/{t}/12"), None).and_then(|h| h.query), Some(String::new()));
+        for bad in [
+            format!("/form/{t}"),
+            format!("/form/{t}/"),
+            format!("/form/{t}/x"),
+            format!("/form/{t}/12345"),
+            format!("/form/{t}/1/2"),
+            format!("/form/{t}/-1"),
+            format!("/form/{}/0", t.to_uppercase()),
+            "/form/guess/0".to_owned(),
+            format!("/{t}"),
+            format!("/forms/{t}/0"),
+        ] {
+            assert!(form_hit(&bad, Some("a=b")).is_none(), "{bad}");
+        }
+        // Too long: reported without its query (the page says it is too large). The longest query
+        // passed on is what the longest form URL leaves of the cap wry and `http` hand over.
+        assert_eq!(format!("http://tfdoc.localhost/form/{t}/9999?").len() + FORM_QUERY_MAX, URI_MAX);
+        let long = "a".repeat(FORM_QUERY_MAX + 1);
+        assert_eq!(form_hit(&format!("/form/{t}/3"), Some(&long)), Some(FormHit { token: t.into(), index: 3, query: None }));
+        let at_most = "a".repeat(FORM_QUERY_MAX);
+        assert_eq!(form_hit(&format!("/form/{t}/3"), Some(&at_most)).and_then(|h| h.query).map(|q| q.len()), Some(FORM_QUERY_MAX));
+
+        // What the page hears.
+        let hit = form_hit(&format!("/form/{t}/2"), Some("a=1")).unwrap();
+        assert_eq!(serde_json::to_value(&hit).unwrap(), serde_json::json!({ "token": t, "index": 2, "query": "a=1" }));
+        let big = form_hit(&format!("/form/{t}/2"), Some(&long)).unwrap();
+        assert_eq!(serde_json::to_value(&big).unwrap(), serde_json::json!({ "token": t, "index": 2 }));
+
+        // 204: the frame that submitted stays on its page; nothing in the body, nothing cached.
+        let ok = form_response(&Method::GET);
+        assert_eq!(ok.status(), StatusCode::NO_CONTENT);
+        assert!(ok.body().is_empty());
+        assert_eq!(ok.headers()[header::CACHE_CONTROL], "no-store");
+        for method in [Method::POST, Method::PUT, Method::HEAD] {
+            let refused = form_response(&method);
+            assert_eq!(refused.status(), StatusCode::METHOD_NOT_ALLOWED, "{method}");
+            assert_eq!(refused.headers()[header::ALLOW], "GET");
+        }
+    }
+
+    #[test]
     fn tokens_are_fresh_lowercase_hex() {
         let tokens: std::collections::HashSet<String> = (0..1000).map(|_| token()).collect();
         assert_eq!(tokens.len(), 1000);
@@ -594,7 +714,7 @@ mod tests {
             "default-src 'none'; script-src 'unsafe-inline' 'unsafe-eval' data: blob:; style-src 'unsafe-inline' data: blob:; \
              img-src data: blob:; font-src data: blob:; media-src data: blob:; worker-src data: blob:; frame-src 'none'; \
              child-src 'none'; connect-src 'none'; object-src 'none'; form-action 'none'; base-uri 'none'; \
-             manifest-src 'none'; sandbox allow-scripts"
+             manifest-src 'none'; sandbox allow-scripts allow-forms"
         );
         assert_eq!(get(header::CACHE_CONTROL), "no-store");
         assert_eq!(get(header::X_CONTENT_TYPE_OPTIONS), "nosniff");

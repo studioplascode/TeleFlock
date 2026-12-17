@@ -1,7 +1,7 @@
 import { describe, expect, test } from "bun:test";
 import { CHAT_REPO, CHATS_NEED_UPDATE } from "@/core/chats";
-import type { Agent, ConnStatus, HostProfile, HostState } from "@/core/gen";
-import { planSend } from "./send";
+import type { Agent, ConnStatus, HostPreference, HostProfile, HostState } from "@/core/gen";
+import { autoRefusal, planSend } from "./send";
 import { threadKey } from "./store";
 
 const CHATS = "/home/a/.teleflock/chats";
@@ -184,5 +184,72 @@ describe("planSend: in this folder", () => {
     const key = threadKey("auto:pool", "github.com/acme/app");
     const plan = planSend({ profiles, status: online("p1", "p2"), states, dispatch: { ...memory, remotes, inPlace: { [key]: true } } }, { target: "auto:pool", repo: "github.com/acme/app", prompt: "Fix the README typos", images: [], options });
     expect(plan).toMatchObject({ ok: true, hostId: "p2", args: { key, hostId: "p2", repo: "/srv/app", inPlace: true } });
+  });
+});
+
+describe("planSend: Auto preferences", () => {
+  const ws = { id: "w1", label: "app", cwd: "/srv/app", repo: { root: "/srv/app", name: "app" }, tabs: [], rollup: "idle", order: 0 };
+  const remotes = { "p1\u0000/srv/app": "github.com/acme/app", "p2\u0000/srv/app": "github.com/acme/app" };
+  /** Group `pool`: P1 and P2 with these preferences and running agents, both with a clone of acme/app unless `only` names one. */
+  const pool = (prefs: [HostPreference?, HostPreference?], agents: [number, number] = [0, 0], only?: "p1") => ({
+    profiles: (["p1", "p2"] as const).map((id, i) => ({ ...profile(id, "pool"), ...(prefs[i] ? { preference: prefs[i] } : {}) })),
+    status: online("p1", "p2"),
+    states: Object.fromEntries(
+      (["p1", "p2"] as const).map((id, i) => [id, { ...state({ agents: running(id, agents[i] ?? 0) }), workspaces: only && only !== id ? [] : [ws] }]),
+    ) as unknown as Record<string, HostState>,
+    dispatch: { ...memory, remotes },
+  });
+  const req = { target: "auto:pool", repo: "github.com/acme/app", prompt: "Fix the flaky test", images: [], options };
+
+  test("the preferred host gets the task while it is about as busy as the others, and the card says why", () => {
+    expect(planSend(pool(["prefer"], [1, 0]), req)).toMatchObject({ ok: true, hostId: "p1", args: { placed: "preferred, about as busy as P2: 1 running (P2: idle)" } });
+    expect(planSend(pool(["prefer"], [2, 0]), req)).toMatchObject({ ok: true, hostId: "p2", args: { placed: "least busy of 2, P1 (preferred) is busy: idle (P1: 2 running)" } });
+    expect(planSend(pool([undefined, "lessOften"], [2, 0]), req)).toMatchObject({ ok: true, hostId: "p2", args: { placed: "less often, P1 is busy: idle (P1: 2 running)" } });
+  });
+
+  test("Manual only: Auto leaves the host out, however idle; a person may still pick it", () => {
+    expect(planSend(pool(["manualOnly"], [0, 3]), req)).toMatchObject({ ok: true, hostId: "p2", args: { placed: "the only one Auto may pick: 3 running" } });
+    expect(planSend(pool(["manualOnly"], [0, 3]), { ...req, target: "p1", repo: "/srv/app" })).toMatchObject({ ok: true, hostId: "p1" });
+  });
+
+  test("every host that could take it is Manual only: Auto says so and what to do, before a send too", () => {
+    const both = pool(["manualOnly", "manualOnly"]);
+    const refused = {
+      title: "Every host of pool with app is Manual only",
+      description: "Auto never picks P1, P2. Pick one by hand in the host menu, or change their Auto preference in Hosts.",
+      manual: true,
+    };
+    expect(planSend(both, req)).toEqual({ ok: false, ...refused });
+    expect(autoRefusal(both, "pool", req.repo)).toEqual(refused);
+    // P2 is normal but has no clone: P1 is the only host that could take it.
+    const one = pool(["manualOnly"], [0, 0], "p1");
+    expect(planSend(one, req)).toEqual({
+      ok: false,
+      title: "pool's only host with app is Manual only",
+      description: "Auto never picks P1. Pick it by hand in the host menu, or change its Auto preference in Hosts.",
+      manual: true,
+    });
+    expect(autoRefusal(pool(["prefer", "lessOften"]), "pool", req.repo)).toBeNull();
+  });
+
+  test("a preference a newer app wrote counts as Manual only: Auto never picks that host", () => {
+    const w = pool([], [0, 3]);
+    const newer = { ...w, profiles: w.profiles.map((p) => (p.id === "p1" ? { ...p, preference: "sometimes" } : p)) };
+    expect(planSend(newer, req)).toMatchObject({ ok: true, hostId: "p2" });
+  });
+
+  test("Auto's hosts offline: an online Manual-only host is named for picking by hand", () => {
+    const w = { ...pool(["manualOnly"]), status: online("p1") };
+    const refused = { title: "No host of pool with app is online", description: "P2 (offline). P1 is online but Manual only: pick it by hand in the host menu.", manual: true };
+    expect(planSend(w, req)).toEqual({ ok: false, ...refused });
+    expect(autoRefusal(w, "pool", req.repo)).toEqual(refused);
+  });
+
+  test("every host offline, the Manual-only one too: the description just names them, no Manual-only advice", () => {
+    // Dispatch shows a refusal's description where its hint goes only when it is about Manual only (`manual`).
+    const w = { ...pool(["manualOnly"]), status: {} };
+    const refused = { title: "No host of pool with app is online", description: "P2" };
+    expect(planSend(w, req)).toEqual({ ok: false, ...refused });
+    expect(autoRefusal(w, "pool", req.repo)).toEqual(refused);
   });
 });

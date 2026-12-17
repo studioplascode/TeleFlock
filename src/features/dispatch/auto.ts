@@ -5,7 +5,8 @@ import type { RecentRepo } from "./thread";
 /*
  * Dispatch Auto mode: a host group is one target. Its repositories are the union of the group
  * hosts' repositories, matched by their `origin` remote (each host keeps its own checkout root),
- * and every send goes to the least busy online host that has the repository (`@/core/workload`).
+ * and every send goes to an online host that has the repository, picked by its load and the hosts'
+ * Auto preferences (`@/core/workload`).
  */
 
 /** Target ids: a host id, or `auto:<group>` (host ids never contain `:`). */

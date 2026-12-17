@@ -2,7 +2,7 @@ import type { AgentView } from "@/core";
 import { isChat, isChatRepo } from "@/core/chats";
 import type { NeedsKind, OptionTone } from "@/core/gen";
 import { groupOf } from "@/features/dispatch/auto";
-import { autoRepoOf, chatRefusal, type DispatchWorld, dispatchTarget, dispatchedRepos, hostName, repoNameOf, worldHostIds } from "@/features/dispatch/send";
+import { autoRefusal, chatRefusal, type DispatchWorld, dispatchTarget, dispatchedRepos, hostName, repoNameOf, worldHostIds } from "@/features/dispatch/send";
 import { recentRepos } from "@/features/dispatch/thread";
 import { hostGroups } from "@/features/hosts/kinds";
 import { needsOptions } from "@/features/inbox/answers";
@@ -90,21 +90,15 @@ function placeOf(w: DispatchWorld, target: string, repo: string): CaptureTarget 
 function blockedReason(w: DispatchWorld, target: string | undefined, repo: string | undefined): string | null {
   if (!target) return "Add a host first";
   if (!repo) return "Pick a repository in Dispatch first";
-  const online = (h: string) => w.status[h]?.phase === "online";
   const group = groupOf(target);
-  // A chat goes to a host whose daemon starts chats (Dispatch refuses the same way).
+  // Auto: no host has the repo or starts chats, every one is Manual only, or none is online (Dispatch refuses the same way).
+  if (group) return autoRefusal(w, group, repo)?.title ?? null;
+  // A chat goes to a host whose daemon starts chats.
   if (isChatRepo(repo)) {
     const refused = chatRefusal(w, target);
     if (refused) return refused.title;
   }
-  if (group) {
-    const auto = autoRepoOf(w, group, repo);
-    if (isChatRepo(repo)) return auto?.candidates.some(online) ? null : `No host of ${group} that starts chats is online`;
-    const name = auto?.name ?? basename(repo);
-    if (!auto?.candidates.length) return `No host of ${group} has ${name} now`;
-    return auto.candidates.some(online) ? null : `No host of ${group} with ${name} is online`;
-  }
-  return online(target) ? null : `${hostName(w.profiles, target)} is offline`;
+  return w.status[target]?.phase === "online" ? null : `${hostName(w.profiles, target)} is offline`;
 }
 
 function questionOf(w: DispatchWorld, a: AgentView): CaptureQuestion | null {

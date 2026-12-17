@@ -15,13 +15,17 @@ crate-type = ["staticlib", "cdylib", "rlib"]
 
 [build-dependencies]
 tauri-build = { workspace = true }
+# Checks the speech engine's Android libraries against their pins (build.rs). Already in the build.
+sha2 = "0.10"
 
 [dev-dependencies]
 tauri = { workspace = true, features = ["test"] }
 tempfile = "3"
 
 [dependencies]
-tf-client = { path = "../crates/tf-client" }
+# Dictation on the device and the voice of recordings (tf-client `voice`, tf-dictation): the
+# desktop apps link the speech engine in; the Android app opens it at the first use.
+tf-client = { path = "../crates/tf-client", features = ["voice"] }
 tf-proto = { path = "../crates/tf-proto" }
 serde = { workspace = true }
 serde_json = { workspace = true }
@@ -38,11 +42,6 @@ rustls = { version = "0.23", default-features = false, features = ["ring", "std"
 webpki-roots = "1"
 semver = "1"
 sha2 = "0.10"
-
-[target.'cfg(not(target_os = "android"))'.dependencies]
-# Session recordings record the microphone and transcribe it on desktops (tf-client `voice`);
-# the same tf-client, its features unified.
-tf-client = { path = "../crates/tf-client", features = ["voice"] }
 
 [target.'cfg(any(target_os = "windows", target_os = "linux", target_os = "macos"))'.dependencies]
 tauri-plugin-single-instance = { version = "2.5.4", features = ["deep-link"] }
@@ -106,3 +105,6 @@ objc2-user-notifications = "0.3"
 tauri-plugin-teleflock-android = { path = "plugins/teleflock-android" }
 # Tailscale in TeleFlock: the app's own Tailscale node (libtf_tailnet.so, scripts/build-tailnet.sh).
 tf-client = { path = "../crates/tf-client", features = ["tailnet"] }
+# The speech engine's microphone, captured in Kotlin and fed in (src/phone_mic.rs); its shared
+# libraries, which build.rs puts next to the app's for the APK (`DEP_TF_DICTATION_ENGINE_*`).
+tf-dictation = { path = "../crates/tf-dictation" }

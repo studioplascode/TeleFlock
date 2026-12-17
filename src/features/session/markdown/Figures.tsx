@@ -2,7 +2,7 @@ import { Check, Copy, Download, Maximize2 } from "lucide-react";
 import { type ReactNode, useEffect, useMemo, useState } from "react";
 import { toApiError } from "@/core";
 import { cn, Lightbox, LightboxTrigger, saveBlob, savesThroughDialog, Shimmer, toast, useThemeVersion } from "@/design";
-import { CodeBlock, HEADER_BUTTON, useCopy } from "./CodeBlock";
+import { CodeBlock, HEADER_BUTTON, HEADER_ROW_TOUCH, useCopy } from "./CodeBlock";
 import { type Diagram, figureBackground, type Katex, loadedKatex, loadKatex, peekDiagram, renderDiagram, typesetTex } from "./diagrams";
 import { type PreparedSvg, prepareSvg, svgDataUrl } from "./svg";
 
@@ -35,7 +35,7 @@ function Figure({ label, source, image, file, alt }: FigureProps) {
   }, [expanded, image, src, alt]);
   return (
     <div className="group/code relative my-2.5 overflow-hidden rounded-md bg-bg-deep/80 shadow-[inset_0_0_0_1px_color-mix(in_srgb,var(--color-ink)_7%,transparent)]">
-      <div data-find-skip className="flex h-7 items-center gap-1 border-b border-line px-3 text-2xs text-mute-2 max-md:h-6 max-md:px-2.5">
+      <div data-find-skip className={cn("flex h-7 touch-hit-cluster items-center gap-1 border-b border-line px-3 text-2xs text-mute-2 max-md:h-6 max-md:px-2.5", HEADER_ROW_TOUCH)}>
         <span className="font-mono font-semibold tracking-wide">{label}</span>
         <button type="button" onClick={copy} className={cn(HEADER_BUTTON, "ml-auto")} aria-label={`Copy ${label} source`}>
           {copied ? <Check className="size-3 text-done" /> : <Copy className="size-3" />}

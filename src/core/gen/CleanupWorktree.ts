@@ -3,6 +3,8 @@ import type { AutomationWorktreeKind } from "./AutomationWorktreeKind";
 import type { CleanupAgent } from "./CleanupAgent";
 import type { CleanupOwnerRef } from "./CleanupOwnerRef";
 import type { CleanupPr } from "./CleanupPr";
+import type { CleanupPruned } from "./CleanupPruned";
+import type { CleanupRebuildable } from "./CleanupRebuildable";
 import type { WorktreeUse } from "./WorktreeUse";
 
 /**
@@ -114,4 +116,14 @@ automationKind?: AutomationWorktreeKind,
  * Its automation's own worktree, which every run still works in (hosts ≥ 0.9.7): bulk
  * actions leave it alone; deleted on its own, the next run makes it again.
  */
-automationInUse?: boolean, };
+automationInUse?: boolean, 
+/**
+ * What a build or an install makes again in it (hosts ≥ 0.10.0): measured while no agent is
+ * in it. Absent: not measured (yet), or nothing.
+ */
+rebuildable?: CleanupRebuildable, 
+/**
+ * What its last prune deleted that is still gone (hosts ≥ 0.10.0): what the next build or
+ * install there makes again.
+ */
+pruned?: CleanupPruned, };

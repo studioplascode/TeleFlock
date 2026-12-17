@@ -14,6 +14,7 @@
 //! Access control lives in [`access`]: allow-listed `Host` on every route, and a per-launch token
 //! plus same-origin `Origin` on `/ws`. The served `index.html` carries the token as
 //! `<meta name="tf-token">` for loopback requests (or when the page URL has the right `?token=`).
+//! No other site may frame the UI ([`no_framing`]).
 
 pub mod access;
 
@@ -25,7 +26,7 @@ use std::sync::{Arc, Mutex};
 use axum::Router;
 use axum::extract::ws::{Message, WebSocket, WebSocketUpgrade, rejection::WebSocketUpgradeRejection};
 use axum::extract::{ConnectInfo, Request, State};
-use axum::http::{HeaderMap, StatusCode, Uri, header};
+use axum::http::{HeaderMap, HeaderValue, StatusCode, Uri, header};
 use axum::middleware::{self, Next};
 use axum::response::{IntoResponse, Response};
 use axum::routing::get;
@@ -259,7 +260,17 @@ pub fn router(engine: Engine, static_dir: Option<PathBuf>, access: Access, keepa
             .route("/index.html", get(index_html))
             .fallback_service(ServeDir::new(dir).append_index_html_on_directories(false).fallback(index));
     }
-    app.with_state(state).layer(middleware::from_fn_with_state(access, check_host))
+    app.with_state(state).layer(middleware::from_fn_with_state(access, check_host)).layer(middleware::map_response(no_framing))
+}
+
+/// Every answer forbids framing the UI in another site's page (`frame-ancestors 'none'`, and
+/// `X-Frame-Options` for older browsers): a page that framed it would get what the app's own
+/// frames hear, such as a presented page's form messages (architecture §3.32 "Forms").
+async fn no_framing(mut res: Response) -> Response {
+    let h = res.headers_mut();
+    h.insert(header::CONTENT_SECURITY_POLICY, HeaderValue::from_static("frame-ancestors 'none'"));
+    h.insert(header::X_FRAME_OPTIONS, HeaderValue::from_static("DENY"));
+    res
 }
 
 pub async fn serve(listener: tokio::net::TcpListener, app: Router) -> std::io::Result<()> {
@@ -470,6 +481,13 @@ fn handle_frame(conn: &Conn, out: &mpsc::UnboundedSender<String>, text: &str) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn no_site_may_frame_the_ui() {
+        let res = no_framing(StatusCode::OK.into_response()).await;
+        assert_eq!(res.headers().get(header::CONTENT_SECURITY_POLICY).map(HeaderValue::as_bytes), Some(&b"frame-ancestors 'none'"[..]));
+        assert_eq!(res.headers().get(header::X_FRAME_OPTIONS).map(HeaderValue::as_bytes), Some(&b"DENY"[..]));
+    }
 
     #[tokio::test]
     async fn sessions_are_shared_across_tabs() {

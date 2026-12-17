@@ -1,5 +1,6 @@
 import { create } from "zustand";
-import { persist } from "zustand/middleware";
+import { createJSONStorage, persist } from "zustand/middleware";
+import { deviceStorage } from "@/core/deviceStorage";
 import type { ShellsSnooze } from "./idleShells";
 
 /** Device-local idle-shell state: hidden board notices per host, and the Cleanup page's scroll target. */
@@ -20,6 +21,6 @@ export const useIdleShellsPrefs = create<IdleShellsPrefs>()(
       snoozeShells: (hostId, snooze) => set((s) => ({ snooze: { ...s.snooze, [hostId]: snooze } })),
       setFocus: (focus) => set({ focus }),
     }),
-    { name: "tf.cleanup.idleShells", partialize: ({ snooze }) => ({ snooze }) },
+    { name: "tf.cleanup.idleShells", storage: createJSONStorage(() => deviceStorage), partialize: ({ snooze }) => ({ snooze }) },
   ),
 );

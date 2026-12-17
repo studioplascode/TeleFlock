@@ -35,7 +35,7 @@ export function ReplyStrip({ agentKey, mobile, numbered }: { agentKey: string; m
             role="group"
             aria-label={ask ? "Suggested replies" : "Follow-ups"}
             data-testid="reply-strip"
-            className={cn("mb-2 flex min-w-0 items-center gap-1.5 px-1", mobile ? "no-scrollbar -mx-1 overflow-x-auto px-2 pb-0.5" : "flex-wrap")}
+            className={cn("mb-2 flex min-w-0 items-center gap-1.5 px-1", mobile ? "-mx-1 px-2 pb-0.5 scroll-row" : "flex-wrap")}
           >
             {ask && (
               <span className="flex shrink-0 items-center gap-1 pr-0.5 text-[11px] font-bold text-mute" title={ask.question}>

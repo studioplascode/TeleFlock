@@ -5,7 +5,8 @@ import { cn, Shimmer, Tooltip } from "@/design";
 import { useMovedTarget } from "./hosts";
 import { openMovedAgent } from "./store";
 
-const base = "inline-flex shrink-0 items-center gap-1 rounded-full px-1.5 py-px text-[9.5px] font-bold";
+// shrinks to its icon on a full row (a phone's card line): its words are in the tooltip
+const base = "inline-flex min-w-0 items-center gap-1 rounded-full px-1.5 py-px text-[9.5px] font-bold whitespace-nowrap";
 
 /**
  * The parked card's chip for an agent that is moving to another host, was interrupted on the way, or
@@ -18,7 +19,7 @@ export function MovedChip({ agentKey, moved, className }: { agentKey: string; mo
   if (resuming) {
     return (
       <span className={cn(base, "bg-ink/6 text-mute-2", className)}>
-        <Shimmer>resuming…</Shimmer>
+        <Shimmer className="truncate">resuming…</Shimmer>
       </span>
     );
   }
@@ -26,8 +27,8 @@ export function MovedChip({ agentKey, moved, className }: { agentKey: string; mo
     return (
       <Tooltip content={`Being moved to ${moved.to}: its branch, changes and session are on the way`}>
         <span className={cn(base, "bg-accent/14 text-accent-ink", className)}>
-          <ArrowRightLeft className="size-2.5" aria-hidden />
-          <Shimmer>moving to {moved.to}…</Shimmer>
+          <ArrowRightLeft className="size-2.5 shrink-0" aria-hidden />
+          <Shimmer className="truncate">moving to {moved.to}…</Shimmer>
         </span>
       </Tooltip>
     );
@@ -36,8 +37,8 @@ export function MovedChip({ agentKey, moved, className }: { agentKey: string; mo
     return (
       <Tooltip content={`The move to ${moved.to} stopped before it was confirmed. ${moved.to} may or may not run this agent now: check ${moved.to} before resuming here.`}>
         <span className={cn(base, "bg-warn/14 text-warn", className)}>
-          <ArrowRightLeft className="size-2.5" aria-hidden />
-          move interrupted
+          <ArrowRightLeft className="size-2.5 shrink-0" aria-hidden />
+          <span className="truncate">move interrupted</span>
         </span>
       </Tooltip>
     );
@@ -46,8 +47,8 @@ export function MovedChip({ agentKey, moved, className }: { agentKey: string; mo
   const tip = `Moved to ${moved.to} on ${new Date(moved.at).toLocaleString()}${open ? " · click to open it there" : ""}. Resuming here continues an older copy as a fork.`;
   const inner = (
     <>
-      <MoveRight className="size-2.5" aria-hidden />
-      moved → {moved.to}
+      <MoveRight className="size-2.5 shrink-0" aria-hidden />
+      <span className="truncate">moved → {moved.to}</span>
     </>
   );
   return (

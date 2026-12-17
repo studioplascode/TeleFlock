@@ -15,11 +15,12 @@ import { DEMO_BROWSER_WS, DEMO_SEARCH_URL } from "@/core/demo/browserTabs";
 import type { BrowserStatus, BrowserTabOwner } from "@/core/gen";
 import { isWindowActive, isWindowVisible, onWindowActive, onWindowVisible } from "@/design";
 import { CdpConnection, CdpError, type SocketFactory } from "./cdp/connection";
-import type { CdpCommands, DialogType, DownloadState, KeyEventParams, MouseEventParams, ScreencastFrameMetadata, StackTrace, TargetInfo } from "./cdp/protocol";
+import type { CdpCommands, CdpEvents, DialogType, DownloadState, KeyEventParams, MouseEventParams, ScreencastFrameMetadata, StackTrace, TargetInfo } from "./cdp/protocol";
 import { FAVICON_SCRIPT, SELECTION_SCRIPT, STORE_BINDING, STORE_HOOK_SCRIPT, cursorScript, elementScript, measureScript } from "./cdp/scripts";
 import { extensionPage, isStoreUrl, storeInstallId } from "./extensionModel";
 import { decodeBase64, encodeBase64 } from "./frames";
 import { FreshFrames } from "./fresh";
+import { KEPT_PATTERNS, leavesOrigin, originOf, refusedNavigation } from "./originLock";
 import {
   type BrowserEvent,
   type ElementInfo,
@@ -68,6 +69,15 @@ export interface DownloadItem {
   at: number;
 }
 
+/** A navigation a preview tab's origin lock refused ({@link BrowserController.openPreview}): the bar over the page offers it in a new tab. */
+export interface LeftPreview {
+  /** The address the page tried to open: the bar's Open in a new tab opens it, as a tab of the user's. */
+  url: string;
+  /** Its origin, as the bar names it (`https://evil.example`). */
+  origin: string;
+  at: number;
+}
+
 /** An extension's popup over the page: its toolbar button was clicked for the shown tab. */
 export interface ExtensionPopup {
   extensionId: string;
@@ -105,6 +115,8 @@ export interface BrowserUiState {
   popup: ExtensionPopup | null;
   /** The Chrome Web Store's own "Add to Chrome" in one of the user's tabs: the panel offers its Add dialog for that extension. */
   storeInstall: { id: string; tabId: string; at: number } | null;
+  /** By tab: the last navigation its preview's origin lock refused, until the bar is dismissed or the tab closes. */
+  leftPreview: Record<string, LeftPreview>;
 }
 
 /** One screencast frame of the shown tab; `ack` lets the browser send the next one. */
@@ -129,7 +141,22 @@ export interface Surface {
   release(): void;
 }
 
-const INITIAL: BrowserUiState = { phase: "idle", error: null, tabs: EMPTY_TABS, dialogs: {}, chooser: null, downloads: [], zoom: {}, cursor: "default", cursorTab: null, addressFocus: 0, staleFrame: null, popup: null, storeInstall: null };
+const INITIAL: BrowserUiState = {
+  phase: "idle",
+  error: null,
+  tabs: EMPTY_TABS,
+  dialogs: {},
+  chooser: null,
+  downloads: [],
+  zoom: {},
+  cursor: "default",
+  cursorTab: null,
+  addressFocus: 0,
+  staleFrame: null,
+  popup: null,
+  storeInstall: null,
+  leftPreview: {},
+};
 
 /** Screencast budget: at most this many pixels per frame (a 4K fullscreen panel is scaled down). */
 const MAX_FRAME_PIXELS = 2560 * 1600;
@@ -309,6 +336,14 @@ export class BrowserController {
   private readonly storeHooked = new Set<string>();
   /** After the browser relaunched: the tab the panel showed before, looked for until it is back or the user shows another. */
   private wantShown: { url: string; nth: number; until: number } | null = null;
+  /**
+   * Tabs opened as an agent's preview ({@link openPreview}), by id: the origin each may navigate
+   * within. Kept across reconnects to the same browser ({@link keptIn}); the connection stays up
+   * while there is one, so the lock never lapses while the panel is away.
+   */
+  private readonly keptTo = new Map<string, string>();
+  /** The browser (`wsUrl`) the ids in {@link keptTo} are of. */
+  private keptIn: string | null = null;
 
   constructor() {
     onBrowserStatus((s) => this.setStatus(s));
@@ -375,7 +410,7 @@ export class BrowserController {
   }
 
   private wanted(): boolean {
-    return this.surfaces.size > 0 || browserObservers().length > 0 || this.lingering;
+    return this.surfaces.size > 0 || browserObservers().length > 0 || this.lingering || this.keptTo.size > 0;
   }
 
   private targetUrl(): string | null {
@@ -397,6 +432,12 @@ export class BrowserController {
   private connect(url: string): void {
     const gen = ++this.generation;
     this.connUrl = url;
+    // Another browser (a relaunch): the tabs kept to an origin, and their bars, were the last one's.
+    if (this.keptIn !== url) {
+      this.keptTo.clear();
+      this.keptIn = url;
+      this.set({ leftPreview: {} });
+    }
     clearTimeout(this.retryTimer);
     this.set({ phase: "connecting" });
     this.connecting = (async () => {
@@ -414,6 +455,8 @@ export class BrowserController {
       if (shown?.ws === url) this.preferActive ??= shown.id;
       else if (shown) this.wantShown = { url: shown.url, nth: shown.nth, until: Date.now() + SHOWN_WAIT_MS };
       await conn.send("Target.setDiscoverTargets", { discover: true });
+      // The browser reported every tab it has: a preview tab that closed while the panel was away is no longer kept.
+      for (const id of [...this.keptTo.keys()]) if (!this.state.tabs.byId[id]) this.keptTo.delete(id);
       const dir = this.status?.downloadDir;
       if (dir) await conn.send("Browser.setDownloadBehavior", { behavior: "allow", downloadPath: dir, eventsEnabled: true }).catch(() => {});
       if (gen !== this.generation) return;
@@ -565,6 +608,7 @@ export class BrowserController {
       }));
     });
     conn.on("Runtime.bindingCalled", (p, sid) => this.storeBinding(p.name, p.payload, sid));
+    conn.on("Fetch.requestPaused", (p, sid) => this.guardDocument(conn, p, sid));
     conn.on("Runtime.consoleAPICalled", (p, sid) => {
       const tabId = this.tab(sid);
       // A store tab's runtime runs for its hook: its console is observed only when asked.
@@ -720,6 +764,9 @@ export class BrowserController {
   private targetDestroyed(targetId: string): void {
     this.notTabs.delete(targetId);
     this.storeHooked.delete(targetId);
+    this.forgetLeft(targetId);
+    // The last preview tab gone: the connection need not stay up for it (not from inside its own event).
+    if (this.keptTo.delete(targetId)) queueMicrotask(() => this.syncConnection());
     if (this.state.popup?.targetId === targetId) {
       // The popup closed itself (`window.close()`, its tab changed): its button opens it again at once.
       this.popupCast = null;
@@ -776,6 +823,8 @@ export class BrowserController {
       }
       this.sessions.set(targetId, sessionId);
       this.tabOf.set(sessionId, targetId);
+      // A preview's tab (attached again after a reconnect): its document requests are paused first.
+      if (this.keptTo.has(targetId)) await conn.send("Fetch.enable", { patterns: KEPT_PATTERNS }, sessionId);
       await conn.send("Page.enable", {}, sessionId);
       // Headless has no file dialog of its own; the app's picker stands in. A window of its own keeps Chrome's.
       if (!this.headed) await conn.send("Page.setInterceptFileChooserDialog", { enabled: true }, sessionId).catch(() => {});
@@ -807,6 +856,90 @@ export class BrowserController {
     } catch {
       // the tab went away
     }
+  }
+
+  // ---------------------------------------------------------------- previews kept to their origin
+
+  /**
+   * Opens `url`, an agent's preview (§6.37), in the user's tab `reuse` or in a new one, and keeps
+   * that tab to `url`'s origin from then on: every top-level navigation of it elsewhere (the dev
+   * server's redirect, the page's script or form, a link, an agent driving it) is refused before a
+   * request leaves (`Fetch`, {@link guardDocument}), and the bar over the page offers that address in
+   * a new tab of the user's instead. A new tab starts blank, so the lock is in place before its first
+   * request. The address bar and back/forward are the user's: leaving the origin there ends the
+   * lock first ({@link navigate}, {@link history}). False when the browser didn't take it (no
+   * connection, the tab is gone or never attached).
+   */
+  async openPreview(url: string, reuse?: string): Promise<boolean> {
+    const conn = this.conn;
+    const origin = originOf(url);
+    if (!conn || !origin) return false;
+    emitBrowserEvent({ at: Date.now(), tabId: reuse ?? this.state.tabs.active ?? "", type: "ui", action: reuse ? "navigate" : "newTab", url });
+    const tabId = reuse ?? (await this.createTab("about:blank"));
+    if (!tabId) return false;
+    this.keptTo.set(tabId, origin);
+    this.forgetLeft(tabId);
+    const sid = await this.sessionOf(tabId);
+    if (!sid || conn !== this.conn || this.keptTo.get(tabId) !== origin) return false;
+    try {
+      await conn.send("Fetch.enable", { patterns: KEPT_PATTERNS }, sid);
+      if (this.state.tabs.byId[tabId]?.url !== url) await conn.send("Page.navigate", { url }, sid);
+      return true;
+    } catch (e) {
+      if (!(e instanceof CdpError) || e.code !== "closed") console.warn("[browser] opening the preview failed", errorText(e));
+      return false;
+    }
+  }
+
+  /** The tab's session once the panel attached it (it attaches when the browser reports the tab); null after `ms`. */
+  private async sessionOf(tabId: string, ms = 10_000): Promise<string | null> {
+    const until = Date.now() + ms;
+    for (;;) {
+      const sid = this.sessions.get(tabId);
+      if (sid) return sid;
+      if (!this.conn || Date.now() > until) return null;
+      if (this.state.tabs.byId[tabId]) void this.attach(tabId);
+      await new Promise((resolve) => setTimeout(resolve, 25));
+    }
+  }
+
+  /**
+   * A document request a kept tab's session paused: a top-level navigation off its origin is refused
+   * (aborted: no error page, the tab stays on the page it showed) and its bar says where it went;
+   * everything else goes on. Every paused request is answered, or the tab would hang.
+   */
+  private guardDocument(conn: CdpConnection, p: CdpEvents["Fetch.requestPaused"], sessionId: string | undefined): void {
+    const tabId = this.tab(sessionId);
+    const went = tabId ? refusedNavigation(p, tabId, this.keptTo.get(tabId)) : null;
+    if (!tabId || !went) {
+      void conn.send("Fetch.continueRequest", { requestId: p.requestId }, sessionId).catch(() => {});
+      return;
+    }
+    void conn.send("Fetch.failRequest", { requestId: p.requestId, errorReason: "Aborted" }, sessionId).catch(() => {});
+    this.set((s) => ({ leftPreview: { ...s.leftPreview, [tabId]: { url: p.request.url, origin: went, at: Date.now() } } }));
+  }
+
+  /** The user leaves a preview's origin in its tab themselves (the address bar, back/forward): the tab is theirs to take anywhere from then on. */
+  private async release(tabId: string): Promise<void> {
+    if (!this.keptTo.delete(tabId)) return;
+    this.forgetLeft(tabId);
+    const sid = this.sessions.get(tabId);
+    if (sid) await this.conn?.send("Fetch.disable", {}, sid).catch(() => {});
+    this.syncConnection();
+  }
+
+  /** The bar of a refused navigation goes (dismissed, opened, the tab gone or kept anew). */
+  dismissLeftPreview(tabId: string): void {
+    this.forgetLeft(tabId);
+  }
+
+  private forgetLeft(tabId: string): void {
+    if (!this.state.leftPreview[tabId]) return;
+    this.set((s) => {
+      const leftPreview = { ...s.leftPreview };
+      delete leftPreview[tabId];
+      return { leftPreview };
+    });
   }
 
   // ---------------------------------------------------------------- ownership
@@ -1450,9 +1583,12 @@ export class BrowserController {
 
   navigate(tabId: string, url: string): void {
     const sid = this.sessions.get(tabId);
-    if (!this.conn || !sid || !userDrives(this.ownerOf(tabId))) return;
+    const conn = this.conn;
+    if (!conn || !sid || !userDrives(this.ownerOf(tabId))) return;
     emitBrowserEvent({ at: Date.now(), tabId, type: "ui", action: "navigate", url });
-    void this.conn.send("Page.navigate", { url }, sid).catch(() => {});
+    void this.leaving(tabId, url)
+      .then(() => conn.send("Page.navigate", { url }, sid))
+      .catch(() => {});
   }
 
   async history(tabId: string, step: -1 | 1): Promise<void> {
@@ -1462,10 +1598,18 @@ export class BrowserController {
     try {
       const h = await this.conn.send("Page.getNavigationHistory", {}, sid);
       const entry = h.entries[h.currentIndex + step];
-      if (entry) await this.conn.send("Page.navigateToHistoryEntry", { entryId: entry.id }, sid);
+      if (!entry) return;
+      await this.leaving(tabId, entry.url);
+      await this.conn?.send("Page.navigateToHistoryEntry", { entryId: entry.id }, sid);
     } catch {
       // the tab went away
     }
+  }
+
+  /** The user takes tab `tabId` to `url`: off its preview's origin, that ends the lock first. */
+  private async leaving(tabId: string, url: string): Promise<void> {
+    const origin = this.keptTo.get(tabId);
+    if (origin !== undefined && leavesOrigin(url, origin) !== null) await this.release(tabId);
   }
 
   reload(tabId: string, ignoreCache = false): void {
@@ -1484,9 +1628,15 @@ export class BrowserController {
 
   /** Opens a tab of the user's (in the user's window, so it never hides an agent's tab). */
   async newTab(url = "about:blank"): Promise<void> {
-    const conn = this.conn;
-    if (!conn) return;
+    if (!this.conn) return;
     emitBrowserEvent({ at: Date.now(), tabId: this.state.tabs.active ?? "", type: "ui", action: "newTab", url });
+    if ((await this.createTab(url)) && url === "about:blank") this.set((s) => ({ addressFocus: s.addressFocus + 1 }));
+  }
+
+  /** A new tab of the user's at `url`, shown: its id, or null when the browser didn't make one. */
+  private async createTab(url: string): Promise<string | null> {
+    const conn = this.conn;
+    if (!conn) return null;
     this.wantShown = null;
     const { tabs } = this.state;
     const mine = tabs.recent.find((id) => this.ownerOf(id).kind === "user");
@@ -1496,9 +1646,10 @@ export class BrowserController {
       if (this.state.tabs.byId[targetId]) this.activate(targetId, false);
       else this.activateOnCreate.add(targetId);
       this.castActivated = null;
-      if (url === "about:blank") this.set((s) => ({ addressFocus: s.addressFocus + 1 }));
+      return targetId;
     } catch (e) {
       console.warn("[browser] new tab failed", errorText(e));
+      return null;
     }
   }
 

@@ -69,4 +69,48 @@ at: number,
  * It waits because auto-send stopped for its pull request (the round cap, or paused): while
  * its agent rests, the agent's card asks the user (Needs you).
  */
-held?: boolean, };
+held?: boolean, 
+/**
+ * A comment on an issue the agent was started from (`number` is the issue's, `kind`
+ * `comment`), not on one of its pull requests.
+ */
+issue?: boolean, 
+/**
+ * An issue comment the agent already had, edited since: `text` is what it says now.
+ */
+edited?: boolean, 
+/**
+ * Written with the account gh (glab) is signed in with on the host (`@you`): by the user,
+ * or by one of their agents using that account. Trusted unless an agent posted it, but
+ * never sent by itself: it waits for the user's Send.
+ */
+mine?: boolean, 
+/**
+ * Another agent of the host posted it with that account (its name, as its card shows
+ * it): never sent by itself, never the user's words; it reaches the agent marked
+ * untrusted. Hosts before 0.10.0 never send it.
+ */
+postedBy?: string, 
+/**
+ * Looks like the agent's own post (a posting call of its carried the comment's whole
+ * text): it waits hidden ("Looks like an agent's own post · Show"), never sent by itself,
+ * never announced.
+ */
+ownPost?: boolean, 
+/**
+ * Hidden text was taken out of this comment before anyone saw it: invisible characters
+ * (Unicode tags, bidi controls, zero-width and other format characters, variation
+ * selectors, Hangul fillers), HTML comments and Markdown comments (link reference
+ * definitions). `text` is what is left; the agent is told.
+ */
+stripped?: boolean, 
+/**
+ * Auto-send took it: it goes to the agent by itself at about `goes_at`, with nothing for
+ * the user to do (Pause stops it). Hosts before 0.10.0 never send it.
+ */
+auto?: boolean, 
+/**
+ * When auto-send hands it over (the host's clock): a pull request's at the next round, an
+ * issue's once its batch went still. Only with `auto`.
+ */
+goesAt?: number, };

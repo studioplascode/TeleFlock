@@ -184,7 +184,7 @@ function CheckLine({ row, index }: { row: CheckRow; index: number }) {
       initial={{ opacity: 0, x: -6 }}
       animate={{ opacity: 1, x: 0 }}
       transition={{ ...spring.smooth, delay: index * 0.04 }}
-      className="flex min-h-9 items-center gap-3 text-sm"
+      className="relative flex min-h-9 items-center gap-3 text-sm"
     >
       <span
         className={cn(
@@ -196,8 +196,9 @@ function CheckLine({ row, index }: { row: CheckRow; index: number }) {
       >
         {row.ok === true ? <Check className="size-3" strokeWidth={3} /> : row.ok === false ? <X className="size-3" strokeWidth={3} /> : <span className="size-1 rounded-full bg-current" />}
       </span>
-      <span className="shrink-0 font-semibold whitespace-nowrap text-ink-2">{row.label}</span>
-      {row.detail && <span className="ml-auto truncate font-mono text-2xs text-mute-2">{row.detail}</span>}
+      {/* wraps where a phone's row can't hold it ("omp settings as TeleFlock recommends" at large text), once the detail gave way */}
+      <span className="min-w-0 font-semibold text-ink-2">{row.label}</span>
+      {row.detail && <span className="ml-auto shrink-[5] truncate font-mono text-2xs text-mute-2">{row.detail}</span>}
     </motion.li>
   );
 }
@@ -400,7 +401,10 @@ export function SetupChecklist({ hostId }: { hostId: string }) {
       id: "hostd",
       label: (
         <>
-          <Term id="hostd">tf-hostd</Term> running
+          <Term id="hostd" row>
+            tf-hostd
+          </Term>{" "}
+          running
         </>
       ),
       ok: info ? true : null,
@@ -409,7 +413,16 @@ export function SetupChecklist({ hostId }: { hostId: string }) {
     { id: "herdr", label: "herdr version", ok: info?.herdr ? info.herdr.ok : info ? false : null, detail: info?.herdr?.version ?? (info ? "not found" : undefined) },
     { id: "omp", label: `omp ≥ ${OMP_MIN_VERSION}`, ok: info?.omp ? info.omp.ok : info ? false : null, detail: info?.omp?.version ?? (info ? "not found" : undefined) },
     { id: "integration", label: ITEMS["install-herdr-integration"]?.name, ok: status ? status.herdrIntegration : null },
-    { id: "relay", label: <Term id="collab">Collab relay</Term>, ok: status ? status.relay : null, detail: info ? `127.0.0.1:${info.relayPort}` : undefined },
+    {
+      id: "relay",
+      label: (
+        <Term id="collab" row>
+          Collab relay
+        </Term>
+      ),
+      ok: status ? status.relay : null,
+      detail: info ? `127.0.0.1:${info.relayPort}` : undefined,
+    },
     { id: "sharing", label: ITEMS["enable-global-sharing"]?.name, ok: status ? status.globalSharing : null },
     { id: "bridge", label: ITEMS["install-global-bridge"]?.name, ok: status ? status.globalBridge : null },
     // TeleFlock's recommended omp settings (hosts ≥ 0.10.0): the open ones are listed below the rows.

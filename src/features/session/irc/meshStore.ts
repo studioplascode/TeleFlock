@@ -1,7 +1,8 @@
 import { useCallback, useEffect, useMemo } from "react";
 import { create } from "zustand";
-import { persist } from "zustand/middleware";
+import { createJSONStorage, persist } from "zustand/middleware";
 import { core, parseAgentKey, toApiError, useCore } from "@/core";
+import { deviceStorage } from "@/core/deviceStorage";
 import type { AgentMeshInfo, AgentMeshView, MeshPeer } from "@/core/gen";
 import type { AgentView } from "@/core/store/state";
 import { type PeerAgent, type PeerWho, whoIs } from "./mesh";
@@ -157,6 +158,6 @@ export const useMeshSeen = create<MeshSeen>()(
           return (s.marks[key] ?? 0) >= at ? s : { marks: { ...s.marks, [key]: at } };
         }),
     }),
-    { name: "tf.meshSeen" },
+    { name: "tf.meshSeen", storage: createJSONStorage(() => deviceStorage) },
   ),
 );

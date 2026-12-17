@@ -11,7 +11,7 @@
 use std::{path::PathBuf, sync::atomic::AtomicBool};
 
 use tf_dictation::{
-    catalog::{self, DeviceClass},
+    catalog::{self, Device},
     store::{Downloader, Store, sha256_file},
 };
 
@@ -29,7 +29,7 @@ fn main() {
     let data_dir = data_dir.expect("--data-dir <dir>");
     let model = match model {
         Some(id) => catalog::find(&id).unwrap_or_else(|| panic!("unknown model {id}; one of: {}", catalog::CATALOG.iter().map(|m| m.id).collect::<Vec<_>>().join(", "))),
-        None => catalog::recommended(DeviceClass::current()),
+        None => catalog::recommended(Device::current()),
     };
     let store = Store::new(&data_dir);
     if let Some(src) = from {

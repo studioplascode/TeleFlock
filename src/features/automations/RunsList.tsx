@@ -20,8 +20,9 @@ function EventLine({ event }: { event: AutomationEvent }) {
       {event.repo ? TRIGGER_ICON[event.forge ?? "github"] : <MessageSquareText />}
       {event.repo && <span className="shrink-0 font-mono">{event.repo}</span>}
       {link ? (
-        <a {...link} title={`${event.summary}\n${event.url}`} className="min-w-0 truncate rounded-xs font-semibold text-accent-hi underline decoration-accent-hi/40 underline-offset-2 focus-ring hover:decoration-accent-hi">
-          {event.summary}
+        // the link doesn't clip (touch-hit's area would be cut): its text truncates in an inner span; tight, as the lines above and below are 2 px away
+        <a {...link} title={`${event.summary}\n${event.url}`} className="relative min-w-0 touch-hit-tight rounded-xs font-semibold text-accent-hi underline decoration-accent-hi/40 underline-offset-2 focus-ring hover:decoration-accent-hi">
+          <span className="block truncate">{event.summary}</span>
         </a>
       ) : (
         <span className="min-w-0 truncate text-ink-2" title={event.summary}>

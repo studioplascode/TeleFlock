@@ -48,6 +48,7 @@ pub(super) fn row(msg: &Value, at: Millis) -> ToolItem {
         error: None,
         artifact: None,
         user_run: Some(UserRun { python, excluded: b(msg, "excludeFromContext") }),
+        mcp: None,
     }
 }
 
@@ -215,6 +216,7 @@ mod tests {
                 error: None,
                 artifact: None,
                 user_run: Some(UserRun { python: false, excluded: false }),
+                mcp: None,
             }
         );
         // Its session-file entry is the same message: nothing changes, nothing is sent again.

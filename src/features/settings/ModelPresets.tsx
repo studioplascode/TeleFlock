@@ -72,7 +72,7 @@ export function ModelPresets({ index }: { index: number }) {
                   <div className="truncate text-sm font-bold text-ink">{p.name}</div>
                   <PresetDetails preset={p} models={models} />
                 </div>
-                <div className="flex shrink-0 gap-0.5">
+                <div className="flex shrink-0 touch-hit-cluster gap-0.5">
                   <IconButton label={`Rename ${p.name}`} size="sm" onClick={() => void renamePresetAsk(p)}>
                     <Pencil />
                   </IconButton>

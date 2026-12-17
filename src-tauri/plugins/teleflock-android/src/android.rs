@@ -7,7 +7,7 @@ use std::time::Duration;
 
 use jni::{
     JNIEnv, JavaVM,
-    objects::{GlobalRef, JClass, JObject, JString, JValue},
+    objects::{GlobalRef, JClass, JObject, JShortArray, JString, JValue},
     sys::{JNI_FALSE, JNI_TRUE, jboolean, jint, jlong},
 };
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
@@ -16,7 +16,7 @@ use tauri::{
     plugin::{PermissionState, PluginHandle, mobile::PluginInvokeError},
 };
 
-use crate::{ActionOutcome, ActionReply, NativeEvent, NotificationAction, NotificationRef, Notify};
+use crate::{ActionOutcome, ActionReply, MicFeed, MicRefusal, NativeEvent, NotificationAction, NotificationRef, Notify};
 
 /// Ids (`WryActivity.id`) of this process's live activities, reported by `MainActivity`.
 static ACTIVITIES: Mutex<BTreeSet<i32>> = Mutex::new(BTreeSet::new());
@@ -209,6 +209,39 @@ pub fn stop_keep_posted() -> Result<(), String> {
     })
 }
 
+/// Starts microphone capture `id` in Kotlin (`Microphone.kt`: `AudioRecord` with the voice
+/// recognition source, checking RECORD_AUDIO first); its audio goes to the mic sink until it
+/// stops. Any thread.
+pub fn start_mic(id: u64) -> Result<(), MicRefusal> {
+    let answer = call_kotlin(|env, b| {
+        let answer = env
+            .call_static_method(
+                &b.calls,
+                "startMic",
+                "(Landroid/content/Context;J)Ljava/lang/String;",
+                &[JValue::Object(b.context.as_obj()), JValue::Long(id as jlong)],
+            )?
+            .l()?;
+        Ok(String::from(env.get_string(&JString::from(answer))?))
+    })
+    .map_err(MicRefusal::Device)?;
+    crate::parse_mic_start(&answer)
+}
+
+/// Stops microphone capture `id`; only signals it (it may be called from the capture's own
+/// thread, through the sink). Any thread.
+pub fn stop_mic(id: u64) -> Result<(), String> {
+    call_kotlin(|env, b| {
+        env.call_static_method(
+            &b.calls,
+            "stopMic",
+            "(Landroid/content/Context;J)V",
+            &[JValue::Object(b.context.as_obj()), JValue::Long(id as jlong)],
+        )?;
+        Ok(())
+    })
+}
+
 /// Runs `f` with this thread attached to the JVM (for good if it was not: the core's threads
 /// call again, and detach when they end) inside a local frame, so the references it creates are
 /// freed. A Java exception becomes `Err` with its `toString()`.
@@ -253,6 +286,18 @@ static SINK: OnceLock<Sink> = OnceLock::new();
 pub fn set_sink(f: impl Fn(NativeEvent) + Send + Sync + 'static) {
     let _ = SINK.set(Box::new(f));
 }
+
+type MicSink = Box<dyn Fn(MicFeed<'_>) + Send + Sync>;
+static MIC_SINK: OnceLock<MicSink> = OnceLock::new();
+
+/// Installs the receiver of the Kotlin microphone's audio; once, before a capture starts. It runs
+/// on the capture's thread, 50 times a second: it must not block.
+pub fn set_mic_sink(f: impl Fn(MicFeed<'_>) + Send + Sync + 'static) {
+    let _ = MIC_SINK.set(Box::new(f));
+}
+
+/// The most samples one `onMicAudio` passes on: a second at 48 kHz (Kotlin sends 20 ms).
+const MIC_CHUNK_MAX: jint = 48_000;
 
 /// Hands `ev` to the sink; false when there is none yet (the core is not set up).
 fn deliver(ev: NativeEvent) -> jboolean {
@@ -405,6 +450,56 @@ pub extern "system" fn Java_dev_teleflock_android_RustBridge_onNotificationDismi
             JNI_FALSE
         }
     }
+}
+
+/// `RustBridge.onMicAudio(id, data, len, rate)`: the first `len` samples of `data`, mono 16-bit
+/// PCM at `rate` Hz, from Kotlin's capture `id` (`Microphone.kt`, on its reader thread).
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_dev_teleflock_android_RustBridge_onMicAudio(
+    env: JNIEnv,
+    _class: JClass,
+    id: jlong,
+    data: JShortArray,
+    len: jint,
+    rate: jint,
+) {
+    thread_local! {
+        static BUF: std::cell::RefCell<Vec<i16>> = const { std::cell::RefCell::new(Vec::new()) };
+    }
+    let Some(sink) = MIC_SINK.get() else { return };
+    let (Ok(id), Ok(rate)) = (u64::try_from(id), u32::try_from(rate)) else { return };
+    if !(8_000..=192_000).contains(&rate) {
+        return;
+    }
+    let n = len.min(env.get_array_length(&data).unwrap_or(0)).clamp(0, MIC_CHUNK_MAX) as usize;
+    if n == 0 {
+        return;
+    }
+    BUF.with_borrow_mut(|buf| {
+        buf.resize(n, 0);
+        if env.get_short_array_region(&data, 0, buf).is_ok() {
+            // A panic must not unwind into the JVM (that would end the app).
+            let fed = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| sink(MicFeed::Audio { id, rate, samples: buf })));
+            if fed.is_err() {
+                log::error!("teleflock-android: the microphone's audio couldn't be handed over");
+            }
+        }
+    });
+}
+
+/// `RustBridge.onMicEnded(id, error)`: Kotlin's capture `id` ended (`error` null: stopped, by
+/// the app or because it left the front).
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_dev_teleflock_android_RustBridge_onMicEnded(
+    mut env: JNIEnv,
+    _class: JClass,
+    id: jlong,
+    error: JString,
+) {
+    let Some(sink) = MIC_SINK.get() else { return };
+    let Ok(id) = u64::try_from(id) else { return };
+    let error = if error.is_null() { None } else { env.get_string(&error).ok().map(|s| crate::mic_message(&String::from(s))) };
+    let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| sink(MicFeed::Ended { id, error })));
 }
 
 /// `RustBridge.onNetworkChanged()`: the default network became available / changed.

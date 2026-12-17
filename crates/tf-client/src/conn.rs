@@ -777,6 +777,7 @@ mod tests {
             auto_connect: false,
             relay_port: None,
             group: None,
+            preference: None,
         };
         let live_now = || live.lock().unwrap().clone();
 

@@ -279,13 +279,14 @@ export function AutomationCard({ hostId, automation: a, home, now, withTriggers,
   // Hosts with triggers take a text with Run now: a menu beside the button.
   const runButton = (className?: string) =>
     withTriggers ? (
-      <div className={cn("inline-flex", className)}>
+      // joined halves: their hit areas meet at the seam, and the menu's half is 32 px wide on a touch screen
+      <div className={cn("inline-flex touch-hit-cluster [--tf-cluster-gap:0px]", className)}>
         <Button size="sm" variant="secondary" icon={<Play />} loading={running} onClick={() => void run()} className="flex-1 rounded-r-none">
           Run now
         </Button>
         <DropdownMenu>
           <DropdownMenuTrigger asChild>
-            <Button size="sm" variant="secondary" aria-label={`More ways to run ${a.name}`} title="Run now with text…" disabled={running} className="rounded-l-none border-l border-line-2 px-1.5">
+            <Button size="sm" variant="secondary" aria-label={`More ways to run ${a.name}`} title="Run now with text…" disabled={running} className="rounded-l-none border-l border-line-2 px-1.5 [@media(hover:none)]:px-2.5">
               <ChevronDown />
             </Button>
           </DropdownMenuTrigger>

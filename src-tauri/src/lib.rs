@@ -25,6 +25,8 @@ mod mac_notify;
 mod mac_model;
 #[cfg(desktop)]
 mod mic;
+#[cfg(target_os = "android")]
+mod phone_mic;
 #[cfg_attr(not(windows), allow(dead_code))]
 mod toastxml;
 #[cfg(target_os = "linux")]
@@ -395,6 +397,8 @@ fn restore_main_window(app: &AppHandle<Wry>) {
 pub fn run() {
     #[cfg(target_os = "android")]
     let android_app = install_android_sink();
+    #[cfg(target_os = "android")]
+    phone_mic::install();
 
     let mut builder = tauri::Builder::default();
     #[cfg(desktop)]

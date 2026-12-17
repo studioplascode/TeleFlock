@@ -1,6 +1,8 @@
 import { describe, expect, test } from "bun:test";
 import { Virtualizer } from "@tanstack/react-virtual";
-import type { ToolItem, TranscriptItem } from "@/core/gen";
+import { composeFormAnswer } from "@/core/formAnswer";
+import type { McpFailure, ToolItem, TranscriptItem } from "@/core/gen";
+import { quietCards } from "@/features/mcp/fix";
 import { estimateRowHeight, heldEstimates, initialScrollOffset, wrappedLines } from "./estimate";
 
 const tool = (over: Partial<ToolItem>): TranscriptItem => ({ kind: "tool", id: "t", at: 0, callId: "c", tool: "read", title: "x", args: {}, status: "ok", truncated: false, ...over });
@@ -54,6 +56,34 @@ describe("estimateRowHeight", () => {
     expect(estimateRowHeight(text, true)).toBeGreaterThan(estimateRowHeight(said("word ".repeat(120)), false));
   });
 
+  test("a form answer is its card: estimated from its fields, a long value from its preview, not from its message", () => {
+    const answer = (notes: string, ideas = ["I21", "I33"]) =>
+      user(
+        composeFormAnswer({
+          document: "presented/ideas-v1.html",
+          title: "Pick ideas",
+          version: 1,
+          form: "ideas",
+          presenter: "main",
+          marks: "page",
+          fields: [
+            { name: "ideas", value: ideas, changed: true },
+            { name: "notes", value: notes, changed: true },
+          ],
+        }),
+      );
+    const short = estimateRowHeight(answer("I33 first"), false);
+    expect(short).toBeGreaterThan(220);
+    expect(short).toBeLessThan(340);
+    // a 16,000-character note shows its first lines, as a message it would be thousands of pixels
+    expect(estimateRowHeight(answer("x".repeat(16_000)), false)).toBeLessThan(short + 140);
+    expect(estimateRowHeight(answer("x".repeat(16_000)), true)).toBeLessThan(480);
+    // more picks, more lines; past eight, "and N more"
+    expect(estimateRowHeight(answer("", ["I21", "I33", "I36", "I32"]), false)).toBeGreaterThan(estimateRowHeight(answer(""), false));
+    const many = Array.from({ length: 30 }, (_, i) => `I${i}`);
+    expect(estimateRowHeight(answer("", many), false)).toBeLessThan(estimateRowHeight(answer(""), false) + 9 * 24);
+  });
+
   test("a Mermaid or SVG fence is a picture of fixed height, not a code block of its lines", () => {
     const body = lines(40);
     const asCode = estimateRowHeight(said("```ts\n" + body + "\n```"), false);
@@ -105,9 +135,75 @@ describe("estimateRowHeight", () => {
     // the output's tail stops growing at 10 lines (its marker counts the rest)
     expect(traced("s5", 3, lines(5))).toBeLessThan(traced("s6", 3, lines(12)));
     expect(traced("s7", 3, lines(12))).toBe(traced("s8", 3, lines(1000)));
-    // the untraced card of the same call is estimated as before: header, output pane at its cap
+    // the untraced card of the same call: header, body border, output pane at its cap
     const plain = tool({ id: "s9", tool: "bash", view: { type: "bash", command: "x", output: lines(1000), background: false, timedOut: false } });
-    expect(estimateRowHeight(plain, false)).toBe(38 + 35 + 280);
+    expect(estimateRowHeight(plain, false)).toBe(38 + 1 + 280);
+  });
+
+  test("omp's intent line counts on every card that opens, on none that starts as its header", () => {
+    const intent = "Finding open design bugs on the pricing page";
+    const open = (over: Partial<ToolItem>) => [estimateRowHeight(tool({ id: "i1", ...over }), false), estimateRowHeight(tool({ id: "i2", ...over, intent }), false)];
+    const [bash, bashWith] = open({ tool: "bash", view: { type: "bash", command: "ls", output: "a", background: false, timedOut: false } });
+    expect(bashWith! - bash!).toBe(18);
+    const [failed, failedWith] = open({ tool: "read", status: "error", error: "ENOENT" });
+    expect(failedWith! - failed!).toBe(18);
+    const [read, readWith] = open({ tool: "read", view: { type: "read", path: "a.ts", lines: 3 } });
+    expect(readWith).toBe(read);
+    // phones: wrapped at half the width, a little more margin
+    expect(estimateRowHeight(tool({ id: "i3", tool: "read", status: "error", error: "x", intent: intent.repeat(2) }), true) - estimateRowHeight(tool({ id: "i4", tool: "read", status: "error", error: "x" }), true)).toBe(36);
+  });
+});
+
+describe("a failed MCP call", () => {
+  const failure = (kind: McpFailure["kind"], over: Partial<McpFailure> = {}): McpFailure => ({ server: "github", tool: "list_issues", kind, retryable: false, message: "HTTP 401", ...over });
+  const intent = "Listing the design issues";
+  const direct = (id: string, kind: McpFailure["kind"], over: Partial<McpFailure> = {}) =>
+    tool({ id, tool: "mcp__github_list_issues", status: "error", intent, error: "HTTP 401", output: lines(10), mcp: failure(kind, over) });
+  const command = "mcp__github_list_issues --owner flock --repo marketing-site --labels design --state open";
+  const viaBash = (id: string, kind: McpFailure["kind"]) =>
+    tool({
+      id,
+      tool: "bash",
+      status: "error",
+      intent,
+      error: "HTTP 401",
+      output: lines(10),
+      view: {
+        type: "bash",
+        command,
+        output: "",
+        exitCode: 1,
+        background: false,
+        timedOut: false,
+        toolCommands: [{ tool: "mcp__github_list_issues", label: "github/list_issues", help: false, exitCode: 1, args: {}, sole: true, mcp: failure(kind) }],
+      },
+    });
+
+  test("called directly: its line and fixes, its raw error folded (fixes under the line on a phone, two to a row)", () => {
+    // header, intent, border, strip, fold (measured in Chromium on the demo: 136.8 at 1440 px, 204.8 at 390 px)
+    expect(estimateRowHeight(direct("d1", "unreachable"), false)).toBe(Math.round(38 + 18 + 1 + 52 + 28));
+    expect(estimateRowHeight(direct("d2", "unreachable"), true)).toBe(Math.round(34 + 20 + 1 + 122 + 28));
+    expect(estimateRowHeight(direct("d3", "signedOut"), true)).toBe(Math.round(34 + 20 + 1 + 84 + 28));
+    // the error's lines are under the fold: they count for nothing
+    expect(estimateRowHeight(direct("d4", "unreachable"), false)).toBe(estimateRowHeight({ ...direct("d5", "unreachable"), output: lines(300) } as TranscriptItem, false));
+    // a tool error: the line and the server's message, at most three lines
+    expect(estimateRowHeight(direct("d6", "toolError", { message: "rate limited" }), false)).toBe(Math.round(38 + 18 + 1 + 20 + 24 + 8 + 16 + 28));
+    expect(estimateRowHeight(direct("d7", "toolError", { message: "x".repeat(2000) }), true)).toBe(Math.round(34 + 20 + 1 + 20 + 24 + 8 + 48 + 28));
+  });
+
+  test("as the command that was a bash call's whole call: the command's card in the commands box, no output pane", () => {
+    // header, intent, border, the command's code card, the box with the command's card (measured: 276 at 1440 px)
+    const desk = 38 + 18 + 1 + (65 + 19.2) + (17 + 38 + 1 + 52 + 28);
+    expect(estimateRowHeight(viaBash("b1", "signedOut"), false)).toBe(Math.round(desk));
+  });
+
+  test("a card whose group's fixes another carries is its line alone", () => {
+    const rows: TranscriptItem[] = [{ kind: "user", id: "u", at: 0, text: "go", images: [], steering: false, synthetic: false }, direct("q1", "signedOut"), viaBash("q2", "signedOut")];
+    const quiet = quietCards(rows);
+    expect([...quiet]).toEqual(["q1"]);
+    expect(estimateRowHeight(rows[1], true, quiet)).toBe(Math.round(34 + 20 + 1 + 44 + 28));
+    expect(estimateRowHeight(rows[1], true)).toBe(Math.round(34 + 20 + 1 + 84 + 28));
+    expect(estimateRowHeight(rows[2], true, quiet)).toBe(estimateRowHeight(rows[2], true));
   });
 });
 

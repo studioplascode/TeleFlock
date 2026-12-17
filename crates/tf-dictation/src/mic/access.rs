@@ -13,9 +13,13 @@
 //!   macOS hasn't asked yet gets the prompt, and its answer, first.
 //! - **Linux** keeps no such setting: a refusal is a device's (ALSA `EACCES`, PulseAudio's access
 //!   denied), reported with the device's message.
+//! - **Android** keeps RECORD_AUDIO, which the app's Kotlin side asks for and checks before its
+//!   capture starts (a refusal is [`VoiceError::Permission`] from there); [`access`] reads unknown.
 
+#[cfg(not(target_os = "android"))]
 use std::time::Duration;
 
+#[cfg(not(target_os = "android"))]
 use crate::VoiceError;
 
 /// What the system says about this app's use of the microphone.
@@ -43,10 +47,11 @@ pub fn access() -> Access {
 }
 
 /// How long the device may take to open (a driver waking up).
+#[cfg(not(target_os = "android"))]
 const OPEN_WAIT: Duration = Duration::from_secs(10);
 /// How long a capture waits for the answer to the system's prompt. Unanswered by then, the start
 /// fails; the prompt stays, and its answer counts from the next start.
-#[cfg_attr(not(any(windows, target_os = "macos")), allow(dead_code))]
+#[cfg(any(windows, target_os = "macos"))]
 const PROMPT_WAIT: Duration = Duration::from_secs(60);
 
 /// Before the device opens: refuses a capture the system won't feed, and has the system ask first
@@ -54,6 +59,7 @@ const PROMPT_WAIT: Duration = Duration::from_secs(60);
 /// capture already ran). Returns how long the device may then take to open: where Windows has
 /// permissions per desktop app it asks inside the first capture, which may hold the capture until
 /// the answer. Other refusals come from the device ([`refused`]).
+#[cfg(not(target_os = "android"))]
 pub(super) fn ask() -> Result<Duration, VoiceError> {
     #[cfg(target_os = "macos")]
     match av::status().map(macos_access) {
@@ -77,12 +83,14 @@ pub(super) fn ask() -> Result<Duration, VoiceError> {
 /// `E_ACCESSDENIED` (0x80070005) as cpal 0.18 writes a WASAPI failure: the HRESULT as an
 /// `io::Error`, "Access is denied. (os error -2147024891)", the words before it in the system's
 /// language. The hex form covers a message that carries the HRESULT itself.
+#[cfg(not(target_os = "android"))]
 const E_ACCESSDENIED: [&str; 2] = ["os error -2147024891", "0x80070005"];
 
 /// Whether a capture error means the system refused this app the microphone rather than that
 /// there is none: cpal's `PermissionDenied` (CoreAudio's unauthorized, ALSA's EACCES/EPERM,
 /// PulseAudio's access denied) and WASAPI's `E_ACCESSDENIED`, which cpal 0.18 reports as an
 /// unclassified backend error (Windows' privacy settings refused it).
+#[cfg(not(target_os = "android"))]
 pub(super) fn refused(kind: cpal::ErrorKind, message: &str) -> bool {
     kind == cpal::ErrorKind::PermissionDenied || E_ACCESSDENIED.iter().any(|code| message.contains(code))
 }
@@ -186,6 +194,7 @@ mod tests {
     /// `IAudioClient::Initialize`; cpal 0.18 keeps only the text of that HRESULT. A refusal must not
     /// read as "No microphone", whatever language Windows words it in.
     #[test]
+    #[cfg(not(target_os = "android"))]
     fn a_refusal_is_told_apart_from_a_missing_device() {
         let wasapi = [
             "Failed to initialize audio client: Access is denied. (os error -2147024891)",

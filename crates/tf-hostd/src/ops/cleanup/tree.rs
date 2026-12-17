@@ -110,6 +110,59 @@ impl DirTree {
         ends
     }
 
+    /// The outermost folders below the root whose name `pick` takes, in tree order: nothing inside
+    /// a folder taken, nothing in a checkout's own folder (`.git`, `.hg`, …:
+    /// `rebuild::CHECKOUTS`) or in a folder holding one (a nested checkout), nothing in a folder a
+    /// prune set aside (`aside`: their paths below the root, `/`-separated, as its ledger lists
+    /// them: what is left of one is its own). Each with its path below the root, its identity, what
+    /// it holds and its subtree's [`Fingerprint`] (the stamps of every folder in it: while they
+    /// hold, so does what is in it, as [`check`] relies on). Reads nothing from the disk.
+    pub(crate) fn find(&self, pick: impl Fn(&OsStr) -> bool, aside: &[String]) -> Vec<Found> {
+        let mut out = Vec::new();
+        if self.nodes.is_empty() {
+            return out;
+        }
+        let ends = self.ends();
+        let checkout = |n: &OsStr| super::rebuild::checkout_of(n.as_encoded_bytes()).is_some();
+        // Folder `i`, named `name`, is one of `aside` (its name first: the path only then).
+        let set_aside = |i: usize, name: &OsStr| aside.iter().any(|a| a.rsplit('/').next() == name.to_str() && Path::new(a) == self.rel(i));
+        let mut i = 1;
+        while i < self.nodes.len() {
+            let end = ends[i] as usize;
+            let name = self.name(i);
+            let nested = checkout(name) || children(&ends, i).any(|c| checkout(self.name(c))) || set_aside(i, name);
+            if nested {
+                i = end;
+                continue;
+            }
+            if pick(name) {
+                let mut fingerprint = Fingerprint::default();
+                let (mut bytes, mut files) = (0u64, 0u64);
+                for n in &self.nodes[i..end] {
+                    fingerprint.add_stamp(n.ino, n.time);
+                    bytes += n.bytes;
+                    files += u64::from(n.files);
+                }
+                out.push(Found { rel: self.rel(i), ino: self.nodes[i].ino, fingerprint, bytes, files });
+                i = end;
+                continue;
+            }
+            i += 1;
+        }
+        out
+    }
+
+    /// Folder `i`'s path below the root.
+    fn rel(&self, i: usize) -> PathBuf {
+        let mut names = Vec::new();
+        let mut at = i;
+        while at != 0 && at < self.nodes.len() {
+            names.push(self.name(at));
+            at = self.nodes[at].parent as usize;
+        }
+        names.iter().rev().collect()
+    }
+
     /// The compact form the cache keeps: varints, names as bytes.
     pub(crate) fn encode(&self) -> Vec<u8> {
         let mut out = Vec::with_capacity(self.names.len() + self.nodes.len() * 24 + 8);
@@ -170,6 +223,19 @@ impl DirTree {
         }
         (r.at == bytes.len()).then_some(tree)
     }
+}
+
+/// A folder [`DirTree::find`] found.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct Found {
+    /// Below the tree's root.
+    pub rel: PathBuf,
+    pub ino: u64,
+    /// The stamps of every folder in its subtree, itself included.
+    pub fingerprint: Fingerprint,
+    /// What its subtree holds as the walk counted it (hard links once per walk).
+    pub bytes: u64,
+    pub files: u64,
 }
 
 /// The subfolders of folder `i`, in order (`ends`: [`DirTree::ends`]).
@@ -650,6 +716,59 @@ mod tests {
         let mut t = Touched::default();
         assert_eq!(check(&root, &settled.unwrap(), roomy(), &mut t), Outcome::Same);
         assert_eq!(t.reads, 0);
+    }
+
+    /// `find` names the outermost folders a name picks, never inside `.git` or a nested repository,
+    /// with what their subtree holds as a walk of it measures it.
+    #[test]
+    fn find_takes_the_outermost_named_folders() {
+        let td = tempfile::tempdir().unwrap();
+        let root = td.path().join("wt");
+        for d in ["target/debug/build", "web/node_modules/x/node_modules", ".git/objects/target", "lib/vendored/.git", "lib/vendored/target", "src"] {
+            std::fs::create_dir_all(root.join(d)).unwrap();
+        }
+        std::fs::write(root.join("target/debug/a"), vec![1u8; 5000]).unwrap();
+        std::fs::write(root.join("web/node_modules/x/node_modules/y"), vec![2u8; 3000]).unwrap();
+        std::fs::write(root.join("lib/vendored/target/z"), "z").unwrap();
+        let (_, kept) = walk(&root, roomy(), &mut Touched::default());
+        let tree = kept.unwrap();
+        let mut found = tree.find(|n| n == "target" || n == "node_modules", &[]);
+        found.sort_by(|a, b| a.rel.cmp(&b.rel));
+        let rels: Vec<&Path> = found.iter().map(|f| f.rel.as_path()).collect();
+        assert_eq!(rels, [Path::new("target"), Path::new("web/node_modules")]);
+        for f in &found {
+            let m = measure(&root.join(&f.rel), roomy());
+            assert_eq!((f.bytes, f.files, f.fingerprint), (m.bytes, m.files, m.fingerprint), "{f:?}");
+        }
+        assert_eq!(found[0].ino, size::stamp(&std::fs::symlink_metadata(root.join("target")).unwrap()).0);
+        assert!(DirTree::default().find(|_| true, &[]).is_empty());
+    }
+
+    /// `find` enters no other system's checkout either (`.hg`, `.svn`, `_darcs`, … in any case),
+    /// and no folder a prune set aside as its ledger lists it; a folder only named like one is
+    /// looked into as any other.
+    #[test]
+    fn find_leaves_checkouts_and_what_a_prune_set_aside() {
+        let td = tempfile::tempdir().unwrap();
+        let root = td.path().join("wt");
+        for d in [
+            "lib/hg/.hg/store",
+            "lib/hg/target",
+            "lib/darcs/_DARCS",
+            "lib/darcs/node_modules",
+            ".svn/target",
+            "web/.teleflock-pruning.node_modules.0badc0de/x/node_modules",
+            ".teleflock-pruning.target.1f00/debug/target",
+            "target",
+        ] {
+            std::fs::create_dir_all(root.join(d)).unwrap();
+        }
+        let (_, kept) = walk(&root, roomy(), &mut Touched::default());
+        let tree = kept.unwrap();
+        let aside = [".teleflock-pruning.target.1f00".to_string()];
+        let mut found: Vec<PathBuf> = tree.find(|n| n == "target" || n == "node_modules", &aside).into_iter().map(|f| f.rel).collect();
+        found.sort();
+        assert_eq!(found, [Path::new("target"), Path::new("web/.teleflock-pruning.node_modules.0badc0de/x/node_modules")]);
     }
 
     /// A folder that vanished while its parent's stamp held (a listing missed it) makes the check

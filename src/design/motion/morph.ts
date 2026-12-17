@@ -12,6 +12,8 @@
  * except the surface box, which is a single childless element. No-op under reduced motion.
  */
 
+import { textZoom, unzoomed } from "../lib/textZoom";
+
 export const MORPH_PARTS = ["surface", "glyph", "name"] as const;
 export type MorphPart = (typeof MORPH_PARTS)[number];
 
@@ -50,7 +52,23 @@ function ghost(part: MorphPart, el: HTMLElement): HTMLElement {
   if (part === "surface") {
     Object.assign(g.style, { background: cs.background, borderRadius: cs.borderRadius, boxShadow: cs.boxShadow, border: cs.border });
   } else {
-    Object.assign(g.style, { font: cs.font, letterSpacing: cs.letterSpacing, color: cs.color, whiteSpace: "nowrap", transformOrigin: "0 0" });
+    // Longhands: `font` comes back empty when a longhand it can't spell is set. Android's text zoom is in the
+    // computed size and line height, and would apply again to the copy.
+    const zoom = textZoom();
+    Object.assign(g.style, {
+      fontFamily: cs.fontFamily,
+      fontSize: unzoomed(cs.fontSize, zoom),
+      lineHeight: unzoomed(cs.lineHeight, zoom),
+      fontWeight: cs.fontWeight,
+      fontStyle: cs.fontStyle,
+      fontStretch: cs.fontStretch,
+      fontVariant: cs.fontVariant,
+      fontFeatureSettings: cs.fontFeatureSettings,
+      letterSpacing: cs.letterSpacing,
+      color: cs.color,
+      whiteSpace: "nowrap",
+      transformOrigin: "0 0",
+    });
   }
   place(g, el.getBoundingClientRect());
   return g;

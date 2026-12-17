@@ -4,7 +4,8 @@
  * the host is asked: a reference starts at a word boundary and is a number from 1 up, without a
  * leading zero; never inside code (spans and fences), a URL, a link's destination or a paste token
  * (`[Paste #2, +240 lines]`). `!7` counts only where the repository may be on GitLab, and never as
- * the first thing of a message, where `!` is omp's shell prefix (`!ls`, `!!git status`).
+ * the first thing of a message, where `!` is omp's shell prefix (`!ls`, `!!git status`). What decides
+ * which issues a task carries reads only outside TeleFlock's quoted blocks (`skipQuoted`).
  */
 
 export interface RefToken {
@@ -22,6 +23,12 @@ export interface ScanOptions {
   bang: boolean;
   /** The text is a whole message as typed: a `!` at its start is omp's shell prefix. */
   message?: boolean;
+  /**
+   * Nothing inside TeleFlock's quoted blocks counts (`<todo-comments …>` … `</todo-comments>` and the other blocks
+   * it quotes a repository's or a forge's text in): what decides which issues go with a task is the user's words
+   * and TeleFlock's own, never the text it quotes.
+   */
+  skipQuoted?: boolean;
 }
 
 /** Before a reference: the text's start, a blank, or opening punctuation. */
@@ -36,6 +43,28 @@ const isDigit = (c: string | undefined): boolean => c !== undefined && c >= "0" 
 
 /** A URL, an autolink, a Markdown link's destination, a paste token: no reference inside. */
 const SKIP = /(?:https?|ftp):\/\/[^\s<>]+|www\.[^\s<>]+|\]\([^)\s]*\)|\[Paste #\d+[^\]\n]*\]/g;
+
+/**
+ * The opening tag of a block TeleFlock quotes data in: a suggestion's TODO comments and failing checks (tf-hostd's
+ * `ops/suggest/prompt.rs`), an issue (`dispatch/issues.ts`), PR feedback and an issue's later comments, an
+ * automation's event. Quoted text can't hold one: its `<` is escaped.
+ */
+const QUOTED = /<(todo-comments|failing-checks|issue|issue-comments|pr-feedback|automation-event)(?=[\s>])[^>]*>/g;
+
+/** `[start, end)` ranges of `text` inside TeleFlock's quoted blocks: each from its opening tag through its closing one; unclosed, to the end. */
+function quotedRanges(text: string): [number, number][] {
+  const out: [number, number][] = [];
+  QUOTED.lastIndex = 0;
+  let m: RegExpExecArray | null;
+  while ((m = QUOTED.exec(text))) {
+    const close = `</${m[1]}>`;
+    const at = text.indexOf(close, m.index + m[0].length);
+    const end = at < 0 ? text.length : at + close.length;
+    out.push([m.index, end]);
+    QUOTED.lastIndex = end;
+  }
+  return out;
+}
 
 /** `[start, end)` ranges of `text` that hold code: fenced blocks (``` or ~~~) and inline code spans. */
 function codeRanges(text: string): [number, number][] {
@@ -111,6 +140,7 @@ export function scanRefs(text: string, o: ScanOptions): RefToken[] {
   SKIP.lastIndex = 0;
   let m: RegExpExecArray | null;
   while ((m = SKIP.exec(text))) skip.push([m.index, m.index + m[0].length]);
+  if (o.skipQuoted) skip.push(...quotedRanges(text));
   skip.sort((a, b) => a[0] - b[0]);
   const first = text.search(/\S/);
   const out: RefToken[] = [];

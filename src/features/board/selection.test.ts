@@ -1,5 +1,5 @@
 import { describe, expect, test } from "bun:test";
-import { pickRangeTo, togglePicked } from "./selection";
+import { type BulkAgent, bulkActions, pickRangeTo, togglePicked } from "./selection";
 
 const order = ["a", "b", "c", "d", "e"];
 
@@ -27,5 +27,37 @@ describe("pickRangeTo", () => {
   });
   test("a row outside the visible order never joins a range", () => {
     expect(pickRangeTo({ picked: [], anchor: "a" }, "zzz", order, false)).toEqual({ picked: ["zzz"], anchor: "zzz" });
+  });
+});
+
+describe("bulkActions", () => {
+  const live = { link: "live" };
+  const review: BulkAgent = { key: "review", column: "review", omp: live };
+  const stopped: BulkAgent = { key: "stopped", column: "review", omp: { ...live, retryable: true } };
+  const running: BulkAgent = { key: "running", column: "running", omp: { ...live, retryable: true } };
+  const asking: BulkAgent = { key: "asking", column: "needs", needs: { kind: "question" }, omp: { ...live, retryable: true } };
+  const done: BulkAgent = { key: "done", column: "done", omp: live };
+  const rows = (agents: BulkAgent[], muted: string[] = []) => bulkActions(agents, muted, 0).map((a) => [a.label, a.keys]);
+
+  test("each action takes its own agents and says how many inside the phrase", () => {
+    expect(rows([review, running, asking, done, stopped])).toEqual([
+      ["Mark 2 done", ["review", "stopped"]],
+      ["Reopen 1", ["done"]],
+      ["Resume 1", ["stopped"]],
+      ["Stop 1", ["running"]],
+      ["Mute 5", ["review", "running", "asking", "done", "stopped"]],
+    ]);
+  });
+
+  test("no bulk action ends an agent that runs or waits on the user", () => {
+    expect(rows([running, asking])).toEqual([
+      ["Stop 1", ["running"]],
+      ["Mute 2", ["running", "asking"]],
+    ]);
+  });
+
+  test("Unmute once every selected agent is muted", () => {
+    expect(rows([review, done], ["review"]).at(-1)).toEqual(["Mute 2", ["review", "done"]]);
+    expect(rows([review, done], ["review", "done"]).at(-1)).toEqual(["Unmute 2", ["review", "done"]]);
   });
 });

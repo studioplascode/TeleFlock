@@ -22,6 +22,7 @@ import { ArtifactOverlay } from "@/features/session/artifacts/ArtifactOverlay";
 import { useResumeKeys } from "@/features/session/resume/useResumeKeys";
 import { AgentChatOverlay } from "@/features/session/irc/boardUi";
 import { RefCardLayer } from "@/features/refs/RefCardLayer";
+import { SeenSheet } from "@/features/preview/SeenSheet";
 import { useOverlayBack } from "@/features/shell/backButton";
 import { DesktopShell } from "@/features/shell/DesktopShell";
 import { useGlobalShortcuts } from "@/features/shell/keyboard";
@@ -55,6 +56,7 @@ function GlobalOverlays() {
       <ArtifactOverlay />
       <AgentChatOverlay />
       <RefCardLayer />
+      <SeenSheet />
     </>
   );
 }

@@ -332,7 +332,7 @@ and runs only by hand (below).
 |---|---|---|---|
 | `hostd.yml` (reusable, also manual) | `ubuntu-latest` | artifact `tf-hostd-dist` = `target/hostd-dist/<triple>/tf-hostd[.exe]` + `.zst` | runs `scripts/build-hostd.sh` (installs zig, cargo-zigbuild, cargo-xwin; the musl pair and Windows build side by side, §10.1). rust-cache keeps both of its build dirs. Every app workflow `needs:` it and downloads it to `target/hostd-dist` with `TF_HOSTD_DIST` set, so the app embeds the daemon. |
 | `windows.yml` | `windows-latest` | `target/x86_64-pc-windows-msvc/release/bundle/nsis/*-setup.exe` → artifact `teleflock-windows-nsis` | `bun tauri build --target x86_64-pc-windows-msvc --bundles nsis` with `bundle.createUpdaterArtifacts: false`; native MSVC, no xwin. Never gets the updater key, so the artifact has no `.sig` and can't be published as an update. Authenticode signing is not wired up yet (`bundle.windows.signCommand`). |
-| `android.yml` | `ubuntu-latest` | `src-tauri/gen/android/app/build/outputs/apk/universal/release/*.apk` → artifact `teleflock-android-apk` | Temurin 17, `sdkmanager` installs `ndk;29.0.14206865`, `platforms;android-37.0`, `build-tools;37.0.0`; uses the committed `gen/android` (runs `tauri android init --ci` only if missing); builds `--target aarch64` and checks arm64-v8a is the APK's only ABI; signs via `TELEFLOCK_KEYSTORE_PROPERTIES` (Gradle) or falls back to zipalign + apksigner, never in a pull request run (its code would hold the release key). |
+| `android.yml` | `ubuntu-latest` | `src-tauri/gen/android/app/build/outputs/apk/universal/release/*.apk` → artifact `teleflock-android-apk` | Temurin 17, `sdkmanager` installs `ndk;29.0.14206865`, `platforms;android-37.0`, `build-tools;37.0.0`; uses the committed `gen/android` (runs `tauri android init --ci` only if missing); builds `--target aarch64` and checks arm64-v8a is the APK's only ABI, with its four libraries (the speech engine's two matching `crates/tf-dictation/android-engine.sha256`, neither nor `libc++_shared` among `libteleflock_lib.so`'s `NEEDED`, every `LOAD` segment 16 KB aligned); caches the speech engine's sha256-pinned archives (`target/native-cache/*.tar.bz2`, the VAD model) with `actions/cache`; signs via `TELEFLOCK_KEYSTORE_PROPERTIES` (Gradle) or falls back to zipalign + apksigner, never in a pull request run (its code would hold the release key). |
 | `linux.yml` | `ubuntu-22.04` | `target/release/bundle/{deb,appimage}/*` → artifact `teleflock-linux` | Same environment as the release container (§12): Tauri's apt deps plus `libasound2-dev` (§10.5), `bun tauri build --bundles deb,appimage` with `createUpdaterArtifacts: false` (`NO_STRIP=true`); prints `dpkg-deb --info/--contents`, the desktop entry and the glibc floor. No secrets, `permissions: contents: read`, third-party actions pinned by commit SHA. The Arch package is only built by `scripts/build-linux.sh`. |
 | `macos.yml` | `macos-latest` (hostd-macos, build), `ubuntu-latest` (hostd, upload) | `TeleFlock_<v>_universal.dmg` + `.sha256` → artifact `teleflock-macos`; for a `v*` tag also attached to that tag's release | Runs on `v*` tag pushes and by hand. `hostd-macos` builds `tf-hostd` for `aarch64-` and `x86_64-apple-darwin` (embedded for Local mode on the Mac) with `scripts/build-hostd.sh` (one cargo run) while `hostd` builds the Linux/Windows ones. `build` (read-only token, actions pinned by SHA): both artifacts into `target/hostd-dist`, `bun tauri build --target universal-apple-darwin --bundles app,dmg` with `createUpdaterArtifacts: false`, checks the tag = app version, `lipo -archs`, `codesign --verify` (ad-hoc) and `CFBundleURLTypes`. `upload` (only for tags; `contents: write`; no checkout, only `actions/download-artifact` + the runner's `gh`): waits up to 60 min for the release, then `gh release upload` without `--clobber`, so existing assets are never replaced (§13). |
 | `login-items.yml` (manual only) | `macos-15` and `macos-26` (job `macos`), `windows-latest` (job `windows`) | the logs of each job → artifacts `login-items-macos-15`, `login-items-macos-26`, `login-items-windows` | Checks the boot service of tf-hostd ("Bring agents back after a reboot", architecture §3.11) on the real OS: a launchd agent on the Mac, a Task Scheduler task on Windows. Builds only tf-hostd (`cargo build --release --locked -p tf-hostd`, no LTO). Read-only token, actions pinned by SHA. |
@@ -431,7 +431,7 @@ Build times on 15 cores: Windows app + NSIS 7m03s cold, 3m10s warm (incl. fronte
 
 ### 10.4 Not verifiable here (no Windows box, no Android device)
 
-Windows: tray icon animation/badge rendering (and the still comet in Calm), toast buttons + inline reply activation, Snap Layouts flyout on `#tf-max`, Mica, protocol activation via the installer's registration, single-instance forwarding, file drops onto the composer, Dispatch and terminal (`dragDropEnabled: false`), the WSL keepalive (`wsl.exe … sleep`) across reconnects, the link surviving sleep, `visibilityState`/`isVisible` after minimize and close-to-tray. Android: foreground service lifetime in Doze, notification actions/RemoteInput reaching Rust with the Activity destroyed, `POST_NOTIFICATIONS` prompt, the `RECORD_AUDIO` prompt and dictation (partial and final text, denied and blocked states, the settings link), SSH key import, the image key in the terminal's extra keys, haptics, deep link from a notification tap, `ACCESS_LOCAL_NETWORK` on API 37 (platform.md §5). On-device dictation (§10.5) with a real microphone: WASAPI on Windows, CoreAudio and the macOS microphone prompt, ALSA on a desktop (the lab plays WAV files as the microphone).
+Windows: tray icon animation/badge rendering (and the still comet in Calm), toast buttons + inline reply activation, Snap Layouts flyout on `#tf-max`, Mica, protocol activation via the installer's registration, single-instance forwarding, file drops onto the composer, Dispatch and terminal (`dragDropEnabled: false`), the WSL keepalive (`wsl.exe … sleep`) across reconnects, the link surviving sleep, `visibilityState`/`isVisible` after minimize and close-to-tray. Android: foreground service lifetime in Doze, notification actions/RemoteInput reaching Rust with the Activity destroyed, `POST_NOTIFICATIONS` prompt, the `RECORD_AUDIO` prompt and dictation (partial and final text, denied and blocked states, the settings link), SSH key import, the image key in the terminal's extra keys, haptics, deep link from a notification tap, `ACCESS_LOCAL_NETWORK` on API 37 (platform.md §5). On-device dictation (§10.5) with a real microphone: WASAPI on Windows, CoreAudio and the macOS microphone prompt, ALSA on a desktop (the lab plays WAV files as the microphone); on Android the engine's first `dlopen`, `AudioRecord` capture, decode speed and memory on a phone (no emulator here: LXC, no KVM).
 
 ### 10.5 The on-device speech engine (`crates/tf-dictation`)
 
@@ -446,7 +446,33 @@ Models are not built in: the app downloads the one the user picks (Settings → 
 | `x86_64-pc-windows-msvc` | `win-x64-static-MT-Release-lib.tar.bz2` (122.9 MB) | statically, built against the static CRT tauri-build links (libcmt + libvcruntime, dynamic UCRT): `teleflock.exe` still imports only system DLLs, no VC++ redistributable `[observed]` |
 | `aarch64-` / `x86_64-apple-darwin` | `osx-arm64-` / `osx-x64-static-lib.tar.bz2` (20.8 MB arm64) | statically, plus `libc++` and the CoreFoundation and Foundation frameworks (onnxruntime calls `CFString`, `CFTimeZone` and `NSLog`) |
 | `aarch64-unknown-linux-gnu` | `linux-aarch64-static-lib.tar.bz2` | pinned; no release builds it |
-| `aarch64-linux-android` | `android.tar.bz2` (shared libraries) | pinned, unused: the Android app keeps the system speech recognizer and tf-dictation is not in its dependency graph (`cargo tree`), so the APK is unchanged |
+| `aarch64-linux-android` | `android.tar.bz2` (45.3 MB; shared libraries for four ABIs) | not linked: the APK carries `libsherpa-onnx-c-api.so` (4.3 MB) and `libonnxruntime.so` (22.2 MB) for arm64-v8a, which the app opens at the first use (below) |
+
+- **Android** `[observed 2026-12-17]`. tf-dictation's build script gives the app's build script the
+  library directory and names (`DEP_TF_DICTATION_ENGINE_LIB_DIR`, `…_LIBS`), and `src-tauri/build.rs`
+  copies the two into `target/android-dictation/jniLibs/arm64-v8a/`, a `jniLibs` folder of the APK
+  (`gen/android/app/build.gradle.kts`; Gradle merges it after the Rust build). Both are pinned by
+  sha256 in `crates/tf-dictation/android-engine.sha256` (from the pinned archive): tf-dictation's
+  build script checks the cache's extracted copies at every run (`.complete` alone would vouch for
+  them), the app's checks the copies it packages, and `build-android.sh`, `release.sh` and
+  `android.yml` check the APK's (`sha256sum -c`). Nothing links them:
+  `libteleflock_lib.so`'s `NEEDED` stays `liblog libandroid libdl libm libc` (`llvm-readelf -d`), so
+  a phone where they can't load still starts the app. Their own `NEEDED`: the C API needs
+  `libandroid liblog libonnxruntime libm libdl libc`, onnxruntime `libdl liblog libm libc` (RUNPATH
+  `$ORIGIN`): libc++ is linked into each, so no `libc++_shared.so` ships. Every `LOAD` segment of both
+  has `p_align` 0x4000 (`llvm-readelf -lW`): fine on 16 KB-page phones (Android 15+). The C API is
+  built for API 21 (NDK r30), onnxruntime for API 27 (r27d; `.note.android.ident`) but asks libc
+  only for `LIBC` and `LIBC_N` symbols (API 24, `llvm-nm -D`), so minSdk 24 holds; a phone where they
+  don't load anyway gets the reason in Settings (architecture §6.16). The app's
+  microphone is Kotlin's `AudioRecord` (architecture §6.16), not cpal's AAudio, which would link
+  `libaaudio.so` (Android 8+). `scripts/build-android.sh` and `android.yml` refuse an APK without
+  the four libraries, with a library for another ABI, with engine libraries that aren't the pinned
+  build (`crates/tf-dictation/android-engine.sha256`), with an engine library or `libc++_shared`
+  among the app's `NEEDED`, or with a `LOAD` segment not 16 KB aligned; `scripts/release.sh` checks
+  the four libraries' presence, the ABI and the pinned hashes (no `NEEDED` or alignment check). APK size, same
+  tree: 69,321,061 B without the engine, 97,273,029 B with it (+28.0 MB: the two libraries 26.6 MB,
+  stored uncompressed for direct loading like every library of the APK; tf-dictation in
+  `libteleflock_lib.so` about 1.4 MB).
 
 - **Download and cache.** The build script fetches with `curl` (on the build host; Windows 10+ and
   macOS ship it) into `$TF_NATIVE_CACHE`, default `<repo>/target/native-cache` (1.4 GB here with
@@ -625,7 +651,8 @@ version, so a release then stops and a dry run warns.
 Measured on 15 cores (`[observed]`, 0.9.0, 2026-11-02, nothing else building): a full
 `release.sh --dry-run` took **12m37s**: frontend 0m47s and tf-hostd 4m35s side by side, then
 Windows 6m30s, Android (arm64) 5m19s and Linux 8m01s side by side (Linux includes the Arch package
-and its fresh-container check). The 0.8.1 release, built one platform after another with four
+and its fresh-container check). 0.10.0 adds Tailscale in TeleFlock (`libtf_tailnet.so`, 17.7 MB)
+and the speech engine (26.6 MB, §10.5) to the APK: 97.3 MB `[observed 2026-12-17]`. The 0.8.1 release, built one platform after another with four
 Android ABIs and the three tf-hostd triples in a row, took ≈ 39 min. A second run right after
 reused all three platforms: **2 s** (verification only). Packages: APK 43.6 MB (0.8.1, four ABIs:
 149.3 MB), Windows installer 42.5 MB, `.deb` 52.6 MB, AppImage 128.8 MB (0.8.1: 32.4 / 35.4 /
@@ -662,8 +689,11 @@ What it enforces before publishing:
   the public key in `tauri.conf.json` and is bound to `<ver>` (`scripts/verify-updater-sig.ts`:
   minisign Ed25519 over the BLAKE2b-512 prehash, the trusted comment's global signature, and its
   `version:` field, as the plugin checks them); the APK verifies with `apksigner`, has exactly
-  one signer, the release certificate `0cf2f823…097fd9` pinned as `APK_CERT_SHA256` (§6.2), and
-  holds `lib/arm64-v8a/libteleflock_lib.so` and no library for another ABI.
+  one signer, the release certificate `0cf2f823…097fd9` pinned as `APK_CERT_SHA256` (§6.2), holds
+  its four libraries for arm64-v8a (`libteleflock_lib.so`, `libtf_tailnet.so`,
+  `libsherpa-onnx-c-api.so`, `libonnxruntime.so`) and no library for another ABI, and its two
+  speech engine libraries match the pinned build (`crates/tf-dictation/android-engine.sha256`,
+  `sha256sum -c`; §10.5).
 
 macOS: the `v<ver>` tag (created by `gh release create` or pushed beforehand) starts `macos.yml`;
 its upload job waits for the release and attaches `TeleFlock_<ver>_universal.dmg` + `.sha256`

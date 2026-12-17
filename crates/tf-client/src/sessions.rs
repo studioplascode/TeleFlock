@@ -1440,6 +1440,7 @@ pub(crate) mod tests {
             error: None,
             artifact: None,
             user_run: None,
+            mcp: None,
         })
     }
 
@@ -1466,7 +1467,7 @@ pub(crate) mod tests {
             todos: vec![],
             subagents: vec![],
             files: vec![],
-            queue: QueueInfo { steering: vec![], follow_up: vec![] },
+            queue: QueueInfo { steering: vec![], follow_up: vec![], after_reload: None },
             tree: None,
             caps,
             started_at: None,

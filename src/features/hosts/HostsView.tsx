@@ -71,7 +71,7 @@ function Health({ hostId }: { hostId: string }) {
           <span className="kicker">Disk · load</span>
           <button
             type="button"
-            className="rounded-sm text-2xs font-bold text-accent-hi focus-ring hover:underline"
+            className="relative touch-hit-tight rounded-sm text-2xs font-bold text-accent-hi focus-ring hover:underline"
             title={VIEWS.cleanup.description}
             onClick={() => navigate({ name: "cleanup", hostId })}
           >

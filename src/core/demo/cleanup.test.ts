@@ -2,19 +2,26 @@ import { describe, expect, test } from "bun:test";
 import { expectOf } from "@/features/cleanup/background";
 import { bulkSet, classify } from "@/features/cleanup/classify";
 import { discardOf, expectForAll, planDeleteAll } from "@/features/cleanup/deleteAll";
+import { diskLevel, showDiskNotice } from "@/features/cleanup/disk";
 import { groupByAutomation, groupByOwner } from "@/features/cleanup/groups";
-import { DemoCleanup } from "./cleanup";
+import { NOTICE_FROM, biggestSet, defaultUnticked, plannedOf, pruneAllSet, pruneTargets, showsRebuildable } from "@/features/cleanup/rebuild";
+import { DemoCleanup, type DemoPruneKnob } from "./cleanup";
 import { ManualClock } from "./clock";
-import type { CleanupPlan, CleanupReport, CleanupStorage, CleanupWorktree, HostState } from "../gen";
+import type { CleanupPlan, CleanupPrunePlan, CleanupPruneStatus, CleanupReport, CleanupStorage, CleanupWorktree, HostHealth, HostState } from "../gen";
 import { REPOS, WORKTREES } from "./data";
 import { DemoEngine } from "./engine";
+import type { DemoDiskKnob } from "./host";
 
 const MIN = 60_000;
 
-function rig() {
+function rig(disk: DemoDiskKnob = null) {
   const clock = new ManualClock();
-  const engine = new DemoEngine({ mode: "backend", clock });
-  engine.subscribe(() => {});
+  const engine = new DemoEngine({ mode: "backend", clock, disk });
+  /** forge's health as its snapshot said it. */
+  let health: HostHealth | undefined;
+  engine.subscribe((e) => {
+    if (e.type === "hostSnapshot" && e.hostId === "forge") health = e.state.health;
+  });
   clock.advance(5000);
   /** A call that is given `ms` of demo time to answer. */
   const call = async <T,>(hostId: string, method: string, params: unknown = {}, ms = 400): Promise<T> => {
@@ -24,11 +31,38 @@ function rig() {
   };
   // Without `latest` (apps before 0.9.6) the seeded report, 12 minutes old, starts a scan.
   const scanned = () => call<CleanupReport>("forge", "cleanup.worktrees", { refresh: false, waitMs: 5000 }, 2500);
-  return { clock, call, scanned };
+  return { clock, call, scanned, health: () => health };
 }
 
 const all = (r: CleanupReport): CleanupWorktree[] => r.repos.flatMap((x) => x.worktrees);
 const at = (r: CleanupReport, path: string) => all(r).find((w) => w.path === path);
+
+/** forge's Cleanup host alone (no agents on its board), on a clock the test moves: what its prunes gave the disk, its restarts. */
+function alone(knob: DemoPruneKnob = null) {
+  const clock = new ManualClock();
+  let freed = 0;
+  let restarts = 0;
+  const host = new DemoCleanup({
+    supported: true,
+    clock,
+    state: () => ({ agents: [], workspaces: [] }) as never,
+    call: (m: string) => (m === "worktree.list" ? { worktrees: [] } : {}),
+    freed: (b) => (freed += b),
+    restarted: () => (restarts += 1),
+    prune: knob,
+  });
+  const call = <T,>(method: string, params: Record<string, unknown> = {}) => host.call(method, params) as T;
+  const row = (path: string) => at(call<CleanupReport>("cleanup.worktrees", { refresh: false, waitMs: 0, latest: true }), path);
+  /** Plans the worktrees and prunes every folder the preview ticks. */
+  const prune = (paths: string[]) => {
+    const plan = call<CleanupPrunePlan>("cleanup.prunePlan", { worktrees: paths.map((path) => ({ path })) });
+    return { plan, started: call<CleanupPruneStatus>("cleanup.prune", { worktrees: pruneTargets(plannedOf(plan, []), defaultUnticked(plan)), waitMs: 0 }) };
+  };
+  return { clock, call, row, prune, freed: () => freed, restarts: () => restarts };
+}
+
+const WS_V1 = `${WORKTREES}/teleflock/ws-reconnect-v1`;
+const DOCS = `${WORKTREES}/herdr-web/docs-typos`;
 
 describe("demo cleanup", () => {
   test("without `latest` a report over a minute old starts a scan that fills sizes and pull requests in, then answers at once", async () => {
@@ -261,6 +295,21 @@ describe("demo cleanup", () => {
     expect(() => old.call("cleanup.worktrees", {})).toThrow();
   });
 
+  test("forge has room on its disk and its rows still show what idle worktrees' build output holds; `?demo&disk=low` runs it low, so the board's notice offers to prune the biggest", async () => {
+    for (const disk of [null, "low"] as const) {
+      const r = rig(disk);
+      const h = r.health();
+      if (!h) throw new Error("forge sent no snapshot");
+      const level = diskLevel(h.diskFree, h.diskTotal);
+      expect(level).toBe(disk === "low" ? "low" : "ok");
+      expect(showDiskNotice(level, undefined, r.clock.now())).toBe(disk === "low");
+      const report = await r.call<CleanupReport>("forge", "cleanup.worktrees", { refresh: false, waitMs: 0, latest: true });
+      expect(all(report).some(showsRebuildable)).toBe(true);
+      expect(pruneAllSet(report).bytes).toBeGreaterThan(0);
+      expect(biggestSet(report).bytes).toBeGreaterThanOrEqual(NOTICE_FROM);
+    }
+  });
+
   test("automation worktrees group per automation; its Delete takes all but the held ones, its own worktree in use stays", async () => {
     const r = rig();
     const report = await r.call<CleanupReport>("forge", "cleanup.worktrees", { refresh: false, waitMs: 0, latest: true });
@@ -282,5 +331,105 @@ describe("demo cleanup", () => {
     const after = await r.call<CleanupReport>("forge", "cleanup.worktrees", { refresh: false, waitMs: 0, latest: true });
     const left = groupByAutomation(after, now, 14).find((g) => g.name === "Nightly dependency audit");
     expect(left?.items.map((p) => p.worktree.dirty)).toEqual([2]);
+  });
+
+  test("Stop: the folder being deleted stops there, set aside and listed; the ones not started stay; Remove what is left frees the rest", () => {
+    const h = alone();
+    const before = h.row(WS_V1);
+    const { plan } = h.prune([WS_V1]);
+    const target = plan.worktrees[0]?.folders[0];
+    if (target?.path !== "target") throw new Error("ws-reconnect-v1's biggest folder is its target/");
+    h.clock.advance(350);
+    const stopped = h.call<CleanupPruneStatus>("cleanup.pruneCancel", { waitMs: 3000 });
+    expect(stopped.run).toMatchObject({ stopped: true, finishedAt: h.clock.now() });
+    const folders = stopped.run?.worktrees[0]?.folders ?? [];
+    expect(folders.map((f) => f.state)).toEqual(["stopped", "kept"]);
+    expect(folders[1]?.note).toBe("not started: the prune was stopped");
+    // A third of its way through: about a third of it went.
+    const part = folders[0]?.freed ?? 0;
+    expect(part).toBeGreaterThan(target.bytes / 5);
+    expect(part).toBeLessThan(target.bytes / 2);
+    expect(stopped.leftovers).toEqual([
+      { worktree: WS_V1, path: "target", name: expect.stringContaining(".teleflock-pruning.target."), at: expect.any(Number), bytes: target.bytes - part, rebuild: "cargo build" },
+    ]);
+    // What went is free and target/'s name too (the row no longer offers it); what is left of it still takes its space.
+    expect(h.freed()).toBe(part);
+    expect(h.row(WS_V1)?.rebuildable?.folders.map((f) => f.path)).toEqual(["node_modules"]);
+    expect(h.row(WS_V1)?.size).toBe((before?.size ?? 0) - part);
+    // Nothing runs: a second Stop answers the status as it is.
+    expect(h.call<CleanupPruneStatus>("cleanup.pruneCancel", {}).run?.worktrees[0]?.folders.map((f) => f.state)).toEqual(["stopped", "kept"]);
+
+    const names = stopped.leftovers?.map((l) => l.name) ?? [];
+    const removing = h.call<CleanupPruneStatus>("cleanup.pruneLeftovers", { names, waitMs: 0 });
+    expect(removing.run).toMatchObject({ leftovers: true, worktrees: [{ path: WS_V1, folders: [{ path: "target", state: "waiting" }] }] });
+    expect(removing.run?.finishedAt).toBeUndefined();
+    expect(() => h.call("cleanup.pruneLeftovers", { names })).toThrow(/already pruning/);
+    h.clock.advance(5000);
+    const after = h.call<CleanupPruneStatus>("cleanup.pruneStatus", {});
+    expect(after.run?.finishedAt).toBeDefined();
+    expect(after.leftovers).toBeUndefined();
+    expect(h.freed()).toBe(target.bytes);
+    expect(h.row(WS_V1)?.size).toBe((before?.size ?? 0) - target.bytes);
+    expect(h.row(WS_V1)?.pruned?.folders).toEqual([expect.objectContaining({ path: "target", bytes: target.bytes, rebuild: "cargo build" })]);
+  });
+
+  test("`peek` answers the report as it is, however old: no scan starts, and a background pass runs on as one", () => {
+    const h = alone();
+    const t0 = h.clock.now();
+    // 12 minutes old: an ask without `latest` (apps before 0.9.6) starts a scan for that; `peek` never does.
+    const peeked = h.call<CleanupReport>("cleanup.worktrees", { refresh: false, waitMs: 5000, latest: false, peek: true });
+    expect(peeked).toMatchObject({ scanning: false, scannedAt: t0 - 12 * MIN });
+    expect(h.call<CleanupReport>("cleanup.worktrees", { refresh: false, waitMs: 0, latest: false, peek: true }).scanning).toBe(false);
+    expect(h.call<CleanupReport>("cleanup.worktrees", { refresh: false, waitMs: 0, latest: false }).scanning).toBe(true);
+
+    const b = alone();
+    b.clock.advance(18 * MIN - 600);
+    expect(b.call<CleanupReport>("cleanup.worktrees", { refresh: false, waitMs: 5000, latest: false, peek: true })).toMatchObject({ scanning: true, background: { running: true } });
+    b.clock.advance(1000);
+    expect(b.call<CleanupReport>("cleanup.worktrees", { refresh: false, waitMs: 0, latest: true }).stats).toMatchObject({ kind: "background", low: true });
+  });
+
+  test("`?demo&prune=restart`: tf-hostd restarts midway through the first prune; it answers no run then, the folder being deleted is set aside, the ones done stay pruned", () => {
+    const h = alone("restart");
+    const { plan } = h.prune([DOCS, WS_V1]);
+    const [modules, dist] = plan.worktrees[0]?.folders ?? [];
+    if (modules?.path !== "node_modules" || dist?.path !== "dist") throw new Error("docs-typos holds node_modules/ and dist/");
+    h.clock.advance(10_000);
+    expect(h.restarts()).toBe(1);
+    const status = h.call<CleanupPruneStatus>("cleanup.pruneStatus", {});
+    expect(status.run).toBeUndefined();
+    const pruned = h.row(DOCS)?.pruned?.folders ?? [];
+    // About what is left of it: what went of it is pruned.
+    expect(status.leftovers).toEqual([expect.objectContaining({ worktree: DOCS, path: "dist", bytes: dist.bytes - (pruned[1]?.bytes ?? 0) })]);
+    expect(pruned.map((f) => f.path)).toEqual(["node_modules", "dist"]);
+    expect(pruned[0]?.bytes).toBe(modules.bytes);
+    // Halfway through dist/: about half of it went.
+    expect(pruned[1]?.bytes).toBeGreaterThan(dist.bytes / 3);
+    expect(pruned[1]?.bytes).toBeLessThan((dist.bytes * 2) / 3);
+    expect(h.freed()).toBe(modules.bytes + (pruned[1]?.bytes ?? 0));
+    // ws-reconnect-v1 was never started: still all there. A prune runs again, to its end this time.
+    expect(h.row(WS_V1)?.pruned).toBeUndefined();
+    h.prune([WS_V1]);
+    h.clock.advance(10_000);
+    expect(h.restarts()).toBe(1);
+    expect(h.call<CleanupPruneStatus>("cleanup.pruneStatus", {}).run).toMatchObject({ finishedAt: expect.any(Number), worktrees: [{ path: WS_V1, state: "done" }] });
+  });
+
+  test("`?demo&prune=fail`: the first preview fails as a timeout, asked again it is answered", () => {
+    const h = alone("fail");
+    const ask = () => h.call<CleanupPrunePlan>("cleanup.prunePlan", { worktrees: [{ path: WS_V1 }] });
+    expect(ask).toThrow(/didn't answer/);
+    expect(ask().worktrees[0]?.folders.map((f) => f.path)).toEqual(["target", "node_modules"]);
+  });
+
+  test("a virtualenv made by hand is never counted as rebuildable; a plan lists it, and the preview leaves it unticked", () => {
+    const h = alone();
+    const path = `${WORKTREES}/infra/audit-iam`;
+    expect(h.row(path)?.rebuildable?.folders.map((f) => f.path)).toEqual([".turbo", "node_modules"]);
+    const plan = h.call<CleanupPrunePlan>("cleanup.prunePlan", { worktrees: [{ path }] });
+    const venv = plan.worktrees[0]?.folders.find((f) => f.path === ".venv");
+    expect(venv).toMatchObject({ noManifest: true, id: "demo:.venv" });
+    expect(venv?.rebuild).toBeUndefined();
+    expect(pruneTargets(plannedOf(plan, []), defaultUnticked(plan))[0]?.folders.map((f) => f.path)).toEqual([".turbo", "node_modules"]);
   });
 });

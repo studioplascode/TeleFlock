@@ -2385,6 +2385,7 @@ async fn start_fresh(
         role_models: own.role_models,
         fallback_chains: own.fallback_chains,
         auto_answer: crate::autoanswer::own(ctx, agent_id).or_else(|| e.auto_answer.clone()),
+        issues: Vec::new(),
     };
     let cwd = rec.cwd.clone().or_else(|| rec.workspace_cwd.clone()).ok_or_else(|| ApiError::new("not_found", format!("no folder is known for {}", rec.name)))?;
     // A chat (§3.31) starts again at its folder in the chats workspace (`start_agent` maps the
@@ -2423,6 +2424,9 @@ async fn start_fresh(
     // The card stays (and its claim is released): see above.
     drop(claim);
     let name = &rec.name;
+    // The issues the card's agent started from go on with the new one (a new omp session: no
+    // resume of it finds them).
+    crate::prfeedback::hand_over(ctx, agent_id, &new_id, name);
     info!(agent = %new_id, was = %agent_id, %name, prompts = e.prompts.len(), images = e.images.len(), "started again as a new agent (its first turn ended before omp saved the session)");
     let detail = if e.first_prompt().is_none() && e.images.is_empty() {
         "Its first turn ended before omp saved the session and no prompt was recorded; it starts again empty"
@@ -2503,6 +2507,7 @@ async fn full_launch(ctx: &Ctx, book: &Arc<Mutex<Book>>, a: &Agent) -> Result<Ag
         role_models: own.role_models,
         fallback_chains: own.fallback_chains,
         auto_answer: crate::autoanswer::own(ctx, &a.id).or(e.auto_answer.clone()),
+        issues: Vec::new(),
     };
     info!(agent = %a.id, "its omp runs without TeleFlock's launch; starting it again with it");
     let started = launch::restart_in_place(ctx, a, &file, spec, &args).await?;

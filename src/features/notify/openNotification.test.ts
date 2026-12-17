@@ -82,13 +82,14 @@ describe("a presented document's notification", () => {
     core.app = (() => Promise.resolve({})) as never;
     const artifact: PresentedArtifact = { title: "Q3 revenue report", kind: "html", name: "presented/q3-revenue-report-v2.html", url: "local://presented/q3-revenue-report-v2.html", slug: "q3-revenue-report", version: 2, size: 9, assets: 3 };
     try {
-      // Desktop, the session loaded: its card of the call says what the document is.
+      // Desktop, the session loaded: its card of the call says what the document is, and that the
+      // session's agent presented it (as the card's own Open says it, for its forms' answers).
       globalThis.window = { location: { hash: "" }, innerWidth: 1280 } as never;
       const card = { kind: "tool", id: "t:c1", at: 1, callId: "c1", tool: "present", title: "Q3 revenue report", args: {}, status: "ok", truncated: false, artifact };
       coreStore.setState({ sessions: { "forge::docs": { items: { "t:c1": card }, itemIds: ["t:c1"], hasMore: false } } as never });
       openNotification(presented(artifact.name));
       expect(getRoute()).toEqual({ name: "agent", hostId: "forge", agentId: "docs" });
-      expect(useUi.getState().split).toEqual({ kind: "artifact", key: "forge::docs", file: "local", name: artifact.name, as: "html", title: "Q3 revenue report", language: undefined });
+      expect(useUi.getState().split).toEqual({ kind: "artifact", key: "forge::docs", file: "local", name: artifact.name, as: "html", title: "Q3 revenue report", language: undefined, presenter: "main" });
       expect(useFullscreenDoc.getState().doc).toBeNull();
 
       // A phone, the session not loaded yet (a subagent presented it): full screen, by its name.

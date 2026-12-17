@@ -11,6 +11,10 @@ export type PrFeedbackRepoSet = { repo: string, forge?: Forge, on?: boolean, aut
  */
 maxRounds?: number, bots?: Array<string>, 
 /**
+ * Follow the issues its agents were started from.
+ */
+issues?: boolean, 
+/**
  * Forget the repository's settings.
  */
 remove?: boolean, };

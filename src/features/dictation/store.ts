@@ -11,7 +11,7 @@ import type { DictationEvent, DictationModel, DictationState } from "@/core/gen"
 interface DictationStore {
   /** null until known, and on a core without on-device dictation (see `missing`). */
   state: DictationState | null;
-  /** Why this app core has no on-device dictation: `unsupported` (the Android app, a build without the engine) or `unknown_method` (an app core from before 0.9.0). */
+  /** Why this app core has no on-device dictation: `unsupported` (a build without the engine) or `unknown_method` (an app core from before 0.9.0). The Android app has it; where it can't run, `state.supported` is false with the reason. */
   missing: { code: string; message: string } | null;
   /** Settings → Dictation was asked to come into view (a composer's "Open settings"); cleared once it did. */
   focus: boolean;

@@ -1,7 +1,24 @@
 import { afterEach, beforeEach, describe, expect, test } from "bun:test";
 import { apiError } from "@/core";
+import { ramblePrompt } from "@/core/ai";
 import type { Vocabulary as HostVocabulary } from "@/core/gen";
-import { biasingOf, buildVocabulary, FRESH_MS, hotwordsOf, identifiers, primeVocabulary, rememberTerms, recentTerms, setVocabIo, spokenWords, VOCABULARY_MAX, type VocabSources } from "./vocabulary";
+import { keepAsSaid, learnCorrections, saveWord, setWordsIo, WORDS_IN_VOCABULARY } from "./dictionary";
+import {
+  biasingOf,
+  buildVocabulary,
+  FRESH_MS,
+  hotwordsOf,
+  identifiers,
+  primeVocabulary,
+  rambleContext,
+  rememberTerms,
+  recentTerms,
+  setVocabIo,
+  spokenWords,
+  VOCABULARY_MAX,
+  type VocabSources,
+  wordsContext,
+} from "./vocabulary";
 
 const host: HostVocabulary = {
   files: [
@@ -12,6 +29,7 @@ const host: HostVocabulary = {
 };
 
 const sources = (over: Partial<VocabSources> = {}): VocabSources => ({
+  words: [],
   target: { name: "fix-auth", repo: "TeleFlock", branch: "fix/auth-login", cwd: "/w/TeleFlock-fix-auth" },
   host,
   recent: ["useRamblerDictation"],
@@ -79,6 +97,28 @@ describe("the flock vocabulary", () => {
     ]);
   });
 
+  test("the person's own words lead the vocabulary, the desktop engine's hotwords and Android's biasing strings", () => {
+    const words = ["Rambler", "tf-hostd", "fetchUserById", "@src/core/draftSlots.ts"];
+    const v = buildVocabulary(sources({ words }));
+    expect(v.terms.slice(0, 6).map((t) => [t.text, t.kind])).toEqual([
+      ["Rambler", "word"],
+      ["tf-hostd", "word"],
+      ["fetchUserById", "word"],
+      ["@src/core/draftSlots.ts", "word"],
+      ["fix-auth", "agent"],
+      ["TeleFlock", "repo"],
+    ]);
+    // Once each: the host's own copy of a word adds nothing.
+    expect(v.terms.filter((t) => t.text === "fetchUserById")).toHaveLength(1);
+    // A word that is a file reference goes by its file name, as files do.
+    expect(hotwordsOf(v).slice(0, 5)).toEqual(["Rambler", "tf-hostd", "fetchUserById", "draftSlots.ts", "fix-auth"]);
+    expect(biasingOf(v).slice(0, 5)).toEqual(["rambler", "tf hostd", "fetch user by id", "draft slots", "fix auth"]);
+    // However many words the person has, the flock keeps most of the list.
+    const many = buildVocabulary(sources({ words: Array.from({ length: WORDS_IN_VOCABULARY }, (_, i) => `myWord${i}`) }));
+    expect(many.terms.filter((t) => t.kind === "word")).toHaveLength(WORDS_IN_VOCABULARY);
+    expect(many.terms[WORDS_IN_VOCABULARY]?.text).toBe("fix-auth");
+  });
+
   test("Android's recognizer gets each term as the words someone says", () => {
     expect(spokenWords("fetchUserById")).toBe("fetch user by id");
     expect(spokenWords("RAMBLE_MAX")).toBe("RAMBLE MAX");
@@ -118,6 +158,12 @@ describe("identifiers in what someone wrote", () => {
     expect(identifiers("Please make the follow-up shorter, e.g. at 3.14 on 2026-12-16 (commit 1f2e3d4c5b, github.com).")).toEqual([]);
   });
 
+  test("a pasted run of dashes or dots is skipped in linear time (every send reads the prompt)", () => {
+    const t = performance.now();
+    expect(identifiers(`fix fetchUserById a${"-".repeat(100_000)}b and ${".".repeat(100_000)}x`)).toEqual(["fetchUserById"]);
+    expect(performance.now() - t).toBeLessThan(100);
+  });
+
   test("terms sent lately are remembered on this device, newest first, each once", () => {
     // bun has no localStorage: a small stand-in.
     const kept = new Map<string, string>();
@@ -131,6 +177,40 @@ describe("identifiers in what someone wrote", () => {
     } finally {
       delete g.localStorage;
     }
+  });
+});
+
+describe("Rambler and the person's own words", () => {
+  const stored = new Map<string, string>();
+  beforeEach(() => {
+    stored.clear();
+    let now = 1_000;
+    setWordsIo({ read: (k) => stored.get(k) ?? null, write: (k, v) => void stored.set(k, v), now: () => now++, demo: () => false });
+    setVocabIo({ words: async () => host, commands: async () => [], now: () => 1_000 });
+  });
+  afterEach(() => {
+    setWordsIo(null);
+    setVocabIo(null);
+  });
+
+  test("its context leads the names with them and tells their corrections and keeps, in a box with a target or without", async () => {
+    saveWord("Rambler", "Rambla");
+    saveWord("TeleFlock", "");
+    learnCorrections([{ heard: "tea of host", written: "tf-hostd" }]);
+    keepAsSaid("draft slots dot ts", "@src/core/draftSlots.ts");
+    const c = await rambleContext({ hostId: "h", cwd: "/w/TeleFlock" });
+    // The surest first (added by hand), the newest first among equals; the repository named the same is no second term.
+    expect(c.vocabulary?.terms?.slice(0, 4)).toEqual(["TeleFlock", "Rambler", "tf-hostd", "fetchUserById"]);
+    expect(c.words).toEqual({
+      corrections: [
+        { heard: "Rambla", written: "Rambler" },
+        { heard: "tea of host", written: "tf-hostd" },
+      ],
+      keeps: [{ said: "draft slots dot ts", not: "@src/core/draftSlots.ts" }],
+    });
+    expect(wordsContext()).toEqual({ vocabulary: { terms: ["TeleFlock", "Rambler", "tf-hostd"] }, words: c.words ?? {} });
+    const prompt = ramblePrompt({ ...c, transcript: "ask Rambla" });
+    expect(prompt).toContain("<corrections>\nRambla → Rambler\ntea of host → tf-hostd\ndraft slots dot ts: keep as said, not @src/core/draftSlots.ts\n</corrections>\n\n<transcript>");
   });
 });
 

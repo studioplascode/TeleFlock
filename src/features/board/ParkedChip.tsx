@@ -17,9 +17,10 @@ export function ParkedChip({ agentKey, className }: { agentKey: string; classNam
   if (parked?.ended) return <EndedChip agentKey={agentKey} ended={parked.ended} ar={agent?.autoResume} className={className} />;
   return (
     <Tooltip content={resuming ? "Resuming the session in a new pane…" : "Pane closed when it was marked done · resumes when you need it"}>
-      <span className={cn("inline-flex shrink-0 items-center gap-1 rounded-full bg-ink/6 px-1.5 py-px text-[9.5px] font-bold text-mute-2", className)}>
-        <MoonStar className="size-2.5" aria-hidden />
-        {resuming ? <Shimmer>resuming…</Shimmer> : "closed"}
+      {/* shrinks to its icon on a full row (a phone's card line): its words are in the tooltip */}
+      <span className={cn("inline-flex min-w-0 items-center gap-1 rounded-full bg-ink/6 px-1.5 py-px text-[9.5px] font-bold whitespace-nowrap text-mute-2", className)}>
+        <MoonStar className="size-2.5 shrink-0" aria-hidden />
+        {resuming ? <Shimmer className="truncate">resuming…</Shimmer> : <span className="truncate">closed</span>}
       </span>
     </Tooltip>
   );

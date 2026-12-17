@@ -3,7 +3,8 @@ import { CHATS_NEED_UPDATE, hostTakesChats, isChatRepo } from "@/core/chats";
 import type { BranchList, ConnStatus, HostProfile, HostState, Settings } from "@/core/gen";
 import { IMAGES_TOO_LARGE, imageChars, MAX_PROMPT_IMAGE_CHARS } from "@/core/clipboardImages";
 import { explainPick, type HostLoad, hostLoad, pickHost, type QuotaReading, rankHosts } from "@/core/workload";
-import { hostGroups, versionBelow } from "@/features/hosts/kinds";
+import { hostGroups, hostPreference } from "@/features/hosts/kinds";
+import { versionBelow } from "@/features/hosts/version";
 import { basename } from "@/features/workspace/shared/paths";
 import { ROLE_MODEL_MIN_HOSTD, roleOf } from "@/features/agentRoles/mainModel";
 import { autoTarget, findGroupRepo, groupHosts, groupOf, groupRepos } from "./auto";
@@ -13,11 +14,12 @@ import { type DispatchEntry, type DispatchOptions, dispatchTask, entryHost, entr
 import { branchNamesTaken, CHAT_CHOICE, recentRepos, threadBase } from "./thread";
 
 /*
- * One Dispatch send, outside any view: where the task goes (a single host, or the least busy host
- * of an Auto group that has the repo, or, for a chat (`CHAT_REPO`), that starts chats), whether that
- * host can take it, how it starts (the thread's launch mode: a new worktree, or in the folder
- * itself), and the `dispatchTask` call. The Dispatch composer and Quick capture
- * (`features/capture`) both send through `sendTask`.
+ * One Dispatch send, outside any view: where the task goes (a single host, or the host of an Auto
+ * group that has the repo, or, for a chat (`CHAT_REPO`), that starts chats, picked by load and the
+ * hosts' Auto preferences, Manual-only hosts left out), whether that host can take it, how it
+ * starts (the thread's launch mode: a new worktree, or in the folder itself), and the
+ * `dispatchTask` call. The Dispatch composer and Quick capture (`features/capture`) both send
+ * through `sendTask`.
  */
 
 /** Image prompts need hostd 0.5 (older daemons ignore `agent.images`). */
@@ -111,29 +113,82 @@ export function dispatchBranches(threads: Readonly<Record<string, DispatchEntry[
   return out;
 }
 
-/** Current load of `ids` (Auto): health, agents, the dispatches on their way to each, and its quota for the chosen model. */
-export function loadsOf(
-  ids: readonly string[],
-  states: Readonly<Record<string, HostState>>,
-  status: Readonly<Record<string, ConnStatus>>,
-  threads: Readonly<Record<string, DispatchEntry[]>>,
-  quotas?: Readonly<Record<string, QuotaReading | null | undefined>>,
-): HostLoad[] {
+/** Current load of `ids` (Auto): health, agents, the dispatches on their way to each (`threads`), its quota for the chosen model and its Auto preference. */
+export function loadsOf(ids: readonly string[], w: Pick<DispatchWorld, "profiles" | "states" | "status" | "quotas">, threads: Readonly<Record<string, DispatchEntry[]>>): HostLoad[] {
   const running = new Set<string>();
-  for (const h of ids) for (const a of states[h]?.agents ?? []) if (a.column === "running") running.add(a.id);
+  for (const h of ids) for (const a of w.states[h]?.agents ?? []) if (a.column === "running") running.add(a.id);
   const pending = pendingByHost(threads, running, Date.now());
   return ids.map((h) => {
-    const agents = states[h]?.agents ?? [];
+    const agents = w.states[h]?.agents ?? [];
     return hostLoad({
       hostId: h,
-      online: status[h]?.phase === "online",
-      health: states[h]?.health,
+      online: w.status[h]?.phase === "online",
+      health: w.states[h]?.health,
       running: agents.filter((a) => a.column === "running").length,
       needs: agents.filter((a) => a.column === "needs").length,
       pending: pending[h] ?? 0,
-      quota: quotas?.[h],
+      quota: w.quotas?.[h],
+      preference: hostPreference(w.profiles.find((p) => p.id === h)),
     });
   });
+}
+
+/** The host is Manual only (`HostProfile.preference`): Auto never sends it a task, though it stays a host to pick by hand. */
+export function manualOnly(profiles: readonly HostProfile[], hostId: string): boolean {
+  return hostPreference(profiles.find((p) => p.id === hostId)) === "manualOnly";
+}
+
+/** What a send's toast or the composer says when Auto can't send. */
+export interface AutoRefusal {
+  title: string;
+  description?: string;
+  /** The description says what to do about Manual-only hosts (pick one by hand…): Dispatch shows it where its hint goes. */
+  manual?: true;
+}
+
+/** No host of `group` has the repository (any more). */
+function noHostHas(group: string, repoName: string): AutoRefusal {
+  return { title: `No host of ${group} has ${repoName} now`, description: "Pick another repository, or a single host to browse for it." };
+}
+
+/** Every host of `group` that could take the task (`hosts`: names; `need`: "with app") is Manual only. */
+function allManual(group: string, need: string, hosts: readonly string[]): AutoRefusal {
+  const one = hosts.length === 1;
+  return {
+    title: one ? `${group}'s only host ${need} is Manual only` : `Every host of ${group} ${need} is Manual only`,
+    description: `Auto never picks ${hosts.join(", ")}. Pick ${one ? "it" : "one"} by hand in the host menu, or change ${one ? "its" : "their"} Auto preference in Hosts.`,
+    manual: true,
+  };
+}
+
+/** None of Auto's hosts (`offline`: names) is online; the online Manual-only ones that could take the task (`manual`) a person may pick. */
+function noneOnline(title: string, offline: readonly string[], manual: readonly string[]): AutoRefusal {
+  if (!manual.length) return { title, description: offline.join(", ") };
+  const one = manual.length === 1;
+  return { title, description: `${offline.join(", ")} (offline). ${manual.join(", ")} ${one ? "is" : "are"} online but Manual only: pick ${one ? "it" : "one"} by hand in the host menu.`, manual: true };
+}
+
+/**
+ * Why Auto can't send to `group`'s `repo` (a chat: `CHAT_REPO`) now, before what a task needs of a
+ * daemon (images, commands; the send says that): no host of the group starts chats or has the
+ * repository, every one that has it is Manual only, or none of the others is online. Null: it can.
+ * The Dispatch composer and Quick capture say it before a send; `planSend` refuses in the same words.
+ */
+export function autoRefusal(w: Pick<DispatchWorld, "profiles" | "status" | "states" | "dispatch">, group: string, repo: string): AutoRefusal | null {
+  const chat = isChatRepo(repo);
+  const refused = chat ? chatRefusal(w, autoTarget(group)) : null;
+  if (refused) return refused;
+  const auto = autoRepoOf(w, group, repo);
+  const repoName = auto?.name ?? basename(repo);
+  if (!auto?.candidates.length) return noHostHas(group, repoName);
+  const need = chat ? "that starts chats" : `with ${repoName}`;
+  const nameOf = (id: string) => hostName(w.profiles, id);
+  const online = (h: string) => w.status[h]?.phase === "online";
+  const pickable = auto.candidates.filter((h) => !manualOnly(w.profiles, h));
+  if (!pickable.length) return allManual(group, need, auto.candidates.map(nameOf));
+  if (pickable.some(online)) return null;
+  const manual = auto.candidates.filter((h) => !pickable.includes(h) && online(h));
+  return noneOnline(`No host of ${group} ${need} is online`, pickable.map(nameOf), manual.map(nameOf));
 }
 
 /** The host's daemon is known to be `min` or newer (the demo host always is). */
@@ -239,7 +294,7 @@ export interface SendRequest {
 
 export type SendPlan =
   | { ok: true; hostId: string; args: Parameters<typeof dispatchTask>[0] }
-  | { ok: false; title: string; description?: string };
+  | ({ ok: false } & AutoRefusal);
 
 /** Something a send needs of the daemon of the host it goes to, in the words its refusal uses. */
 interface SendNeed {
@@ -265,7 +320,8 @@ function sendNeeds(w: DispatchWorld, req: SendRequest): SendNeed[] {
   }
   if (req.command) {
     out.push({ has: (h) => takesCommands(w, h), can: "run commands in new agents", does: "runs commands", noun: "commands", lead: "That needs", min: COMMANDS_MIN_HOSTD, instead: "start the message with a space to send it as text" });
-  } else if (req.options.goal) {
+  } else if (req.options.goal && !req.issues?.length) {
+    // A task on issues starts no goal (`dispatchTask`).
     out.push({ has: (h) => takesCommands(w, h), can: "start agents in goal mode", does: "starts goal mode", noun: "goals", lead: "Goal mode needs", min: COMMANDS_MIN_HOSTD, instead: "turn Goal mode off" });
   }
   const role = roleOf(req.options.model);
@@ -300,25 +356,28 @@ export function planSend(w: DispatchWorld, req: SendRequest): SendPlan {
   if (group) {
     const auto = autoRepoOf(w, group, repo);
     const repoName = auto?.name ?? basename(repo);
-    if (!auto || !auto.candidates.length) {
-      return { ok: false, title: `No host of ${group} has ${repoName}`, description: "Pick another repository, or a single host to browse for it." };
-    }
+    if (!auto?.candidates.length) return { ok: false, ...noHostHas(group, repoName) };
     // What the task needs of a host, in words.
     const need = chat ? "that starts chats" : `with ${repoName}`;
-    const able = auto.candidates.filter((h) => needs.every((n) => n.has(h)));
+    // Auto never picks a Manual-only host.
+    const pickable = auto.candidates.filter((h) => !manualOnly(w.profiles, h));
+    if (!pickable.length) return { ok: false, ...allManual(group, need, auto.candidates.map(nameOf)) };
+    const able = pickable.filter((h) => needs.every((n) => n.has(h)));
     if (!able.length) {
-      const hosts = auto.candidates.map(nameOf).join(", ");
+      const hosts = pickable.map(nameOf).join(", ");
       // The requirement no host of the group meets, else the first one.
-      const n = needs.find((x) => !auto.candidates.some((h) => x.has(h))) ?? (needs[0] as SendNeed);
+      const n = needs.find((x) => !pickable.some((h) => x.has(h))) ?? (needs[0] as SendNeed);
       return { ok: false, title: `No host of ${group} ${need} can ${n.can} yet`, description: `${n.lead} TeleFlock host daemon ${n.min} or newer on ${hosts}: update one from Hosts, or ${n.instead}.` };
     }
     // Fresh numbers: the dispatches just sent count against their host right away.
-    const ranked = rankHosts(loadsOf(able, w.states, w.status, w.dispatch.threads, w.quotas));
+    const ranked = rankHosts(loadsOf(able, w, w.dispatch.threads));
     const pick = pickHost(ranked);
     if (!pick) {
-      const can = needs.find((n) => auto.candidates.some((h) => !n.has(h)))?.does ?? "";
-      const too = able.length < auto.candidates.length ? (chat ? ` and ${can}` : ` that ${can}`) : "";
-      return { ok: false, title: `No host of ${group} ${need}${too} is online`, description: able.map(nameOf).join(", ") };
+      const can = needs.find((n) => pickable.some((h) => !n.has(h)))?.does ?? "";
+      const too = able.length < pickable.length ? (chat ? ` and ${can}` : ` that ${can}`) : "";
+      // A person may still pick a Manual-only host that is online and could take the task.
+      const manual = auto.candidates.filter((h) => !pickable.includes(h) && w.status[h]?.phase === "online" && needs.every((n) => n.has(h)));
+      return { ok: false, ...noneOnline(`No host of ${group} ${need}${too} is online`, able.map(nameOf), manual.map(nameOf)) };
     }
     to = pick.hostId;
     root = auto.roots[pick.hostId] ?? repo;

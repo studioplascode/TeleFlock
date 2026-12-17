@@ -1,7 +1,7 @@
-import { AtSign, Check, ChevronDown, Copy, Download, ExternalLink, FolderInput, MoreHorizontal } from "lucide-react";
-import { type ReactNode, useEffect, useRef, useState } from "react";
+import { AtSign, Check, ChevronDown, Copy, Download, ExternalLink, FileCode2, FolderInput, MoreHorizontal } from "lucide-react";
+import { type ReactNode, useEffect, useMemo, useRef, useState } from "react";
 import { getTranscript, type SplitState, toApiError, useSession } from "@/core";
-import type { ArtifactFile, PresentKind } from "@/core/gen";
+import type { ArtifactFile, PresentedArtifact, PresentKind } from "@/core/gen";
 import {
   cn,
   DropdownMenu,
@@ -28,8 +28,9 @@ import { copyText, formatBytes, mentionArtifact, refreshArtifacts, useArtifactLi
 import { ArtifactBody, type FileActions, KIND_ICON, KIND_TONE } from "./ArtifactView";
 import { KIND_LABEL, mimeFor, presentedName, presentedVersions } from "./kinds";
 import { type DocRef, docFileName, docKind, type LoadedDoc, opensAsIs, otherVersion, type ReadProgress, readFile, shownAsFile, useLoadedDoc } from "./load";
+import type { FormTarget } from "./formSend";
 import { canOpenInBrowser, openInBrowser } from "./native";
-import { imageDocument, standaloneDocument } from "./sandbox";
+import { imageDocument, pageMarkup, savedDocument } from "./sandbox";
 import { closeFullscreen, docOf, showFullscreen, switchDoc, useFullscreenDoc } from "./viewer";
 
 function KindTile({ kind }: { kind: PresentKind }) {
@@ -90,9 +91,9 @@ function Versions({ doc, files, from }: { doc: DocRef; files: readonly ArtifactF
   );
 }
 
-/** The path the agent presented snapshot `name` from, when the session's loaded rows hold its card. */
-function presentedSource(agentKey: string, name: string): string | undefined {
-  for (const item of getTranscript(agentKey).items) if (item.kind === "tool" && item.artifact?.name === name) return item.artifact.source;
+/** The card of snapshot `name`, when the session's loaded rows hold it (the session's agent presented it then). */
+function presentedRow(agentKey: string, name: string): PresentedArtifact | undefined {
+  for (const item of getTranscript(agentKey).items) if (item.kind === "tool" && item.artifact?.name === name) return item.artifact;
   return undefined;
 }
 
@@ -132,27 +133,32 @@ interface DocActions {
   opens: boolean;
   save: () => void;
   open: () => void;
+  /** A page: Open with scripts (its scripts run in the user's browser, outside TeleFlock's sandbox). */
+  openScripted?: () => void;
   /** Shown as a file: its card's actions. */
   file?: FileActions;
 }
 
 /**
  * Save writes the document under the name `docFileName` gives it: a page as its copy with the
- * policy first, a file's or a medium's bytes (a file shown as one is read for it, in ranges),
- * everything else its text; Open in browser the same, a drawing or diagram as a page that shows
- * it as an image, a file handed over only as a type that opens as it is.
+ * policy first and none of its scripts (`savedDocument`), a file's or a medium's bytes (a file shown
+ * as one is read for it, in ranges), everything else its text; Open in browser the same, a drawing
+ * or diagram as a page that shows it as an image, a file handed over only as a type that opens as
+ * it is. Open with scripts writes a page's copy with its scripts.
  */
 function useDocActions(doc: DocRef, loaded: LoadedDoc | undefined, kind: PresentKind, title: string, review: string | undefined): DocActions {
   const theme = useThemeVersion();
   const fileBytes = useFileBytes(doc);
   const asFile = loaded !== undefined && shownAsFile(loaded);
-  const source = asFile && doc.kind === "local" ? presentedSource(doc.agentKey, doc.name) : undefined;
+  const source = asFile && doc.kind === "local" ? presentedRow(doc.agentKey, doc.name)?.source : undefined;
   const as: PresentKind = asFile ? "file" : kind;
   const saveName = docFileName(doc, as, "save", source);
   const openName = docFileName(doc, as, "open", source);
   const text = review ?? loaded?.text;
-  // A page never leaves the viewer without its policy.
-  const body = kind === "html" ? (text != null ? (loaded?.standalone ?? standaloneDocument(text, new Map())) : undefined) : text;
+  // A page never leaves the viewer without its policy and its sandboxed frames, nor with its scripts unless asked.
+  const markup = loaded?.markup;
+  const page = kind === "html" && text != null ? (markup ?? pageMarkup(text, new Map())) : undefined;
+  const body = useMemo(() => (page !== undefined ? savedDocument(page, title) : kind === "html" ? undefined : text), [page, kind, text, title]);
   const size = loaded?.content.size ?? 0;
   const blocked = !asFile
     ? undefined
@@ -191,12 +197,14 @@ function useDocActions(doc: DocRef, loaded: LoadedDoc | undefined, kind: Present
       })
       .catch(failed("save"));
   const open = () => void browserData().then((data) => data && openInBrowser(openName, data)).catch(failed("open"));
+  const openScripted = opens && !asFile && page !== undefined ? () => void openInBrowser(openName, { text: savedDocument(page, title, true) }).catch(failed("open")) : undefined;
   return {
     saveName,
     saves,
     opens,
     save,
     open,
+    openScripted,
     file: asFile ? { name: saveName, source, save: saves ? save : undefined, open: opens ? open : undefined, blocked, reading: fileBytes.reading } : undefined,
   };
 }
@@ -227,6 +235,14 @@ function Actions({ doc, loaded, kind, title, review, actions, onLeave }: { doc: 
         {actions.opens && (
           <DropdownMenuItem icon={<ExternalLink />} onSelect={actions.open}>
             Open in browser
+          </DropdownMenuItem>
+        )}
+        {actions.openScripted && (
+          <DropdownMenuItem icon={<FileCode2 />} onSelect={actions.openScripted} className="h-auto min-h-9 py-1.5">
+            <span className="block truncate">Open with scripts</span>
+            <span className="block max-w-64 text-[11px] leading-snug font-medium whitespace-normal text-mute-2">
+              Its scripts run in your browser, where they can send what you type into it.
+            </span>
           </DropdownMenuItem>
         )}
         {(path || url) && <DropdownMenuSeparator />}
@@ -266,6 +282,16 @@ function usePane(doc: DocRef, from: "split" | "full", onLeave?: () => void): { i
   const title = doc.title || plan?.title || listed?.title || base || "Plan";
   const review = doc.kind === "review" ? (plan?.content ?? "") : undefined;
   const actions = useDocActions(doc, state.doc, kind, title, review);
+  // A page's forms answer to the session's main agent, naming the page and who presented it: as
+  // the document was opened, else its card in the session's rows (the agent's own), else not known
+  // (from the artifacts list, a subagent's document).
+  const version = presentedName(doc.name)?.version;
+  const forms = useMemo((): FormTarget | undefined => {
+    if (doc.kind !== "local" || kind !== "html") return undefined;
+    const row = doc.presenter ? undefined : presentedRow(doc.agentKey, doc.name);
+    const presenter = doc.presenter ?? (row ? (row.presenter ?? "main") : "unknown");
+    return { agentKey: doc.agentKey, document: doc.name, title, version, presenter, by: doc.by ?? row?.by };
+  }, [doc.kind, doc.agentKey, doc.name, doc.presenter, doc.by, kind, title, version]);
   return {
     icon: <KindTile kind={actions.file ? "file" : kind} />,
     title,
@@ -275,7 +301,7 @@ function usePane(doc: DocRef, from: "split" | "full", onLeave?: () => void): { i
         <Actions doc={doc} loaded={state.doc} kind={kind} title={title} review={review} actions={actions} onLeave={onLeave} />
       </>
     ),
-    body: <ArtifactBody title={title} kind={kind} state={state} review={doc.kind === "review" && !plan ? "_This plan review was answered._" : review} file={actions.file} />,
+    body: <ArtifactBody title={title} kind={kind} state={state} review={doc.kind === "review" && !plan ? "_This plan review was answered._" : review} file={actions.file} forms={forms} />,
   };
 }
 

@@ -437,13 +437,14 @@ impl OmpSession {
         self.lock().replica.is_streaming()
     }
 
-    /// Replaces the bridge overlay (its `data_plane`, `agent_chat` and `secrets` stay the
-    /// session's); subscribers get a `meta` event when it changed.
+    /// Replaces the bridge overlay (its `data_plane`, `agent_chat`, `secrets` and `after_reload`
+    /// stay the session's); subscribers get a `meta` event when it changed.
     pub fn set_overlay(self: &Arc<Self>, mut overlay: MetaOverlay) {
         let mut st = self.lock();
         overlay.data_plane = st.overlay.data_plane;
         overlay.agent_chat = st.overlay.agent_chat.clone();
         overlay.secrets = st.overlay.secrets;
+        overlay.after_reload = st.overlay.after_reload.clone();
         if st.overlay == overlay {
             return;
         }
@@ -459,6 +460,17 @@ impl OmpSession {
             return;
         }
         st.overlay.agent_chat = Some(info);
+        emit_meta(self, &mut st);
+    }
+
+    /// The messages an MCP reload holds for the session (`QueueInfo::after_reload`,
+    /// `ops::mcp::reload`); subscribers get a `meta` event when they changed.
+    pub fn set_after_reload(self: &Arc<Self>, texts: Vec<String>) {
+        let mut st = self.lock();
+        if st.overlay.after_reload == texts {
+            return;
+        }
+        st.overlay.after_reload = texts;
         emit_meta(self, &mut st);
     }
 
@@ -820,6 +832,9 @@ pub struct MetaOverlay {
     /// How many secrets the session has (`crate::secrets`). Kept by the session itself, not by
     /// [`OmpSession::set_overlay`].
     pub secrets: Option<u32>,
+    /// The messages an MCP reload holds for the session (`ops::mcp::reload`), oldest first. Kept
+    /// by the session itself, not by [`OmpSession::set_overlay`].
+    pub after_reload: Vec<String>,
 }
 
 impl MetaOverlay {
@@ -848,6 +863,9 @@ impl MetaOverlay {
         }
         if let Some(v) = &self.queue {
             meta.queue = queue_with(v, &meta.queue);
+        }
+        if !self.after_reload.is_empty() {
+            meta.queue.after_reload = Some(self.after_reload.clone());
         }
         if let Some(g) = &self.goal {
             meta.goal = g.clone();
@@ -878,9 +896,15 @@ impl MetaOverlay {
             },
             context: self.context.clone().or_else(|| meta.context.clone()),
             cost: meta.cost.clone(),
-            queue: match &self.queue {
-                Some(v) => queue_with(v, &meta.queue),
-                None => meta.queue.clone(),
+            queue: {
+                let mut q = match &self.queue {
+                    Some(v) => queue_with(v, &meta.queue),
+                    None => meta.queue.clone(),
+                };
+                if !self.after_reload.is_empty() {
+                    q.after_reload = Some(self.after_reload.clone());
+                }
+                q
             },
             started_at: meta.started_at,
             todos: build::todo_summary(&meta.todos),

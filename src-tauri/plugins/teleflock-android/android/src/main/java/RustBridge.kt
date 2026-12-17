@@ -24,6 +24,8 @@ object RustBridge {
     @JvmStatic private external fun onAppForeground(foreground: Boolean): Boolean
     @JvmStatic private external fun onAppClosed(): Boolean
     @JvmStatic private external fun onKeepPosted(on: Boolean): Boolean
+    @JvmStatic private external fun onMicAudio(id: Long, data: ShortArray, len: Int, rate: Int)
+    @JvmStatic private external fun onMicEnded(id: Long, error: String?)
 
     /** Main thread only. */
     private var registered = false
@@ -64,6 +66,26 @@ object RustBridge {
         ActionOutcome.of(onNotificationAction(json, waitMs))
     } catch (_: UnsatisfiedLinkError) {
         ActionOutcome.NOT_READY
+    }
+
+    /**
+     * The first [len] samples of [data] from [Microphone]'s capture [id] (mono 16-bit PCM at
+     * [rate] Hz), on its reader thread. Captures only run while the library is loaded (Rust
+     * starts them).
+     */
+    internal fun micAudio(id: Long, data: ShortArray, len: Int, rate: Int) {
+        try {
+            onMicAudio(id, data, len, rate)
+        } catch (_: UnsatisfiedLinkError) {
+        }
+    }
+
+    /** [Microphone]'s capture [id] ended; [error]: why, when the recorder failed. */
+    internal fun micEnded(id: Long, error: String?) {
+        try {
+            onMicEnded(id, error)
+        } catch (_: UnsatisfiedLinkError) {
+        }
     }
 
     /** Best effort: a cold process has no app state to mark read. */
@@ -124,14 +146,22 @@ object RustBridge {
      * `MainActivity.onResume` (Tauri's own resume event never fires on Android). [needsWindow]:
      * the activity has no WebView. false = the core is not up (cold start: Tauri makes the window).
      */
-    fun activityResumed(needsWindow: Boolean): Boolean = try {
-        onActivityResumed(needsWindow)
-    } catch (_: UnsatisfiedLinkError) {
-        false
+    fun activityResumed(needsWindow: Boolean): Boolean {
+        // The speech engine's microphone records only while this activity is in front.
+        Microphone.resumed()
+        return try {
+            onActivityResumed(needsWindow)
+        } catch (_: UnsatisfiedLinkError) {
+            false
+        }
     }
 
-    /** `MainActivity.onPause`: the activity left the front (Rust defers the update installer prompt). */
+    /**
+     * `MainActivity.onPause`: the activity left the front (Rust defers the update installer prompt);
+     * the speech engine's microphone stops, and no capture starts until it is back.
+     */
     fun activityPaused() {
+        Microphone.paused()
         try {
             onActivityPaused()
         } catch (_: UnsatisfiedLinkError) {

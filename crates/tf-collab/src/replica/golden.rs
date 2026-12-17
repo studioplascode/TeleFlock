@@ -1339,8 +1339,8 @@ fn queued_prompts_until_they_land() {
 
 #[test]
 fn merge_queue_dedupes_bridge_chips() {
-    let bridge = QueueInfo { steering: vec!["a ↵ b".into()], follow_up: vec!["later".into()] };
-    let sent = QueueInfo { steering: vec!["a\nb".into(), "new".into()], follow_up: vec!["later".into(), "later".into()] };
+    let bridge = QueueInfo { steering: vec!["a ↵ b".into()], follow_up: vec!["later".into()], after_reload: None };
+    let sent = QueueInfo { steering: vec!["a\nb".into(), "new".into()], follow_up: vec!["later".into(), "later".into()], after_reload: None };
     let m = super::merge_queue(&bridge, &sent);
     assert_eq!(m.steering, vec!["a ↵ b".to_string(), "new".into()]);
     assert_eq!(m.follow_up, vec!["later".to_string(), "later".into()]);

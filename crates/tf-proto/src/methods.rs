@@ -22,7 +22,8 @@ use crate::replies::{FollowUpsDoneParams, RepliesInfo, RepliesSetParams};
 use crate::autoresume::{AutoResumeConfig, AutoResumeSetParams, RefusalFallback, RefusalFallbackSetParams, RefusalRetryParams, RetryParams, RetryResult, UseAccountParams};
 use crate::chats::{ChatDeleteParams, ChatDeletion, ChatFolders};
 use crate::cleanup::{
-    CleanupPlan, CleanupPlanParams, CleanupRemoveParams, CleanupReport, CleanupScanParams, CleanupStorage, CleanupStorageParams, CleanupStorageRunParams,
+    CleanupPlan, CleanupPlanParams, CleanupPruneLeftoversParams, CleanupPruneParams, CleanupPrunePlan, CleanupPrunePlanParams, CleanupPruneStatus,
+    CleanupPruneStatusParams, CleanupRemoveParams, CleanupReport, CleanupScanParams, CleanupStorage, CleanupStorageParams, CleanupStorageRunParams,
     IdleShells, IdleShellsCloseParams, IdleShellsCloseResult, IdleShellsSetParams,
 };
 use crate::close::{CloseParams, CloseResult};
@@ -37,7 +38,7 @@ use crate::jobs::{JobCancelParams, JobsListParams, JobsView, Service, ServiceLis
 use crate::hostsync::{SyncApplied, SyncApplyParams, SyncKey, SyncPlan, SyncPlanParams, SyncProfile, SyncSealParams, SyncSealed};
 use crate::mcp::{
     McpCatalog, McpCatalogParams, McpChanged, McpEnableParams, McpList, McpListParams, McpReload, McpReloadParams, McpSaveParams, McpServerRef,
-    McpTestParams, McpTestResult,
+    McpSessionReload, McpSessionReloadParams, McpTestParams, McpTestResult,
 };
 use crate::plugins::{
     MarketplaceAddParams, MarketplaceRefParams, PluginCatalog, PluginDiscoverParams, PluginEnableParams, PluginInstallParams, PluginList,
@@ -68,7 +69,7 @@ use crate::recording::{
     RecordingReadParams, RecordingRef, RecordingReleaseParams, RecordingRenderParams, RecordingStartParams, RecordingUpdateParams,
 };
 use crate::recommend::{OmpRecommendRef, OmpRecommendations};
-use crate::refs::{ForgeIssue, ForgeIssueParams, ForgeItemsParams, ForgeItemsResult, ForgeRefsParams, ForgeRefsResult};
+use crate::refs::{AgentIssue, ForgeIssue, ForgeIssueParams, ForgeItemsParams, ForgeItemsResult, ForgeRefsParams, ForgeRefsResult};
 use crate::prfeedback::{
     PrFeedbackConfig, PrFeedbackConfigSetParams, PrFeedbackEdited, PrFeedbackItemsParams, PrFeedbackPauseParams, PrFeedbackSendParams,
     PrFeedbackSendResult,
@@ -80,6 +81,7 @@ use crate::pulls::{
 use crate::radar::{RadarIgnoreParams, RadarIndex, RadarSettingsParams};
 use crate::rules::{RuleBuiltinParams, RuleEnableParams, RuleList, RuleRemoveParams, RuleSaveParams, RulesChanged, RulesListParams};
 use crate::secrets::{SecretList, SecretRef, SecretSendParams, SecretSent};
+use crate::suggest::{SuggestPeekParams, SuggestWorkParams, WorkSuggestions};
 use crate::{Empty, Millis};
 
 macro_rules! methods {
@@ -348,6 +350,16 @@ wire_struct! {
 wire_struct! { pub struct CommandList { pub commands: Vec<CommandInfo> } }
 
 wire_struct! {
+    pub struct DequeueParams {
+        pub agent_id: String,
+        /// Pull back only a message tf-hostd holds for the session's MCP reload
+        /// (`QueueInfo::after_reload`), never one of omp's queue: `text` is absent when none
+        /// waits any more (hosts ≥ 0.10.0; older ones have none).
+        pub after_reload: Option<bool>,
+    }
+}
+
+wire_struct! {
     pub struct Dequeued {
         /// The message pulled back out of the queue (last steering, else last follow-up);
         /// none when the queue was empty.
@@ -496,6 +508,11 @@ wire_struct! {
         /// option(s) after the wait. Absent: the host default; `enabled: false`: never, whatever
         /// the host default says.
         pub auto_answer: Option<AutoAnswer>,
+        /// The issues it starts from (hosts ≥ 0.10.0; older ones ignore the field): kept with the
+        /// agent, and PR feedback (§3.46) brings it their later comments.
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        #[ts(as = "Option<Vec<AgentIssue>>", optional)]
+        pub issues: Vec<AgentIssue>,
     }
 }
 
@@ -1408,7 +1425,13 @@ wire_struct! {
     /// `omp.settingValues`: current global values of a few omp settings (at most 64 keys), cheaper
     /// than the whole schema in `omp.settings`: what the app needs to behave like omp's own TUI
     /// (e.g. `paste.largeMenuThreshold`).
-    pub struct OmpSettingValuesParams { pub keys: Vec<String> }
+    pub struct OmpSettingValuesParams {
+        pub keys: Vec<String>,
+        /// A project folder on the host (hosts ≥ 0.10.0): the values a session started there sees,
+        /// its project's `.omp/config.yml` / `.omp/settings.json` over the global config. Absent:
+        /// the global values (older hosts answer those whatever is sent).
+        pub cwd: Option<String>,
+    }
 }
 
 wire_struct! {
@@ -2070,7 +2093,7 @@ methods!(HostMethod, "HostMethods", {
     "agent.slash" => AgentSlash(SlashParams) -> Empty;
     "agent.shell" => AgentShell(ShellParams) -> ShellResult;
     "agent.commands" => AgentCommands(AgentRef) -> CommandList;
-    "agent.dequeue" => AgentDequeue(AgentRef) -> Dequeued;
+    "agent.dequeue" => AgentDequeue(DequeueParams) -> Dequeued;
     "agent.keys" => AgentKeys(KeysParams) -> Empty;
     "agent.subagent" => AgentSubagent(SubagentCmdParams) -> Empty;
     "agent.archive" => AgentArchive(ArchiveParams) -> Empty;
@@ -2250,11 +2273,27 @@ methods!(HostMethod, "HostMethods", {
     "forge.items" => ForgeItems(ForgeItemsParams) -> ForgeItemsResult;
     "forge.issue" => ForgeIssueGet(ForgeIssueParams) -> ForgeIssue;
 
+    // Suggest work (ops/suggest, §3.49, hosts ≥ 0.10.0): a bounded, read-only scan of a repository
+    // on request (TODO clusters, issues for agents, the user's red pull requests, the default
+    // branch's failing checks), ranked, each with a drafted task and its sources.
+    "suggest.work" => SuggestWork(SuggestWorkParams) -> WorkSuggestions;
+    // A file a suggestion quotes, from the checkout's working tree (a file chip's peek in place).
+    "suggest.peek" => SuggestPeek(SuggestPeekParams) -> FsReadResult;
+
     // Cleanup page (cleanup.rs): linked worktrees with their pull requests, sizes and agents; omp's storage gc.
     "cleanup.worktrees" => CleanupWorktrees(CleanupScanParams) -> CleanupReport;
     "cleanup.remove" => CleanupRemove(CleanupRemoveParams) -> Empty;
     // A group's "Delete all" (hosts ≥ 0.10.0, `CleanupReport.deleteAll`): what deleting each worktree loses, asked now.
     "cleanup.plan" => CleanupPlanReq(CleanupPlanParams) -> CleanupPlan;
+    // Rebuildable folders (hosts ≥ 0.10.0, rows with `rebuildable`): what a prune deletes, asked
+    // now; the prune as confirmed, one run per host, followed with `cleanup.pruneStatus`; Stop
+    // (`cleanup.pruneCancel`, answered once the run stopped or after `waitMs`); what a stopped or
+    // interrupted prune left set aside, removed (`cleanup.pruneLeftovers`).
+    "cleanup.prunePlan" => CleanupPrunePlanReq(CleanupPrunePlanParams) -> CleanupPrunePlan;
+    "cleanup.prune" => CleanupPruneReq(CleanupPruneParams) -> CleanupPruneStatus;
+    "cleanup.pruneStatus" => CleanupPruneStatusReq(CleanupPruneStatusParams) -> CleanupPruneStatus;
+    "cleanup.pruneCancel" => CleanupPruneCancel(CleanupPruneStatusParams) -> CleanupPruneStatus;
+    "cleanup.pruneLeftovers" => CleanupPruneLeftovers(CleanupPruneLeftoversParams) -> CleanupPruneStatus;
     "cleanup.storage" => CleanupStorageReq(CleanupStorageParams) -> CleanupStorage;
     "cleanup.storageRun" => CleanupStorageRun(CleanupStorageRunParams) -> CleanupStorage;
     // Idle shells (cleanup.rs; `HostInfo.idleShells` lists them): the host's settings, closing some.
@@ -2312,6 +2351,7 @@ methods!(HostMethod, "HostMethods", {
     "mcp.setEnabled" => McpSetEnabled(McpEnableParams) -> McpChanged;
     "mcp.test" => McpTest(McpTestParams) -> McpTestResult;
     "mcp.reload" => McpReloadReq(McpReloadParams) -> McpReload;
+    "mcp.reloadSession" => McpReloadSession(McpSessionReloadParams) -> McpSessionReload;
     "mcp.authStart" => McpAuthStart(McpServerRef) -> AuthFlow;
     "mcp.signOut" => McpSignOut(McpServerRef) -> McpChanged;
     // The MCP Registry's servers from the host's copy (hosts ≥ 0.10.0): search, filters, pages.
@@ -2408,7 +2448,9 @@ wire_struct! {
     pub struct TunnelOpenParams {
         pub host_id: String,
         pub port: u16,
-        /// Remote host to connect to from the agent host (default `127.0.0.1`).
+        /// Remote host to connect to from the agent host (default `127.0.0.1`): only its loopback,
+        /// `127.0.0.1`, `::1` (a dev server listening on IPv6 loopback only, `DevServer::ipv6_ports`)
+        /// or `localhost` (either may answer it).
         pub remote_host: Option<String>,
         /// Listen on exactly this port of the device's loopback (`127.0.0.1`, and `[::1]` when
         /// free) instead of a free one: an OAuth redirect to `http://localhost:<port>/…` opened in

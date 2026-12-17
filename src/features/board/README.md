@@ -266,7 +266,7 @@ a draft (`board.queueAll`), cleared once a send reaches every picked agent.
 
 **Recipients**: the running agents of the board's host filter (title-bar pill) and repo filter (not the search text), in
 the Running lane's order, each with a checkbox, all ticked. An agent that can't take a message is listed unticked and
-disabled with why (`queueBlock`, the session composer's rules on what the board knows without a session): its host isn't
+disabled with why (`queueBlock`: the session composer's rules and words, `session/composer/sendBlock.ts`, on what the board knows without a session): its host isn't
 online ("studio-pc is offline"), herdr isn't running there, it isn't an omp agent ("claude agent: only its terminal takes
 input"), its link isn't live (not shared: "Connect it first"; connecting; an omp it can't drive; link lost; relay down), or an open
 session says it is read-only. Rows stay put while the dialog is open, so none moves under the pointer: an agent whose turn

@@ -40,7 +40,7 @@ session (`src/core/ompCommands.ts` modes can't open a page).
 - **Changes** run on the host one at a time; the row or button shows "Installing…" / "Updating…"
   meanwhile, the rest of the page stays usable. Installs, updates and marketplace fetches may take
   minutes: the app waits 300 s for them (tf-client `PLUGINS_CHANGE_TIMEOUT`, devserver `ws.ts`
-  `PLUGIN_TIMEOUT`). Each answers the new list and what `/reload-plugins` did to the running
+  `PLUGIN_TIMEOUT`). Each answers the new list and what omp's `/reload keep` (`/reload-plugins` before omp 19.7.1) did to the running
   sessions it concerns; package plugins' code loads only when a session starts, which the toast says.
   Skill switches reach running sessions through omp's own config watcher (no reload, `note`).
 - **Scopes.** All projects = omp's user level (`~/.omp/agent/skills.json`, `~/.omp/plugins`); a

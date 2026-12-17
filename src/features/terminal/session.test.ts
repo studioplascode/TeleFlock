@@ -1,4 +1,4 @@
-import { afterEach, beforeEach, describe, expect, test, vi } from "bun:test";
+import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, test, vi } from "bun:test";
 import type { TermEvent } from "@/core/gen";
 import { FIRST_FRAME_NUDGE_MS, type TermDeps, TermSession } from "./session";
 
@@ -29,8 +29,16 @@ const deps = {
   toApiError: (e: unknown) => ({ code: "internal", message: String(e), retryable: true }),
 } as unknown as TermDeps; // structural fake of the typed core client (method-name generics)
 
-// Browser globals the session touches.
-globalThis.window ??= globalThis as unknown as Window & typeof globalThis;
+// Browser globals the session touches (`window.setTimeout`), for this file only: test files share
+// one process, and the ones after it run without a window.
+let realWindow: (Window & typeof globalThis) | undefined;
+beforeAll(() => {
+  realWindow = globalThis.window;
+  globalThis.window ??= globalThis as unknown as Window & typeof globalThis;
+});
+afterAll(() => {
+  if (realWindow === undefined) Reflect.deleteProperty(globalThis, "window");
+});
 
 interface FakeTerm {
   cols: number;

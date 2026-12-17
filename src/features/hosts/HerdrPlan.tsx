@@ -82,14 +82,15 @@ export function HerdrSettings({ hostId }: { hostId: string }) {
     void save({ idleMinutes: n });
   };
   return (
+    // tight switches: the rows wrap 6 px apart under the update plan's button; the label's text is part of each target
     <div className="flex min-w-0 flex-wrap items-center gap-x-4 gap-y-1.5 text-mute-2" data-testid="herdr-settings">
       <label className="inline-flex cursor-pointer items-center gap-2 font-semibold text-ink-2">
-        <Switch checked={config.autoRestart} disabled={pending} onCheckedChange={(on) => void save({ autoRestart: on })} label="Restart herdr when it stops" />
+        <Switch checked={config.autoRestart} disabled={pending} onCheckedChange={(on) => void save({ autoRestart: on })} label="Restart herdr when it stops" className="touch-hit-tight" />
         Restart herdr when it stops
       </label>
       <span className="inline-flex flex-wrap items-center gap-x-2 gap-y-1">
         <label className="inline-flex cursor-pointer items-center gap-2 font-semibold text-ink-2">
-          <Switch checked={config.idleUpdate} disabled={pending} onCheckedChange={(on) => void save({ idleUpdate: on })} label="Load herdr updates when idle" />
+          <Switch checked={config.idleUpdate} disabled={pending} onCheckedChange={(on) => void save({ idleUpdate: on })} label="Load herdr updates when idle" className="touch-hit-tight" />
           Load herdr updates when idle
         </label>
         {config.idleUpdate && (
@@ -106,7 +107,7 @@ export function HerdrSettings({ hostId }: { hostId: string }) {
               onChange={(e) => setMinutes(e.target.value)}
               onBlur={commitMinutes}
               onKeyDown={(e) => e.key === "Enter" && e.currentTarget.blur()}
-              className="well h-7 w-16 rounded-md px-2 text-center text-xs font-semibold text-ink tabular focus-ring"
+              className="well h-7 w-16 rounded-md px-2 text-center text-xs font-semibold text-ink tabular focus-ring [@media(hover:none)]:h-8"
             />
             min with nothing running
           </label>

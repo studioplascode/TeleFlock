@@ -1,30 +1,20 @@
 import { afterAll, beforeAll, describe, expect, test } from "bun:test";
-import type * as Preference from "./preference";
+import { memoryLocalStorage } from "@/core/test/memoryLocalStorage";
+import * as m from "./preference";
 import type { MotionSetting, PowerSnapshot } from "./preference";
 
-// The store persists to localStorage and the first paint touches window and document, which bun doesn't provide: small stand-ins,
-// removed again afterwards (test files share one process). The module loads after them: the store binds its storage when created.
+// The store persists to localStorage (looked up at each call) and the first paint touches window and document, which bun
+// doesn't provide: small stand-ins, removed again afterwards (test files share one process).
 const KEY = "tf.motion";
-const mem = new Map<string, string>();
-const storage = {
-  getItem: (k: string) => mem.get(k) ?? null,
-  setItem: (k: string, v: string) => void mem.set(k, v),
-  removeItem: (k: string) => void mem.delete(k),
-  clear: () => mem.clear(),
-  key: () => null,
-  length: 0,
-} as Storage;
+const mem = memoryLocalStorage();
 const root = { dataset: {} as Record<string, string> };
 const globals = globalThis as unknown as Record<string, unknown>;
 const saved: Record<string, unknown> = {};
 const STUBS = ["document", "window"];
-let m: typeof Preference;
-beforeAll(async () => {
+beforeAll(() => {
   for (const k of STUBS) saved[k] = globals[k];
   globals.document = { documentElement: root };
-  globals.window = { localStorage: storage, matchMedia: () => ({ matches: false }) };
-  // Dynamic: the store binds its storage when the module loads, so it must load after the stubs.
-  m = await import("./preference");
+  globals.window = { matchMedia: () => ({ matches: false }) };
 });
 afterAll(() => {
   for (const k of STUBS) {
@@ -81,7 +71,7 @@ describe("the motion store", () => {
   /** The app starting again with `persisted` (what `tf.motion` held), then painting its first frame. */
   async function restart(persisted: unknown): Promise<string | undefined> {
     m.useMotionPreference.setState({ preference: "system", onBattery: null, saver: true, power: null });
-    mem.set(KEY, JSON.stringify(persisted));
+    mem[KEY] = JSON.stringify(persisted);
     await m.useMotionPreference.persist.rehydrate();
     m.applyInitialMotionAttribute();
     return root.dataset.motion;
@@ -107,7 +97,7 @@ describe("the motion store", () => {
   test("the first paint after a restart takes the level of the power source last seen", async () => {
     m.useMotionPreference.getState().setMotion({ preference: "full", onBattery: "system", saver: true });
     m.useMotionPreference.getState().setPower(battery);
-    const persisted: unknown = JSON.parse(mem.get(KEY) ?? "null");
+    const persisted: unknown = JSON.parse(mem[KEY] ?? "null");
     expect(await restart(persisted)).toBe("calm");
     expect(m.useMotionPreference.getState()).toMatchObject({ preference: "full", onBattery: "system", saver: true, power: battery });
   });

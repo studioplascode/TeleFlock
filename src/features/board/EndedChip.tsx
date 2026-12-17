@@ -5,7 +5,8 @@ import { cn, Shimmer, Tooltip, useNow } from "@/design";
 import { useHerdrDown } from "@/features/hosts/HerdrControls";
 import { badgeText, endedWords, stripWords, ticketTickMs } from "@/features/session/resume/words";
 
-const base = "inline-flex shrink-0 items-center gap-1 rounded-full px-1.5 py-px text-[9.5px] font-bold whitespace-nowrap";
+// shrinks to its icon on a full row (a phone's card line): its words are in the tooltip
+const base = "inline-flex min-w-0 items-center gap-1 rounded-full px-1.5 py-px text-[9.5px] font-bold whitespace-nowrap";
 
 /**
  * The one chip of an ended card (`Parked.ended`, §3.25: its omp ended without anyone closing it), board and
@@ -22,7 +23,7 @@ export function EndedChip({ agentKey, ended, ar, className }: { agentKey: string
   if (resuming) {
     return (
       <span className={cn(base, "bg-ink/6 text-mute-2", className)}>
-        <Shimmer>resuming…</Shimmer>
+        <Shimmer className="truncate">resuming…</Shimmer>
       </span>
     );
   }
@@ -44,8 +45,8 @@ export function EndedChip({ agentKey, ended, ar, className }: { agentKey: string
       }
     >
       <span data-testid="ended-chip" className={cn(base, w && w.tone !== "busy" ? "bg-warn/12 text-warn" : "bg-ink/6 text-mute-2", className)}>
-        <Icon className="size-2.5" aria-hidden />
-        {ar ? badgeText(ar, now, { ended }) : e.chip}
+        <Icon className="size-2.5 shrink-0" aria-hidden />
+        <span className="truncate">{ar ? badgeText(ar, now, { ended }) : e.chip}</span>
       </span>
     </Tooltip>
   );

@@ -3,9 +3,10 @@ import { DEMO_BROWSER_WS, DEMO_PASS, DEMO_TRANSLATE, triggerDemoExtensionAction 
 import { ManualClock } from "@/core/demo/clock";
 import type { BrowserStatus } from "@/core/gen";
 import { coreStore } from "@/core/store/store";
+import { CdpConnection } from "./cdp/connection";
 import type { KeyEventParams, MouseType } from "./cdp/protocol";
 import { BrowserController, type Surface } from "./controller";
-import { configureDemoBrowser, resetDemoBrowser } from "./demo/fakeBrowser";
+import { configureDemoBrowser, demoSocket, resetDemoBrowser } from "./demo/fakeBrowser";
 import { approxMeasure, defaultMemory, type FrameRequest, findHit, freshState, layoutPage, type Page, pageFor, popupPage, storeUrl } from "./demo/pages";
 import { type BrowserEvent, measureElements, observeBrowser } from "./observe";
 
@@ -167,6 +168,44 @@ describe("the shown tab", () => {
     } finally {
       Reflect.deleteProperty(globalThis, "localStorage");
     }
+  });
+});
+
+describe("a preview tab", () => {
+  test("keeps to its tunnel's origin: a navigation elsewhere is refused before it leaves and the bar names it; the user's own address takes the tab anywhere", async () => {
+    const ctl = panel();
+    coreStore.setState({ browser: STATUS });
+    await until("the connection", () => ctl.state.phase === "open");
+    const preview = "http://127.0.0.1:49152/";
+    expect(await ctl.openPreview(preview)).toBe(true);
+    const tabId = ctl.state.tabs.active ?? "";
+    await untilTicking("the preview", () => ctl.state.tabs.byId[tabId]?.url === preview);
+    // The page tries to leave (another client drives the tab here, as the dev server's redirect or script would).
+    const page = await CdpConnection.open(DEMO_BROWSER_WS, { socket: demoSocket });
+    try {
+      const { sessionId } = await page.send("Target.attachToTarget", { targetId: tabId, flatten: true });
+      await page.send("Page.navigate", { url: "https://example.com/r?token=1" }, sessionId);
+      await untilTicking("the bar", () => !!ctl.state.leftPreview[tabId]);
+      expect(ctl.state.leftPreview[tabId]).toMatchObject({ url: "https://example.com/r?token=1", origin: "https://example.com" });
+      clock.advance(1000);
+      await flush();
+      expect(ctl.state.tabs.byId[tabId]?.url).toBe(preview);
+      // Within its origin it goes on.
+      await page.send("Page.navigate", { url: "http://127.0.0.1:49152/next" }, sessionId);
+      await untilTicking("the page within the origin", () => ctl.state.tabs.byId[tabId]?.url === "http://127.0.0.1:49152/next");
+    } finally {
+      page.close();
+    }
+    // The bar's Open in a new tab: a tab of the user's like any other, kept to nothing.
+    const left = ctl.state.leftPreview[tabId]?.url ?? "";
+    ctl.dismissLeftPreview(tabId);
+    await ctl.newTab(left);
+    await until("the new tab", () => ctl.state.tabs.active !== tabId && ctl.state.tabs.byId[ctl.state.tabs.active ?? ""]?.url === left);
+    // The user's own address in the preview tab takes it anywhere: its lock ends first.
+    ctl.activate(tabId);
+    ctl.navigate(tabId, MAIL);
+    await untilTicking("the user's navigation", () => ctl.state.tabs.byId[tabId]?.url === MAIL);
+    expect(ctl.state.leftPreview[tabId]).toBeUndefined();
   });
 });
 

@@ -925,6 +925,7 @@ pub(crate) mod tests {
             auto_connect: false,
             relay_port: None,
             group: None,
+            preference: None,
         }
     }
 

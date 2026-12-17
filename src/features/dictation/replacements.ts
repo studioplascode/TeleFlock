@@ -1,3 +1,4 @@
+import { trailingNonWord } from "./dictionary";
 import { spokenWords } from "./vocabulary";
 
 /*
@@ -16,18 +17,20 @@ export interface Replacement {
   term: string;
   /** What the transcript had there. */
   said: string;
+  /** Written by the person's own words (Your words, `./dictionary`) rather than by Rambler: putting it back counts against that word. */
+  yours?: true;
 }
 
 /** Words that stand for a separator when an identifier or a path is spoken. */
-const SPOKEN_SEPARATORS: Record<string, true> = { dot: true, punkt: true, slash: true, underscore: true, unterstrich: true, dash: true, minus: true, bindestrich: true, hyphen: true };
+export const SPOKEN_SEPARATORS: Record<string, true> = { dot: true, punkt: true, slash: true, underscore: true, unterstrich: true, dash: true, minus: true, bindestrich: true, hyphen: true };
 
 /** Letters and digits only, lower case: what is compared. */
-function squash(s: string): string {
-  return s.toLowerCase().replace(/[^\p{L}\p{N}]+/gu, "");
+export function squash(s: string): string {
+  return s.normalize("NFC").toLowerCase().replace(/[^\p{L}\p{N}]+/gu, "");
 }
 
 /** Levenshtein distance of two short strings. */
-function distance(a: string, b: string): number {
+export function distance(a: string, b: string): number {
   let row = Array.from({ length: b.length + 1 }, (_, j) => j);
   for (let i = 1; i <= a.length; i++) {
     const next = [i];
@@ -37,18 +40,19 @@ function distance(a: string, b: string): number {
   return row[b.length] ?? 0;
 }
 
-interface Word {
+export interface WordSpan {
   text: string;
   start: number;
   end: number;
 }
 
-function words(s: string): Word[] {
-  const out: Word[] = [];
+/** The words of `s` with their places, the punctuation around each left out ("ID," → "ID"; a leading `@` stays). */
+export function wordSpans(s: string): WordSpan[] {
+  const out: WordSpan[] = [];
   for (const m of s.matchAll(/[^\s]+/g)) {
-    // Punctuation around a word is no part of it ("ID," → "ID").
+    // Punctuation around a word is no part of it ("ID," → "ID"); trimmed in linear time, whatever was pasted.
     const lead = /^[^\p{L}\p{N}@]*/u.exec(m[0])?.[0].length ?? 0;
-    const trail = /[^\p{L}\p{N}]*$/u.exec(m[0].slice(lead))?.[0].length ?? 0;
+    const trail = trailingNonWord(m[0].slice(lead));
     const text = m[0].slice(lead, m[0].length - trail);
     if (text) out.push({ text, start: m.index + lead, end: m.index + lead + text.length });
   }
@@ -68,7 +72,7 @@ function targets(term: string): string[] {
  * most a third of its letters differ). Each stretch of the transcript stands for one term at most.
  */
 export function findReplacements(rewrite: string, raw: string, terms: readonly string[]): Replacement[] {
-  const heard = words(raw);
+  const heard = wordSpans(raw);
   const used = new Set<number>();
   const found: Replacement[] = [];
   const candidates = [...new Set(terms.filter((t) => t.length >= 3))].sort((a, b) => b.length - a.length);
@@ -97,7 +101,7 @@ export function findReplacements(rewrite: string, raw: string, terms: readonly s
  * "punkt", counts as none of its letters): the fewest differing letters, then the most words, then nearest to `at`
  * (where the term sits in the rewrite, 0–1).
  */
-function closest(heard: readonly Word[], used: ReadonlySet<number>, wanted: readonly string[], at: number, rawLength: number): { from: number; to: number } | null {
+function closest(heard: readonly WordSpan[], used: ReadonlySet<number>, wanted: readonly string[], at: number, rawLength: number): { from: number; to: number } | null {
   let best: { from: number; to: number; score: number } | null = null;
   const longest = Math.max(...wanted.map((w) => w.length));
   const separator = (i: number) => SPOKEN_SEPARATORS[(heard[i]?.text ?? "").toLowerCase()] === true;
@@ -118,6 +122,25 @@ function closest(heard: readonly Word[], used: ReadonlySet<number>, wanted: read
     }
   }
   return best && { from: best.from, to: best.to };
+}
+
+/**
+ * Where the replacements the person's own words made in a transcript (`made`, in order: heard → written) are in a
+ * rewrite of it, `text`: each written word whole, its first occurrence that no earlier one and none of `taken`
+ * (Rambler's) holds. A word the rewrite left out has none.
+ */
+export function findYours(text: string, made: readonly { heard: string; written: string }[], taken: readonly Replacement[]): Replacement[] {
+  const out: Replacement[] = [];
+  const busy = (s: number, e: number) => [...taken, ...out].some((r) => s < r.end && r.start < e);
+  for (const m of made) {
+    const escaped = m.written.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+    for (const x of text.matchAll(new RegExp(`(?<![\\p{L}\\p{N}_@/.-])${escaped}(?![\\p{L}\\p{N}_])`, "gu"))) {
+      if (busy(x.index, x.index + m.written.length)) continue;
+      out.push({ start: x.index, end: x.index + m.written.length, term: m.written, said: m.heard, yours: true });
+      break;
+    }
+  }
+  return out.sort((a, b) => a.start - b.start);
 }
 
 /** `text` with every replacement put back to what was said. */

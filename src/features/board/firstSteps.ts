@@ -1,8 +1,9 @@
 import { useEffect } from "react";
 import { create } from "zustand";
-import { persist } from "zustand/middleware";
+import { createJSONStorage, persist } from "zustand/middleware";
 import { getAgentViews, getRoute, useActivity, useHostState, useHosts, useUi } from "@/core";
 import type { HostActivityEvent } from "@/core";
+import { deviceStorage } from "@/core/deviceStorage";
 import { entryHost, useDispatch } from "@/features/dispatch/store";
 import { setupGap } from "./setupGap";
 
@@ -79,6 +80,7 @@ export const useFirstSteps = create<FirstStepsState>()(
     }),
     {
       name: "tf.firstSteps",
+      storage: createJSONStorage(() => deviceStorage),
       partialize: ({ demo, demoRetired, realHost, real, realRetired, since, realSince }) => ({ demo, demoRetired, realHost, real, realRetired, since, realSince }),
     },
   ),

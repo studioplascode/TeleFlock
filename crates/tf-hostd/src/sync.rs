@@ -219,7 +219,7 @@ fn placeholder(meta: &mut SessionMeta) {
     meta.subagents.clear();
     meta.files.clear();
     meta.goal = None;
-    meta.queue = QueueInfo { steering: Vec::new(), follow_up: Vec::new() };
+    meta.queue = QueueInfo { steering: Vec::new(), follow_up: Vec::new(), after_reload: None };
 }
 
 /// What a `sessionSync` subscriber holds, as far as hostd knows.
@@ -630,7 +630,7 @@ mod tests {
             todos: Vec::new(),
             subagents: Vec::new(),
             files: Vec::new(),
-            queue: QueueInfo { steering: Vec::new(), follow_up: Vec::new() },
+            queue: QueueInfo { steering: Vec::new(), follow_up: Vec::new(), after_reload: None },
             tree: None,
             caps: caps(),
             started_at: None,
@@ -665,6 +665,7 @@ mod tests {
             error: None,
             artifact: None,
             user_run: None,
+            mcp: None,
         })
     }
 

@@ -20,19 +20,23 @@ pub mod glab_auth;
 pub mod hosts;
 pub mod remote;
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::{LazyLock, Mutex};
 use std::time::{Duration, Instant};
 
-use tf_proto::ApiError;
+use futures::StreamExt;
+use serde_json::Value;
 pub use tf_proto::Forge;
+use tf_proto::{ApiError, ForgeRole};
 
 use crate::ops::git;
 
 const QUICK: Duration = Duration::from_secs(10);
 /// How long a repository's detected forge is reused (remotes rarely change).
 const DETECT_TTL: Duration = Duration::from_secs(30);
+/// GitHub permission checks running at once ([`github_writers`]).
+const WRITERS_AT_ONCE: usize = 4;
 
 /// A repository on a forge, as one of its git remotes names it.
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
@@ -207,6 +211,127 @@ pub async fn gitlab_repo(dir: &Path) -> Option<Repo> {
         .filter(|r| r.forge == Forge::Gitlab)
 }
 
+/// GitHub's author association (`OWNER`, `MEMBER`, `COLLABORATOR`, `CONTRIBUTOR`, …, `NONE`) as a
+/// role; anything else GitHub may add is none. A member or a collaborator stays unconfirmed until
+/// GitHub's permission check says they may push ([`with_write`]): the association alone says
+/// nothing of their access to this repository (any member of the owning organization, a
+/// collaborator with read access).
+pub fn github_role(association: &str) -> ForgeRole {
+    use ForgeRole as R;
+    match association {
+        "OWNER" => R::Owner,
+        "MEMBER" => R::MemberUnconfirmed,
+        "COLLABORATOR" => R::CollaboratorUnconfirmed,
+        "CONTRIBUTOR" => R::Contributor,
+        "FIRST_TIME_CONTRIBUTOR" => R::FirstTimeContributor,
+        "FIRST_TIMER" => R::FirstTimer,
+        "MANNEQUIN" => R::Mannequin,
+        _ => R::None,
+    }
+}
+
+/// A GitHub member or collaborator whose write access is still to be confirmed ([`github_role`]).
+pub fn unconfirmed(role: ForgeRole) -> bool {
+    matches!(
+        role,
+        ForgeRole::MemberUnconfirmed | ForgeRole::CollaboratorUnconfirmed
+    )
+}
+
+/// `role` once GitHub said whether its holder may push (`write`): an unconfirmed member or
+/// collaborator who may is one of the team; every other role stays as it is.
+pub fn with_write(role: ForgeRole, write: bool) -> ForgeRole {
+    match (role, write) {
+        (ForgeRole::MemberUnconfirmed, true) => ForgeRole::Member,
+        (ForgeRole::CollaboratorUnconfirmed, true) => ForgeRole::Collaborator,
+        (r, _) => r,
+    }
+}
+
+/// The signed-in account may push to the repository GraphQL answered about (its
+/// `viewerPermission`: admin, maintain or write), or GitHub didn't say: only then does GitHub
+/// answer a permission check of someone else ([`github_writers`]), so only then is one asked.
+pub fn viewer_pushes(repository: &Value) -> bool {
+    match repository.get("viewerPermission").and_then(Value::as_str) {
+        None => true,
+        Some(p) => matches!(p, "ADMIN" | "MAINTAIN" | "WRITE"),
+    }
+}
+
+/// A login GitHub may have: letters, digits and hyphens, at most 39, no hyphen first. Anything
+/// else an answer names (an app's `name[bot]`) is asked nothing.
+fn github_login(s: &str) -> bool {
+    !s.is_empty()
+        && s.len() <= 39
+        && !s.starts_with('-')
+        && s.chars().all(|c| c.is_ascii_alphanumeric() || c == '-')
+}
+
+/// Which of `logins` may push to `repo` (lowercase in the answer): GitHub's permission check
+/// (`automations::github::write_access`, as PR feedback trusts an author: admin, maintain or
+/// write; cached an hour per repository and login, a failure two minutes; nothing is asked while
+/// gh's rate limit is used up), a few at a time until `deadline`. A login whose check fails or
+/// isn't answered by then is not confirmed.
+pub async fn github_writers(
+    repo: &Repo,
+    logins: &[String],
+    deadline: tokio::time::Instant,
+) -> HashSet<String> {
+    let key = repo.gh_arg();
+    let api = crate::automations::github::Gh::new(&repo.host, &key);
+    writers_with(logins, deadline, |login| {
+        let (api, key) = (&api, &key);
+        async move {
+            crate::automations::github::write_access(api, key, &login)
+                .await
+                .is_ok_and(|a| a.write)
+        }
+    })
+    .await
+}
+
+/// [`github_writers`] with `may_push` answering each login's check (lowercase, each once, only
+/// what may be a GitHub login); tests answer from a list.
+pub async fn writers_with<F, Fut>(
+    logins: &[String],
+    deadline: tokio::time::Instant,
+    may_push: F,
+) -> HashSet<String>
+where
+    F: Fn(String) -> Fut,
+    Fut: Future<Output = bool>,
+{
+    let mut asked: Vec<String> = logins
+        .iter()
+        .map(|l| l.to_ascii_lowercase())
+        .filter(|l| github_login(l))
+        .collect();
+    asked.sort_unstable();
+    asked.dedup();
+    let mut checks = futures::stream::iter(asked)
+        .map(|login| {
+            let check = may_push(login.clone());
+            async move { (login, check.await) }
+        })
+        .buffer_unordered(WRITERS_AT_ONCE);
+    let mut out = HashSet::new();
+    while let Ok(Some((login, write))) = tokio::time::timeout_at(deadline, checks.next()).await {
+        if write {
+            out.insert(login);
+        }
+    }
+    out
+}
+
+/// `url` when it is a page on the forge's own host (`https://<host>/…`, no user or password, no
+/// other port), else `None`: what a check names as its log may point anywhere.
+pub fn own_link(url: &str, repo: &Repo) -> Option<String> {
+    let rest = url.strip_prefix("https://")?;
+    let end = rest.find(['/', '?', '#']).unwrap_or(rest.len());
+    let ok = rest[..end].eq_ignore_ascii_case(&repo.host) && !url.chars().any(|c| c.is_control() || c.is_whitespace() || c == '\\');
+    ok.then(|| url.to_string())
+}
+
 /// A forge CLI as Host setup and Pull requests show it, from what is known now (never waits):
 /// installed, and the hosts it knows. glab's `signed_in` is its last sign-in look
 /// ([`glab_auth::cached_signed_in`]), absent until one is cached; gh's stays absent.
@@ -362,6 +487,65 @@ mod tests {
             (ghe.gh_arg(), ghe.display()),
             ("ghe.corp.example/o/r".into(), "ghe.corp.example/o/r".into())
         );
+    }
+
+    /// A member's or a collaborator's association is unconfirmed until GitHub says they may push;
+    /// the owner and everyone outside are what their association says.
+    #[test]
+    fn github_roles_wait_for_write_access() {
+        use ForgeRole as R;
+        assert_eq!(github_role("MEMBER"), R::MemberUnconfirmed);
+        assert_eq!(github_role("COLLABORATOR"), R::CollaboratorUnconfirmed);
+        assert_eq!(github_role("OWNER"), R::Owner);
+        assert!(!github_role("MEMBER").team() && !github_role("COLLABORATOR").team());
+        assert_eq!(with_write(R::MemberUnconfirmed, true), R::Member);
+        assert_eq!(
+            with_write(R::CollaboratorUnconfirmed, true),
+            R::Collaborator
+        );
+        assert_eq!(
+            with_write(R::MemberUnconfirmed, false),
+            R::MemberUnconfirmed
+        );
+        assert_eq!(
+            with_write(R::Contributor, true),
+            R::Contributor,
+            "only a member's or a collaborator's"
+        );
+        assert!(R::Member.team() && R::Collaborator.team() && R::Owner.team());
+        // GitLab: those who may push.
+        assert!(R::Maintainer.team() && R::Developer.team());
+        assert!(!R::Reporter.team() && !R::Planner.team() && !R::Guest.team() && !R::None.team());
+        // GitHub answers someone else's permission only to an account that may push itself.
+        let permission = |p: &str| serde_json::json!({ "viewerPermission": p });
+        assert!(viewer_pushes(&permission("MAINTAIN")));
+        assert!(viewer_pushes(&serde_json::json!({})), "not said: asked");
+        assert!(!viewer_pushes(&permission("TRIAGE")) && !viewer_pushes(&permission("READ")));
+    }
+
+    /// Each login is asked once, lowercase, only what may be a GitHub login; what isn't answered by
+    /// the deadline is not confirmed.
+    #[tokio::test(start_paused = true)]
+    async fn writers_are_asked_once_until_the_deadline() {
+        let asked = Mutex::new(Vec::new());
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+        let logins: Vec<String> = ["Maya", "maya", "jo", "slow", "app[bot]", "-x", ""]
+            .map(String::from)
+            .into();
+        let found = writers_with(&logins, deadline, |login| {
+            asked.lock().unwrap().push(login.clone());
+            async move {
+                if login == "slow" {
+                    tokio::time::sleep(Duration::from_secs(60)).await;
+                }
+                login != "jo"
+            }
+        })
+        .await;
+        let mut asked = asked.into_inner().unwrap();
+        asked.sort();
+        assert_eq!(asked, ["jo", "maya", "slow"]);
+        assert_eq!(found, HashSet::from(["maya".to_string()]));
     }
 
     #[tokio::test]

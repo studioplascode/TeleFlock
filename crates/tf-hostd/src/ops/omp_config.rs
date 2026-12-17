@@ -57,7 +57,10 @@ pub async fn handle(ctx: &Ctx, req: HostMethod, _client: &ClientHandle) -> Resul
     match req {
         HostMethod::OmpSettingsGet(p) => to_value(settings(&Omp::from_ctx(ctx)?, p.refresh.unwrap_or(false)).await?),
         HostMethod::OmpSettingsSet(p) => to_value(set(&Omp::from_ctx(ctx)?, &p.changes).await?),
-        HostMethod::OmpSettingValuesGet(p) => to_value(setting_values(&Omp::from_ctx(ctx)?, &p.keys).await?),
+        HostMethod::OmpSettingValuesGet(p) => {
+            let folder = crate::ops::mcp::folder(p.cwd.as_deref())?;
+            to_value(setting_values(&Omp::from_ctx(ctx)?, &p.keys, folder.as_deref()).await?)
+        }
         HostMethod::OmpRecommendApply(p) => to_value(crate::ops::omp_recommend::apply(&OmpAt::from_ctx(ctx)?, &p.key).await?),
         HostMethod::OmpRecommendDecline(p) => to_value(crate::ops::omp_recommend::decline(&ctx.paths, &p.key).await?),
         other => Err(ApiError::new("unknown_method", format!("{} is not an omp method", other.name()))),
@@ -103,7 +106,12 @@ impl Omp {
     }
 
     async fn run(&self, args: &[&str]) -> Result<crate::ops::git::CmdOut, ApiError> {
-        run_omp(&self.bin, args, Some(&home_dir()), &self.env(), None, CLI_TIMEOUT).await.map_err(|e| {
+        self.run_in(args, &home_dir()).await
+    }
+
+    /// [`Self::run`] in folder `cwd` (omp reads that folder's project settings).
+    async fn run_in(&self, args: &[&str], cwd: &Path) -> Result<crate::ops::git::CmdOut, ApiError> {
+        run_omp(&self.bin, args, Some(cwd), &self.env(), None, CLI_TIMEOUT).await.map_err(|e| {
             let code = if e.kind() == std::io::ErrorKind::TimedOut { "timeout" } else { "omp_error" };
             ApiError::new(code, format!("omp {}: {e}", args.iter().take(2).copied().collect::<Vec<_>>().join(" ")))
         })
@@ -320,6 +328,30 @@ async fn values(omp: &Omp, refresh: bool) -> Result<Arc<Entries>, ApiError> {
     Ok(entries)
 }
 
+/// What a session started in `folder` sees: `omp config list` run there (its project's
+/// `.omp/config.yml` / `.omp/settings.json` over the global config), cached per folder like the
+/// global values (a write drops them too).
+async fn values_in(omp: &Omp, folder: &Path) -> Result<Arc<Entries>, ApiError> {
+    type Kept = HashMap<(PathBuf, PathBuf), (u64, Instant, Arc<Entries>)>;
+    static IN: LazyLock<std::sync::Mutex<Kept>> = LazyLock::new(Default::default);
+    let key = (omp.config_path(), folder.to_path_buf());
+    let generation = VALUES_GEN.load(std::sync::atomic::Ordering::SeqCst);
+    if let Some((_, _, entries)) = IN.lock().unwrap_or_else(|p| p.into_inner()).get(&key).filter(|(g, at, _)| *g == generation && at.elapsed() < VALUES_TTL) {
+        return Ok(entries.clone());
+    }
+    let out = omp.run_in(&["config", "list", "--json"], folder).await?;
+    if !out.ok() {
+        return Err(ApiError::new("omp_error", format!("omp config list: {}", omp_message(&out.message()))));
+    }
+    let entries = Arc::new(parse_list(&out.stdout).map_err(|e| ApiError::new("omp_error", format!("omp config list output: {e}")))?);
+    let mut kept = IN.lock().unwrap_or_else(|p| p.into_inner());
+    kept.retain(|_, (g, at, _)| *g == generation && at.elapsed() < VALUES_TTL);
+    if VALUES_GEN.load(std::sync::atomic::Ordering::SeqCst) == generation {
+        kept.insert(key, (generation, Instant::now(), entries.clone()));
+    }
+    Ok(entries)
+}
+
 /// One global value from `omp config list` (cached like the settings page's; `None` = unset and
 /// no default).
 pub(crate) async fn global_value(ctx: &Ctx, key: &str, refresh: bool) -> Result<Option<Value>, ApiError> {
@@ -447,11 +479,15 @@ fn map_cli_entry(key: &str, e: &Value) -> Option<OmpSetting> {
 /// Most keys one `omp.settingValues` asks for.
 const MAX_VALUE_KEYS: usize = 64;
 
-async fn setting_values(omp: &Omp, keys: &[String]) -> Result<OmpSettingValues, ApiError> {
+/// `omp.settingValues`: the global values, or with `folder` those a session started there sees.
+async fn setting_values(omp: &Omp, keys: &[String], folder: Option<&Path>) -> Result<OmpSettingValues, ApiError> {
     if keys.len() > MAX_VALUE_KEYS {
         return Err(ApiError::new("invalid_params", format!("{} keys asked for; at most {MAX_VALUE_KEYS}", keys.len())));
     }
-    let entries = values(omp, false).await?;
+    let entries = match folder {
+        Some(folder) => values_in(omp, folder).await?,
+        None => values(omp, false).await?,
+    };
     Ok(OmpSettingValues { values: pick_values(&entries, keys) })
 }
 
@@ -1053,6 +1089,30 @@ sleep 5
         assert!(VALUES.lock().unwrap().is_none(), "a list older than the write must not fill the cache");
         values(&omp, true).await.unwrap();
         assert!(VALUES.lock().unwrap().is_some());
+        drop_values();
+    }
+
+    /// `omp.settingValues {cwd}`: omp run in the project's folder, so its project settings count.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_folders_values_are_what_omp_reads_there() {
+        let _serial = VALUES_TESTS.lock().await;
+        let td = tempfile::tempdir().unwrap();
+        let project = td.path().join("project");
+        std::fs::create_dir_all(project.join(".omp")).unwrap();
+        std::fs::write(project.join(".omp").join("applies-tools"), "").unwrap();
+        // The fake omp answers from the folder it runs in: the project's own setting there.
+        let omp = fake_omp(
+            td.path(),
+            r#"if [ -f .omp/applies-tools ]; then v=true; else v=false; fi
+echo "{\"context.applyToolChangesImmediately\":{\"value\":$v,\"type\":\"boolean\",\"description\":\"\"}}"
+"#,
+        );
+        let keys = vec!["context.applyToolChangesImmediately".to_string()];
+        let there = setting_values(&omp, &keys, Some(&project)).await.unwrap();
+        assert_eq!(there.values.get(&keys[0]), Some(&json!(true)), "the project's .omp settings");
+        let global = setting_values(&omp, &keys, None).await.unwrap();
+        assert_eq!(global.values.get(&keys[0]), Some(&json!(false)), "no folder: the global values");
         drop_values();
     }
 

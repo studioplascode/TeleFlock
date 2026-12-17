@@ -20,4 +20,10 @@ waitMs?: number,
  * whose removals send `expect`). Without it, a report over a minute old starts a scan, as
  * before. Older hosts ignore it.
  */
-latest: boolean, };
+latest: boolean, 
+/**
+ * The latest report as it is, however old, or none yet: no scan starts, and one that runs
+ * is left as it is, its priority too (hosts ≥ 0.10.0: the board's low-disk notice). Older
+ * hosts ignore it and may start a scan, so the app sends it only to hosts ≥ 0.10.0.
+ */
+peek?: boolean, };

@@ -10,6 +10,18 @@ import type {
   CleanupOwnerRef,
   CleanupPlan,
   CleanupPlanned,
+  CleanupPruneFolderResult,
+  CleanupPruneKept,
+  CleanupPruneLeftover,
+  CleanupPrunePlan,
+  CleanupPrunePlanned,
+  CleanupPruneResult,
+  CleanupPruneRun,
+  CleanupPruneStatus,
+  CleanupPruneTarget,
+  CleanupPruned,
+  CleanupRebuildFolder,
+  CleanupRebuildable,
   CleanupReport,
   CleanupRepo,
   CleanupScanKind,
@@ -20,10 +32,27 @@ import type {
   GcRun,
   HostState,
   PrStatusResult,
+  PruneState,
   WorktreeList,
 } from "../gen";
 import type { DemoClock } from "./clock";
 import { HOME, REPOS, WORKTREES, prUrlOf, repoForge, repoForPath } from "./data";
+
+/**
+ * Demo knobs for the prune dialog's states: `?demo&prune=restart` (forge's tf-hostd restarts midway through the first
+ * prune: its link drops for a moment, the run is gone and the folder being deleted is left set aside) and
+ * `?demo&prune=fail` (the first preview fails, so Retry has something to do).
+ */
+export type DemoPruneKnob = "restart" | "fail" | null;
+
+function readPruneKnob(): DemoPruneKnob {
+  try {
+    const v = typeof location !== "undefined" ? new URLSearchParams(location.search).get("prune") : null;
+    return v === "restart" || v === "fail" ? v : null;
+  } catch {
+    return null;
+  }
+}
 
 /** What the simulated Cleanup page backend (`cleanup.*`) needs from its demo host. */
 export interface CleanupHostEnv {
@@ -34,6 +63,12 @@ export interface CleanupHostEnv {
   state(): HostState;
   /** The host's own methods (`worktree.list`, `gh.prStatus`, `worktree.remove`, `agent.stop`). */
   call(method: string, params: Record<string, unknown>): unknown;
+  /** A prune freed this much on the host's disk (`HostHealth.diskFree`). */
+  freed?(bytes: number): void;
+  /** tf-hostd restarted (`?demo&prune=restart`): the host's link drops and comes back. */
+  restarted?(): void;
+  /** Demo knob (`?demo&prune=…`); read from the page URL when absent. */
+  prune?: DemoPruneKnob;
 }
 
 const DAY = 86_400_000;
@@ -237,6 +272,96 @@ const IGNORED: Record<string, string[]> = {
   infra: ["terraform.tfstate.backup", ".terraform/"],
 };
 
+/**
+ * What a build or an install makes again in a repository's worktrees, as hostd finds them: each folder's share of the
+ * worktree's size, and (bun's and pnpm's `node_modules`) the share linked from the package store, which a prune leaves.
+ * api-gateway is Go: nothing of it has a rebuildable name.
+ */
+const REBUILD: Record<string, { path: string; rebuild?: string; share: number; linked?: number }[]> = {
+  teleflock: [
+    { path: "target", rebuild: "cargo build", share: 0.61 },
+    { path: "node_modules", rebuild: "bun install", share: 0.05, linked: 0.14 },
+  ],
+  "marketing-site": [
+    { path: ".next", rebuild: "next build", share: 0.24 },
+    { path: "node_modules", rebuild: "pnpm install", share: 0.06, linked: 0.38 },
+  ],
+  "herdr-web": [
+    { path: "node_modules", rebuild: "bun install", share: 0.07, linked: 0.41 },
+    { path: "dist", rebuild: "bun run build", share: 0.06 },
+  ],
+  infra: [
+    { path: "node_modules", rebuild: "bun install", share: 0.09, linked: 0.3 },
+    { path: ".turbo", share: 0.12 },
+  ],
+  "omp-plugins": [{ path: "node_modules", rebuild: "bun install", share: 0.08, linked: 0.37 }],
+};
+
+/**
+ * Folders with a rebuildable name and nothing beside them that says what makes them again (`noManifest`), by worktree:
+ * the IAM audit's virtualenv, made by hand for a script. Rows don't count them; a plan lists them, and the preview leaves
+ * them unticked.
+ */
+const HAND_MADE: Record<string, { path: string; share: number }[]> = {
+  [`${WORKTREES}/infra/audit-iam`]: [{ path: ".venv", share: 0.16 }],
+};
+
+/** Folders with a rebuildable name a repository's prune leaves, and why (a plan says so). */
+const KEPT: Record<string, CleanupPruneKept[]> = {
+  "marketing-site": [{ path: "build", why: "git tracks files in it" }],
+};
+
+/** A prune folder deletes this fast in the demo (bytes per ms), taking at least / at most this long. */
+const PRUNE_RATE = 4 * MB;
+const PRUNE_MIN_MS = 160;
+const PRUNE_MAX_MS = 900;
+
+/** One folder of a demo prune: when it goes, or why it stays. */
+interface PruneStep {
+  path: string;
+  /** What deleting it frees (what is left of it, for a leftover). */
+  bytes: number;
+  rebuild?: string;
+  noManifest?: boolean;
+  startAt: number;
+  endAt: number;
+  /** Left as it was, with why. */
+  kept?: string;
+  /** It was gone already. */
+  gone?: boolean;
+  /** Stopped while being deleted (Stop, or tf-hostd restarting): partly deleted, what is left set aside as `aside`. */
+  stoppedAt?: number;
+  aside?: string;
+  /** A leftover this step removes (`cleanup.pruneLeftovers`), by its name. */
+  leftover?: string;
+  /** Its end was recorded (`pruned`): freed on the disk, named in the row. */
+  went?: boolean;
+}
+
+interface DemoPrune {
+  startedAt: number;
+  endsAt: number;
+  planned: number;
+  /** Stopped (`cleanup.pruneCancel`) before it was through. */
+  stopped?: boolean;
+  /** It removes what earlier prunes left (`cleanup.pruneLeftovers`). */
+  leftovers?: boolean;
+  worktrees: { path: string; error?: CleanupPrunePlanned["error"]; steps: PruneStep[] }[];
+  /** Cancels what is scheduled for it: each folder's end, its own end, a restart. */
+  cancels: (() => void)[];
+}
+
+/** A folder a prune set aside and did not finish deleting, with what is left of it (hostd's ledger). */
+interface Leftover {
+  leftover: CleanupPruneLeftover;
+  remaining: number;
+}
+
+/** What a step being deleted freed by `at`. */
+function freedBy(s: PruneStep, at: number): number {
+  return s.endAt > s.startAt ? Math.round(s.bytes * Math.min(1, Math.max(0, (at - s.startAt) / (s.endAt - s.startAt)))) : 0;
+}
+
 /** `CleanupRemoveParams.discard` as the app sent it. */
 function discardFrom(raw: unknown): CleanupDiscard | undefined {
   if (typeof raw !== "object" || raw === null) return undefined;
@@ -291,10 +416,21 @@ export class DemoCleanup {
   private blobs = { count: 23, bytes: 184 * MB };
   private wal = { history: 6 * MB, models: Math.round(0.3 * MB) };
   private gc: { running?: Run; check?: GcRun; applied?: GcRun } = {};
+  /** Worktree path → what its prunes deleted (still gone: nothing in the demo builds them again). */
+  private prunedOf = new Map<string, CleanupPruned>();
+  /** The prune run going, else the last one since tf-hostd (re)started. */
+  private pruneRun?: DemoPrune;
+  private pruneWaiters = new Set<() => void>();
+  /** Folders prunes set aside and did not finish deleting (`CleanupPruneStatus.leftovers`): they outlive a restart. */
+  private left: Leftover[] = [];
+  private readonly knob: DemoPruneKnob;
+  /** `?demo&prune=restart` restarts tf-hostd in the first prune only; `fail` fails the first preview only. */
+  private knobUsed = false;
 
   constructor(private readonly env: CleanupHostEnv) {
     const at = this.now - SEEDED_AGO;
     this.last = { kind: "background", startedAt: at - BACKGROUND_MS, at };
+    this.knob = env.prune === undefined ? readPruneKnob() : env.prune;
     if (env.supported) this.plan(at + EVERY_MS - BACKGROUND_MS);
   }
 
@@ -302,6 +438,8 @@ export class DemoCleanup {
     if (!this.env.supported) throw apiError("unknown_method", `unknown method \`${method}\``);
     switch (method) {
       case "cleanup.worktrees":
+        // `peek` (hosts ≥ 0.10.0): the report as it is, however old; no scan starts, a running one is left as it is.
+        if (p.peek === true) return this.report();
         return this.worktrees(Boolean(p.refresh), typeof p.waitMs === "number" ? p.waitMs : 0, Boolean(p.latest));
       case "cleanup.remove": {
         const discard = discardFrom(p.discard);
@@ -310,6 +448,16 @@ export class DemoCleanup {
       }
       case "cleanup.plan":
         return this.planRemoval(Array.isArray(p.worktrees) ? (p.worktrees as { path?: unknown }[]).map((r) => String(r?.path ?? "")) : []);
+      case "cleanup.prunePlan":
+        return this.prunePlan(Array.isArray(p.worktrees) ? (p.worktrees as { path?: unknown }[]).map((r) => String(r?.path ?? "")) : []);
+      case "cleanup.prune":
+        return this.prune(Array.isArray(p.worktrees) ? (p.worktrees as CleanupPruneTarget[]) : [], typeof p.waitMs === "number" ? p.waitMs : 0);
+      case "cleanup.pruneStatus":
+        return this.pruneStatus(typeof p.waitMs === "number" ? p.waitMs : 0);
+      case "cleanup.pruneCancel":
+        return this.pruneCancel(typeof p.waitMs === "number" ? p.waitMs : 0);
+      case "cleanup.pruneLeftovers":
+        return this.pruneLeftovers(Array.isArray(p.names) ? p.names.filter((n): n is string => typeof n === "string") : [], typeof p.waitMs === "number" ? p.waitMs : 0);
       case "cleanup.storage":
         return this.storage(typeof p.waitMs === "number" ? p.waitMs : 0);
       case "cleanup.storageRun":
@@ -448,6 +596,8 @@ export class DemoCleanup {
       stats: this.stats(repos),
       // `cleanup.plan` and `cleanup.remove {discard}`: a group's Delete all (tf-hostd ≥ 0.10.0).
       deleteAll: true,
+      // `cleanup.prunePlan`, `cleanup.prune` and `cleanup.pruneStatus`: rebuildable folders (tf-hostd ≥ 0.10.0).
+      prune: true,
     };
   }
 
@@ -535,6 +685,7 @@ export class DemoCleanup {
     const found = status.pr;
     const days = (sizeOf(path) / MB) % 17;
     const createdAt = this.now - (days + 3) * DAY;
+    const idle = live.length === 0;
     return {
       path,
       branch,
@@ -548,8 +699,11 @@ export class DemoCleanup {
       createdAt,
       activeAt: lastAgent ? Math.max(lastAgent.at, createdAt) : this.now - days * DAY,
       activeBy: lastAgent ? "agent" : "git",
-      size: filled ? sizeOf(path) : undefined,
+      size: filled ? sizeOf(path) - (this.prunedOf.get(path)?.bytes ?? 0) : undefined,
       sizePartial: false,
+      // hostd measures them while no agent is in it
+      rebuildable: filled && idle ? this.rebuildable(path, sizeOf(path)) : undefined,
+      pruned: this.prunedOf.get(path),
       pr:
         filled && found
           ? { number: found.number, url: found.url, title: found.title, state: found.state, draft: found.draft, closedAt: found.state === "OPEN" ? undefined : this.now - 2 * DAY, ...(found.forge ? { forge: found.forge } : {}) }
@@ -587,8 +741,10 @@ export class DemoCleanup {
       createdAt: this.now - x.createdDaysAgo * DAY,
       activeAt: this.now - x.activeDaysAgo * DAY,
       activeBy: x.subagents || x.session ? "agent" : "git",
-      size: filled && !x.missing ? x.bytes : undefined,
+      size: filled && !x.missing ? x.bytes - (this.prunedOf.get(x.path)?.bytes ?? 0) : undefined,
       sizePartial: false,
+      rebuildable: filled && !x.missing ? this.rebuildable(x.path, x.bytes) : undefined,
+      pruned: x.missing ? undefined : this.prunedOf.get(x.path),
       pr: filled ? pr : undefined,
       prCheckedAt: filled && x.branch ? this.now : undefined,
       lastAgent: x.session ? { title: x.session, parked: false, at: this.now - x.activeDaysAgo * DAY } : undefined,
@@ -700,6 +856,278 @@ export class DemoCleanup {
     const out = ws ? this.env.call("worktree.remove", { workspaceId: ws.id, force, trust }) : this.env.call("worktree.remove", { workspaceId: "", path, force, trust });
     this.changed();
     return out;
+  }
+
+  // ---------------------------------------------------------------- rebuildable folders
+
+  /** A worktree's size before any prune: a seeded one's, else its path's. */
+  private baseSize(path: string): number {
+    return this.extras.find((x) => x.path === path)?.bytes ?? sizeOf(path);
+  }
+
+  /**
+   * A worktree's folders with a rebuildable name now, biggest first: its repository's and those made by hand there
+   * (`noManifest`), less what a prune deleted or set aside.
+   */
+  private folders(path: string, size: number): CleanupRebuildFolder[] {
+    const gone = new Set(this.prunedOf.get(path)?.folders.map((f) => f.path));
+    const made = (REBUILD[repoForPath(path)?.name ?? ""] ?? []).map((f) => ({ ...f, noManifest: false }));
+    const loose = (HAND_MADE[path] ?? []).map((f) => ({ ...f, rebuild: undefined, linked: 0, noManifest: true }));
+    return [...made, ...loose]
+      .filter((f) => !gone.has(f.path))
+      .map((f) => ({
+        path: f.path,
+        rebuild: f.rebuild,
+        bytes: Math.round(size * f.share),
+        shared: Math.round(size * (f.linked ?? 0)),
+        files: Math.round((size * f.share) / 7000),
+        ...(f.noManifest ? { noManifest: true } : {}),
+      }))
+      .sort((a, b) => b.bytes - a.bytes);
+  }
+
+  /** What a row counts as rebuildable: never a folder nothing says how to make again. */
+  private rebuildable(path: string, size: number): CleanupRebuildable | undefined {
+    const folders = this.folders(path, size).filter((f) => !f.noManifest);
+    if (folders.length === 0) return undefined;
+    return { bytes: folders.reduce((n, f) => n + f.bytes, 0), folders, more: 0, at: this.last.at };
+  }
+
+  /** Why nothing is pruned in a worktree now: an agent is in it (hostd also asks omp's services and the processes). */
+  private usedBy(w: CleanupWorktree): CleanupPrunePlanned["error"] {
+    if (w.missing) return { code: "not_found", message: `${w.path}: its folder is gone`, hint: "Nothing to prune: the folder is not there (a disk unplugged, or the folder moved away).", retryable: false };
+    const agents = this.agentsIn(w);
+    if (agents.length === 0) return undefined;
+    return {
+      code: "busy",
+      message: `${w.path}: ${agents.map((a) => `agent ${a.name} is in it`).join("; ")}`,
+      hint: "Nothing was deleted. Prune it once that has stopped, or stop it first.",
+      retryable: true,
+    };
+  }
+
+  /** `cleanup.prunePlan`: each worktree's rebuildable folders now, or why none goes now. */
+  private prunePlan(paths: string[]): CleanupPrunePlan {
+    if (paths.length > 200) throw apiError("invalid_params", "cleanup.prunePlan takes at most 200 worktrees");
+    if (this.knob === "fail" && !this.knobUsed) {
+      this.knobUsed = true;
+      throw apiError("timeout", "the host didn't answer within 30 s", { hint: "Try again.", retryable: true });
+    }
+    const rows = this.report().repos.flatMap((r) => r.worktrees);
+    const worktrees = paths.map((path): CleanupPrunePlanned => {
+      const base: CleanupPrunePlanned = { path, folders: [], bytes: 0, kept: [] };
+      if (REPOS.some((r) => r.root === path))
+        return { ...base, error: { code: "not_git_repo", message: `${path} is not a linked git worktree`, hint: "Only linked worktrees are pruned here, never a repository's main checkout or another folder.", retryable: false } };
+      const w = rows.find((x) => x.path === path);
+      const error = w ? this.usedBy(w) : { code: "not_found", message: `${path}: its folder is gone`, retryable: false };
+      if (!w || error) return { ...base, error };
+      const folders = this.folders(path, this.baseSize(path)).map((f) => ({ ...f, id: `demo:${f.path}` }));
+      return { ...base, folders, bytes: folders.reduce((n, f) => n + f.bytes, 0), kept: KEPT[repoForPath(path)?.name ?? ""] ?? [] };
+    });
+    return { worktrees };
+  }
+
+  /**
+   * `cleanup.prune`: the confirmed folders, one worktree after another, each checked as hostd checks it right before
+   * (no agent in it, the folder still there); each folder takes a moment by its size and frees its bytes on the host's
+   * disk as it goes.
+   */
+  private prune(targets: CleanupPruneTarget[], waitMs: number): CleanupPruneStatus | Promise<CleanupPruneStatus> {
+    this.notBusy();
+    if (targets.length === 0 || targets.length > 200) throw apiError("invalid_params", "cleanup.prune takes 1 to 200 worktrees");
+    const rows = this.report().repos.flatMap((r) => r.worktrees);
+    let t = this.now + 250;
+    const worktrees = targets.map((target) => {
+      const w = rows.find((x) => x.path === target.path);
+      const error = w ? this.usedBy(w) : { code: "not_found", message: `${target.path}: its folder is gone`, retryable: false };
+      const present = new Map(w ? this.folders(w.path, this.baseSize(w.path)).map((f) => [f.path, f] as const) : []);
+      const steps = (target.folders ?? []).map((f): PruneStep => {
+        const now = present.get(f.path);
+        if (error || !now) return { path: f.path, bytes: 0, startAt: t, endAt: t, gone: !error };
+        const ms = Math.min(PRUNE_MAX_MS, Math.max(PRUNE_MIN_MS, now.bytes / PRUNE_RATE));
+        const step = { path: f.path, bytes: now.bytes, rebuild: now.rebuild, noManifest: now.noManifest, startAt: t, endAt: t + ms };
+        t += ms;
+        return step;
+      });
+      return { path: target.path, error, steps };
+    });
+    const run: DemoPrune = { startedAt: this.now, endsAt: t, planned: targets.flatMap((x) => x.folders ?? []).reduce((n, f) => n + (f.bytes ?? 0), 0), worktrees, cancels: [] };
+    this.begin(run);
+    if (this.knob === "restart" && !this.knobUsed) {
+      this.knobUsed = true;
+      // Midway: in the middle of the folder being deleted at the run's half.
+      const steps = worktrees.flatMap((w) => (w.error ? [] : w.steps.filter((s) => s.endAt > s.startAt)));
+      const mid = run.startedAt + (run.endsAt - run.startedAt) / 2;
+      const s = steps.find((x) => x.endAt > mid) ?? steps.at(-1);
+      if (s) run.cancels.push(this.env.clock.after((s.startAt + s.endAt) / 2 - this.now, () => this.restart(run)));
+    }
+    return this.pruneStatus(waitMs);
+  }
+
+  /** One prune run per daemon: `busy` while one runs. */
+  private notBusy(): void {
+    if (this.pruneRun && this.now < this.pruneRun.endsAt) throw apiError("busy", "TeleFlock is already pruning on this host", { hint: "Wait for that prune to end, then prune again.", retryable: true });
+  }
+
+  /** Starts `run`: each folder goes at its end, and the run ends after the last. */
+  private begin(run: DemoPrune): void {
+    this.pruneRun = run;
+    for (const w of run.worktrees) for (const s of w.steps) if (!w.error && !s.gone) run.cancels.push(this.env.clock.after(s.endAt - this.now, () => this.went(w.path, s)));
+    run.cancels.push(this.env.clock.after(run.endsAt - this.now, () => this.ended()));
+  }
+
+  /** A folder of a run reached its end (once: a Stop or restart landing on that moment records it too). */
+  private went(path: string, s: PruneStep): void {
+    if (s.went) return;
+    s.went = true;
+    this.pruned(path, s);
+  }
+
+  /**
+   * The run stops now (Stop, a restart): what it cancels no longer happens. A folder that reached its end went; the one
+   * being deleted is set aside; one not started stays (a Stop says so, `kept`).
+   */
+  private halt(run: DemoPrune, stopped: boolean): void {
+    const now = this.now;
+    for (const c of run.cancels) c();
+    for (const w of run.worktrees) {
+      if (w.error) continue;
+      for (const s of w.steps) {
+        if (s.gone) continue;
+        if (now >= s.endAt) this.went(w.path, s);
+        else if (now >= s.startAt) this.setAside(w.path, s, now);
+        else if (stopped) s.kept = "not started: the prune was stopped";
+      }
+    }
+  }
+
+  private ended(): void {
+    this.changed();
+    for (const wake of [...this.pruneWaiters]) wake();
+  }
+
+  /**
+   * A folder of a prune went (`step.bytes` of it): the row says it, the worktree takes that much less, the disk has it
+   * free. A leftover's rest adds to the folder it was.
+   */
+  private pruned(path: string, step: PruneStep): void {
+    if (step.leftover) this.left = this.left.filter((l) => l.leftover.name !== step.leftover);
+    const was = this.prunedOf.get(path)?.folders ?? [];
+    const same = was.find((f) => f.path === step.path);
+    const folders = same
+      ? was.map((f) => (f === same ? { ...f, bytes: f.bytes + step.bytes } : f))
+      : [...was, { path: step.path, rebuild: step.rebuild, bytes: step.bytes, shared: 0, files: 0, ...(step.noManifest ? { noManifest: true } : {}) }];
+    this.prunedOf.set(path, { at: this.now, bytes: folders.reduce((n, f) => n + f.bytes, 0), folders });
+    this.env.freed?.(step.bytes);
+  }
+
+  /**
+   * hostd renames a folder in its parent before emptying it, so one whose deletion stopped midway (Stop, a restart) is
+   * left set aside under another name, what is left of it recorded; its old name is free. What went is freed.
+   */
+  private setAside(worktree: string, s: PruneStep, at: number): void {
+    const gone = freedBy(s, at);
+    s.stoppedAt = at;
+    if (s.leftover) {
+      s.aside = s.leftover;
+      for (const l of this.left) if (l.leftover.name === s.leftover) l.remaining -= gone;
+    } else {
+      // Set aside as its deletion began.
+      const since = Math.round(s.startAt);
+      s.aside = `.teleflock-pruning.${s.path.split("/").pop()}.${since.toString(16)}`;
+      this.left.push({ leftover: { worktree, path: s.path, name: s.aside, at: since, bytes: s.bytes, rebuild: s.rebuild }, remaining: s.bytes - gone });
+    }
+    this.pruned(worktree, { ...s, leftover: undefined, bytes: gone });
+  }
+
+  /** `?demo&prune=restart`: tf-hostd restarts mid-way. The run was in its memory; the folder being deleted stays set aside. */
+  private restart(run: DemoPrune): void {
+    if (this.pruneRun !== run) return;
+    this.halt(run, false);
+    this.pruneRun = undefined;
+    this.ended();
+    this.env.restarted?.();
+  }
+
+  /** `cleanup.pruneCancel`: the folder being deleted stops there (set aside), the ones not started stay. */
+  private pruneCancel(waitMs: number): CleanupPruneStatus | Promise<CleanupPruneStatus> {
+    const r = this.pruneRun;
+    if (r && this.now < r.endsAt) {
+      this.halt(r, true);
+      r.stopped = true;
+      r.endsAt = this.now;
+      this.ended();
+    }
+    return this.pruneStatus(waitMs);
+  }
+
+  /** `cleanup.pruneLeftovers`: what is left of those set aside, removed as a run; names it doesn't list are skipped, none listed is `invalid_params`. */
+  private pruneLeftovers(names: string[], waitMs: number): CleanupPruneStatus | Promise<CleanupPruneStatus> {
+    this.notBusy();
+    const picked = this.left.filter((l) => names.includes(l.leftover.name));
+    if (picked.length === 0) throw apiError("invalid_params", "none of these folders is waiting to be removed any more", { hint: "Ask for the host's prune status again: they may be gone already." });
+    let t = this.now + 250;
+    const byWorktree = new Map<string, PruneStep[]>();
+    for (const { leftover: l, remaining } of picked) {
+      const ms = Math.min(PRUNE_MAX_MS, Math.max(PRUNE_MIN_MS, remaining / PRUNE_RATE));
+      byWorktree.set(l.worktree, [...(byWorktree.get(l.worktree) ?? []), { path: l.path, bytes: remaining, rebuild: l.rebuild, startAt: t, endAt: t + ms, leftover: l.name }]);
+      t += ms;
+    }
+    const worktrees = [...byWorktree].map(([path, steps]) => ({ path, steps }));
+    this.begin({ startedAt: this.now, endsAt: t, planned: picked.reduce((n, l) => n + l.remaining, 0), leftovers: true, worktrees, cancels: [] });
+    return this.pruneStatus(waitMs);
+  }
+
+  private folderNow(s: PruneStep, now: number): CleanupPruneFolderResult {
+    const base = { path: s.path, freed: 0, left: 0 };
+    if (s.gone) return { ...base, state: "done", note: "it was gone already" };
+    if (s.kept) return { ...base, state: "kept", note: s.kept };
+    if (s.stoppedAt !== undefined) return { ...base, state: "stopped", freed: freedBy(s, s.stoppedAt), note: `stopped while being deleted: what is left of it is set aside as ${s.aside}` };
+    if (now < s.startAt) return { ...base, state: "waiting" };
+    if (now < s.endAt) return { ...base, state: "pruning", freed: freedBy(s, now) };
+    return { ...base, state: "done", freed: s.bytes };
+  }
+
+  private pruneNow(): CleanupPruneStatus {
+    const r = this.pruneRun;
+    const now = this.now;
+    // As hostd: about what is left of each, and none while a run runs (what it sets aside is its own until it ends).
+    const leftovers = this.left.length > 0 && !(r && now < r.endsAt) ? { leftovers: this.left.map((l) => ({ ...l.leftover, bytes: l.remaining })) } : {};
+    if (!r) return leftovers;
+    const worktrees = r.worktrees.map((w): CleanupPruneResult => {
+      const folders = w.steps.map((s) => (w.error ? { path: s.path, freed: 0, left: 0, state: "kept" as PruneState } : this.folderNow(s, now)));
+      const has = (state: PruneState) => folders.some((f) => f.state === state);
+      const state: PruneState = w.error
+        ? "kept"
+        : has("pruning") || (has("done") && has("waiting"))
+          ? "pruning"
+          : has("waiting")
+            ? "waiting"
+            : has("stopped")
+              ? "stopped"
+              : has("done")
+                ? "done"
+                : "kept";
+      return { path: w.path, state, freed: folders.reduce((n, f) => n + f.freed, 0), folders, error: w.error };
+    });
+    const run: CleanupPruneRun = {
+      startedAt: r.startedAt,
+      finishedAt: now >= r.endsAt ? r.endsAt : undefined,
+      planned: r.planned,
+      freed: worktrees.reduce((n, w) => n + w.freed, 0),
+      worktrees,
+      ...(r.stopped ? { stopped: true } : {}),
+      ...(r.leftovers ? { leftovers: true } : {}),
+    };
+    return { run, ...leftovers };
+  }
+
+  /** `cleanup.pruneStatus`: the run, once it ended or after `waitMs`. */
+  private pruneStatus(waitMs: number): CleanupPruneStatus | Promise<CleanupPruneStatus> {
+    const r = this.pruneRun;
+    const wait = Math.min(Math.max(0, waitMs), WAIT_MAX_MS);
+    if (!r || this.now >= r.endsAt || wait === 0) return this.pruneNow();
+    return this.waitFor(this.pruneWaiters, wait, () => this.pruneNow());
   }
 
   // ---------------------------------------------------------------- omp storage

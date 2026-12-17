@@ -1,15 +1,28 @@
-import { ArchiveRestore, Bell, BellOff, CheckCheck, Columns2, X } from "lucide-react";
+import { ArchiveRestore, Bell, BellOff, CheckCheck, Columns2, RotateCw, X } from "lucide-react";
 import { AnimatePresence, motion } from "motion/react";
 import { type ReactNode, useEffect, useRef } from "react";
 import { useShallow } from "zustand/react/shallow";
 import { useCore, useSettings, useUi } from "@/core";
 import { Kbd, NumberTicker, cn, spring } from "@/design";
 import { haptic } from "@/features/shell/haptics";
-import { ACTIONS } from "@/features/shell/vocab";
-import { archiveWithUndo, openAgent, setArchived, setMuted, stopAgent } from "./agentActions";
+import { openAgent, runBulk } from "./agentActions";
 import { useBoard } from "./boardStore";
+import { type BulkId, bulkActions } from "./selection";
 
-function BarButton({ label, count, icon, onClick, tone = "neutral", mobile }: { label: string; count?: number; icon: ReactNode; onClick(): void; tone?: "neutral" | "accent"; mobile: boolean }) {
+const BULK_ICON: Record<BulkId, ReactNode> = {
+  markDone: <CheckCheck />,
+  reopen: <ArchiveRestore />,
+  resume: <RotateCw />,
+  stop: (
+    <svg viewBox="0 0 16 16" aria-hidden>
+      <rect x="4" y="4" width="8" height="8" rx="1.5" fill="currentColor" />
+    </svg>
+  ),
+  mute: <BellOff />,
+  unmute: <Bell />,
+};
+
+function BarButton({ label, icon, onClick, tone = "neutral", mobile }: { label: string; icon: ReactNode; onClick(): void; tone?: "neutral" | "accent"; mobile: boolean }) {
   return (
     <button
       type="button"
@@ -21,29 +34,26 @@ function BarButton({ label, count, icon, onClick, tone = "neutral", mobile }: { 
       )}
     >
       {icon}
-      <span>
-        {label}
-        {count !== undefined && count > 0 && <span className="ml-1 text-mute tabular">{count}</span>}
-      </span>
+      <span className="tabular">{label}</span>
     </button>
   );
 }
 
 /**
- * Floating bar for the board's multi-selection: mark done / reopen, stop turn, mute, open in split.
+ * Floating bar for the board's multi-selection: the bulk actions (`bulkActions`, as in the sidebar's menu), open in split.
  * Springs up from the bottom while anything is selected. Esc clears (desktop keys live in useBoardKeys).
  */
 export function SelectionBar({ mobile = false }: { mobile?: boolean }) {
   const picked = useBoard((s) => s.picked);
   const clear = useBoard((s) => s.clearPicked);
-  // lanes of the picked agents, in pick order ("" when the agent vanished)
-  const columns = useCore(useShallow((s) => picked.map((k) => s.agents[k]?.column ?? "")));
-  const mutedList = useSettings((s) => s.mutedAgents ?? []);
+  // the picked agents, in pick order (undefined when the agent vanished)
+  const agents = useCore(useShallow((s) => picked.map((k) => s.agents[k])));
+  const muted = useSettings((s) => s.mutedAgents);
 
   // drop agents that disappeared (closed panes) from the selection
   useEffect(() => {
-    if (columns.some((c) => c === "")) useBoard.setState((s) => ({ picked: s.picked.filter((_, i) => columns[i] !== "") }));
-  }, [columns]);
+    if (agents.some((a) => a === undefined)) useBoard.setState((s) => ({ picked: s.picked.filter((_, i) => agents[i] !== undefined) }));
+  }, [agents]);
 
   // Desktop: publish the bar's live height (it wraps onto more rows on narrow boards) so the toast stack
   // lifts clear of it and the lanes pad their bottoms enough to scroll the last card above it.
@@ -68,11 +78,7 @@ export function SelectionBar({ mobile = false }: { mobile?: boolean }) {
     };
   }, [mobile, showing]);
 
-  const keysIn = (col: string) => picked.filter((_, i) => columns[i] === col);
-  const review = keysIn("review");
-  const done = keysIn("done");
-  const running = keysIn("running");
-  const allMuted = picked.length > 0 && picked.every((k) => mutedList.includes(k));
+  const actions = bulkActions(agents.filter((a) => a !== undefined), muted ?? [], Date.now());
   const run = (fn: () => void) => () => {
     haptic("select");
     fn();
@@ -106,29 +112,9 @@ export function SelectionBar({ mobile = false }: { mobile?: boolean }) {
             <NumberTicker value={picked.length} />
             {!mobile && " selected"}
           </span>
-          {review.length > 0 && <BarButton mobile={mobile} label={ACTIONS.markDone.label} count={review.length} icon={<CheckCheck />} onClick={run(() => void archiveWithUndo(review))} />}
-          {done.length > 0 && (
-            <BarButton mobile={mobile} label={ACTIONS.reopen.label} count={done.length} icon={<ArchiveRestore />} onClick={run(() => done.forEach((k) => void setArchived(k, false).catch(() => {})))} />
-          )}
-          {running.length > 0 && (
-            <BarButton
-              mobile={mobile}
-              label={ACTIONS.stopTurn.label}
-              count={running.length}
-              icon={
-                <svg viewBox="0 0 16 16" aria-hidden>
-                  <rect x="4" y="4" width="8" height="8" rx="1.5" fill="currentColor" />
-                </svg>
-              }
-              onClick={run(() => running.forEach((k) => void stopAgent(k)))}
-            />
-          )}
-          <BarButton
-            mobile={mobile}
-            label={allMuted ? "Unmute" : "Mute"}
-            icon={allMuted ? <Bell /> : <BellOff />}
-            onClick={run(() => void setMuted(picked, !allMuted))}
-          />
+          {actions.map((a) => (
+            <BarButton key={a.id} mobile={mobile} label={a.label} icon={BULK_ICON[a.id]} onClick={run(() => runBulk(a))} />
+          ))}
           <BarButton
             mobile={mobile}
             label={mobile ? "Open" : "Open in split"}

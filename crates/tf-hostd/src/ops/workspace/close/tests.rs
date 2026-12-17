@@ -1,12 +1,16 @@
 use std::collections::HashSet;
+#[cfg(unix)]
 use std::sync::{Arc, Mutex};
 
+#[cfg(unix)]
 use serde_json::{json, Value};
 use tf_herdr::{HerdrError, PaneInfo, WorkspaceInfo, WorkspaceWorktree};
 use tf_proto::{CloseOutcome, CloseResult};
+#[cfg(unix)]
 use tokio_util::sync::CancellationToken;
 
 use super::*;
+#[cfg(unix)]
 use crate::state::StateHandle;
 
 // ───────────────────────────── the decision ─────────────────────────────
@@ -138,6 +142,7 @@ fn only_a_lone_idle_shell_is_closed_again() {
 
 // ───────────────────────────── a herdr that closes like herdr ─────────────────────────────
 
+#[cfg(unix)]
 /// One fake herdr workspace: `key` is its worktree membership (`repo_key`, linked).
 #[derive(Clone)]
 struct Ws {
@@ -146,6 +151,7 @@ struct Ws {
     panes: Vec<Pane>,
 }
 
+#[cfg(unix)]
 #[derive(Clone)]
 struct Pane {
     id: String,
@@ -155,6 +161,7 @@ struct Pane {
     front: Option<(u32, String)>,
 }
 
+#[cfg(unix)]
 /// herdr's closing rules (`src/app/actions.rs` `workspace_close_indices`, `api/panes.rs`
 /// `close_pane`, `api/workspaces.rs`, `api/panes.rs` `handle_pane_move`, v0.9.5).
 #[derive(Default)]
@@ -167,6 +174,7 @@ struct Herdr {
     calls: Vec<String>,
 }
 
+#[cfg(unix)]
 impl Herdr {
     fn find(&self, pane: &str) -> Option<(usize, usize)> {
         self.ws.iter().enumerate().find_map(|(w, ws)| ws.panes.iter().position(|p| p.id == pane).map(|p| (w, p)))
@@ -284,6 +292,7 @@ impl Herdr {
     }
 }
 
+#[cfg(unix)]
 /// `herdr.sock` in `dir`, answering from `herdr`.
 fn serve(dir: &std::path::Path, herdr: Arc<Mutex<Herdr>>) {
     use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
@@ -308,6 +317,7 @@ fn serve(dir: &std::path::Path, herdr: Arc<Mutex<Herdr>>) {
     });
 }
 
+#[cfg(unix)]
 struct Rig {
     ctx: Arc<Ctx>,
     herdr: Arc<Mutex<Herdr>>,
@@ -315,6 +325,7 @@ struct Rig {
     _dirs: (tempfile::TempDir, std::path::PathBuf),
 }
 
+#[cfg(unix)]
 impl Drop for Rig {
     fn drop(&mut self) {
         for k in &mut self.kids {
@@ -324,6 +335,7 @@ impl Drop for Rig {
     }
 }
 
+#[cfg(unix)]
 impl Rig {
     /// A herdr holding `ws`; every pane's shell an idle `sh` of its own (no terminal).
     async fn new(ws: Vec<Ws>) -> Rig {
@@ -383,6 +395,7 @@ impl Rig {
     }
 }
 
+#[cfg(unix)]
 fn ws(id: &str, key: Option<(&str, bool)>, panes: &[(&str, &str)]) -> Ws {
     Ws {
         id: id.into(),
@@ -391,6 +404,7 @@ fn ws(id: &str, key: Option<(&str, bool)>, panes: &[(&str, &str)]) -> Ws {
     }
 }
 
+#[cfg(unix)]
 /// `ordista`: the main checkout `w1` (one idle shell, `main · bash`) and the linked worktrees `w2`
 /// and `w3` grouped under it, an agent's shell each.
 fn ordista() -> Vec<Ws> {
@@ -399,6 +413,7 @@ fn ordista() -> Vec<Ws> {
     vec![ws("w1", key, &[("w1:p1", "w1:t1")]), ws("w2", linked, &[("w2:p1", "w2:t1")]), ws("w3", linked, &[("w3:p1", "w3:t1")])]
 }
 
+#[cfg(unix)]
 #[tokio::test]
 async fn closing_main_bash_keeps_the_worktrees() {
     for confirm_close in [true, false] {
@@ -414,6 +429,7 @@ async fn closing_main_bash_keeps_the_worktrees() {
     }
 }
 
+#[cfg(unix)]
 #[tokio::test]
 async fn a_main_checkouts_tab_and_workspace_close_alone_too() {
     let mut main = ordista();
@@ -432,6 +448,7 @@ async fn a_main_checkouts_tab_and_workspace_close_alone_too() {
     assert!(rig.calls().ends_with(&["workspace.close w2".to_string()]));
 }
 
+#[cfg(unix)]
 #[tokio::test]
 async fn a_running_command_asks_first_then_stops_with_the_shell() {
     let mut rig = Rig::new(vec![ws("w1", None, &[("w1:p1", "w1:t1"), ("w1:p2", "w1:t1")])]).await;
@@ -469,6 +486,7 @@ async fn a_running_command_asks_first_then_stops_with_the_shell() {
     assert_eq!((r.outcome, r.running), (CloseOutcome::Confirm, vec!["sleep 30".to_string()]));
 }
 
+#[cfg(unix)]
 /// herdr's view moved between the look and the close (a worktree was just grouped under the
 /// workspace): its group guard answers, and the workspace closes alone instead.
 #[tokio::test]
@@ -480,6 +498,7 @@ async fn a_group_guard_from_herdr_closes_alone_instead() {
     assert_eq!(rig.workspaces(), ["w2"]);
 }
 
+#[cfg(unix)]
 #[tokio::test]
 async fn close_pane_never_takes_a_group_down() {
     let rig = Rig::new(ordista()).await;
@@ -491,6 +510,7 @@ async fn close_pane_never_takes_a_group_down() {
     assert!(!close_pane(&rig.ctx, "w2:p1").await.unwrap(), "gone");
 }
 
+#[cfg(unix)]
 /// `worktree create` with no main checkout open: herdr opens one (w3) beside the worktree (w4);
 /// it closes again, the worktree stays. One that was open before, or holds more, stays.
 #[tokio::test]

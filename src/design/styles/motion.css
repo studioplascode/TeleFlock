@@ -78,11 +78,17 @@ html[data-motion="reduced"] .tf-loop::after,
 html[data-motion="reduced"] [class*="animate-"]:not(.tf-keep) {
   animation: none !important;
 }
+/* Transitions end at once: no duration at all, not a tiny one. An element transitions every property
+ * (`transition-property` is `all` unless it says otherwise), so any duration here turned every style
+ * change on every element into a transition, its value in force only a frame or two later: the
+ * transcript placed its rows and sized its list, then scrolled to an end that was not there yet, and
+ * landed short of it and stopped following. */
 html[data-motion="reduced"] * {
-  transition-duration: 0.01ms !important;
+  transition-duration: 0s !important;
 }
 html[data-motion="reduced"] .tf-fade-ok,
 html[data-motion="reduced"] .tf-fade-ok * {
+  transition-property: opacity !important;
   transition-duration: 0.2s !important; /* opacity-only fades are fine with reduced motion */
 }
 
@@ -338,6 +344,8 @@ html[data-motion="reduced"] .tf-shimmer-text { color: var(--shim-base, var(--col
 }
 
 /* ---------- NumberTicker ---------- */
+/* A digit's slot and the window it rolls in are a line of 1.1. Text zoom grows the digits, and with them lh in Blink
+   (Android's WebView) and em in WebKitGTK's text-only zoom: the larger of the two is the line. */
 .tf-ticker {
   display: inline-flex;
   font-variant-numeric: tabular-nums;
@@ -346,7 +354,8 @@ html[data-motion="reduced"] .tf-shimmer-text { color: var(--shim-base, var(--col
 .tf-ticker__col {
   position: relative;
   display: inline-block;
-  height: 1.1em;
+  line-height: 1.1;
+  height: max(1.1em, 1lh);
   overflow: hidden;
   /* soft top/bottom edges so a digit mid-roll reads as an odometer, not a glitch */
   -webkit-mask-image: linear-gradient(transparent, #000 14%, #000 86%, transparent);
@@ -362,7 +371,7 @@ html[data-motion="reduced"] .tf-shimmer-text { color: var(--shim-base, var(--col
   transform: translateY(calc(var(--d, 0) * -10%));
   transition: transform 0.6s cubic-bezier(0.25, 1.22, 0.4, 1);
 }
-.tf-ticker__strip > span { height: 1.1em; line-height: 1.1; display: block; text-align: center; }
+.tf-ticker__strip > span { height: max(1.1em, 1lh); line-height: 1.1; display: block; text-align: center; }
 .tf-ticker__ghost { visibility: hidden; }
 
 /* ---------- AmbientGlow ---------- */

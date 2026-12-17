@@ -1,6 +1,6 @@
 import { FlaskConical, KeyRound, type LucideIcon, Monitor, Network, RectangleEllipsis, SquareTerminal } from "lucide-react";
 import { isAndroid } from "@/design";
-import type { AppCapabilities, HostKind, HostProfile, SshAuth } from "@/core/gen";
+import type { AppCapabilities, HostKind, HostPreference, HostProfile, SshAuth } from "@/core/gen";
 
 export interface KindMeta {
   label: string;
@@ -125,6 +125,38 @@ export function normalizeGroup(group: string | null | undefined): string | undef
   return g || undefined;
 }
 
+export interface PreferenceMeta {
+  /** The host editor's choice. */
+  label: string;
+  /** What Auto does with the host, one line under the choice. */
+  blurb: string;
+}
+
+/** How Dispatch's Auto treats a host of its group (`HostProfile.preference`, apps ≥ 0.10.0; `@/core/workload` ranks by it and words it, `PREFERENCE_WORD`). */
+export const PREFERENCE_META: Record<HostPreference, PreferenceMeta> = {
+  prefer: { label: "Prefer", blurb: "Auto sends the group's tasks here first, unless it's clearly busier than the others." },
+  normal: { label: "Normal", blurb: "Auto sends tasks here by how busy it is, with no bias either way." },
+  lessOften: { label: "Less often", blurb: "Auto sends tasks here only when the other hosts of the group are busy." },
+  manualOnly: { label: "Manual only", blurb: "Auto never sends tasks here. Pick it by hand in Dispatch's host menu." },
+};
+
+/** The host editor's order. */
+export const PREFERENCES: readonly HostPreference[] = ["prefer", "normal", "lessOften", "manualOnly"];
+
+/** A preference this build knows (a newer app may have written any JSON value instead; the profile keeps it as written). */
+export function isKnownPreference(v: unknown): v is HostPreference {
+  return (PREFERENCES as readonly unknown[]).includes(v);
+}
+
+/**
+ * How Dispatch's Auto treats the host: its preference, normal when it has none, Manual only for a
+ * value a newer app wrote that this build doesn't know (fail closed: it may mean "leave this host alone").
+ */
+export function hostPreference(p: Pick<HostProfile, "preference"> | undefined): HostPreference {
+  const v = p?.preference;
+  return v == null ? "normal" : isKnownPreference(v) ? v : "manualOnly";
+}
+
 /** Distinct group labels of the profiles (first spelling wins, case-insensitive), sorted. */
 export function hostGroups(profiles: readonly Pick<HostProfile, "group">[]): string[] {
   const seen = new Map<string, string>();
@@ -142,20 +174,6 @@ export const OMP_URL = "https://github.com/can1357/oh-my-pi";
 export const OMP_MIN_VERSION = "18.12";
 /** Turns on Tailscale SSH on a host. */
 export const TAILSCALE_SSH_COMMAND = "sudo tailscale set --ssh";
-
-/** True when the first `x.y[.z]` version in `text` is older than `min` (`"18.12"`); false if none is found. */
-export function versionBelow(text: string | null | undefined, min: string): boolean {
-  const m = /(\d+)\.(\d+)(?:\.(\d+))?/.exec(text ?? "");
-  if (!m) return false;
-  const have = [Number(m[1]), Number(m[2]), Number(m[3] ?? 0)];
-  const want = min.split(".").map(Number);
-  for (let i = 0; i < 3; i++) {
-    const a = have[i] ?? 0;
-    const b = want[i] ?? 0;
-    if (a !== b) return a < b;
-  }
-  return false;
-}
 
 /**
  * The name a host gets when the Name field is left empty: the MagicDNS host label (`forge` for

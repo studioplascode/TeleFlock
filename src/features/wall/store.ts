@@ -1,5 +1,6 @@
 import { create } from "zustand";
-import { persist } from "zustand/middleware";
+import { createJSONStorage, persist } from "zustand/middleware";
+import { deviceStorage } from "@/core/deviceStorage";
 import { assignTiles, dropKeys, MAX_TILES, normalizePins, placeAgent, renameKey, swapTiles, type WallCandidate, type WallSize } from "./layout";
 
 /** What the wall remembers on this device: a big monitor's wall is not a laptop's. */
@@ -87,6 +88,7 @@ export const useWall = create<WallState>()(
     {
       name: "tf.wall",
       version: 1,
+      storage: createJSONStorage(() => deviceStorage),
       partialize: ({ size, pins, hidden, auto }): WallPrefs => ({ size, pins, hidden, auto }),
       merge: (persisted, current) => {
         const p = (persisted ?? {}) as Partial<WallPrefs>;

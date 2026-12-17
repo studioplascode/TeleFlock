@@ -19,6 +19,7 @@ import {
   Switch,
   Tooltip,
   useNow,
+  useTextZoom,
 } from "@/design";
 import { COLUMN_STATUS } from "@/features/shell/status";
 import { formatClock } from "../resume/words";
@@ -138,6 +139,8 @@ function GraphView({ agentKey, mobile, messages, full, tree, agentOf, byId, onSh
   const [sel, setSel] = useState<Selection>(null);
   // The canvas's font, measured once it is on screen and again once the web fonts loaded.
   const font = useFontFamily(rootRef);
+  // Android's text zoom grows the pills' names, not the canvas's.
+  const zoom = useTextZoom();
 
   const total = messages.length;
   const live = pinned === null || pinned >= total;
@@ -173,13 +176,13 @@ function GraphView({ agentKey, mobile, messages, full, tree, agentOf, byId, onSh
       .sort((a, b) => Number(a.id === USER) - Number(b.id === USER))
       .map((n) => {
         const label = agentOf(n.id).label;
-        const w = font ? textWidth(label, `800 12px ${font.family}`) : label.length * 7.2;
+        const w = (font ? textWidth(label, `800 12px ${font.family}`) : label.length * 7.2) * zoom;
         return { id: n.id, parent: parentOf.get(n.id), w: Math.ceil(Math.min(LABEL_MAX, w)) + PILL_PAD, h: pillH };
       });
     const pills = new Map(items.map((it) => [it.id, it]));
     const placedAt = hub && size.w > 0 ? layoutGraph(items, hub, size.w, size.h) : { pos: new Map<string, { x: number; y: number }>(), height: size.h };
     return { hub, pills, ...placedAt };
-  }, [placedKey, full, agentOf, font, pillH, size.w, size.h]);
+  }, [placedKey, full, agentOf, font, zoom, pillH, size.w, size.h]);
   const hub = layout.hub;
 
   const pillOf = (id: string): Pill | undefined => {
@@ -234,7 +237,7 @@ function GraphView({ agentKey, mobile, messages, full, tree, agentOf, byId, onSh
   return (
     <div ref={rootRef} className="flex min-h-0 flex-1 flex-col">
       <div className={cn("flex shrink-0 flex-col gap-1.5 border-b border-line", mobile ? "px-2.5 py-2" : "px-3 py-2")}>
-        <div className="flex min-w-0 items-center gap-0.5">
+        <div className="flex min-w-0 touch-hit-cluster items-center gap-0.5">
           <IconButton label="To the start" size={mobile ? "md" : "sm"} disabled={k === 0} onClick={() => seek(0)}>
             <SkipBack />
           </IconButton>
@@ -263,7 +266,7 @@ function GraphView({ agentKey, mobile, messages, full, tree, agentOf, byId, onSh
                 setPinned(null);
               }}
               aria-pressed={live}
-              className={cn("focus-ring flex h-7 shrink-0 items-center gap-1.5 rounded-full px-2 text-xs font-bold touch-hit", live ? "text-done" : "text-mute hover:text-ink")}
+              className={cn("focus-ring relative flex h-7 shrink-0 items-center gap-1.5 rounded-full px-2 text-xs font-bold touch-hit", live ? "text-done" : "text-mute hover:text-ink")}
             >
               <span className={cn("size-2 rounded-full", live ? "bg-done shadow-[0_0_8px_color-mix(in_srgb,var(--color-done)_70%,transparent)]" : "shadow-[inset_0_0_0_1.5px_var(--color-mute-2)]")} aria-hidden />
               Live

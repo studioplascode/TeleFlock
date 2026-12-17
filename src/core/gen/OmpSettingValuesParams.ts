@@ -5,4 +5,10 @@
  * than the whole schema in `omp.settings`: what the app needs to behave like omp's own TUI
  * (e.g. `paste.largeMenuThreshold`).
  */
-export type OmpSettingValuesParams = { keys: Array<string>, };
+export type OmpSettingValuesParams = { keys: Array<string>, 
+/**
+ * A project folder on the host (hosts ≥ 0.10.0): the values a session started there sees,
+ * its project's `.omp/config.yml` / `.omp/settings.json` over the global config. Absent:
+ * the global values (older hosts answer those whatever is sent).
+ */
+cwd?: string, };

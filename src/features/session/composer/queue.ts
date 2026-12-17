@@ -5,6 +5,8 @@ import { useCore } from "@/core";
 import type { QueueInfo, TranscriptItem } from "@/core/gen";
 
 export type QueueKind = "steer" | "follow";
+/** A chip's kind: a steer or a follow-up, or a message tf-hostd sends once the session's MCP reload ran (`QueueInfo.afterReload`). */
+export type ChipKind = QueueKind | "afterReload";
 
 /**
  * A message this client sent into a working agent's queue: shown as queued at once, until the
@@ -33,7 +35,7 @@ export interface PendingSend {
 export interface QueueChip {
   id: string;
   text: string;
-  kind: QueueKind;
+  kind: ChipKind;
   /** Not listed by the host (yet): this client's own echo. */
   pending: boolean;
   sending: boolean;
@@ -64,7 +66,8 @@ export interface UserRow {
  * hides one host listing of its text for as long as the host has one: the host's queue (omp's,
  * read by the bridge, and the prompts hostd listed itself) can lag the transcript, and a chip of a
  * message that already reached the agent could not be pulled back. Delivered messages leave the
- * strip with their rows, together when they land together.
+ * strip with their rows, together when they land together. The messages tf-hostd holds for the
+ * session's MCP reload come last: they go after everything else.
  */
 export function reconcileQueue(
   pending: readonly PendingSend[],
@@ -116,7 +119,7 @@ export function reconcileQueue(
     else next[i] = undefined;
   }
   const occurrences = new Map<string, number>();
-  const chip = (text: string, kind: QueueKind, p?: PendingSend): QueueChip => {
+  const chip = (text: string, kind: ChipKind, p?: PendingSend): QueueChip => {
     const base = `${kind}:${queueKey(text)}`;
     const n = (occurrences.get(base) ?? 0) + 1;
     occurrences.set(base, n);
@@ -137,6 +140,7 @@ export function reconcileQueue(
     ...shown.filter((p) => p.kind === "steer").map((p) => chip(p.text, "steer", p)),
     ...listed(host?.followUp ?? [], "follow"),
     ...shown.filter((p) => p.kind === "follow").map((p) => chip(p.text, "follow", p)),
+    ...(host?.afterReload ?? []).map((t) => chip(t, "afterReload")),
   ];
   return { chips, keep: next.filter((p): p is PendingSend => p !== undefined) };
 }

@@ -406,7 +406,7 @@ mod tests {
         let stop = start_fake(&f);
         sleep(FIRST + Duration::from_secs(10)).await;
         assert!(f.sc.answer_for_test().background.unwrap().running, "the first background scan runs");
-        let page = CleanupScanParams { refresh: false, wait_ms: None, latest: true };
+        let page = CleanupScanParams { refresh: false, wait_ms: None, latest: true, peek: false };
         assert_eq!(f.sc.ask(&page, f.wall()), scan::Ask::Join, "no report yet: the running scan serves");
         sleep(Duration::from_secs(150)).await;
         let ran = f.ran();
@@ -418,7 +418,7 @@ mod tests {
         sleep(EVERY - Duration::from_secs(60)).await;
         assert_eq!(f.ran().len(), 1);
         sleep(Duration::from_secs(90)).await;
-        let rescan = CleanupScanParams { refresh: true, wait_ms: None, latest: true };
+        let rescan = CleanupScanParams { refresh: true, wait_ms: None, latest: true, peek: false };
         let asked = Instant::now() - f.t0;
         assert_eq!(f.sc.ask(&rescan, f.wall()), scan::Ask::Preempt);
         sleep(Duration::from_secs(1)).await;
@@ -441,7 +441,7 @@ mod tests {
         let stop = start_fake(&f);
         sleep(FIRST + 2 * MIN).await;
         assert!(f.ran().is_empty(), "held while busy");
-        let page = CleanupScanParams { refresh: false, wait_ms: None, latest: true };
+        let page = CleanupScanParams { refresh: false, wait_ms: None, latest: true, peek: false };
         assert_eq!(f.sc.ask(&page, f.wall()), scan::Ask::Start(Page));
         sleep(Duration::from_secs(10)).await;
         assert_eq!(f.ran().len(), 1, "the page's scan runs busy or not");

@@ -1,9 +1,9 @@
 //! On-device dictation: the speech models of this device, its choices, live sessions, and what
 //! keeps the microphone from the app (docs/architecture.md §6.16). Answered by the app core
-//! (`tf-client` `dictation/` on `tf-dictation`, feature `voice`: the desktop app and lab
-//! devservers); other cores (Android, builds without the engine) answer `unsupported`, older ones
-//! `unknown_method`. A session's events reach every UI subscriber as `AppEvent::DictationSession`,
-//! named by the id the page chose in `dictation.start`.
+//! (`tf-client` `dictation/` on `tf-dictation`, feature `voice`: the desktop apps, the Android app
+//! from 0.10.0 and lab devservers); other cores (builds without the engine, Android before 0.10.0)
+//! answer `unsupported`, older ones `unknown_method`. A session's events reach every UI subscriber
+//! as `AppEvent::DictationSession`, named by the id the page chose in `dictation.start`.
 
 wire_enum! {
     /// Where a catalog model stands on this device.
@@ -43,8 +43,13 @@ wire_struct! {
         pub accuracy: u8,
         /// Measured speed and accuracy in words ("about 0.2 s per sentence on a desktop CPU").
         pub notes: String,
-        /// Recommended for this kind of device (`DictationState.device`).
+        /// Recommended for this device (`DictationState.device`; on a phone also by its memory).
         pub recommended: bool,
+        /// Takes the words a dictation is likely to hold as hotwords (`dictation.start {hotwords}`):
+        /// the flock's names and the user's own, spelled as they are (app cores ≥ 0.10.0).
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        #[ts(as = "Option<bool>", optional)]
+        pub hotwords: bool,
         pub phase: DictationModelPhase,
         /// Bytes on disk: of a download in progress (`downloading`), or of an interrupted one
         /// that resumes from there (`available`).
@@ -64,8 +69,13 @@ wire_struct! {
 
 wire_struct! {
     pub struct DictationState {
-        /// This build runs speech models on the device (its speech engine is built in).
+        /// Speech models run on this device: the build carries the engine and nothing says it
+        /// can't run here (`unavailable`).
         pub supported: bool,
+        /// Why speech models can't run on this device although the build carries the engine (the
+        /// Android app: its libraries didn't load, or ended the app while loading), for Settings;
+        /// `supported` is false then and the mic uses the system's speech recognition.
+        pub unavailable: Option<String>,
         /// `desktop` | `phone`: what `DictationModel.recommended` is for.
         pub device: String,
         pub models: Vec<DictationModel>,
@@ -151,7 +161,8 @@ wire_struct! {
         /// The system's privacy setting for the app core's process (the desktop app; a devserver's
         /// own).
         pub access: MicrophoneAccess,
-        /// The system that decides: `windows`, `macos` or `linux`.
+        /// The system that decides: `windows`, `macos`, `linux` or `android` (the Android app asks
+        /// its plugin instead: RECORD_AUDIO).
         pub system: String,
         /// `dictation.openMicrophoneSettings` opens that system's microphone settings here (the
         /// desktop app on Windows and macOS).

@@ -5,8 +5,12 @@ import { type CoreEvent, type CoreState, initialCoreState } from "@/core/store/s
 import { ManualClock } from "@/core/demo/clock";
 import { DemoEngine } from "@/core/demo/engine";
 import { CHAT_REPO } from "@/core/chats";
+import { memoryLocalStorage } from "@/core/test/memoryLocalStorage";
 import { threadKey, useDispatch } from "@/features/dispatch/store";
 import { draftText, draftThread, replyForKey } from "./replies";
+
+// Dispatch's drafts persist to localStorage, which bun doesn't provide: an in-memory stand-in.
+memoryLocalStorage();
 
 function rig() {
   const clock = new ManualClock();

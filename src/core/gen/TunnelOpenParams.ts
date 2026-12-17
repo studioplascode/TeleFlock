@@ -2,7 +2,9 @@
 
 export type TunnelOpenParams = { hostId: string, port: number, 
 /**
- * Remote host to connect to from the agent host (default `127.0.0.1`).
+ * Remote host to connect to from the agent host (default `127.0.0.1`): only its loopback,
+ * `127.0.0.1`, `::1` (a dev server listening on IPv6 loopback only, `DevServer::ipv6_ports`)
+ * or `localhost` (either may answer it).
  */
 remoteHost?: string, 
 /**

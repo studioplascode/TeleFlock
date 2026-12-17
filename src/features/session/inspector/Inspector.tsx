@@ -68,18 +68,15 @@ export function OverviewPanel({ agentKey }: { agentKey: string }) {
         <ProgressTile agentKey={agentKey} className={TILE} />
         {/* Can it keep going: context used and subscription left, as bars that say which way they count. */}
         <div className={cn(TILE, "flex flex-wrap gap-x-4 gap-y-2.5")} aria-label="Can it keep going">
-          <button
-            type="button"
-            title={ctx && pct == null ? `${contextHint(ctx, { model: agent?.omp?.model?.id })} Click for the context X-ray.` : "Context X-ray: what fills the context window"}
-            onClick={() => {
-              const ui = useSessionUi.getState();
-              ui.setSheet(agentKey, false);
-              ui.openDialog(agentKey, "context");
-            }}
-            className="focus-ring flex min-w-0 flex-1 rounded-sm text-left"
-          >
+          {/* The whole meter opens the X-ray: its button lies over the meter, under the glossary term (on touch the
+              term is a button of its own, and a button can't hold one). */}
+          <div className="relative flex min-w-0 flex-1">
             <Meter
-              term={<Term id="context">ctx</Term>}
+              term={
+                <Term id="context" className="relative z-[1]">
+                  ctx
+                </Term>
+              }
               reading={ctx ? (pct != null ? `${contextLabel(ctx)} used` : `${contextLabel(ctx)} tokens`) : "—"}
               fill={pct ?? 0}
               status={pct != null && pct >= 85 ? "error" : pct != null && pct >= 65 ? "needs-you" : undefined}
@@ -91,7 +88,18 @@ export function OverviewPanel({ agentKey }: { agentKey: string }) {
                 </>
               }
             />
-          </button>
+            <button
+              type="button"
+              aria-label={ctx ? `Context X-ray: ${pct != null ? `${contextLabel(ctx)} used` : `${contextLabel(ctx)} tokens`}` : "Context X-ray"}
+              title={ctx && pct == null ? `${contextHint(ctx, { model: agent?.omp?.model?.id })} Click for the context X-ray.` : "Context X-ray: what fills the context window"}
+              onClick={() => {
+                const ui = useSessionUi.getState();
+                ui.setSheet(agentKey, false);
+                ui.openDialog(agentKey, "context");
+              }}
+              className="focus-ring absolute inset-0 rounded-sm"
+            />
+          </div>
           <LimitsMeter agentKey={agentKey} tps={tps ?? undefined} />
         </div>
         <SpendTile cost={cost} />
@@ -111,11 +119,12 @@ export function OverviewPanel({ agentKey }: { agentKey: string }) {
             {!producing && peak === 0 && <span className="absolute inset-0 grid place-items-center text-[10.5px] font-semibold text-mute-2">idle · no tokens in the last minute</span>}
           </div>
           {split && (
-            <div className="flex flex-wrap gap-x-3 text-[10.5px] font-semibold text-mute-2 tabular" aria-label="Throughput by source">
+            // Wrapped on a touch screen, a row is its items' 32 px hit areas apart: none reaches into the row below.
+            <div className="flex flex-wrap gap-x-3 text-[10.5px] font-semibold text-mute-2 tabular [@media(hover:none)]:gap-y-[max(0px,calc(32px-1lh))]" aria-label="Throughput by source">
               {SPENDERS.map((s) => {
                 const shares = sharesOf(split.models, s.key);
                 return (
-                  <SpenderRow key={s.key} spender={s} shares={shares} figure={split[s.key]} format={formatTps} side="bottom" className="flex items-center gap-1">
+                  <SpenderRow key={s.key} spender={s} shares={shares} figure={split[s.key]} format={formatTps} side="bottom" className="relative flex touch-hit-tight items-center gap-1">
                     <span className={cn("size-1.5 rounded-full", s.dot)} />
                     {shares.length ? s.label : s.term}
                     <span className={split[s.key] > 0 ? "text-accent-hi" : undefined}>{split[s.key] > 0 ? Math.round(split[s.key]) : "—"}</span>

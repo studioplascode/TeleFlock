@@ -9,8 +9,9 @@ const ROUNDS = Array.from({ length: 10 }, (_, n) => ({ value: String(n + 1), lab
 
 /**
  * Settings → PR feedback, per host (`prFeedback.config`, `prFeedback.configSet`; hosts ≥ 0.10.0): the
- * host's switch (off by default), then each repository of its agents: watched or not, and
- * "Auto-send from collaborators and review bots" with its rounds per pull request and its bots.
+ * host's switch (off by default), then each repository of its agents: watched or not, "Issue comments"
+ * (the issues its agents were started from; on by default), and "Auto-send from collaborators and
+ * review bots" with its rounds per pull request and its bots.
  */
 export function PrFeedbackSettings({ index }: { index: number }) {
   const ids = useHostIds();
@@ -19,7 +20,7 @@ export function PrFeedbackSettings({ index }: { index: number }) {
       index={index}
       icon={<MessageSquareText />}
       title="PR feedback"
-      description="Reviews and comments others leave on the pull requests agents opened reach the agent that made them: queued chips on a live agent, Revive & address in the Inbox for a done one."
+      description="Reviews and comments others leave on the pull requests agents opened, and new comments on the issues agents were started from, reach those agents: queued chips on a live agent, a Revive button in the Inbox for a done one."
     >
       {ids.length === 0 ? <p className="py-2 text-sm text-mute-2">No hosts yet.</p> : ids.map((id) => <HostRows key={id} hostId={id} />)}
     </Section>
@@ -80,7 +81,7 @@ function HostRows({ hostId }: { hostId: string }) {
         (config === null
           ? "Checking…"
           : config.enabled
-            ? "On: switch on the repositories to watch. Comments by the account the agents post with are left out."
+            ? "On: switch on the repositories to watch. An issue comment made with this host's gh or glab account shows as @you (you or one of your agents posted it) and waits for your Send, as another agent's post does; an agent's own posts don't come back to it."
             : "Off: nothing is watched."));
   const repos: (PrFeedbackRepo | PrFeedbackRepoRef)[] = config?.enabled ? [...config.repos, ...config.suggested] : [];
   return (
@@ -107,10 +108,22 @@ function RepoRows({ repo, disabled, save }: { repo: PrFeedbackRepo | PrFeedbackR
       </Row>
       {set?.on && (
         <Row
+          label="Issue comments"
+          description={
+            set.issues
+              ? "New comments on the issue an agent was started from, and edits of the ones it has, reach it too; for a day after it is done."
+              : "Off: only its pull requests are watched."
+          }
+        >
+          <Switch checked={set.issues} disabled={disabled} onCheckedChange={(on) => void save({ repo: { ...ref, issues: on } }, "issue comments")} label={`Issue comments in ${repo.repo}`} />
+        </Row>
+      )}
+      {set?.on && (
+        <Row
           label="Auto-send from collaborators and review bots"
           description={
             set.autoSend
-              ? `Feedback from people with write access and the bots below goes to the agent by itself, ${set.maxRounds} round${set.maxRounds === 1 ? "" : "s"} per ${where.slice(0, -1)}; then the agent's card asks you. Anyone else needs your tap.`
+              ? `Feedback from people with write access and the bots below goes to the agent by itself, ${set.maxRounds} round${set.maxRounds === 1 ? "" : "s"} per ${where.slice(0, -1)}${set.issues ? " or issue" : ""}; then the agent's card asks you. ${set.issues ? `Issue comments made with this host's ${repo.forge === "gitlab" ? "glab" : "gh"} account (yours or an agent's) and anyone else's feedback need your tap.` : "Anyone else's needs your tap."}`
               : "Off: every comment waits for your Send."
           }
         >
@@ -119,7 +132,7 @@ function RepoRows({ repo, disabled, save }: { repo: PrFeedbackRepo | PrFeedbackR
       )}
       {set?.on && set.autoSend && (
         <>
-          <Row label="Rounds per pull request" description="How often auto-send hands one pull request's feedback over before it waits for you.">
+          <Row label={set.issues ? "Rounds per pull request or issue" : "Rounds per pull request"} description="How often auto-send hands one pull request's (or issue's) feedback over before it waits for you.">
             <Select
               value={String(set.maxRounds)}
               disabled={disabled}

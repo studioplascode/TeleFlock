@@ -30,4 +30,18 @@ object RustCalls {
     fun stopKeepPosted(ctx: Context) {
         KeepPostedService.stop(ctx)
     }
+
+    /**
+     * Starts the on-device speech engine's microphone capture [id] ([Microphone]): "" when it
+     * records, else `permission:<why>`, `background:<why>` (TeleFlock isn't in front) or
+     * `device:<why>`.
+     */
+    @JvmStatic
+    fun startMic(ctx: Context, id: Long): String = Microphone.start(ctx, id)
+
+    /** Stops capture [id]; its end comes back through [RustBridge.micEnded]. */
+    @JvmStatic
+    fun stopMic(ctx: Context, id: Long) {
+        Microphone.stop(id)
+    }
 }

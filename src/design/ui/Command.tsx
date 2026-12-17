@@ -15,7 +15,7 @@ export function CommandInput({ className, ...rest }: ComponentProps<typeof Cmdk.
     <div className="flex items-center gap-3 border-b border-line px-4" cmdk-input-wrapper="">
       <Search className="size-4 shrink-0 text-mute-2" aria-hidden />
       <Cmdk.Input
-        className={cn("h-14 w-full bg-transparent text-md font-semibold outline-none placeholder:text-mute-2", className)}
+        className={cn("h-14 w-full bg-transparent text-md font-semibold outline-none placeholder:text-mute-2 placeholder-shown:text-ellipsis", className)}
         {...rest}
       />
     </div>

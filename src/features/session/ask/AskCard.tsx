@@ -5,6 +5,7 @@ import { answerDraftKey, drafts, parseAgentKey, useAgent, useCore, useDraft } fr
 import type { Answer, NeedsKind, NeedsOption, UiRequest } from "@/core/gen";
 import { cn, Elapsed, Spinner } from "@/design";
 import { useRamblerDictation } from "@/features/dictation/useRamblerDictation";
+import { lessonFor } from "@/features/dictation/dictionaryLedger";
 import { AskCountdown } from "@/features/autoAnswer/AskCountdown";
 import { FormActions, OptionTile, SkipButton, isTyping, optionFrame } from "@/features/inbox/AnswerParts";
 import { CONFIRM_OPTIONS, formControls, optionAnswer, otherAnswer, skipOffered, stepLabel } from "@/features/inbox/answers";
@@ -123,7 +124,14 @@ export function AskCard({ agentKey, request, compact = false, hotkeys = false, o
 
   const submit = () => {
     if (editor) return answer({ text }, "Submitted");
-    if (other != null && other.trim()) return answer(otherAnswer(other), other.trim());
+    if (other != null && other.trim()) {
+      // What the person corrected in dictated words joins their words (Your words) once the answer is delivered.
+      const lesson = lessonFor(otherKey, other);
+      return answer(otherAnswer(other), other.trim()).then((ok) => {
+        if (ok) lesson();
+        return ok;
+      });
+    }
     if (multi && picked.length > 0) return answer({ choices: picked }, `${picked.length} selected`);
     if (chosen) return choose(chosen);
   };
@@ -352,6 +360,7 @@ export function AskCard({ agentKey, request, compact = false, hotkeys = false, o
                 value={other}
                 onChange={setOther}
                 setDraft={setOtherText}
+                draftKey={otherKey}
                 onSubmit={() => void submit()}
                 inputRef={otherRef}
                 multi={multi}
@@ -414,6 +423,8 @@ interface OtherFieldProps {
   onChange(v: string | null): void;
   /** The draft's own setter: a dictation fill must not clear the ticks or close the field. */
   setDraft(update: (text: string) => string): void;
+  /** The draft's key: what dictation puts in is remembered under it, so the answer learns the person's corrections. */
+  draftKey: string;
   onSubmit(): void;
   inputRef: RefObject<HTMLInputElement | null>;
   multi: boolean;
@@ -421,8 +432,8 @@ interface OtherFieldProps {
 }
 
 /** The "Other…" free-text answer, with a mic: dictation (tidied by Rambler when it is on) lands in this field. */
-function OtherField({ hostId, agentId, about, value, onChange, setDraft, onSubmit, inputRef, multi, compact }: OtherFieldProps) {
-  const ramble = useRamblerDictation({ hostId, target: { hostId, agentId }, ...(about ? { about } : {}), text: value, setText: setDraft, field: inputRef, mobile: compact, tone: "sun" });
+function OtherField({ hostId, agentId, about, value, onChange, setDraft, draftKey, onSubmit, inputRef, multi, compact }: OtherFieldProps) {
+  const ramble = useRamblerDictation({ hostId, target: { hostId, agentId }, ...(about ? { about } : {}), text: value, setText: setDraft, field: inputRef, mobile: compact, tone: "sun", box: draftKey });
   const dictation = ramble.dictation;
   return (
     <div className={cn("flex min-w-0 flex-col", ramble.panel && "col-span-full")}>

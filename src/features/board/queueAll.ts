@@ -1,13 +1,12 @@
-import { type CoreState, selectAgentKeys } from "@/core";
-import type { Delivery, OmpInfo } from "@/core/gen";
-import { herdrDown, herdrNotRunning } from "@/features/hosts/herdrHealth";
-import { PHASE_TEXT } from "@/features/shell/status";
+import { type CoreState, parseAgentKey, selectAgentKeys } from "@/core";
+import type { Delivery } from "@/core/gen";
+import { sendBlock } from "@/features/session/composer/sendBlock";
 
 /*
  * "Queue a message for all running agents" (QueueAllDialog): who gets it, and why some can't.
- * The rules are the session composer's (`disabledReason`) with what the board knows without an
- * open session: the host, its herdr, the agent's kind and its link to omp. An open session's
- * capabilities add what only they tell (a read-only link).
+ * The rules and their words are the session composer's (`sendBlock`), from what the board knows
+ * without an open session: the host, its herdr, the agent's kind and its link to omp. An open
+ * session's capabilities add what only they tell (a read-only link).
  */
 
 /** The board filters that pick the recipients: a host id or `"all"`, and a repo (null: every repo). */
@@ -21,24 +20,6 @@ export function runningKeys(s: CoreState, scope: QueueScope): string[] {
   return selectAgentKeys(s, { column: "running", hostId: scope.hostId, repo: scope.repo ?? undefined });
 }
 
-/** The link to omp isn't live: what stands in the way, in the words of the session's link gate. */
-function linkBlock(omp: OmpInfo | undefined, host: string): string {
-  switch (omp?.link) {
-    case "notShared":
-      if (omp.linkReason === "sharedElsewhere") return "Shared on another relay: Connect it first";
-      if (omp.linkReason === "viewOnly") return "Shared read-only: Connect it again with control";
-      return "Not connected to TeleFlock: Connect it first";
-    case "connecting":
-      return "Connecting to its session…";
-    case "unsupported":
-      return "This omp can't be driven natively";
-    case "error":
-      return omp.linkReason === "relayDown" ? `TeleFlock's relay isn't running on ${host}` : "Lost the link to its session";
-    default:
-      return "Not connected to this session";
-  }
-}
-
 /**
  * Why the agent can't take the message now, in a few words for its row; null when it can. Also for
  * agents no longer running (their row stays while the dialog is open): one whose turn ended takes it
@@ -46,19 +27,16 @@ function linkBlock(omp: OmpInfo | undefined, host: string): string {
  */
 export function queueBlock(s: CoreState, key: string): string | null {
   const a = s.agents[key];
-  if (!a) return "It closed";
-  const host = s.profiles.find((p) => p.id === a.hostId)?.name ?? a.hostId;
-  const phase = s.status[a.hostId]?.phase ?? "idle";
-  if (phase !== "online") return `${host} ${PHASE_TEXT[phase]}`;
-  const herdr = s.hosts[a.hostId]?.state.info.herdrHealth;
-  if (herdrDown(herdr)) return herdrNotRunning(host, herdr);
-  if (a.parked) return "Closed: a message would resume it";
-  if (a.kind !== "omp") return `${a.kind} agent: only its terminal takes input`;
-  if (a.column === "needs") return "Waiting for your answer";
-  if (a.omp?.link !== "live") return linkBlock(a.omp, host);
-  const caps = s.sessions[key]?.meta?.caps;
-  if (caps && !caps.prompt && !caps.steer && !caps.followUp) return "Read-only session: it takes no messages";
-  return null;
+  const hostId = a?.hostId ?? parseAgentKey(key).hostId;
+  const gate = {
+    agent: a,
+    hostName: s.profiles.find((p) => p.id === hostId)?.name ?? hostId,
+    phase: s.status[hostId]?.phase,
+    herdr: s.hosts[hostId]?.state.info.herdrHealth,
+    caps: s.sessions[key]?.meta?.caps,
+    resuming: false,
+  };
+  return sendBlock(gate, "board") ?? null;
 }
 
 /** One agent's outcome after Send. */

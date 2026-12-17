@@ -50,6 +50,7 @@ pub mod services;
 pub mod search;
 pub mod secrets;
 pub mod scope;
+pub mod suggest;
 pub mod term;
 pub mod tools;
 pub mod upload;
@@ -155,6 +156,8 @@ impl Ctx {
         cleanup::shells::start(&ctx);
         // The Cleanup report, kept fresh in the background (first scan a few minutes from now).
         cleanup::schedule::start(&ctx);
+        // What a prune stopped midway left set aside, checked and listed (`cleanup.pruneStatus`).
+        cleanup::prune::open(&ctx);
         Ok(ctx)
     }
 
@@ -173,7 +176,7 @@ impl Ctx {
     }
 }
 
-#[cfg(test)]
+#[cfg(all(test, unix))]
 impl Ctx {
     /// A context for tests: the board `state` over `omp` and `bridge`, a herdr client for `session`
     /// whose server does not run, and every file under `home`. No worker of [`Ctx::create`] runs.
@@ -231,6 +234,7 @@ pub async fn dispatch(ctx: &Arc<Ctx>, req: HostMethod, client: &ClientHandle) ->
         "prFeedback" => crate::prfeedback::handle(ctx, req, client).await,
         "radar" => crate::radar::handle(ctx, req).await,
         "forge" => refs::handle(req).await,
+        "suggest" => suggest::handle(req).await,
         "cleanup" => cleanup::handle(ctx, req, client).await,
         "ai" => ai::handle(ctx, req, client).await,
         "upload" => upload::handle(ctx, req, client).await,

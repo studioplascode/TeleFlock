@@ -1,5 +1,6 @@
 import { create } from "zustand";
-import { persist } from "zustand/middleware";
+import { createJSONStorage, persist } from "zustand/middleware";
+import { deviceStorage } from "@/core/deviceStorage";
 
 interface SetupFocusState {
   /** Hosts whose Host setup should open (and scroll into view) the next time their card can show it. */
@@ -24,7 +25,7 @@ export const useSetupFocus = create<SetupFocusState>()(
         }),
       markSeen: (id) => set((s) => (s.seen[id] ? s : { seen: { ...s.seen, [id]: true } })),
     }),
-    { name: "tf.hostSetupSeen", partialize: ({ seen }) => ({ seen }) },
+    { name: "tf.hostSetupSeen", storage: createJSONStorage(() => deviceStorage), partialize: ({ seen }) => ({ seen }) },
   ),
 );
 

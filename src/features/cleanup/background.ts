@@ -6,7 +6,7 @@
  * Forget is off.
  */
 import type { CleanupExpect, CleanupReport, CleanupWorktree } from "@/core/gen";
-import { formatAge } from "@/design/lib/format";
+import { ago } from "./classify";
 
 /** The host keeps its report fresh by itself and checks each removal against what the page showed. */
 export function revalidates(report: CleanupReport | undefined): boolean {
@@ -63,7 +63,7 @@ export function backgroundNote(report: CleanupReport, now: number, hostName: str
   const lead = running ? "Updating in the background" : "Updated in the background";
   const minutes = Math.max(1, Math.round(bg.everyMs / 60_000));
   return {
-    text: report.scannedAt === undefined ? lead : `${lead} · scanned ${formatAge(now - report.scannedAt)}`,
+    text: report.scannedAt === undefined ? lead : `${lead} · scanned ${ago(now - report.scannedAt)}`,
     running,
     about: `${hostName || "The host"} checks its worktrees every ${minutes} minute${minutes === 1 ? "" : "s"} and soon after worktrees, workspaces or agents change, below the agents' work. Rescan checks everything again now.`,
   };

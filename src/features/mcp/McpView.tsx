@@ -143,6 +143,17 @@ export function McpView({ hostId: routeHost }: { hostId?: string }) {
     },
     [setSection],
   );
+  // A failed call's Open server: once this folder's list shows the server, open its row and light it up.
+  const focus = useMcpPrefs((s) => s.focus);
+  const clearFocus = useMcpPrefs((s) => s.clearFocus);
+  useEffect(() => {
+    // The host answers the home folder's list as user level (no `cwd`).
+    if (!focus || focus.hostId !== hostId || !data || (data.cwd ?? home) !== (cwd ?? home)) return;
+    clearFocus();
+    const s = data.servers.find((x) => x.name === focus.name && !x.shadowed) ?? data.servers.find((x) => x.name === focus.name);
+    if (s) reveal(serverKey(s));
+    else toast({ title: `“${focus.name}” isn't set up here any more`, description: "It may have been removed or renamed since the call failed." });
+  }, [focus, hostId, cwd, home, data, reveal, clearFocus]);
   const { mutate, setEnabled, reload } = q;
 
   const onAction = useCallback(

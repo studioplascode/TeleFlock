@@ -19,6 +19,19 @@
  *
  * The Android app shows pages without scripts ({@link STATIC_SANDBOX}, both frames `srcdoc`).
  *
+ * Forms (architecture §3.32 "Forms"): both frames allow them. Where scripts run, the prelude takes
+ * every submission ({@link FORM_SUBMITS}: the page never navigates, the app gets the form's entries
+ * as a message and asks the user before anything goes to the agent); the policy's `form-action
+ * 'none'` refuses any other. On Android the page's forms submit to the app's endpoint instead
+ * (`androidPage.ts`, {@link FORM_ENDPOINT}), the one place its policies let them and its frame go.
+ *
+ * Save and Open in browser write {@link savedDocument}: the same two frames in a file, the page
+ * without scripts by default (an empty sandbox: nothing in it runs, submits, opens or navigates).
+ * Open with scripts writes it with its scripts and nothing else: they can't navigate, open windows
+ * or submit, but in the user's browser a page written to get out still reaches the network the
+ * ways architecture §3.32 lists (hints in markup its scripts parse, WebRTC in a frame they make),
+ * so what the user types into that copy can leave.
+ *
  * Files the page references by relative path (the bridge copied them into
  * `presented/<slug>-v<n>.files/`) are inlined as `data:` URLs within {@link ASSET_LIMITS}; anything
  * else it references stays as written and does not load.
@@ -27,32 +40,59 @@
  * from each later position, and a tag or comment the markup never ends ends the scan.
  */
 
-/** What an artifact page may load: inline and `data:`/`blob:` content only, nothing over the network. */
-export const ARTIFACT_CSP = [
-  "default-src 'none'",
-  "script-src 'unsafe-inline' 'unsafe-eval' data: blob:",
-  "style-src 'unsafe-inline' data: blob:",
-  "img-src data: blob:",
-  "font-src data: blob:",
-  "media-src data: blob:",
-  "worker-src data: blob:",
-  "frame-src 'none'",
-  "child-src 'none'",
-  "connect-src 'none'",
-  "object-src 'none'",
-  "form-action 'none'",
-  "base-uri 'none'",
-  "manifest-src 'none'",
-].join("; ");
+/** The artifact policy with where the page's frame may go and where its forms may submit. */
+function artifactPolicy(frameSrc: string, formAction: string): string {
+  return [
+    "default-src 'none'",
+    "script-src 'unsafe-inline' 'unsafe-eval' data: blob:",
+    "style-src 'unsafe-inline' data: blob:",
+    "img-src data: blob:",
+    "font-src data: blob:",
+    "media-src data: blob:",
+    "worker-src data: blob:",
+    `frame-src ${frameSrc}`,
+    "child-src 'none'",
+    "connect-src 'none'",
+    "object-src 'none'",
+    `form-action ${formAction}`,
+    "base-uri 'none'",
+    "manifest-src 'none'",
+  ].join("; ");
+}
 
-/** Both frames: scripts, nothing else (never `allow-same-origin`). */
-export const FRAME_SANDBOX = "allow-scripts";
+/** What an artifact page may load: inline and `data:`/`blob:` content only, nothing over the network. */
+export const ARTIFACT_CSP = artifactPolicy("'none'", "'none'");
+
+/**
+ * Where an Android page's forms submit (src-tauri `docs.rs`): the app's own scheme, which the
+ * WebView hands to the app before any network (`shouldInterceptRequest`); it answers 204, so the
+ * frame stays on its page, and gives the query to the page that holds the token in the path
+ * (`/form/<token>/<n>`).
+ */
+export const FORM_ENDPOINT = "http://tfdoc.localhost/form/";
+/**
+ * An Android page's own policy: the artifact policy with forms submitting to this page's endpoint
+ * only (`<endpoint><token>/`). The token's path is the bound that holds: a policy can't keep an
+ * `http:` source from matching the same URL over `https:` (Chromium upgrades the scheme and port
+ * 80 to 443 when it matches), and only the page's own rewritten forms name the token.
+ */
+export const endpointPagePolicy = (token: string): string => artifactPolicy("'none'", `${FORM_ENDPOINT}${token}/`);
+/** Its wrapper's: also its frame may go to that endpoint only (a form submission navigates it). */
+export const endpointWrapperPolicy = (token: string): string => artifactPolicy(`${FORM_ENDPOINT}${token}/`, `${FORM_ENDPOINT}${token}/`);
+
+/** Both frames: scripts and forms, nothing else (never `allow-same-origin`). */
+export const FRAME_SANDBOX = "allow-scripts allow-forms";
+/** A saved copy's page: nothing at all (no scripts, forms, popups, navigation of the file or same origin). */
+export const SAVED_SANDBOX = "";
+/** A saved copy opened with its scripts: scripts only (no forms, popups or top navigation: it can't submit or leave). */
+export const SAVED_SCRIPTS_SANDBOX = "allow-scripts";
 /**
  * The Android app shows pages without scripts: its WebView injects Tauri's IPC scripts into every
  * frame (wry adds them for all frames on Android), so a page whose scripts run could reach the app's
- * commands there. Without `allow-scripts` nothing in the page runs, injected scripts included.
+ * commands there. Without `allow-scripts` nothing in the page runs, injected scripts included. Forms
+ * submit, to {@link FORM_ENDPOINT} only.
  */
-export const STATIC_SANDBOX = "";
+export const STATIC_SANDBOX = "allow-forms";
 
 /** Files inlined into one document: how many, each, together (the bridge copies as many), and how deep stylesheets import. */
 export const ASSET_LIMITS = { count: 64, each: 4 << 20, total: 16 << 20, cssDepth: 2 } as const;
@@ -106,9 +146,15 @@ export const PAGE_GUARD = `(() => {
   }
 })();`;
 
-/** Runs in the app's copy only: a click on a link (other than to an anchor in the page) becomes a message to the app instead of a navigation. */
-const LINK_CLICKS = `(() => {
-  const send = (m) => { try { top.postMessage(Object.assign({ ${LINK_MESSAGE}: 1 }, m), "*"); } catch (e) {} };
+/**
+ * A click on a link (other than to an anchor in the page) becomes a message to the window `to`
+ * names instead of a navigation: the app's (the wrapper's parent) where the app shows the page, the
+ * wrapper's in a saved copy. That window is taken before the page's scripts run (they could
+ * replace `parent`), and only it hears the message.
+ */
+const linkClicks = (to: string) => `(() => {
+  const app = ${to};
+  const send = (m) => { try { app.postMessage(Object.assign({ ${LINK_MESSAGE}: 1 }, m), "*"); } catch (e) {} };
   addEventListener("click", (e) => {
     const t = e.target;
     const a = t && t.closest ? t.closest("a[href]") : null;
@@ -118,6 +164,216 @@ const LINK_CLICKS = `(() => {
     e.preventDefault();
     send({ open: href });
   }, true);
+})();`;
+
+/**
+ * On Android, a form too large to send from the phone says so (`data-tf-too-large`, before its
+ * first control). An answered form's mark is never in the page (which could fake or hide it): the
+ * app shows it above the page (`SandboxFrame`).
+ */
+export const FORM_STYLE = `<style>form[data-tf-too-large]::before{content:attr(data-tf-too-large);display:block;max-width:100%;box-sizing:border-box;margin:0 0 10px;padding:8px 12px;border-radius:10px;font:600 13px/1.45 system-ui,-apple-system,"Segoe UI",Roboto,sans-serif;letter-spacing:0;text-transform:none;color:#7c2d12;background:#ffedd5;box-shadow:inset 0 0 0 1px #fdba74}</style>`;
+
+/**
+ * Runs in the app's copy where scripts run (architecture §3.32 "Forms"), before any of the page's
+ * scripts: a form the user submits reaches the app as a message, never anywhere else.
+ * - **Submit.** A `submit` event (the user's click or Enter, or a script's `requestSubmit()`) is
+ *   parked: its target becomes `_blank` during the event, which the sandbox (no `allow-popups`)
+ *   refuses without leaving the page, so the frame stays on its document whatever the page does
+ *   (a submission the policy blocks would replace it with an error page). Once the event is over,
+ *   a submission the page didn't cancel itself (a page that handles its form in its own script
+ *   keeps doing so) goes to the app as `{form: {index, name, id, fields, files, over}}`: the
+ *   browser's own entry list (`new FormData(form, submitter)`), per name in the form's order with
+ *   its control's type, whether several controls share it, whether the page shows none of them,
+ *   whether it is the button pressed, whether the user changed it, and each value's label (a
+ *   checkbox's or radio's `<label>`, an option's text, the button's text); a checkbox group or
+ *   multiple select with nothing chosen comes with no values; files by name only. `submit()` sends
+ *   the same; `method="dialog"` forms are the page's own. Within bounds (fields, values,
+ *   characters; `over` when something didn't fit). The app asks the user before anything is sent.
+ * - **Changed.** A field is changed when the user's own `input` or `change` event reached one of
+ *   its controls (a script's `value =` makes neither, and a page can't make one trusted) and its
+ *   values differ from what the markup fills in; each value the markup fills in says so
+ *   (`filled`), so a box the page ticked isn't the user's pick. A name the page shows some controls
+ *   of and hides others of is two fields: what the hidden ones send, and the rest. The page's word
+ *   all the same: it can post a message of its own.
+ * - **Files.** A form can't send one, and a script of the page could read a file the user picked:
+ *   file fields are off (disabled, also when the page adds or changes one; their picker doesn't
+ *   open from a click, `click()` or `showPicker()`; `files` reads as none), and files dropped or
+ *   pasted into the page never reach its scripts. Best effort: a frame the page makes is out of
+ *   reach, so the sheet says a page's script could still read a file picked in it.
+ * - **Forms.** The page tells the app its forms (`{forms}`, when its markup and when everything is
+ *   loaded): the app marks the ones answered above the page, outside it.
+ * Messages go to the app's window only (the wrapper's parent, taken before the page's scripts run).
+ * Originals of what it calls are taken first, so neither the page's scripts nor a control named
+ * like a form's property (`name`, `elements`, `submit`) changes what it reads.
+ */
+export const FORM_SUBMITS = `(() => {
+  const w = window;
+  const { HTMLFormElement: F, HTMLInputElement: I, HTMLElement: H, Element: E, Document: D, FormData: FD } = w;
+  if (!F || !E || !D || !FD) return;
+  const app = w.parent && w.parent.parent;
+  const own = (p, k) => { try { const d = p && Object.getOwnPropertyDescriptor(p, k); return d ? d.get || d.value : undefined; } catch (e) { return undefined; } };
+  const call = (f, o, ...a) => { try { return typeof f === "function" ? f.apply(o, a) : undefined; } catch (e) { return undefined; } };
+  const getAttr = own(E.prototype, "getAttribute"), setAttr = own(E.prototype, "setAttribute"), delAttr = own(E.prototype, "removeAttribute");
+  const rects = own(E.prototype, "getClientRects"), seen = own(E.prototype, "checkVisibility"), matches = own(E.prototype, "matches"), select = own(E.prototype, "querySelectorAll");
+  const elementsOf = own(F.prototype, "elements"), formsOf = own(D.prototype, "forms"), entriesOf = own(FD.prototype, "entries"), nativeSubmit = own(F.prototype, "submit");
+  const typeOf = own(I && I.prototype, "type");
+  const later = w.setTimeout, File = w.File, list = Array.from, defer = (f) => call(later, w, f, 0);
+  const post = (m) => { try { app.postMessage(Object.assign({ ${LINK_MESSAGE}: 1 }, m), "*"); } catch (e) {} };
+  const MAX = { forms: 100, fields: 100, values: 400, value: 16001, chars: 65536, label: 200, name: 400, files: 20 };
+  const str = (v) => (v === null || v === undefined ? "" : String(v));
+  const line = (s) => { for (const l of str(s).split(/[\\n\\r\\u2028\\u2029]/)) { const t = l.replace(/\\s+/g, " ").trim(); if (t) return t.slice(0, MAX.label); } return ""; };
+  const kindOf = (el) => str(el.type || el.localName).toLowerCase();
+  const attr = (el, k) => str(call(getAttr, el, k));
+  const labelsOf = (el) => { try { return el.labels ? list(el.labels) : []; } catch (e) { return []; } };
+  const checkable = (k) => k === "checkbox" || k === "radio";
+  const visible = (el) => {
+    if (call(seen, el, { opacityProperty: true, visibilityProperty: true }) === false) return false;
+    for (const r of list(call(rects, el) || [])) if (r.width >= 2 && r.height >= 2 && r.right + w.scrollX > 0 && r.bottom + w.scrollY > 0) return true;
+    return false;
+  };
+  const shown = (el) => kindOf(el) !== "hidden" && (visible(el) || (checkable(kindOf(el)) && labelsOf(el).some(visible)));
+  const labelOf = (el, value, submitter) => {
+    const k = kindOf(el);
+    if (checkable(k)) {
+      if (str(el.value) !== value) return "";
+      for (const l of labelsOf(el)) { const t = line(l.innerText); if (t) return t; }
+      return line(attr(el, "aria-label") || attr(el, "title"));
+    }
+    if (k.startsWith("select")) { for (const o of list(el.options || [])) if (str(o.value) === value) return line(o.label || o.text); return ""; }
+    return el === submitter ? line(el.innerText) : "";
+  };
+  const touched = new WeakSet();
+  const touch = (e) => { if (e.isTrusted && e.target) touched.add(e.target); };
+  w.addEventListener("input", touch, true);
+  w.addEventListener("change", touch, true);
+  const filled = (el) => {
+    const k = kindOf(el);
+    if (checkable(k)) return el.defaultChecked ? [str(el.value)] : [];
+    if (k.startsWith("select")) {
+      const opts = list(el.options || []), picked = opts.filter((o) => o.defaultSelected);
+      if (picked.length || k !== "select-one") return picked.map((o) => str(o.value));
+      const first = opts.find((o) => !o.disabled);
+      return first ? [str(first.value)] : [];
+    }
+    if (k === "file" || k === "submit" || k === "image" || k === "button" || k === "reset") return [];
+    return [str(el.defaultValue).slice(0, MAX.value)];
+  };
+  const crlf = (v) => v.replace(/\\r\\n?/g, "\\n");
+  const forms = () => list(call(formsOf, w.document) || []);
+  const dialog = (form, submitter) => (attr(submitter, "formmethod") || attr(form, "method")).toLowerCase() === "dialog";
+  const report = (form, submitter) => {
+    let data;
+    try { data = submitter ? new FD(form, submitter) : new FD(form); } catch (e) {
+      try { data = new FD(form); } catch (e2) { return; }
+      if (submitter && attr(submitter, "name")) try { data.append(attr(submitter, "name"), str(submitter.value)); } catch (e3) {}
+    }
+    const byName = new Map(), order = [], values = new Map(), files = [], fields = [];
+    for (const el of list(call(elementsOf, form) || [])) {
+      const name = attr(el, "name"), k = kindOf(el);
+      if (!name || k === "fieldset" || k === "output" || k === "object" || call(matches, el, ":disabled")) continue;
+      if (!byName.has(name)) { byName.set(name, []); order.push(name); }
+      byName.get(name).push(el);
+    }
+    let count = 0, chars = 0, over = false;
+    for (const [name, value] of list(call(entriesOf, data) || [])) {
+      if (File && value instanceof File) { if (files.length < MAX.files && files.indexOf(name) < 0) files.push(str(name).slice(0, MAX.name)); continue; }
+      const v = str(value);
+      if (count >= MAX.values || chars + Math.min(v.length, MAX.value) > MAX.chars) { over = true; break; }
+      count++; chars += Math.min(v.length, MAX.value);
+      if (!values.has(name)) { values.set(name, []); if (!byName.has(name)) order.push(name); }
+      values.get(name).push(v.slice(0, MAX.value));
+    }
+    // Of \`vals\`, by place, the ones \`from\` has (a multiset, line breaks as LF).
+    const among = (vals, from) => {
+      const left = new Map();
+      for (const v of from) left.set(crlf(v), (left.get(crlf(v)) || 0) + 1);
+      return vals.map((v) => { const n = left.get(crlf(v)) || 0; if (n) left.set(crlf(v), n - 1); return n > 0; });
+    };
+    // What a control sends as it stands (a button only when pressed, a file never).
+    const sends = (el) => {
+      const k = kindOf(el);
+      if (checkable(k)) return el.checked ? [str(el.value)] : [];
+      if (k.startsWith("select")) return list(el.options || []).filter((o) => o.selected).map((o) => str(o.value));
+      return k === "file" || k === "submit" || k === "image" || k === "button" || k === "reset" ? [] : [str(el.value)];
+    };
+    const field = (name, els, vals, hidden) => {
+      const button = !!submitter && els.indexOf(submitter) >= 0;
+      const now = vals.map(crlf), was = els.flatMap(filled).map(crlf), pre = among(vals, was);
+      const changed = !button && els.some((el) => touched.has(el)) && (now.length !== was.length || now.some((v, i) => v !== was[i]));
+      return {
+        name: str(name).slice(0, MAX.name), kind: els.length ? kindOf(els[0]) : "", group: els.length > 1, button, hidden: !button && hidden, changed,
+        values: vals.map((value, i) => {
+          let label = "";
+          for (const el of els) if ((label = labelOf(el, value, submitter))) break;
+          const v = label ? { value, label } : { value };
+          if (pre[i]) v.filled = true;
+          return v;
+        }),
+      };
+    };
+    for (const name of order) {
+      const els = byName.get(name) || [], vals = values.get(name) || [], kind = els.length ? kindOf(els[0]) : "";
+      if (!values.has(name) && kind !== "select-multiple" && !(kind === "checkbox" && els.length > 1)) continue;
+      // A name the page shows some controls of and hides others of: what the hidden ones send, then the rest, in the order they begin.
+      const unseen = els.filter((el) => el !== submitter && !shown(el));
+      const parts = [[els, vals, !els.some(shown)]];
+      if (unseen.length && unseen.length < els.length) {
+        const theirs = among(vals, unseen.flatMap(sends));
+        const seenPart = [els.filter((el) => unseen.indexOf(el) < 0), vals.filter((_, i) => !theirs[i]), false], hiddenPart = [unseen, vals.filter((_, i) => theirs[i]), true];
+        parts.splice(0, 1, ...(unseen[0] === els[0] ? [hiddenPart, seenPart] : [seenPart, hiddenPart]));
+      }
+      for (const [part, pv, hidden] of parts) {
+        if (fields.length >= MAX.fields) { over = true; break; }
+        fields.push(field(name, part, pv, hidden));
+      }
+    }
+    post({ form: { index: forms().indexOf(form), name: attr(form, "name").slice(0, MAX.name), id: attr(form, "id").slice(0, MAX.name), fields, files, over } });
+  };
+  // A submission is parked on a target the sandbox refuses (no popups): the frame keeps its page.
+  const park = (form, submitter) => {
+    const saved = [];
+    const aim = (el, k) => { saved.push([el, k, call(getAttr, el, k)]); call(setAttr, el, k, "_blank"); };
+    aim(form, "target");
+    if (submitter && call(getAttr, submitter, "formtarget") !== null) aim(submitter, "formtarget");
+    return () => { for (const [el, k, v] of saved) v === null || v === undefined ? call(delAttr, el, k) : call(setAttr, el, k, v); };
+  };
+  w.addEventListener("submit", (e) => {
+    const form = e.target, submitter = e.submitter || null;
+    if (!(form instanceof F) || dialog(form, submitter)) return;
+    const restore = park(form, submitter);
+    defer(() => { restore(); if (!e.defaultPrevented) report(form, submitter); });
+  }, true);
+  try {
+    Object.defineProperty(F.prototype, "submit", { configurable: true, writable: true, value: function submit() { return this instanceof F && !dialog(this, null) ? report(this, null) : call(nativeSubmit, this); } });
+  } catch (e) {}
+  // The original \`type\` getter answers only for an input (a page can't fake that, unlike \`instanceof\`).
+  const isFile = (el) => str(call(typeOf, el)).toLowerCase() === "file";
+  const off = (el) => { if (isFile(el) && call(getAttr, el, "disabled") === null) call(setAttr, el, "disabled", ""); };
+  const offAll = (root) => { off(root); for (const el of list(call(select, root, "input") || [])) off(el); };
+  try {
+    new w.MutationObserver((records) => { for (const r of records) { if (r.type === "attributes") off(r.target); else for (const n of list(r.addedNodes || [])) if (n instanceof E) offAll(n); } })
+      .observe(w.document, { subtree: true, childList: true, attributes: true, attributeFilter: ["type", "disabled"] });
+  } catch (e) {}
+  const noPicker = (p, k) => {
+    const f = own(p, k);
+    if (typeof f === "function") try { Object.defineProperty(p, k, { configurable: true, writable: true, value: function (...a) { return isFile(this) ? undefined : f.apply(this, a); } }); } catch (e) {}
+  };
+  noPicker(H && H.prototype, "click");
+  noPicker(I && I.prototype, "showPicker");
+  const none = (() => { try { return new w.DataTransfer().files; } catch (e) { return null; } })();
+  for (const k of ["files", "webkitEntries"]) {
+    try {
+      const d = I && Object.getOwnPropertyDescriptor(I.prototype, k);
+      if (d && d.get) Object.defineProperty(I.prototype, k, Object.assign({}, d, { get() { return isFile(this) ? (k === "files" ? none : []) : d.get.call(this); } }));
+    } catch (e) {}
+  }
+  w.addEventListener("click", (e) => { if (isFile(e.target)) e.preventDefault(); }, true);
+  const noFiles = (e) => { const t = e.dataTransfer || e.clipboardData; if (t && list(t.types || []).indexOf("Files") >= 0) { e.preventDefault(); e.stopImmediatePropagation(); } };
+  w.addEventListener("drop", noFiles, true);
+  w.addEventListener("paste", noFiles, true);
+  const tell = () => post({ forms: forms().slice(0, MAX.forms).map((f) => ({ name: attr(f, "name").slice(0, MAX.name), id: attr(f, "id").slice(0, MAX.name) })) });
+  w.addEventListener("DOMContentLoaded", () => { offAll(w.document.documentElement); tell(); });
+  w.addEventListener("load", tell);
 })();`;
 
 /** One referenced file, ready to inline. */
@@ -408,7 +664,9 @@ type Visit = (kind: "url" | "srcset" | "css" | "rel", value: string) => string |
  * end tags, doctypes and the text of script, style, title, textarea and the like skipped) and calls
  * `visit` for each attribute that loads a file, each `<link>`'s `rel` and each `<style>` block's
  * text. `visit` answers the replacement value (or undefined to keep it); the rewritten markup is
- * returned. One pass; a tag the markup never closes ends it.
+ * returned. One pass; a tag the markup never closes ends it. A scan, not the browser's parser
+ * (foreign content and a few raw-text cases read differently): it inlines files and drops the
+ * hints a page wrote, and the Android page's forms go through the parser itself (`androidPage.ts`).
  */
 function walkMarkup(markup: string, visit: Visit): string {
   const n = markup.length;
@@ -616,7 +874,7 @@ export function inlineAssets(markup: string, assets: ReadonlyMap<string, InlineA
 }
 
 /** An HTML page's markup as it is shown and saved: references to `assets` inlined, resource hints dropped. */
-function pageMarkup(html: string, assets: ReadonlyMap<string, InlineAsset>): string {
+export function pageMarkup(html: string, assets: ReadonlyMap<string, InlineAsset>): string {
   const inline = assets.size ? inliner(assets) : undefined;
   return walkMarkup(html, (kind, value) => (kind === "rel" ? withoutHints(value) : inline?.(kind, value)));
 }
@@ -653,17 +911,102 @@ export function injectHead(html: string, head: string): string {
   return html.slice(0, at) + head + html.slice(at);
 }
 
-const POLICY_META = `<meta http-equiv="Content-Security-Policy" content="${escapeAttr(ARTIFACT_CSP)}"><meta name="referrer" content="no-referrer"><meta http-equiv="x-dns-prefetch-control" content="off">`;
+/** A page's policy as the first markup it has, with no referrer and no DNS prefetching. */
+export const policyMeta = (csp: string) =>
+  `<meta http-equiv="Content-Security-Policy" content="${escapeAttr(csp)}"><meta name="referrer" content="no-referrer"><meta http-equiv="x-dns-prefetch-control" content="off">`;
+const POLICY_META = policyMeta(ARTIFACT_CSP);
 
-/** The artifact page as the inner frame shows it: references inlined, hints dropped, policy and prelude first. */
-export function artifactDocument(html: string, assets: ReadonlyMap<string, InlineAsset>): string {
-  return injectHead(pageMarkup(html, assets), `${POLICY_META}<script>${PAGE_GUARD}${LINK_CLICKS}</script>`);
+/** A page's markup ({@link pageMarkup}) as the inner frame shows it where scripts run: the policy
+ *  and the prelude (WebRTC and hint guard, links, forms) ahead of all of it. */
+export function scriptedPage(markup: string): string {
+  return injectHead(markup, `${POLICY_META}<script>${PAGE_GUARD}${linkClicks("window.parent.parent")}${FORM_SUBMITS}</script>`);
 }
 
-/** The same page for a file the user saves or opens in their browser: inlined, hints dropped, the
- *  encoding, policy and {@link PAGE_GUARD} first; without the link prelude (its links work as links there). */
-export function standaloneDocument(html: string, assets: ReadonlyMap<string, InlineAsset>): string {
-  return injectHead(pageMarkup(html, assets), `<meta charset="utf-8">${POLICY_META}<script>${PAGE_GUARD}</script>`);
+/** How long a saved copy's link bar waits before its Open takes a press (as the app's prompts, `arming.ts`). */
+const SAVED_ARM_MS = 1000;
+
+/**
+ * Runs in the wrapper of a saved copy with scripts (the file's top document, never the page's): a
+ * link the user clicked in the page (its message, while the user's activation lasts) shows in a bar
+ * at the bottom as text, http(s) only, with Open, which arms {@link SAVED_ARM_MS} after the bar
+ * shows its link and after the last press in the bar (a held key's repeats aren't presses), and
+ * takes only a press that began after that: a click in a rhythm the page asked for can't open a
+ * link it made of what the user typed. The page itself can't open or navigate anything.
+ */
+const SAVED_LINKS = `(() => {
+  const frame = document.querySelector("iframe"), bar = document.getElementById("tf-link");
+  const text = bar && bar.querySelector("output"), open = bar && bar.querySelector("[data-open]"), close = bar && bar.querySelector("[data-close]");
+  if (!frame || !bar || !text || !open || !close) return;
+  let url = "", armedAt = 0, timer = 0, press = -1;
+  const arm = () => {
+    clearTimeout(timer);
+    armedAt = 0;
+    open.removeAttribute("data-armed");
+    timer = setTimeout(() => { armedAt = performance.now(); open.setAttribute("data-armed", ""); }, ${SAVED_ARM_MS});
+  };
+  addEventListener("message", (e) => {
+    const d = e.data;
+    if (e.source !== frame.contentWindow || !d || d.${LINK_MESSAGE} !== 1 || typeof d.open !== "string") return;
+    if (navigator.userActivation && !navigator.userActivation.isActive) return;
+    let u;
+    try { u = new URL(d.open); } catch (err) { return; }
+    if (u.protocol !== "http:" && u.protocol !== "https:") return;
+    url = u.href;
+    text.value = url;
+    bar.hidden = false;
+    arm();
+  });
+  const pressed = (e) => { if (e.repeat) return; if (!armedAt) arm(); press = e.timeStamp; };
+  bar.addEventListener("pointerdown", pressed, true);
+  bar.addEventListener("keydown", pressed, true);
+  open.addEventListener("click", () => {
+    if (!armedAt || press < armedAt || !url) return;
+    window.open(url, "_blank", "noopener,noreferrer");
+    bar.hidden = true;
+  });
+  close.addEventListener("click", () => { bar.hidden = true; clearTimeout(timer); });
+  frame.addEventListener("load", () => frame.focus());
+})();`;
+
+/**
+ * Shows a saved copy's links as text where nothing can open them (no scripts): each link's target
+ * after it, small and grey, to read or copy.
+ */
+const SAVED_LINK_TEXT = `<style>a[href]:not([href^="#"]):not([href=""])::after{content:"(" attr(href) ")";display:inline-block;margin-left:.35em;font:400 0.8em/1.3 ui-monospace,SFMono-Regular,Menlo,monospace;color:#6b7280;text-decoration:none;overflow-wrap:anywhere}</style>`;
+
+/**
+ * The page for a file the user saves or opens in their browser (`markup`: {@link pageMarkup},
+ * files inlined and hints dropped): the two frames the app shows it in, in one file. The wrapper
+ * (the file's top document) carries the artifact policy and the title.
+ *
+ * By default the page runs nothing: its frame's sandbox is empty ({@link SAVED_SANDBOX}: no
+ * scripts, forms, popups, navigation of the file, downloads or same origin), its links leave in a
+ * new window the sandbox drops (`<base target="_blank">`) and show their targets as text, and a
+ * line under it says so. With `scripts` (Open with scripts) the frame is sandboxed to scripts only
+ * ({@link SAVED_SCRIPTS_SANDBOX}), the page has its policy and {@link PAGE_GUARD} first and its links as
+ * messages to the wrapper's {@link SAVED_LINKS}: its scripts run as in the app and can't navigate,
+ * open a window or submit, but can still reach the network the ways architecture §3.32 lists.
+ */
+export function savedDocument(markup: string, title: string, scripts = false): string {
+  const page = scripts
+    ? injectHead(markup, `${POLICY_META}<script>${PAGE_GUARD}${linkClicks("window.parent")}</script>`)
+    : injectHead(markup, `${POLICY_META}<base target="_blank">${SAVED_LINK_TEXT}`);
+  const font = `font:13px/1.4 system-ui,-apple-system,"Segoe UI",Roboto,sans-serif`;
+  const chrome = scripts
+    ? `<div id="tf-link" role="status" aria-live="polite" hidden><span>The page links to</span><output></output>` +
+      `<button type="button" data-open>Open</button><button type="button" data-close aria-label="Close">✕</button></div><script>${SAVED_LINKS}</script>`
+    : `<p id="tf-note">Saved from TeleFlock without the page's scripts: what a script would draw stays empty, and links show where they go instead of opening.</p>`;
+  return (
+    `<!doctype html><html><head><meta charset="utf-8">${POLICY_META}<title>${escapeAttr(title)}</title>` +
+    `<style>html,body{margin:0;height:100%;overflow:hidden;background:#fff}body{display:flex;flex-direction:column}iframe{display:block;flex:1;min-height:0;border:0;width:100%}` +
+    `#tf-note{margin:0;padding:6px 14px;${font};color:#4b5563;background:#f3f4f6;border-top:1px solid #e5e7eb}` +
+    `#tf-link{position:fixed;left:12px;right:12px;bottom:12px;display:flex;align-items:center;gap:10px;padding:10px 10px 10px 16px;border-radius:12px;background:#111827;color:#e5e7eb;${font};box-shadow:0 10px 30px rgb(0 0 0/.35)}` +
+    `#tf-link[hidden]{display:none}#tf-link output{flex:1;min-width:0;font-family:ui-monospace,SFMono-Regular,Menlo,monospace;color:#bfdbfe;overflow-wrap:anywhere;user-select:all}` +
+    `#tf-link button{border:0;border-radius:8px;padding:5px 11px;font:inherit;font-weight:600;color:inherit;background:rgb(255 255 255/.12);cursor:pointer}` +
+    `#tf-link [data-open]{background:#2563eb;color:#fff;opacity:.45;pointer-events:none;transition:opacity .2s}#tf-link [data-open][data-armed]{opacity:1;pointer-events:auto}</style>` +
+    `</head><body><iframe sandbox="${scripts ? SAVED_SCRIPTS_SANDBOX : SAVED_SANDBOX}" referrerpolicy="no-referrer" title="${escapeAttr(title)}" srcdoc="${escapeAttr(page)}"></iframe>` +
+    `${chrome}</body></html>`
+  );
 }
 
 /** A page that shows an image (an SVG as `<img>`, where none of its scripts run) under the artifact
@@ -677,11 +1020,12 @@ export function imageDocument(src: string, title: string): string {
 }
 
 /** The wrapper frame's document around an artifact page (see the module comment); `sandbox`: the
- *  page frame's (scripts, or {@link STATIC_SANDBOX} on Android). */
-export function wrapperDocument(inner: string, sandbox: string = FRAME_SANDBOX): string {
+ *  page frame's (scripts, or {@link STATIC_SANDBOX} on Android), `csp` the wrapper's policy
+ *  ({@link endpointWrapperPolicy} on Android). */
+export function wrapperDocument(inner: string, sandbox: string = FRAME_SANDBOX, csp: string = ARTIFACT_CSP): string {
   return (
     `<!doctype html><html><head><meta charset="utf-8">` +
-    `<meta http-equiv="Content-Security-Policy" content="${escapeAttr(ARTIFACT_CSP)}"><meta name="referrer" content="no-referrer">` +
+    `<meta http-equiv="Content-Security-Policy" content="${escapeAttr(csp)}"><meta name="referrer" content="no-referrer">` +
     `<style>html,body{margin:0;height:100%;overflow:hidden;background:#fff}iframe{display:block;border:0;width:100%;height:100%}</style>` +
     `</head><body><iframe sandbox="${sandbox}" referrerpolicy="no-referrer" title="Presented page" srcdoc="${escapeAttr(inner)}"></iframe></body></html>`
   );

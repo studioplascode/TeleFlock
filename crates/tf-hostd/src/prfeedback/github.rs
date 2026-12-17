@@ -3,18 +3,27 @@
 //! the previous answer, so GitHub's 304 costs no rate limit, and a used-up rate limit names when
 //! reads may go on).
 //!
-//! Per watched repository a look reads its open pull requests (one list) and two feeds newest
-//! first, its review comments and its pull request comments (each a first page with its ETag,
-//! further pages only while a whole page is new); per pull request it follows, its reviews (oldest
-//! first, from the page that holds the newest). The first read of a feed or a list only takes a
-//! baseline: what is there then is never routed. GitHub's ids grow, so whatever has a higher id
-//! than the highest seen is new.
+//! Per watched repository a look reads its open pull requests (one list) and two repository-wide
+//! feeds, its review comments and its pull request comments (each oldest first from its
+//! high-water mark, the first page conditional on its ETag, a read too long for one round going on
+//! from where it stopped); per pull request it follows, its reviews (oldest first, from the page
+//! that holds the newest). The first read of a feed or a list only takes a baseline: what is there
+//! then is never routed. GitHub's ids grow, so whatever has a higher id than the highest seen is
+//! new.
 
 use serde_json::Value;
 use tf_proto::{Millis, PrFeedbackKind, PrReviewVerdict};
 
-use super::store::{Cursor, Feed, Found, OpenPull};
+use super::store::{Cursor, Feed, Found, Me, OpenPull, READ_MARGIN_MS};
 use crate::automations::github::{Api, Fail, list, write_access};
+
+/// The account gh is signed in with on `repo`'s GitHub host (its login and numeric id,
+/// `automations::github::account`): the user's, which the agents post with too.
+pub(crate) async fn me(repo: &str) -> Option<Me> {
+    crate::automations::github::account(repo)
+        .await
+        .map(|(login, id)| Me { login, id })
+}
 
 /// A feed's first page, and the pages after it.
 const FEED_PER_PAGE: usize = 50;
@@ -75,50 +84,85 @@ fn open_pull(v: &Value, path: &str) -> Option<OpenPull> {
     })
 }
 
-/// The new entries of a newest-first feed at `base` (`repos/<path>/pulls/comments`,
-/// `repos/<path>/issues/comments`), newest first, and where the feed got to. The first read takes
-/// the baseline (no entries).
+/// The new entries of a repository-wide comment feed at `base` (`repos/<path>/pulls/comments`,
+/// `repos/<path>/issues/comments`), oldest first, and where the feed got to (`now`: the host's
+/// clock). The first read takes the baseline from the newest page: its highest id (no entries).
+/// Later reads list what was updated since the feed's high-water mark, oldest first, the first
+/// page conditional on its ETag (a 304 costs no rate limit), at most [`FEED_PAGES`] pages a
+/// round: a read that stops short goes on from its last page the next round (read again: edits
+/// and deletions shift the pages), and once a read that filled its first page (or took more than
+/// a round) is done, the mark moves to when it began less `READ_MARGIN_MS`, so a flood never
+/// closes the window for what comes after it.
 pub(crate) async fn feed(
     api: &impl Api,
     base: &str,
     prev: &Feed,
+    now: Millis,
 ) -> Result<(Feed, Vec<Value>), Fail> {
-    let first = format!("{base}?sort=created&direction=desc&per_page={FEED_PER_PAGE}");
-    let etag = prev.etag.as_deref().filter(|_| prev.based);
-    let Some((page1, etag)) = list(api, &first, etag).await? else {
+    let mark = |t: Millis| (t - READ_MARGIN_MS).div_euclid(60_000) * 60_000;
+    if !prev.based {
+        let newest = format!("{base}?sort=created&direction=desc&per_page={FEED_PER_PAGE}");
+        let (page1, _) = list(api, &newest, None).await?.unwrap_or_default();
+        let based = Feed {
+            seen: page1.iter().filter_map(id).max().unwrap_or(0),
+            based: true,
+            since: mark(now),
+            ..Feed::default()
+        };
+        return Ok((based, Vec::new()));
+    }
+    // A feed based before it had a mark goes on from now.
+    let since = if prev.since > 0 { prev.since } else { mark(now) };
+    let at = jiff::Timestamp::from_millisecond(since).unwrap_or(jiff::Timestamp::UNIX_EPOCH);
+    let first = format!(
+        "{base}?sort=created&direction=asc&since={}&per_page={FEED_PER_PAGE}",
+        at.strftime("%Y-%m-%dT%H:%M:%SZ")
+    );
+    let url = |p: u32| {
+        if p == 1 {
+            first.clone()
+        } else {
+            format!("{first}&page={p}")
+        }
+    };
+    let page = prev.page.max(1);
+    let etag = prev.etag.as_deref().filter(|_| page == 1 && prev.since > 0);
+    let Some((mut all, etag)) = list(api, &url(page), etag).await? else {
         return Ok((prev.clone(), Vec::new()));
     };
-    let mut next = Feed {
-        etag,
-        seen: prev.seen,
-        based: true,
-    };
-    let top = page1.iter().filter_map(id).max().unwrap_or(0);
-    if !prev.based {
-        next.seen = top;
-        return Ok((next, Vec::new()));
-    }
-    let mut new: Vec<Value> = page1
-        .iter()
-        .filter(|v| id(v).is_some_and(|i| i > prev.seen))
-        .cloned()
-        .collect();
-    let mut whole = page1.len() == FEED_PER_PAGE && new.len() == page1.len();
-    let mut page = 1;
-    while whole && page < FEED_PAGES {
-        page += 1;
-        let Some((more, _)) = list(api, &format!("{first}&page={page}"), None).await? else {
+    let full = page == 1 && all.len() >= FEED_PER_PAGE;
+    let mut at_page = page;
+    let mut last = all.len();
+    while last >= FEED_PER_PAGE && at_page < page + FEED_PAGES - 1 {
+        at_page += 1;
+        let Some((more, _)) = list(api, &url(at_page), None).await? else {
             break;
         };
-        let fresh: Vec<Value> = more
-            .iter()
-            .filter(|v| id(v).is_some_and(|i| i > prev.seen))
-            .cloned()
-            .collect();
-        whole = more.len() == FEED_PER_PAGE && fresh.len() == more.len();
-        new.extend(fresh);
+        last = more.len();
+        all.extend(more);
     }
-    next.seen = next.seen.max(top);
+    let top = all.iter().filter_map(id).max().unwrap_or(0);
+    let new: Vec<Value> = all
+        .into_iter()
+        .filter(|v| id(v).is_some_and(|i| i > prev.seen))
+        .collect();
+    let began = if page > 1 { prev.began } else { now };
+    let mut next = Feed {
+        etag: None,
+        seen: prev.seen.max(top),
+        based: true,
+        since,
+        page: 0,
+        began: 0,
+    };
+    if last >= FEED_PER_PAGE {
+        next.page = at_page;
+        next.began = began;
+    } else if (full || page > 1) && mark(began) > since {
+        next.since = mark(began);
+    } else {
+        next.etag = etag.filter(|_| page == 1 && !full);
+    }
     Ok((next, new))
 }
 
@@ -236,18 +280,20 @@ pub(super) async fn resolve_write(api: &impl Api, repo: &str, found: &mut [Found
     }
 }
 
-fn author(v: &Value) -> (String, bool) {
+/// Who wrote it: login, numeric id, and whether it is a bot (GitHub's `Bot` type; a login with
+/// `[bot]` can't be a person's).
+fn author(v: &Value) -> (String, Option<u64>, bool) {
     let login = text(v.pointer("/user/login"));
     let bot =
         v.pointer("/user/type").and_then(Value::as_str) == Some("Bot") || login.ends_with("[bot]");
-    (login, bot)
+    (login, v.pointer("/user/id").and_then(Value::as_u64), bot)
 }
 
 /// A review comment (on a line of the changes) and the pull request it is on.
 pub fn review_comment(v: &Value) -> Option<(u32, Found)> {
     let id = id(v)?;
     let number = number_of(v.get("pull_request_url")?.as_str()?)?;
-    let (author, bot) = author(v);
+    let (author, author_id, bot) = author(v);
     let access = association(v.get("author_association"));
     let line = ["line", "original_line"]
         .iter()
@@ -260,7 +306,9 @@ pub fn review_comment(v: &Value) -> Option<(u32, Found)> {
             source: format!("rc:{id}"),
             kind: PrFeedbackKind::Line,
             author,
+            author_id,
             bot,
+            forge_bot: bot,
             access,
             write: false,
             verdict: None,
@@ -281,7 +329,7 @@ pub fn issue_comment(v: &Value) -> Option<(u32, Found)> {
         return None;
     }
     let number = number_of(v.get("issue_url")?.as_str()?)?;
-    let (author, bot) = author(v);
+    let (author, author_id, bot) = author(v);
     let access = association(v.get("author_association"));
     Some((
         number,
@@ -289,7 +337,9 @@ pub fn issue_comment(v: &Value) -> Option<(u32, Found)> {
             source: format!("ic:{id}"),
             kind: PrFeedbackKind::Comment,
             author,
+            author_id,
             bot,
+            forge_bot: bot,
             access,
             write: false,
             verdict: None,
@@ -317,13 +367,15 @@ pub fn review(v: &Value) -> Option<Found> {
     if body.trim().is_empty() {
         return None;
     }
-    let (author, bot) = author(v);
+    let (author, author_id, bot) = author(v);
     let access = association(v.get("author_association"));
     Some(Found {
         source: format!("rv:{id}"),
         kind: PrFeedbackKind::Review,
         author,
+        author_id,
         bot,
+        forge_bot: bot,
         access,
         write: false,
         verdict: Some(verdict),

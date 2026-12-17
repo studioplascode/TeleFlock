@@ -12,7 +12,7 @@ use std::time::{Duration, Instant};
 use serde_json::Value;
 use tf_proto::{ApiError, Forge, PrFeedbackKind};
 
-use super::store::{Cursor, Found, OpenPull};
+use super::store::{Cursor, Found, Me, OpenPull};
 use crate::forge::{self, gitlab};
 
 const TIMEOUT: Duration = Duration::from_secs(30);
@@ -141,15 +141,17 @@ pub async fn notes(
     Ok((next, new))
 }
 
-/// A note as feedback (its author's role comes later, [`access`]), and its author's user id.
+/// A note as feedback (its author's role comes later, [`access`]), and its author's user id. A
+/// bot by its name only (`project_12_bot_…`) is called one, but only GitLab's own `bot: true`
+/// lets a repository's bot list trust it (anyone may register a listed bot's name).
 pub fn note(v: &Value, mr_url: &str) -> Option<(Found, Option<u64>)> {
     if v.get("system").and_then(Value::as_bool) == Some(true) {
         return None;
     }
     let id = v.get("id")?.as_u64()?;
     let username = text(v.pointer("/author/username"));
-    let bot = v.pointer("/author/bot").and_then(Value::as_bool) == Some(true)
-        || looks_like_bot(&username);
+    let forge_bot = v.pointer("/author/bot").and_then(Value::as_bool) == Some(true);
+    let bot = forge_bot || looks_like_bot(&username);
     let diff = v.get("type").and_then(Value::as_str) == Some("DiffNote");
     let pos = v.get("position");
     let path = pos
@@ -163,6 +165,7 @@ pub fn note(v: &Value, mr_url: &str) -> Option<(Found, Option<u64>)> {
                 .or_else(|| p.get("old_line").and_then(Value::as_u64))
         })
         .and_then(|l| u32::try_from(l).ok());
+    let user = v.pointer("/author/id").and_then(Value::as_u64);
     let found = Found {
         source: format!("gl:{id}"),
         kind: if diff {
@@ -171,7 +174,9 @@ pub fn note(v: &Value, mr_url: &str) -> Option<(Found, Option<u64>)> {
             PrFeedbackKind::Comment
         },
         author: username,
+        author_id: user,
         bot,
+        forge_bot,
         access: None,
         write: false,
         verdict: None,
@@ -189,12 +194,12 @@ pub fn note(v: &Value, mr_url: &str) -> Option<(Found, Option<u64>)> {
             .and_then(|s| s.parse::<jiff::Timestamp>().ok())
             .map_or(0, |t| t.as_millisecond()),
     };
-    Some((found, v.pointer("/author/id").and_then(Value::as_u64)))
+    Some((found, user))
 }
 
 /// GitLab's bot users: project and group access tokens (`project_12_bot_…`), service accounts
 /// named so.
-fn looks_like_bot(username: &str) -> bool {
+pub(crate) fn looks_like_bot(username: &str) -> bool {
     let u = username.to_ascii_lowercase();
     u.ends_with("[bot]")
         || u.ends_with("-bot")
@@ -230,9 +235,9 @@ pub fn member_level(member: &Value) -> Option<u64> {
 
 type Cached<T> = Mutex<HashMap<String, (Instant, T)>>;
 static ROLES: LazyLock<Cached<Option<u64>>> = LazyLock::new(Default::default);
-static ME: LazyLock<Cached<Option<String>>> = LazyLock::new(Default::default);
-/// The last username glab could say per host: a failed lookup falls back to it.
-static LAST_ME: LazyLock<Mutex<HashMap<String, String>>> = LazyLock::new(Default::default);
+static ME: LazyLock<Cached<Option<Me>>> = LazyLock::new(Default::default);
+/// The last account glab could say per host: a failed lookup falls back to it.
+static LAST_ME: LazyLock<Mutex<HashMap<String, Me>>> = LazyLock::new(Default::default);
 /// A failed lookup of the signed-in account is tried again after this long.
 const ME_RETRY: Duration = Duration::from_secs(120);
 
@@ -254,9 +259,10 @@ pub async fn access(dir: &Path, repo: &forge::Repo, user: u64) -> Option<u64> {
     level
 }
 
-/// The username glab is signed in with on `host`: the agents' notes are written with it. When
-/// glab can't say, the last one it could (none before it ever could: nothing is admitted then).
-pub async fn me(dir: &Path, host: &str) -> Option<String> {
+/// The account glab is signed in with on `host` (its username and numeric id): the user's, and
+/// the agents' notes are written with it. When glab can't say, the last one it could (none before
+/// it ever could: nothing is admitted then).
+pub async fn me(dir: &Path, host: &str) -> Option<Me> {
     let cached = ME
         .lock()
         .unwrap()
@@ -270,11 +276,12 @@ pub async fn me(dir: &Path, host: &str) -> Option<String> {
                 .await
                 .ok()
                 .and_then(|v| {
-                    v.get("username")
-                        .and_then(Value::as_str)
-                        .map(str::to_string)
-                })
-                .filter(|u| !u.is_empty());
+                    let login = v.get("username").and_then(Value::as_str)?;
+                    (!login.is_empty()).then(|| Me {
+                        login: login.to_string(),
+                        id: v.get("id").and_then(Value::as_u64),
+                    })
+                });
             ME.lock()
                 .unwrap()
                 .insert(host.to_string(), (Instant::now(), me.clone()));

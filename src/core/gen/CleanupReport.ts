@@ -44,4 +44,10 @@ stats?: CleanupScanStats,
  * The host deletes a whole group whatever its state (hosts ≥ 0.10.0): `cleanup.plan`, and
  * `cleanup.remove` with `discard`. The page offers each group's "Delete all".
  */
-deleteAll?: boolean, };
+deleteAll?: boolean, 
+/**
+ * The host prunes worktrees' rebuildable folders (hosts ≥ 0.10.0): its rows carry
+ * `rebuildable` and `pruned`, and it answers `cleanup.prunePlan`, `cleanup.prune` and
+ * `cleanup.pruneStatus`. The page offers Prune and "Prune all idle".
+ */
+prune?: boolean, };

@@ -5,7 +5,7 @@
  * Stop, kill and restart work on the commands; a stop naming a generation a restart replaced is
  * refused like hostd refuses it (`service_changed`).
  */
-import type { Service, ServiceList, ServiceLogs, ServiceScope } from "../gen";
+import type { DevServer, Service, ServiceList, ServiceLogs, ServiceScope } from "../gen";
 import { apiError } from "../errors";
 
 const HOME = "/home/demo";
@@ -53,6 +53,19 @@ export class DemoServices {
       default:
         throw apiError("unknown_method", `Unknown method ${method}`);
     }
+  }
+
+  /**
+   * The owner's dev servers as tf-hostd's worker finds them (§3.48): its live commands with a
+   * listening port, not omp's own (`omp.*`).
+   */
+  devServers(): DevServer[] {
+    const owner = this.env.owner();
+    if (!owner) return [];
+    return this.list()
+      .scopes.flatMap((x) => x.services)
+      .filter((s) => s.agentId === owner && s.kind === "proc" && s.state !== "exited" && s.state !== "failed" && !s.name.startsWith("omp.") && s.ports.length > 0)
+      .map((s) => ({ name: s.name, ports: [...s.ports], since: s.readyAt ?? s.startedAt }));
   }
 
   /** The command a request names: by id (omp ≥ 19), else by name. */

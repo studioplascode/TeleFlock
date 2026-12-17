@@ -266,5 +266,5 @@ async fn locate(d: &Arc<Daemon>, sid: &str) -> Option<(Arc<Ctx>, Agent)> {
     None
 }
 
-#[cfg(test)]
+#[cfg(all(test, unix))]
 mod tests;

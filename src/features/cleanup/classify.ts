@@ -1,5 +1,6 @@
 import { glabUnavailable, prForge } from "@/core/forge";
 import type { CleanupRepo, CleanupReport, CleanupWorktree, Forge } from "@/core/gen";
+import { formatAge } from "@/design/lib/format";
 
 /*
  * What the Cleanup page makes of a worktree hostd reported (`cleanup.worktrees`): one word for what it
@@ -7,6 +8,12 @@ import type { CleanupRepo, CleanupReport, CleanupWorktree, Forge } from "@/core/
  */
 
 const DAY = 86_400_000;
+
+/** How long ago, as the page words it: "just now" ("Pruned 1.3 GB just now", "scanned just now"), "45s ago", "12m ago". */
+export function ago(ms: number): string {
+  const age = formatAge(ms);
+  return age === "now" ? "just now" : age;
+}
 
 /** Idle-days choices for "Prune stale", and the default. */
 export const STALE_DAYS = [3, 7, 14, 30, 60, 90] as const;

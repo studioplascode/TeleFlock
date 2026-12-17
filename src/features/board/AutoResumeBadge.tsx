@@ -35,13 +35,14 @@ function Chip({ ar, className }: { ar: AutoResume; className?: string }) {
       <span
         data-testid="auto-resume-badge"
         className={cn(
-          "inline-flex shrink-0 items-center gap-1 rounded-full px-1.5 py-px text-[9.5px] font-bold whitespace-nowrap",
+          // shrinks to its icon on a full row (a phone's card line): its words are in the tooltip
+          "inline-flex min-w-0 items-center gap-1 rounded-full px-1.5 py-px text-[9.5px] font-bold whitespace-nowrap",
           w.tone === "busy" ? "bg-ink/6 text-mute" : "bg-warn/12 text-warn",
           className,
         )}
       >
-        <Icon className="size-2.5" aria-hidden />
-        {badgeText(ar, now)}
+        <Icon className="size-2.5 shrink-0" aria-hidden />
+        <span className="truncate">{badgeText(ar, now)}</span>
       </span>
     </Tooltip>
   );

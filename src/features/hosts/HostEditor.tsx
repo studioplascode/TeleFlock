@@ -18,7 +18,7 @@ import {
   useIsMobile,
 } from "@/design";
 import { core, draftKey, useDraftState, useHosts, useUi } from "@/core";
-import type { DiagReport, HostKind, HostProfile, HostSecrets, SecretStatus, SshAuth, WslDistro } from "@/core/gen";
+import type { DiagReport, HostKind, HostPreference, HostProfile, HostSecrets, SecretStatus, SshAuth, WslDistro } from "@/core/gen";
 import { errorHint, errorMessage } from "@/features/shell/errors";
 import { haptic } from "@/features/shell/haptics";
 import { useAppInfo } from "./appInfo";
@@ -35,7 +35,9 @@ import {
   hostAccent,
   hostAuth,
   hostGroups,
+  hostPreference,
   importsKeys,
+  isKnownPreference,
   KEY_PATH_SUGGESTIONS,
   KIND_META,
   MAX_GROUP_LEN,
@@ -43,6 +45,8 @@ import {
   normalizeGroup,
   OMP_MIN_VERSION,
   OMP_URL,
+  PREFERENCE_META,
+  PREFERENCES,
   TAILSCALE_SSH_COMMAND,
 } from "./kinds";
 import { requestSetup } from "./setupFocus";
@@ -114,6 +118,9 @@ function normalize(p: HostProfile): HostProfile {
   const group = normalizeGroup(p.group);
   if (group) out.group = group;
   else delete out.group;
+  // Auto's preference, as the app core keeps it: normal (the default) is absent, a known value only on a host
+  // in a group; a newer app's value this build doesn't know stays as written.
+  if (isKnownPreference(p.preference) && (!group || p.preference === "normal")) delete out.preference;
   if (!out.id) out.id = newHostId(out.name);
   return out;
 }
@@ -204,7 +211,8 @@ function Advanced({ label = "Advanced", aside, defaultOpen = false, className = 
   const [open, setOpen] = useState(defaultOpen);
   return (
     <div>
-      <button type="button" className="inline-flex items-center gap-1 rounded-xs text-xs font-bold text-mute hover:text-ink focus-ring" aria-expanded={open} onClick={() => setOpen((o) => !o)}>
+      {/* z-1: the open content below is painted after the button and would cover its touch-hit area */}
+      <button type="button" className="relative z-1 inline-flex touch-hit-tight items-center gap-1 rounded-xs text-xs font-bold text-mute hover:text-ink focus-ring" aria-expanded={open} onClick={() => setOpen((o) => !o)}>
         {label}
         <ChevronDown className={cn("size-3.5 transition-transform", open && "rotate-180")} />
         {aside && !open && <span className="ml-1 font-semibold text-mute-2">{aside}</span>}
@@ -296,7 +304,7 @@ function SignInSection({
                       aria-pressed={on}
                       onClick={() => set({ keyPath: k })}
                       className={cn(
-                        "h-6 rounded-full px-2.5 font-mono text-2xs font-bold pressable focus-ring",
+                        "relative h-6 touch-hit-tight rounded-full px-2.5 font-mono text-2xs font-bold pressable focus-ring",
                         on ? "bg-accent/18 text-accent-hi shadow-[inset_0_0_0_1px_color-mix(in_srgb,var(--color-accent)_40%,transparent)]" : "bg-ink/[0.05] text-mute hover:text-ink",
                       )}
                     >
@@ -521,7 +529,8 @@ function EditorBody({ initial, onDone, mobile }: { initial: HostProfile; onDone:
                     aria-checked={on}
                     aria-label={c}
                     onClick={() => set({ color: c })}
-                    className={cn("size-5 rounded-full pressable focus-ring transition-transform", on && "scale-125 shadow-[0_0_0_2px_var(--color-bg),0_0_0_3.5px_currentColor]")}
+                    // tight: 6 px between swatches; the chosen one is drawn 1.25× (its area scales too), so its minimum is 26 px
+                    className={cn("relative size-5 touch-hit-tight rounded-full pressable focus-ring transition-transform", on && "scale-125 [--tf-hit:26px] shadow-[0_0_0_2px_var(--color-bg),0_0_0_3.5px_currentColor]")}
                     style={{ background: hostAccent(c), color: hostAccent(c) }}
                   />
                 );
@@ -531,11 +540,28 @@ function EditorBody({ initial, onDone, mobile }: { initial: HostProfile; onDone:
         </Field>
       </div>
 
-      <GroupField value={p.group ?? ""} onChange={(group) => set({ group })} />
+      <div className="flex flex-col">
+        <GroupField value={p.group ?? ""} onChange={(group) => set({ group })} />
+        {/* Only a host in a group is ever Auto's. */}
+        <AnimatePresence initial={false}>
+          {normalizeGroup(p.group) && (
+            <motion.div key="preference" initial={{ opacity: 0, height: 0 }} animate={{ opacity: 1, height: "auto" }} exit={{ opacity: 0, height: 0 }} transition={spring.smooth} className="overflow-hidden">
+              <PreferenceField value={hostPreference(p)} newer={p.preference !== undefined && !isKnownPreference(p.preference)} onChange={(preference) => set({ preference })} />
+            </motion.div>
+          )}
+        </AnimatePresence>
+      </div>
 
       <AnimatePresence initial={false} mode="popLayout">
         {p.kind === "tailscaleSsh" && (
-          <motion.div key="ts" initial={{ opacity: 0, height: 0 }} animate={{ opacity: 1, height: "auto" }} exit={{ opacity: 0, height: 0 }} transition={spring.smooth} className="overflow-hidden">
+          // overflow clips only while animating: the closed "Advanced: authentication" button at the end reaches past the box with its touch-hit area
+          <motion.div
+            key="ts"
+            initial={{ opacity: 0, height: 0, overflow: "hidden" }}
+            animate={{ opacity: 1, height: "auto", overflow: "hidden", transitionEnd: { overflow: "visible" } }}
+            exit={{ opacity: 0, height: 0, overflow: "hidden" }}
+            transition={spring.smooth}
+          >
             <div className="flex flex-col gap-3">
               <div className="grid gap-3 sm:grid-cols-[2fr_1fr_90px]">
                 <Field label="Host" hint={auth === "tailscale" ? "MagicDNS or 100.x IP" : "host name or IP"} error={shown.address}>
@@ -640,7 +666,7 @@ function GroupField({ value, onChange }: { value: string; onChange(v: string): v
   const groups = hostGroups(profiles);
   const current = normalizeGroup(value)?.toLowerCase();
   return (
-    <Field label="Group" hint="optional" description="Hosts in the same group share work: Dispatch's Auto mode sends each task to the least busy one.">
+    <Field label="Group" hint="optional" description="Hosts in the same group share work: Dispatch's Auto mode picks one for each task by load and your Auto preferences.">
       {(id) => (
         <div className="flex flex-col gap-2">
           <Input id={id} value={value} onChange={(e) => onChange(e.target.value)} placeholder="e.g. build farm" maxLength={MAX_GROUP_LEN + 8} autoCapitalize="off" spellCheck={false} />
@@ -653,7 +679,7 @@ function GroupField({ value, onChange }: { value: string; onChange(v: string): v
                   aria-pressed={g.toLowerCase() === current}
                   onClick={() => onChange(g.toLowerCase() === current ? "" : g)}
                   className={cn(
-                    "h-6 rounded-full px-2.5 text-2xs font-bold pressable focus-ring",
+                    "relative h-6 touch-hit-tight rounded-full px-2.5 text-2xs font-bold pressable focus-ring",
                     g.toLowerCase() === current ? "bg-accent/18 text-accent-hi shadow-[inset_0_0_0_1px_color-mix(in_srgb,var(--color-accent)_40%,transparent)]" : "bg-ink/[0.05] text-mute hover:text-ink",
                   )}
                 >
@@ -665,6 +691,31 @@ function GroupField({ value, onChange }: { value: string; onChange(v: string): v
         </div>
       )}
     </Field>
+  );
+}
+
+const PREFERENCE_OPTIONS = PREFERENCES.map((value) => ({ value, label: PREFERENCE_META[value].label }));
+
+/**
+ * How Dispatch's Auto treats this host of its group (`HostProfile.preference`), with what that means in one line.
+ * `newer`: a newer TeleFlock set a preference this one doesn't know, shown as Manual only until another is picked.
+ */
+function PreferenceField({ value, newer, onChange }: { value: HostPreference; newer: boolean; onChange(v: HostPreference): void }) {
+  return (
+    <div className="flex flex-col gap-1.5 pt-4">
+      <span className="text-2xs font-bold tracking-[0.02em] text-mute">Auto preference</span>
+      {/* The four choices fit from 360 px; narrower phones get tighter segments. */}
+      <SegmentedControl<HostPreference>
+        size="sm"
+        fill
+        value={value}
+        onValueChange={onChange}
+        options={PREFERENCE_OPTIONS}
+        aria-label="Auto preference"
+        className="max-[359px]:[&>button]:px-1.5"
+      />
+      <p className="text-xs text-mute-2">{newer ? "A newer TeleFlock set this host's preference; Auto here leaves the host alone until you pick one." : PREFERENCE_META[value].blurb}</p>
+    </div>
   );
 }
 

@@ -148,6 +148,10 @@ export interface CdpCommands {
   "IO.close": { params: { handle: string }; result: Empty };
   "Network.getResponseBody": { params: { requestId: string }; result: { body: string; base64Encoded: boolean } };
   "DOM.setFileInputFiles": { params: { files: string[]; backendNodeId: number }; result: Empty };
+  "Fetch.enable": { params: { patterns: { urlPattern: string; resourceType: string; requestStage: "Request" | "Response" }[] }; result: Empty };
+  "Fetch.disable": { params: Empty; result: Empty };
+  "Fetch.continueRequest": { params: { requestId: string }; result: Empty };
+  "Fetch.failRequest": { params: { requestId: string; errorReason: "Aborted" | "BlockedByClient" | "Failed" }; result: Empty };
 }
 
 export interface StackTrace {
@@ -180,6 +184,8 @@ export interface CdpEvents {
   "Network.responseReceived": { requestId: string; type?: string; response: { url: string; status: number; statusText?: string } };
   "Network.loadingFailed": { requestId: string; errorText: string; canceled?: boolean; type?: string };
   "Network.loadingFinished": { requestId: string };
+  /** A request a session's `Fetch.enable` patterns pause (before it is sent): it waits for `Fetch.continueRequest` or `Fetch.failRequest`. */
+  "Fetch.requestPaused": { requestId: string; request: { url: string; method: string }; frameId: string; resourceType: string; redirectedRequestId?: string };
 }
 
 export type CdpMethod = keyof CdpCommands;

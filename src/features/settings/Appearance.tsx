@@ -370,7 +370,7 @@ function AnimationRow() {
                     {onBattery !== null && <span className="text-mute">· {MOTION_COPY[inForce].label}</span>}
                   </span>
                   {demo && (
-                    <button type="button" onClick={() => demo.toggle()} className="rounded-xs font-bold text-accent-hi touch-hit focus-ring hover:underline">
+                    <button type="button" onClick={() => demo.toggle()} className="relative rounded-xs font-bold text-accent-hi touch-hit focus-ring hover:underline">
                       {power.onBattery ? "Plug in" : "Unplug"} (demo)
                     </button>
                   )}

@@ -1068,6 +1068,9 @@ impl Automations {
             role_models: def.role_models.clone(),
             fallback_chains: def.fallback_chains.clone(),
             auto_answer: def.auto_answer.clone(),
+            // A run on an issue event starts from it: its later comments can reach the agent (PR
+            // feedback, §3.46). The prompt carries the issue's text, none of its comments.
+            issues: event.and_then(Event::hit).and_then(github::Hit::origin).into_iter().collect(),
         };
         let result = match store::mode(def) {
             AutomationWorktreeMode::PerRun => {

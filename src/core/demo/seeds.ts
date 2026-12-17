@@ -2,7 +2,7 @@ import type { Subagent } from "@/core/gen";
 import { fileDiff } from "./codegen";
 import type { AgentDef } from "./data";
 import { ompReplySteps } from "./ompReplies";
-import { docsMediaSteps, migrationNotesSteps, q3ReportSteps } from "./presented";
+import { docsMediaSteps, migrationNotesSteps, q3ReportSteps, roundTwoSteps } from "./presented";
 import { richContentSteps } from "./richContent";
 import { bash, codeCardSteps, edit, grep, QUOTA_ERROR, read, say, type Step, think, todo } from "./scripts";
 import { hostWritesStep, remoteScriptStep } from "./shellTrace";
@@ -179,6 +179,7 @@ export function historyFor(def: AgentDef): Step[] {
         say("README, the architecture overview and the migration notes are merged in #139."),
         ...q3ReportSteps(),
         ...docsMediaSteps(),
+        ...roundTwoSteps(),
       );
       break;
     case "flaky":

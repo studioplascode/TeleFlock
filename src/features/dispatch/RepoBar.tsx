@@ -1,9 +1,9 @@
-import { Check, ChevronDown, FolderGit2, FolderOpen, FolderSearch, GitBranch, GitBranchPlus, MessagesSquare, Server, Shuffle } from "lucide-react";
+import { Check, ChevronDown, FolderGit2, FolderOpen, FolderSearch, GitBranch, GitBranchPlus, MessagesSquare, Server, Shuffle, Star } from "lucide-react";
 import { useRef, useState } from "react";
 import { useHosts } from "@/core";
 import { CHAT_REPO, isChatRepo } from "@/core/chats";
 import type { BranchList } from "@/core/gen";
-import { describeLoad, type HostLoad } from "@/core/workload";
+import { describeLoad, type HostLoad, PREFERENCE_WORD } from "@/core/workload";
 import {
   Button,
   DropdownMenu,
@@ -27,67 +27,94 @@ import { CHAT_CHOICE, LEGACY_BRANCH_PREFIX } from "./thread";
 const chip =
   "inline-flex h-8 min-w-0 items-center gap-1.5 rounded-full bg-ink/[0.04] px-3 text-xs font-bold text-ink-2 shadow-hairline pressable focus-ring hover:bg-ink/8 hover:text-ink data-[state=open]:bg-ink/10 data-[state=open]:text-ink disabled:pointer-events-none disabled:opacity-45 [&_svg]:size-3.5 [&_svg]:shrink-0";
 
-/** A host group offered as one Auto target, with its hosts' current load (least busy first). */
+/** A host group offered as one Auto target, with its hosts' current load (in Auto's order). */
 export interface GroupChoice {
   group: string;
   loads: readonly HostLoad[];
 }
 
+/** What a group's host line says after the host's name: why Auto passes it over first (offline, "manual only", "less often · …"), else its load. */
+function autoLine(l: HostLoad, phase: string): string {
+  if (!l.available) return phase;
+  if (l.preference === "manualOnly") return PREFERENCE_WORD.manualOnly;
+  return l.preference === "lessOften" ? `${PREFERENCE_WORD.lessOften} · ${describeLoad(l)}` : describeLoad(l);
+}
+
 /**
  * Target chip (more than one host, or any group): single hosts, and each host group as
- * "Auto · <group>" with the load of every host in it.
+ * "Auto · <group>" with the load of every host in it, in Auto's order: a preferred host gets a small
+ * star, a less-often or Manual-only one says so in words. `next`: where the next task goes and why
+ * ("forge: preferred, about as busy as studio-pc"), in the chip's tooltip and under the chosen
+ * group's hosts (phones have no tooltips).
  */
 export function HostPicker({
   target,
   hostIds,
   groups,
+  next,
   onChange,
   className,
 }: {
   target: string;
   hostIds: readonly string[];
   groups: readonly GroupChoice[];
+  next?: string;
   onChange(target: string): void;
   className?: string;
 }) {
   const profiles = useHosts((s) => s.profiles);
   const status = useHosts((s) => s.status);
+  const mobile = useIsMobile();
   const nameOf = (id: string) => profiles.find((p) => p.id === id)?.name ?? id;
   const group = groupOf(target);
   const choice = group ? groups.find((g) => g.group === group) : undefined;
   const anyOnline = choice?.loads.some((l) => l.available);
+  const title = group ? `Auto · ${group}: picks a host for each task by load and your Auto preferences${next ? `\nNext task → ${next}` : ""}` : nameOf(target);
   return (
     <DropdownMenu>
-      <DropdownMenuTrigger className={cn(chip, "max-w-[13rem] shrink", className)} aria-label="Host" title={group ? `Auto · ${group}: each task goes to the least busy host of the group` : nameOf(target)}>
+      <DropdownMenuTrigger className={cn(chip, "max-w-[13rem] shrink", className)} aria-label="Host" title={title}>
         {group ? <Shuffle className="text-accent-hi" /> : <StatusOrb status={PHASE_STATUS[status[target]?.phase ?? "idle"]} size={7} label={null} />}
-        <span className="min-w-0 truncate">{group ? `Auto · ${group}` : nameOf(target)}</span>
-        {group && !anyOnline && <span className="text-2xs text-mute">offline</span>}
+        {/* A phone's chip has a third of the row: the group's name alone (the shuffle says Auto), offline as
+            an orb. Beside the word, "Auto · group" truncated to "A". */}
+        <span className="min-w-0 truncate">{group ? (mobile ? group : `Auto · ${group}`) : nameOf(target)}</span>
+        {group && !anyOnline && (mobile ? <StatusOrb status={PHASE_STATUS.offline} size={7} label="offline" /> : <span className="text-2xs text-mute">offline</span>)}
         <ChevronDown className="text-mute" />
       </DropdownMenuTrigger>
       <DropdownMenuContent align="start" className="w-[min(340px,calc(100vw-24px))]">
-        {groups.length > 0 && <DropdownMenuLabel>Auto — least busy host of a group</DropdownMenuLabel>}
+        {groups.length > 0 && <DropdownMenuLabel>Auto — by load and preferences</DropdownMenuLabel>}
         {groups.map((g) => (
-          <DropdownMenuItem key={g.group} icon={<Shuffle />} onSelect={() => onChange(autoTarget(g.group))}>
-            <span className="flex min-w-0 flex-1 flex-col">
-              <span className="truncate">Auto · {g.group}</span>
-              {g.loads.map((l) => (
-                <span key={l.hostId} className="flex min-w-0 items-center gap-1.5 text-2xs font-medium text-mute-2">
-                  <StatusOrb status={PHASE_STATUS[status[l.hostId]?.phase ?? "idle"]} size={6} label={null} />
-                  <span className="shrink-0 font-semibold text-mute">{nameOf(l.hostId)}</span>
-                  <span className="truncate">{l.available ? describeLoad(l) : PHASE_LABEL[status[l.hostId]?.phase ?? "idle"]}</span>
-                </span>
-              ))}
+          <DropdownMenuItem key={g.group} icon={<Shuffle />} onSelect={() => onChange(autoTarget(g.group))} className="h-auto min-h-9 py-1.5">
+            <span className="flex min-w-0 items-center gap-2">
+              <span className="flex min-w-0 flex-1 flex-col">
+                <span className="truncate">Auto · {g.group}</span>
+                {g.loads.map((l) => (
+                  <span key={l.hostId} className="flex min-w-0 items-center gap-1.5 text-2xs font-medium text-mute-2">
+                    <StatusOrb status={PHASE_STATUS[status[l.hostId]?.phase ?? "idle"]} size={6} label={null} />
+                    <span className="shrink-0 font-semibold text-mute">{nameOf(l.hostId)}</span>
+                    {l.preference === "prefer" && (
+                      <span role="img" aria-label={PREFERENCE_WORD.prefer} title={PREFERENCE_WORD.prefer} className="inline-flex shrink-0">
+                        {/* Menu items size their icons: forced small. */}
+                        <Star className="!size-3 fill-current !text-mute-2" aria-hidden />
+                      </span>
+                    )}
+                    <span className="truncate">{autoLine(l, PHASE_LABEL[status[l.hostId]?.phase ?? "idle"])}</span>
+                  </span>
+                ))}
+                {next && g.group === group && <span className="mt-0.5 text-2xs font-semibold whitespace-normal text-accent-hi/85">Next task → {next}</span>}
+              </span>
+              {target === autoTarget(g.group) && <Check className="size-4 shrink-0 text-accent-hi" />}
             </span>
-            {target === autoTarget(g.group) && <Check className="size-4 shrink-0 text-accent-hi" />}
           </DropdownMenuItem>
         ))}
         {groups.length > 0 && <DropdownMenuSeparator />}
         <DropdownMenuLabel>Host</DropdownMenuLabel>
         {hostIds.map((id) => (
           <DropdownMenuItem key={id} icon={<Server />} onSelect={() => onChange(id)}>
-            <span className="flex-1 truncate">{nameOf(id)}</span>
-            <span className="text-2xs text-mute">{PHASE_LABEL[status[id]?.phase ?? "idle"]}</span>
-            {id === target && <Check className="size-4 text-accent-hi" />}
+            <span className="flex min-w-0 items-center gap-1.5">
+              <span className="min-w-0 truncate">{nameOf(id)}</span>
+              <span className="ml-auto shrink-0 pl-2 text-2xs text-mute">{PHASE_LABEL[status[id]?.phase ?? "idle"]}</span>
+              {id === target && <Check className="size-4 text-accent-hi" />}
+            </span>
           </DropdownMenuItem>
         ))}
       </DropdownMenuContent>

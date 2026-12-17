@@ -112,6 +112,8 @@ fn create_private_new(path: &Path) -> io::Result<std::fs::File> {
 
 #[cfg(windows)]
 pub use win::{create_pipe_server, current_user_sid_string, verify_pipe_server, PrivateSd};
+#[cfg(windows)]
+pub(crate) use win::{current_user_sid, token_user_sid, Owned};
 
 #[cfg(windows)]
 mod win {
@@ -212,7 +214,8 @@ mod win {
         Ok(())
     }
 
-    struct Owned(HANDLE);
+    /// A process or token handle, closed when dropped.
+    pub(crate) struct Owned(pub(crate) HANDLE);
 
     impl Drop for Owned {
         fn drop(&mut self) {
@@ -221,7 +224,8 @@ mod win {
         }
     }
 
-    fn current_user_sid() -> io::Result<Vec<u8>> {
+    /// The current user's SID (its process token's `TokenUser`), copied out as bytes.
+    pub(crate) fn current_user_sid() -> io::Result<Vec<u8>> {
         // SAFETY: the pseudo-handle needs no closing.
         token_user_sid(unsafe { GetCurrentProcess() })
     }
@@ -232,7 +236,7 @@ mod win {
     }
 
     /// The `TokenUser` SID of `process`, copied out as bytes.
-    fn token_user_sid(process: HANDLE) -> io::Result<Vec<u8>> {
+    pub(crate) fn token_user_sid(process: HANDLE) -> io::Result<Vec<u8>> {
         let mut token: HANDLE = std::ptr::null_mut();
         // SAFETY: valid process handle, valid out pointer.
         if unsafe { OpenProcessToken(process, TOKEN_QUERY, &mut token) } == 0 {

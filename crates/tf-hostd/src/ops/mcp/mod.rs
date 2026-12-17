@@ -15,7 +15,8 @@
 //! - **Secrets** never leave the host (`secrets.rs`).
 //! - **Running sessions** get every change through omp's `/mcp reload` (`reload.rs`).
 //! - **Sign-in** (`auth.rs`), sign-out and test run omp's own code through the helper too, on the
-//!   row's own definition.
+//!   row's own definition. Each sign-in that completes is told to every device
+//!   (`HostInfo::mcp_sign_ins`, [`record_sign_in`]).
 //! - **Catalog** (`catalog/`): the MCP Registry's servers from the host's own copy of it, for the
 //!   page's Browse section; adding one is an ordinary `mcp.save` of the draft the app built.
 
@@ -39,7 +40,7 @@ use serde::Deserialize;
 use serde_json::{json, Value};
 use tf_proto::{
     ApiError, HostMethod, McpChanged, McpCheckState, McpEnableParams, McpFileError, McpList, McpOrigin, McpSaveParams, McpScope, McpServer,
-    McpServerDraft, McpServerInfo, McpServerRef, McpStatus, McpTestParams, McpTestResult, McpTool, McpTransport, Millis,
+    McpServerDraft, McpServerInfo, McpServerRef, McpSignIn, McpStatus, McpTestParams, McpTestResult, McpTool, McpTransport, Millis,
 };
 use tokio::sync::watch;
 
@@ -64,8 +65,41 @@ const TEST_WINDOW_MS: u64 = 18_000;
 const TEST_TIMEOUT: Duration = Duration::from_secs(26);
 /// Longest `mcp.list { waitMs }`.
 const MAX_WAIT_MS: u32 = 25_000;
+/// The sign-ins `HostInfo::mcp_sign_ins` keeps (the newest per definition).
+const SIGN_INS_KEPT: usize = 32;
 
-pub async fn handle(ctx: &Ctx, req: HostMethod, _client: &ClientHandle) -> Result<Value, ApiError> {
+/// MCP sign-ins TeleFlock completed since tf-hostd started: the newest per definition, oldest first.
+static SIGN_INS: LazyLock<Mutex<Vec<McpSignIn>>> = LazyLock::new(Default::default);
+
+/// The MCP sign-ins TeleFlock completed so far (`HostInfo::mcp_sign_ins`).
+pub fn sign_ins() -> Vec<McpSignIn> {
+    SIGN_INS.lock().unwrap_or_else(|p| p.into_inner()).clone()
+}
+
+/// A sign-in TeleFlock completed (omp stored the credential): kept as its definition's newest and
+/// published on every board of the daemon, so every device hears of it at once. A failed call's
+/// card counts a sign-in made elsewhere only from these: a server's `signedIn` turning true in a
+/// later list can be an edit of the config.
+async fn record_sign_in(ctx: &Ctx, s: McpSignIn) {
+    let all = {
+        let mut list = SIGN_INS.lock().unwrap_or_else(|p| p.into_inner());
+        list.retain(|x| !(x.name == s.name && x.scope == s.scope && x.path == s.path));
+        list.push(s);
+        let over = list.len().saturating_sub(SIGN_INS_KEPT);
+        list.drain(..over);
+        list.clone()
+    };
+    match ctx.daemon() {
+        Some(d) => {
+            for c in d.all_ctxs().await {
+                c.state.set_mcp_sign_ins(all.clone());
+            }
+        }
+        None => ctx.state.set_mcp_sign_ins(all),
+    }
+}
+
+pub async fn handle(ctx: &Ctx, req: HostMethod, client: &ClientHandle) -> Result<Value, ApiError> {
     let mcp = Mcp::from_ctx(ctx);
     match req {
         HostMethod::McpListReq(p) => {
@@ -80,6 +114,7 @@ pub async fn handle(ctx: &Ctx, req: HostMethod, _client: &ClientHandle) -> Resul
             let folder = folder(p.cwd.as_deref())?;
             to_value(reload::reload(ctx, folder.as_deref()).await)
         }
+        HostMethod::McpReloadSession(p) => to_value(reload::reload_session(ctx, &p.agent_id, p.follow_up, client).await?),
         HostMethod::McpAuthStart(p) => {
             let folder = folder(p.cwd.as_deref())?;
             let (target, _) = auth_target(&mcp, folder, &p.name, p.scope).await?;

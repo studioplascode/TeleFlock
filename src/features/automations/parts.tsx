@@ -87,7 +87,7 @@ export function RunChip({ hostId, run, className }: { hostId: string; run: Autom
     <button
       type="button"
       title={`${title}\nOpen the agent`}
-      className="rounded-full pressable focus-ring hover:brightness-125"
+      className="relative touch-hit-tight rounded-full pressable focus-ring hover:brightness-125"
       onClick={() => navigate({ name: "agent", hostId, agentId: run.agentId as string })}
     >
       {chip}

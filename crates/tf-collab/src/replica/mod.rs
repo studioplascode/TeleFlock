@@ -36,6 +36,7 @@ mod ask_context;
 mod failure;
 mod irc;
 mod live_rows;
+mod mcp_failure;
 pub mod retry;
 mod spend;
 mod tools;
@@ -144,9 +145,13 @@ pub fn queue_key(text: &str) -> String {
 }
 
 /// `primary` (omp's own queue, read by the bridge) plus every message of `extra` (prompts
-/// TeleFlock queued) it does not list yet, compared by [`queue_key`] across both lists.
+/// TeleFlock queued) it does not list yet, compared by [`queue_key`] across both lists; the
+/// messages an MCP reload holds come from whichever lists them.
 pub fn merge_queue(primary: &QueueInfo, extra: &QueueInfo) -> QueueInfo {
     let mut out = primary.clone();
+    if out.after_reload.is_none() {
+        out.after_reload = extra.after_reload.clone();
+    }
     let mut listed: Vec<String> = primary.steering.iter().chain(&primary.follow_up).map(|t| queue_key(t)).collect();
     for (texts, follow_up) in [(&extra.steering, false), (&extra.follow_up, true)] {
         for t in texts {
@@ -1901,6 +1906,7 @@ impl Replica {
                     error: None,
                     artifact: None,
                     user_run: None,
+                    mcp: None,
                 };
                 self.upsert(TranscriptItem::Tool(item), out);
             }
@@ -1941,6 +1947,7 @@ impl Replica {
                     error: None,
                     artifact: None,
                     user_run: None,
+                    mcp: None,
                 }
             }
         }
@@ -2099,7 +2106,15 @@ impl Replica {
                 self.remember_script(call_id, &script);
             }
         }
-        t.error = is_error.then(|| clip(first_line(&text), 300)).filter(|e| !e.is_empty());
+        t.mcp = if is_error { mcp_failure::failure(&name, details, &text) } else { None };
+        // omp's diagnostic block starts `MCP failure`: its message says what failed (the call's, or
+        // that of the first tool command of a bash call that failed).
+        let commands = match &t.view {
+            Some(tf_proto::ToolView::Bash(b)) => b.tool_commands.as_deref().unwrap_or_default(),
+            _ => &[],
+        };
+        let diagnosed = t.mcp.as_ref().or_else(|| commands.iter().find_map(|c| c.mcp.as_ref())).filter(|_| first_line(&text) == "MCP failure");
+        t.error = is_error.then(|| clip(diagnosed.map_or_else(|| first_line(&text), |m| m.message.as_str()), 300)).filter(|e| !e.is_empty());
         t.artifact = if is_error { None } else { tools::presented(&name, details) };
         // From omp's own records, so a rebuild finds the same: the tool's wall time (bash), else
         // from the call's start (its message ended) to its result. Until that result lands, what
@@ -2324,6 +2339,7 @@ impl Replica {
             error: None,
             artifact: None,
             user_run: None,
+            mcp: None,
         };
         self.upsert(TranscriptItem::Tool(item), out);
         id
@@ -2376,6 +2392,7 @@ impl Replica {
             error: None,
             artifact: None,
             user_run: None,
+            mcp: None,
         };
         self.upsert(TranscriptItem::Tool(item), out);
         id
@@ -2821,7 +2838,7 @@ impl Replica {
             self.queued_sent.clear();
         }
         let listed = |follow_up: bool| self.queued_sent.iter().filter(|q| q.follow_up == follow_up).map(|q| q.text.clone()).collect();
-        m.queue = QueueInfo { steering: listed(false), follow_up: listed(true) };
+        m.queue = QueueInfo { steering: listed(false), follow_up: listed(true), after_reload: None };
     }
 
     // ── row store ──────────────────────────────────────────────────────
@@ -3115,7 +3132,7 @@ fn empty_meta() -> SessionMeta {
         todos: Vec::<TodoPhase>::new(),
         subagents: Vec::new(),
         files: Vec::new(),
-        queue: QueueInfo { steering: Vec::new(), follow_up: Vec::new() },
+        queue: QueueInfo { steering: Vec::new(), follow_up: Vec::new(), after_reload: None },
         tree: None,
         caps: Capabilities {
             prompt: false,

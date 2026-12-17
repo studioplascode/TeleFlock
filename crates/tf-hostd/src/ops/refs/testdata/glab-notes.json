@@ -1,3 +1,3 @@
-[{"id":3,"body":"Still slow after the runner update.","author":{"username":"labuser"},"created_at":"2026-12-12T09:30:00.000Z","system":false},
-{"id":2,"body":"changed the description","author":{"username":"carol"},"created_at":"2026-12-02T09:00:00.000Z","system":true},
-{"id":1,"body":"Seen on the `main` pipeline too: ![log](/uploads/def456/log.png)","author":{"username":"carol"},"created_at":"2026-12-01T11:00:00.000Z","system":false}]
+[{"id":3,"body":"Still slow after the runner update.","author":{"id":31,"username":"labuser"},"created_at":"2026-12-12T09:30:00.000Z","system":false},
+{"id":2,"body":"changed the description","author":{"id":18,"username":"carol"},"created_at":"2026-12-02T09:00:00.000Z","system":true},
+{"id":1,"body":"Seen on the `main` pipeline too: ![log](/uploads/def456/log.png)","author":{"id":18,"username":"carol"},"created_at":"2026-12-01T11:00:00.000Z","system":false}]

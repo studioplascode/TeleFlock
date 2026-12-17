@@ -1,5 +1,6 @@
 import { create } from "zustand";
-import { persist } from "zustand/middleware";
+import { createJSONStorage, persist } from "zustand/middleware";
+import { deviceStorage } from "@/core/deviceStorage";
 
 /**
  * "What's new" after an update: the GitHub release notes of every version since the last one this
@@ -196,6 +197,7 @@ interface WhatsNewState {
 export const useWhatsNew = create<WhatsNewState>()(
   persist(() => ({ seen: undefined, failedStarts: 0, waiting: null, view: null, manual: false }) as WhatsNewState, {
     name: "tf.whatsNew",
+    storage: createJSONStorage(() => deviceStorage),
     partialize: ({ seen, failedStarts }) => ({ seen, failedStarts }),
   }),
 );

@@ -176,9 +176,10 @@ others wait) through their host's `agent.browserAttach`; their connections arriv
 
 ## Dictation (`src/dictation/`)
 App methods `dictation.*`, `AppEvent::Dictation` and `AppEvent::DictationSession` (`tf_proto::dictation`;
-architecture §5.2, §6.16) on tf-dictation, feature `voice` (`src-tauri` turns it on for desktops, `tf-devserver`
-has its own `voice` feature); without it every method answers `unsupported` (the Android app keeps its system
-speech recognizer). Models in `data_dir/dictation/` (`models/<id>/`; `dictation.json`: the chosen model, language
+architecture §5.2, §6.16) on tf-dictation, feature `voice` (`src-tauri` turns it on for the desktop and Android
+apps, `tf-devserver` has its own `voice` feature); without it every method answers `unsupported`. Where the
+Android app's engine can't load, `DictationState.supported` is false with `unavailable` (why) and
+`dictation.install` / `dictation.start` answer `engine_unavailable`. Models in `data_dir/dictation/` (`models/<id>/`; `dictation.json`: the chosen model, language
 and microphone). `dictation.install` downloads on a thread of its own (resumable, every file's SHA-256 checked,
 `AppEvent::Dictation` at most every 250 ms); the first model installed becomes the chosen one; removing the chosen
 one ends its sessions and hands over to another installed model, the one recommended for the device first.

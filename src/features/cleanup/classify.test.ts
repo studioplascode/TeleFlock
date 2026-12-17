@@ -1,6 +1,7 @@
 import { describe, expect, test } from "bun:test";
 import type { CleanupOwner, CleanupOwnerState, CleanupReport, CleanupWorktree } from "@/core/gen";
-import { bulkSet, classify, repoForge, sortForPage, totals } from "./classify";
+import { formatAge } from "@/design/lib/format";
+import { ago, bulkSet, classify, repoForge, sortForPage, totals } from "./classify";
 import { CRITICAL_BYTES, diskLevel, showDiskNotice, SNOOZE_MS } from "./disk";
 import { type AgentGroup, type AutomationGroup, groupByAutomation, groupByOwner, ownerLabel } from "./groups";
 
@@ -70,6 +71,16 @@ describe("worktree classification", () => {
     expect(classify(wt("/w/a", { ...merged, dirty: undefined }), NOW, 14)).toMatchObject({ hold: undefined, shipped: true });
     expect(classify(wt("/w/gone", { missing: true, locked: "usb disk" }), NOW, 14)).toMatchObject({ kind: "missing", hold: "locked", stale: false });
     expect(classify(wt("/w/old", { activeAt: NOW - 90 * DAY, dirty: 1 }), NOW, 14)).toMatchObject({ kind: "stale", hold: "dirty", stale: false });
+  });
+});
+
+describe("ages", () => {
+  test("the page says how long ago with \"just now\" in the first seconds, never a bare \"now\" (\"Pruned 1.3 GB just now\")", () => {
+    expect(ago(0)).toBe("just now");
+    expect(ago(1_999)).toBe("just now");
+    // A clock a little ahead of the host's.
+    expect(ago(-5_000)).toBe("just now");
+    for (const ms of [2_000, 12 * 60_000, 3 * DAY]) expect(ago(ms)).toBe(formatAge(ms));
   });
 });
 

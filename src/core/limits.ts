@@ -346,17 +346,24 @@ export function refreshLimits(hostId: string): Promise<void> {
 }
 
 const EMPTY: HostLimits = { loading: false };
-let snapCache: { version: number; key: string; value: Record<string, HostLimits> } | undefined;
+/**
+ * One snapshot per set of hosts: components mounted together that ask for different hosts (Dispatch's
+ * Auto quotas beside Before you go's forecast) each keep theirs. A single shared slot handed each of them
+ * a new object on every read, and React rendered them again without end.
+ */
+const snapCache = new Map<string, { version: number; value: Record<string, HostLimits> }>();
 
-function snapshot(hostIds: string[]): Record<string, HostLimits> {
+/** What `useAccountLimits` reads for `hostIds`: the same object until an answer changes. */
+export function snapshot(hostIds: string[]): Record<string, HostLimits> {
   const key = hostIds.join("|");
-  if (snapCache && snapCache.version === version && snapCache.key === key) return snapCache.value;
+  const cached = snapCache.get(key);
+  if (cached && cached.version === version) return cached.value;
   const value: Record<string, HostLimits> = {};
   for (const id of hostIds) {
     const e = entries.get(id);
     value[id] = e ? { data: e.data, error: e.error, loading: e.loading, receivedAt: e.receivedAt } : EMPTY;
   }
-  snapCache = { version, key, value };
+  snapCache.set(key, { version, value });
   return value;
 }
 

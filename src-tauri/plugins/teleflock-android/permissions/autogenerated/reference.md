@@ -1,6 +1,6 @@
 ## Default Permission
 
-Webview access to haptics, the notification permission flow, battery-optimisation status, dictation (microphone permission flow, system speech recognizer), the share sheet for images, saving files through the system's save dialog, items shared to TeleFlock and the preview window for tunnels.
+Webview access to haptics, the notification permission flow, battery-optimisation status, dictation (microphone permission flow, system speech recognizer), the share sheet for images, saving files through the system's save dialog, items shared to TeleFlock, the preview window for tunnels and what it captures for an agent (Send what you see).
 
 #### This default permission set includes the following:
 
@@ -19,6 +19,7 @@ Webview access to haptics, the notification permission flow, battery-optimisatio
 - `allow-share-image`
 - `allow-take-shares`
 - `allow-open-preview`
+- `allow-take-preview-captures`
 - `allow-stage-file`
 - `allow-save-file`
 
@@ -443,6 +444,32 @@ Enables the stop_dictation command without any pre-configured scope.
 <td>
 
 Denies the stop_dictation command without any pre-configured scope.
+
+</td>
+</tr>
+
+<tr>
+<td>
+
+`teleflock-android:allow-take-preview-captures`
+
+</td>
+<td>
+
+Enables the take_preview_captures command without any pre-configured scope.
+
+</td>
+</tr>
+
+<tr>
+<td>
+
+`teleflock-android:deny-take-preview-captures`
+
+</td>
+<td>
+
+Denies the take_preview_captures command without any pre-configured scope.
 
 </td>
 </tr>

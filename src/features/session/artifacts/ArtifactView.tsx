@@ -11,8 +11,9 @@ import { formatBytes } from "./artifacts";
 import { extOf, isMediaKind, type MediaPresentKind, parseCsv } from "./kinds";
 import type { DocState, LoadedDoc, ReadProgress } from "./load";
 import { TEXT_MAX } from "./load";
+import type { FormTarget } from "./formSend";
 import { SandboxFrame } from "./SandboxFrame";
-import { artifactDocument, assetKey } from "./sandbox";
+import { assetKey, pageMarkup } from "./sandbox";
 
 // pdf.js and its worker load with the first PDF (Review's viewer).
 const PdfView = lazy(() => import("@/features/review/diff/PdfView").then((m) => ({ default: m.PdfView })));
@@ -281,7 +282,7 @@ function notes(doc: LoadedDoc): string[] {
  * (its images inlined), a drawing, diagram or image (zoom on click), a PDF, audio or video, code
  * highlighted, a table, JSON pretty-printed, text; a file to save (one handed over as it is, or
  * one that can't be shown: `file` its card's actions). Fills its parent (a bounded flex column)
- * and scrolls inside.
+ * and scrolls inside. A page's forms answer to `forms` (its session's agent).
  */
 export function ArtifactBody({
   title,
@@ -289,12 +290,14 @@ export function ArtifactBody({
   state,
   review,
   file,
+  forms,
 }: {
   title: string;
   kind: PresentKind;
   state: DocState & { loading: boolean; progress?: ReadProgress };
   review?: string;
   file?: FileActions;
+  forms?: FormTarget;
 }) {
   if (review !== undefined) {
     return (
@@ -348,7 +351,7 @@ export function ArtifactBody({
       return (
         <>
           {top}
-          <SandboxFrame page={doc.page ?? artifactDocument(text, new Map())} title={title} />
+          <SandboxFrame markup={doc.markup ?? pageMarkup(text, new Map())} title={title} forms={forms} />
         </>
       );
     case "markdown":

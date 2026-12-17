@@ -6,7 +6,8 @@ import type { DiagReport, DiagStatus, DiagStep, HostKind, SshAuth } from "@/core
 import type { GlossaryId } from "@/features/shell/glossary";
 import { Term } from "@/features/shell/Term";
 import { CopyCommand, ExtLink } from "./CopyCommand";
-import { HERDR_URL, OMP_MIN_VERSION, OMP_URL, TAILSCALE_SSH_COMMAND, versionBelow } from "./kinds";
+import { HERDR_URL, OMP_MIN_VERSION, OMP_URL, TAILSCALE_SSH_COMMAND } from "./kinds";
+import { versionBelow } from "./version";
 
 const TAILSCALE_SSH_DOCS = "https://tailscale.com/kb/1193/tailscale-ssh";
 

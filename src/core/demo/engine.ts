@@ -5,7 +5,7 @@ import { type DemoClock, realClock } from "./clock";
 import { DemoDictation } from "./dictation";
 import { DEMO_GROUP } from "./dispatchAuto";
 import { DemoForwards } from "./forward";
-import { DemoHost, type HostVariant } from "./host";
+import { type DemoDiskKnob, DemoHost, type HostVariant } from "./host";
 import { NotifySync } from "./notifySync";
 import { DemoPower } from "./power";
 import { DemoRecordings } from "./recordings";
@@ -27,6 +27,8 @@ export interface DemoEngineOptions {
   browser?: DemoBrowserKnob;
   /** Microsoft sign-in with the Windows account in Settings → Browser (`?demo&signin=…`); read from the page URL when absent. */
   signIn?: DemoSignInKnob;
+  /** forge low on disk (`?demo&disk=low`); read from the page URL when absent. */
+  disk?: DemoDiskKnob;
 }
 
 const SETTINGS_KEY = "tf.demo.settings";
@@ -99,9 +101,10 @@ const DEFAULT_SETTINGS: Settings = {
   ],
 };
 
+/** forge is the box for agents (Auto prefers it), studio-pc the daytime desktop (less often). */
 export const DEMO_PROFILES: HostProfile[] = [
-  { id: "forge", name: "forge", kind: "demo", herdrSession: "default", color: "#a99cc2", autoConnect: true, group: DEMO_GROUP },
-  { id: "studio-pc", name: "studio-pc", kind: "demo", herdrSession: "default", color: "#86b3aa", autoConnect: true, group: DEMO_GROUP },
+  { id: "forge", name: "forge", kind: "demo", herdrSession: "default", color: "#a99cc2", autoConnect: true, group: DEMO_GROUP, preference: "prefer" },
+  { id: "studio-pc", name: "studio-pc", kind: "demo", herdrSession: "default", color: "#86b3aa", autoConnect: true, group: DEMO_GROUP, preference: "lessOften" },
 ];
 
 /**
@@ -198,6 +201,7 @@ export class DemoEngine {
         tunnelOpen: (hostId, port) => this.tunnels.some((t) => t.hostId === hostId && t.remotePort === port && t.localPort === port),
         notificationsRead: (hostId, ids) => this.notes.remoteRead(hostId, ids),
         device: () => this.settings.deviceName,
+        disk: this.opts.disk,
       },
       profile,
       variant,
@@ -398,6 +402,9 @@ export class DemoEngine {
     const auth = profile.kind === "tailscaleSsh" ? (profile.auth ?? "tailscale") : "tailscale";
     if (auth === "tailscale") delete profile.auth;
     if (auth !== "key") delete profile.keyPath;
+    // Auto's preference, as the app core keeps it: normal is absent, a known value only on a host in a group.
+    const known = typeof profile.preference === "string" && ["prefer", "lessOften", "manualOnly"].includes(profile.preference);
+    if (profile.preference === "normal" || (!profile.group?.trim() && known)) delete profile.preference;
     const prev = this.secretFlags.get(id) ?? NO_SECRETS;
     // absent = keep, empty = delete, text = replace; only what the method uses is kept
     const kept = (saved: boolean, update: string | undefined) => (update === undefined ? saved : update !== "");

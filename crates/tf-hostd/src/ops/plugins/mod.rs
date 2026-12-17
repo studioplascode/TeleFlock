@@ -16,7 +16,7 @@
 //!   (`<agent dir>/skills`, `<project>/.omp/skills`), checked and swapped into place atomically;
 //!   `frontmatter.rs` reads their SKILL.md as omp does.
 //! - **Running sessions** get installs, updates, removals and plugin switches through omp's
-//!   `/reload-plugins` (`ops/mcp/reload.rs`); omp applies `disabledExtensions` by itself (it
+//!   `/reload keep` (`/reload-plugins` before omp 19.7.1; `ops/mcp/reload.rs`); omp applies `disabledExtensions` by itself (it
 //!   watches its config file).
 
 mod archive;

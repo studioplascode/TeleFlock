@@ -174,14 +174,8 @@ pub(crate) async fn run_cmd_capped<S: AsRef<OsStr>>(
             let status = child.wait().await?;
             io::Result::Ok((buf, cut, status))
         };
-        // Read alongside: a child blocked on a full stderr pipe would never end. Its start is kept.
-        let stderr = async move {
-            let mut buf = Vec::new();
-            let _ = (&mut err).take(64 * 1024).read_to_end(&mut buf).await;
-            let _ = tokio::io::copy(&mut err, &mut tokio::io::sink()).await;
-            buf
-        };
-        let (res, stderr) = tokio::join!(stdout, stderr);
+        // Read alongside: a child blocked on a full stderr pipe would never end.
+        let (res, stderr) = tokio::join!(stdout, stderr_start(&mut err));
         let (stdout, cut, status) = res?;
         Ok((CmdOut { code: status.code().unwrap_or(-1), stdout, stderr: String::from_utf8_lossy(&stderr).into_owned() }, cut))
     };
@@ -189,6 +183,57 @@ pub(crate) async fn run_cmd_capped<S: AsRef<OsStr>>(
         Ok(res) => res,
         Err(_) => Err(io::Error::new(io::ErrorKind::TimedOut, format!("timed out after {}s", timeout.as_secs()))),
     }
+}
+
+/// [`run_cmd_capped`] that ends at `deadline` instead of failing there: the child is stopped and
+/// what it printed by then is kept. `true` when stdout was cut, at `max` bytes or at the deadline;
+/// the exit code is then the kill's (-1).
+pub(crate) async fn run_cmd_capped_until<S: AsRef<OsStr>>(
+    program: &Path,
+    args: &[S],
+    cwd: Option<&Path>,
+    env: &[(&str, &str)],
+    max: usize,
+    deadline: tokio::time::Instant,
+) -> io::Result<(CmdOut, bool)> {
+    let mut child = spawn_cmd(program, args, cwd, env, false)?;
+    let (Some(mut out), Some(mut err)) = (child.stdout.take(), child.stderr.take()) else {
+        return Err(io::Error::other("the child's output is not piped"));
+    };
+    let stdout = async move {
+        let mut buf = Vec::new();
+        let mut chunk = vec![0u8; 64 * 1024];
+        let cut = loop {
+            // A read the deadline ends has read nothing (`read` is cancel safe): `buf` holds all there was.
+            let Ok(read) = tokio::time::timeout_at(deadline, out.read(&mut chunk)).await else { break true };
+            let n = read?;
+            if n == 0 {
+                break false;
+            }
+            let room = max - buf.len();
+            buf.extend_from_slice(&chunk[..n.min(room)]);
+            if n > room {
+                break true;
+            }
+        };
+        if cut {
+            let _ = child.start_kill();
+        }
+        drop(out);
+        let status = child.wait().await?;
+        io::Result::Ok((buf, cut, status))
+    };
+    let (res, stderr) = tokio::join!(stdout, stderr_start(&mut err));
+    let (stdout, cut, status) = res?;
+    Ok((CmdOut { code: status.code().unwrap_or(-1), stdout, stderr: String::from_utf8_lossy(&stderr).into_owned() }, cut))
+}
+
+/// A child's stderr read to its end, its start kept (64 KiB).
+async fn stderr_start(err: &mut tokio::process::ChildStderr) -> Vec<u8> {
+    let mut buf = Vec::new();
+    let _ = (&mut *err).take(64 * 1024).read_to_end(&mut buf).await;
+    let _ = tokio::io::copy(err, &mut tokio::io::sink()).await;
+    buf
 }
 
 /// The child of [`run_cmd`] and [`run_cmd_capped`]: stdout and stderr piped, stdin when `input`.
@@ -339,15 +384,18 @@ const NO_HOOKS: &str = if cfg!(windows) { "core.hooksPath=NUL" } else { "core.ho
 const HOOKED: &[&str] = &["add", "commit", "push", "pull", "merge", "rebase", "checkout", "switch", "cherry-pick", "revert", "am"];
 
 /// Full argument list for one git call. Repository config can name programs (`core.fsmonitor`,
-/// hooks, textconv / external diff drivers) and `fs.list` runs git in folders the user only
-/// browses, so: fsmonitor is always off, read-only calls get no hooks, and diff-producing
-/// subcommands never run textconv or external diff drivers.
+/// hooks, textconv / external diff drivers, `gpg.program` for `log.showSignature`) and `fs.list`
+/// runs git in folders the user only browses, so: fsmonitor is always off, signatures are never
+/// verified unasked, read-only calls get no hooks, and diff-producing subcommands never run
+/// textconv or external diff drivers.
 fn hardened_args<S: AsRef<OsStr>>(args: &[S]) -> Vec<&OsStr> {
     let sub = args.first().map(|a| a.as_ref());
     let is = |name: &str| sub == Some(OsStr::new(name));
     let hooked = HOOKED.iter().any(|h| is(h)) || (is("worktree") && args.get(1).is_some_and(|a| a.as_ref() == OsStr::new("add")));
-    let mut full: Vec<&OsStr> =
-        ["-c", "core.quotepath=off", "-c", "color.ui=never", "-c", "core.fsmonitor=false"].into_iter().map(OsStr::new).collect();
+    let mut full: Vec<&OsStr> = ["-c", "core.quotepath=off", "-c", "color.ui=never", "-c", "core.fsmonitor=false", "-c", "log.showSignature=false"]
+        .into_iter()
+        .map(OsStr::new)
+        .collect();
     if !hooked {
         full.extend([OsStr::new("-c"), OsStr::new(NO_HOOKS)]);
     }
@@ -395,6 +443,13 @@ async fn git_run<S: AsRef<OsStr>>(
 pub(crate) async fn git_capped<S: AsRef<OsStr>>(cwd: &Path, args: &[S], max: usize, timeout: Duration) -> Result<(CmdOut, bool), ApiError> {
     let bin = git_bin()?;
     run_cmd_capped(&bin, &hardened_args(args), Some(cwd), GIT_ENV, max, timeout).await.map_err(|e| run_error(e, cwd, args))
+}
+
+/// [`git_capped`] that ends at `deadline` instead of failing there ([`run_cmd_capped_until`]): what
+/// git printed by then is kept, `true` saying it had more to say.
+pub(crate) async fn git_capped_until<S: AsRef<OsStr>>(cwd: &Path, args: &[S], max: usize, deadline: tokio::time::Instant) -> Result<(CmdOut, bool), ApiError> {
+    let bin = git_bin()?;
+    run_cmd_capped_until(&bin, &hardened_args(args), Some(cwd), GIT_ENV, max, deadline).await.map_err(|e| run_error(e, cwd, args))
 }
 
 /// A git run that failed to run (a non-zero exit is no failure here): timed out, `cwd` gone, or git missing.
@@ -2038,7 +2093,10 @@ u UU N... 100644 100644 100644 100644 a b c conflict.rs\0\
     fn hardened_args_by_subcommand() {
         let s = |args: &[&str]| hardened_args(args).iter().map(|a| a.to_str().unwrap()).collect::<Vec<_>>().join(" ");
         let status = s(&["status", "-z"]);
-        assert!(status.starts_with("-c core.quotepath=off -c color.ui=never -c core.fsmonitor=false -c core.hooksPath="), "{status}");
+        assert!(
+            status.starts_with("-c core.quotepath=off -c color.ui=never -c core.fsmonitor=false -c log.showSignature=false -c core.hooksPath="),
+            "{status}"
+        );
         assert!(status.ends_with(" status -z"), "{status}");
         let commit = s(&["commit", "-F", "-"]);
         assert!(commit.contains("-c core.fsmonitor=false") && !commit.contains("hooksPath"), "{commit}");
@@ -2103,6 +2161,33 @@ u UU N... 100644 100644 100644 100644 a b c conflict.rs\0\
         for name in ["fsmonitor", "textconv", "extdiff"] {
             assert!(!ran(name), "{name} ran on a read path");
         }
+
+        // A signed commit with `log.showSignature` on: plain git runs the repository's `gpg.program`
+        // to verify it on `log` and `show`, the hardened calls never do.
+        let head = std::process::Command::new("git").args(["cat-file", "commit", "HEAD"]).current_dir(&repo).output().unwrap().stdout;
+        let head = String::from_utf8(head).unwrap();
+        let (headers, message) = head.split_once("\n\n").unwrap();
+        let sig = "gpgsig -----BEGIN PGP SIGNATURE-----\n \n iQEzBAABCAAdFiEE\n -----END PGP SIGNATURE-----";
+        let signed = format!("{headers}\n{sig}\n\n{message}");
+        let mut hash = std::process::Command::new("git")
+            .args(["hash-object", "-t", "commit", "-w", "--stdin"])
+            .current_dir(&repo)
+            .stdin(std::process::Stdio::piped())
+            .stdout(std::process::Stdio::piped())
+            .spawn()
+            .unwrap();
+        std::io::Write::write_all(hash.stdin.as_mut().unwrap(), signed.as_bytes()).unwrap();
+        let oid = String::from_utf8(hash.wait_with_output().unwrap().stdout).unwrap();
+        sh(&repo, &["update-ref", "HEAD", oid.trim()]);
+        sh(&repo, &["config", "log.showSignature", "true"]);
+        sh(&repo, &["config", "gpg.program", &script(marks.path(), "gpg", 1)]);
+        plain(&["log", "-1"]);
+        assert!(ran("gpg"), "control: plain git did not verify the signature");
+        std::fs::remove_file(marks.path().join("gpg.ran")).unwrap();
+        for args in [&["log", "-1"][..], &["show", "-s", "HEAD"]] {
+            assert!(git(&repo, args, QUICK).await.unwrap().ok(), "{args:?}");
+        }
+        assert!(!ran("gpg"), "gpg.program ran on a read path");
 
         std::fs::create_dir_all(repo.join(".git").join("hooks")).unwrap();
         script(&repo.join(".git").join("hooks"), "pre-commit", 0);

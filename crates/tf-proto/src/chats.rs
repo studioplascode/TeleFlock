@@ -104,6 +104,7 @@ mod tests {
                 role_models: Default::default(),
                 fallback_chains: Default::default(),
                 auto_answer: None,
+                issues: vec![],
             },
         };
         let v = serde_json::to_value(&p).unwrap();

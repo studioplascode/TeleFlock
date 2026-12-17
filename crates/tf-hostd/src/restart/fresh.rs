@@ -706,6 +706,7 @@ fn relaunch_spec(ctx: &Ctx, a: &Agent) -> AgentSpec {
         role_models: own.role_models,
         fallback_chains: own.fallback_chains,
         auto_answer: crate::autoanswer::own(ctx, &a.id).or_else(|| kept.and_then(|k| k.1)),
+        issues: Vec::new(),
     }
 }
 
@@ -1260,6 +1261,7 @@ mod tests {
         queued.omp.as_mut().unwrap().queue = QueueInfo {
             steering: vec![],
             follow_up: vec!["later".into()],
+            after_reload: None,
         };
         assert_eq!(check(&queued, &b), "messages are queued");
         let mut retry = a.clone();

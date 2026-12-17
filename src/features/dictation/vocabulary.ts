@@ -4,11 +4,13 @@ import type { RambleContext } from "@/core/rambler";
 import { deviceStorage } from "@/core/deviceStorage";
 import { OMP_COMMANDS } from "@/core/ompCommands";
 import { coreStore } from "@/core/store/store";
+import { wordsForRambler, wordsForVocabulary } from "./dictionary";
 
 /*
  * The flock vocabulary: the words a dictation into one text box is likely to hold, ranked, for the speech
  * recognizer (Parakeet hotwords on the desktop, Android's biasing strings) and for Rambler (docs/architecture.md
  * §6.16 "Hotwords", §6.10). One list per target (an agent, or Dispatch's repository on a host):
+ * - the person's own words on this device (Your words, `./dictionary`), the best first: they lead every list;
  * - the target itself: its agent's name, repository, branch and worktree folder;
  * - its host's words (`session.vocabulary`, hosts ≥ 0.10.0): files the agent wrote, read or changed, identifiers from
  *   its recent transcript and its diff, best first;
@@ -19,7 +21,8 @@ import { coreStore } from "@/core/store/store";
  * (`vocabularyFresh`).
  */
 
-export type TermKind = "agent" | "repo" | "branch" | "host" | "file" | "symbol" | "recent" | "command";
+/** `word`: one of the person's own words (Your words). */
+export type TermKind = "word" | "agent" | "repo" | "branch" | "host" | "file" | "symbol" | "recent" | "command";
 
 export interface VocabTerm {
   /** As it is written: `fetchUserById`, `src/auth/middleware.ts`, `/compact`, `aron-dev`. */
@@ -44,6 +47,8 @@ export interface VocabTarget {
 }
 
 export interface VocabSources {
+  /** The person's own words, written as they want them, the best first (`wordsForVocabulary`, at most `WORDS_IN_VOCABULARY`). */
+  words: readonly string[];
   /** The target agent's name, repository, branch and folder (an agent, or Dispatch's repository). */
   target: { name?: string; repo?: string; branch?: string; cwd?: string };
   /** The host's words, when it answered (`session.vocabulary`). */
@@ -59,8 +64,8 @@ export interface VocabSources {
 
 export const VOCABULARY_MAX = 300;
 
-/** How each source takes turns once the target's own names are in: per round, this many of each. */
-const TURNS: readonly [Exclude<TermKind, "agent" | "repo" | "branch">, number][] = [
+/** How each source takes turns once the person's words and the target's own names are in: per round, this many of each. */
+const TURNS: readonly [Exclude<TermKind, "word" | "agent" | "repo" | "branch">, number][] = [
   ["symbol", 3],
   ["file", 2],
   ["recent", 1],
@@ -68,7 +73,7 @@ const TURNS: readonly [Exclude<TermKind, "agent" | "repo" | "branch">, number][]
   ["command", 1],
 ];
 
-/** The vocabulary from its sources: the target's names first, then the sources by turns, each term once. */
+/** The vocabulary from its sources: the person's own words first, then the target's names, then the sources by turns, each term once. */
 export function buildVocabulary(s: VocabSources): Vocabulary {
   const terms: VocabTerm[] = [];
   const seen = new Set<string>();
@@ -78,6 +83,7 @@ export function buildVocabulary(s: VocabSources): Vocabulary {
     seen.add(text);
     terms.push(t.ambiguous ? { text, kind: t.kind, ambiguous: true } : { text, kind: t.kind });
   };
+  for (const text of s.words) add({ text, kind: "word" });
   const { name, repo, branch, cwd } = s.target;
   if (name) add({ text: name, kind: "agent" });
   if (repo) add({ text: repo, kind: "repo" });
@@ -101,9 +107,17 @@ export function buildVocabulary(s: VocabSources): Vocabulary {
 
 // ───────────────────────────── what each consumer takes ─────────────────────────────
 
-/** What the desktop engine gets as hotwords: names and identifiers as written, files by their name (the engine keeps what it can use). */
+/** A file, or one of the person's words that is a path (`@src/x.ts`). */
+const isFile = (t: VocabTerm) => t.kind === "file" || (t.kind === "word" && t.text.includes("/"));
+
+/** A file by its name; any other term as written (a word's file reference without its `@`). */
+function termName(t: VocabTerm): string {
+  return isFile(t) ? (t.text.split("/").pop() ?? t.text) : t.text.replace(/^@/, "");
+}
+
+/** What the desktop engine gets as hotwords: the person's own words first, names and identifiers as written, files by their name (the engine keeps what it can use). */
 export function hotwordsOf(v: Vocabulary): string[] {
-  return v.terms.filter((t) => t.kind !== "command").map((t) => (t.kind === "file" ? (t.text.split("/").pop() ?? t.text) : t.text));
+  return v.terms.filter((t) => t.kind !== "command").map(termName);
 }
 
 /** Android's recognizer writes words, not identifiers: at most this many phrases, as they are said. */
@@ -117,7 +131,7 @@ export function biasingOf(v: Vocabulary): string[] {
   const out: string[] = [];
   for (const t of v.terms) {
     if (t.kind === "command") continue;
-    const said = spokenWords(t.kind === "file" ? (t.text.split("/").pop() ?? t.text).replace(/\.[a-z0-9]+$/i, "") : t.text);
+    const said = spokenWords(isFile(t) ? termName(t).replace(/\.[a-z0-9]+$/i, "") : termName(t));
     if (said.length >= 3 && !out.includes(said)) out.push(said);
     if (out.length === BIASING_MAX) break;
   }
@@ -150,6 +164,8 @@ const COMPOUNDS: Record<string, true> = Object.fromEntries(
 export function identifiers(text: string): string[] {
   const out: string[] = [];
   for (const raw of text.split(/[^A-Za-z0-9_.\-/]+/)) {
+    // No identifier is this long, and trimming a long run of `.-/` with a regex is quadratic (a pasted `a----…--b`).
+    if (raw.length > 200) continue;
     const t = raw.replace(/^[.\-/]+|[.\-/]+$/g, "");
     if (t.length < 3 || t.length > 80 || !/^[A-Za-z_]/.test(t) || out.includes(t)) continue;
     const plain = /^[A-Za-z0-9_]+$/.test(t);
@@ -265,6 +281,7 @@ function sources(t: VocabTarget, state: CoreState): VocabSources {
   all.sort((a, b) => Number(b.hostId === t.hostId) - Number(a.hostId === t.hostId) || b.stateSince - a.stateSince);
   const repo = agent?.repo ?? (t.cwd ? t.cwd.replace(/[\\/]+$/, "").split(/[\\/]/).pop() : undefined);
   return {
+    words: wordsForVocabulary(),
     target: { ...(agent ? { name: agent.name } : {}), ...(repo ? { repo } : {}), ...(agent?.branch ? { branch: agent.branch } : {}), ...((agent?.cwd ?? t.cwd) ? { cwd: agent?.cwd ?? t.cwd } : {}) },
     host: got?.words ?? null,
     recent: recentTerms(),
@@ -282,8 +299,9 @@ export function vocabularyNow(t: VocabTarget): Vocabulary {
 
 /**
  * What Rambler is told besides the transcript (`createRambler`'s `context`): the target agent's repository, branch,
- * name and task, what it is doing now (its goal, current todo, own progress step and live line, from the board), and
- * the vocabulary with a fresh copy of the host's words.
+ * name and task, what it is doing now (its goal, current todo, own progress step and live line, from the board), the
+ * vocabulary with a fresh copy of the host's words (the person's own words leading its names), and the person's
+ * corrections and keeps (`wordsForRambler`).
  */
 export async function rambleContext(t: VocabTarget): Promise<RambleContext> {
   const v = await vocabularyFresh(t);
@@ -296,16 +314,30 @@ export async function rambleContext(t: VocabTarget): Promise<RambleContext> {
     : "";
   const of = (kinds: readonly TermKind[]) => v.terms.filter((x) => kinds.includes(x.kind)).map((x) => x.text);
   const repo = agent?.repo ?? v.terms.find((x) => x.kind === "repo")?.text;
+  const words = wordsForRambler();
   return {
     target: { ...(repo ? { repo } : {}), ...(agent?.branch ? { branch: agent.branch } : {}), ...(agent ? { agent: agent.name, task: agent.title } : {}) },
     ...(work ? { work } : {}),
     vocabulary: {
       files: v.terms.filter((x) => x.kind === "file").map((x) => ({ path: x.text, ...(x.ambiguous ? { ambiguous: true } : {}) })),
-      terms: of(["agent", "repo", "branch", "symbol", "host"]),
+      terms: of(["word", "agent", "repo", "branch", "symbol", "host"]),
       recent: of(["recent"]),
       commands: of(["command"]),
     },
+    ...(words ? { words } : {}),
   };
+}
+
+/** The vocabulary of a box that writes to no target: the person's own words alone. */
+export function wordsVocabulary(): Vocabulary {
+  return { terms: wordsForVocabulary().map((text) => ({ text, kind: "word" })) };
+}
+
+/** What Rambler is told for a box that writes to no target: the person's own words as names, their corrections and keeps. */
+export function wordsContext(): RambleContext {
+  const terms = wordsForVocabulary();
+  const words = wordsForRambler();
+  return { ...(terms.length ? { vocabulary: { terms } } : {}), ...(words ? { words } : {}) };
 }
 
 /**

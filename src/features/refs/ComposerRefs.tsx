@@ -3,7 +3,7 @@ import { type CSSProperties, type KeyboardEvent, type PointerEvent, type ReactNo
 import { toApiError } from "@/core";
 import { forgeWords } from "@/core/forge";
 import type { ApiError, ForgeItem, ForgeRepoRef } from "@/core/gen";
-import { cn, Spinner } from "@/design";
+import { cn, Spinner, unzoomed, useTextZoom } from "@/design";
 import { ComposerPopup } from "@/features/session/composer/SlashPalette";
 import { hoverChip, leaveChip, releaseChip, toggleCard } from "./card";
 import { CHIP_TONE } from "./ForgeChip";
@@ -72,6 +72,7 @@ function MirrorChip({ id, tone, children }: { id: string; tone: RefTone; childre
  */
 export function useMirrorBox(ta: RefObject<HTMLTextAreaElement | null>, mirror: RefObject<HTMLDivElement | null>, text: string): CSSProperties | null {
   const [box, setBox] = useState<CSSProperties | null>(null);
+  const zoom = useTextZoom();
   useLayoutEffect(() => {
     const el = ta.current;
     if (!el) return;
@@ -89,6 +90,10 @@ export function useMirrorBox(ta: RefObject<HTMLTextAreaElement | null>, mirror: 
         borderColor: "transparent",
       };
       for (const k of MIRRORED) next[k] = cs[k];
+      // Android's text zoom is in the computed font size and line height: written back as they are, the mirror's text
+      // would be zoomed twice and its chips drift off the typed text.
+      next.fontSize = unzoomed(cs.fontSize, zoom);
+      next.lineHeight = unzoomed(cs.lineHeight, zoom);
       setBox((prev) => (prev && Object.keys(next).every((k) => String((prev as Record<string, unknown>)[k]) === String(next[k])) ? prev : (next as CSSProperties)));
     };
     sync();
@@ -97,7 +102,7 @@ export function useMirrorBox(ta: RefObject<HTMLTextAreaElement | null>, mirror: 
     // Something above the text box in its box (attachments, a hint) moves it without resizing it: the box grows.
     if (el.offsetParent) ro.observe(el.offsetParent);
     return () => ro.disconnect();
-  }, [ta]);
+  }, [ta, zoom]);
   // The text box scrolls (long drafts, the phone's one-row box): so does its mirror.
   useLayoutEffect(() => {
     const el = ta.current;
@@ -131,7 +136,10 @@ export interface RefPickerOptions {
 export interface ComposerRefs {
   /** The repository the references are looked up in, once a host said. */
   repo: ForgeRepoRef | undefined;
-  /** What the references in `text` name, as far as known now: in order, once each. */
+  /**
+   * What the references in `text` name, as far as known now: in order, once each; only those outside TeleFlock's
+   * quoted blocks (a suggestion's quoted TODO comments may name `#666`: that never decides what goes with a task).
+   */
   resolved(text: string): ForgeItem[];
   /** Put under the text box's text (`Textarea`'s `backdrop`). */
   backdrop: ReactNode;
@@ -238,7 +246,7 @@ export function useComposerRefs(o: {
     if (!scope) return [];
     const known = useRefs.getState().known;
     const out: ForgeItem[] = [];
-    for (const t of scanRefs(value, { bang: repo?.forge !== "github", message: o.message })) {
+    for (const t of scanRefs(value, { bang: repo?.forge !== "github", message: o.message, skipQuoted: true })) {
       const item = known[`${prefix}${t.id}`]?.item;
       if (item && !out.some((i) => i.id === item.id)) out.push(item);
     }
@@ -411,7 +419,8 @@ function useRefPicker(o: {
   const now = Date.now();
   const chip = (on: boolean) =>
     cn(
-      "inline-flex h-6 shrink-0 items-center gap-1 rounded-full px-2 text-[11px] font-bold pressable focus-ring",
+      // 32 px hit areas: the row's padding holds them (none scrolls it down), its 4 px gaps keep them apart
+      "relative inline-flex h-6 shrink-0 touch-hit-tight items-center gap-1 rounded-full px-2 text-[11px] font-bold pressable focus-ring",
       on ? "bg-accent/18 text-accent-hi shadow-[inset_0_0_0_1px_color-mix(in_srgb,var(--color-accent)_40%,transparent)]" : "bg-ink/6 text-mute hover:text-ink",
     );
   const keep = (e: { preventDefault(): void }) => e.preventDefault();

@@ -341,6 +341,45 @@ wire_struct! {
         /// The whole call was this one command: the bash call's output is this command's, shown in
         /// its card (the bash card then has no Output of its own).
         pub sole: Option<bool>,
+        /// A failed MCP tool command (hosts ≥ 0.10.0): its server and why it failed.
+        pub mcp: Option<McpFailure>,
+    }
+}
+
+wire_enum! {
+    /// Why a call of an MCP tool failed, as omp's diagnostics tell (architecture §3.15 "Failed
+    /// calls"):
+    /// * `signedOut`: the server wants a new sign-in: omp's stored OAuth login expired or its
+    ///   authorization server refused the refresh, or the server answered 401 with an OAuth challenge.
+    /// * `authFailed`: the server refused the credentials it got: 403, or 401 without an OAuth
+    ///   challenge (a key or token in its configuration).
+    /// * `unreachable`: no connection (refused, no route, unknown host), a connection lost (reset,
+    ///   closed), a gateway saying the server is down (502, 503, 504), or an HTTP server that no
+    ///   longer knows the session omp holds (404: it restarted; a reload starts a new one).
+    /// * `timeout`: no answer within the server's timeout.
+    /// * `toolError`: anything else: the server ran the tool and answered with an error, a protocol
+    ///   error, or a failure omp's diagnostics don't place.
+    pub enum McpFailureKind { SignedOut, AuthFailed, Unreachable, Timeout, ToolError }
+}
+
+wire_struct! {
+    /// A failed call of an MCP tool: on [`ToolItem::mcp`] (a call of the tool itself) or
+    /// [`ToolCommand::mcp`] (the tool run as a command inside a bash call).
+    pub struct McpFailure {
+        /// The server's configured name (omp's `details.serverName`).
+        pub server: String,
+        /// The tool's name on that server (`details.mcpToolName`).
+        pub tool: String,
+        pub kind: McpFailureKind,
+        /// omp says the request never reached the server, so calling again is safe as it is
+        /// (`retryable: yes`); a call that may have run says no.
+        pub retryable: bool,
+        /// omp's code: an HTTP status, a JSON-RPC error code or a system error (`401`, `-32602`,
+        /// `ECONNREFUSED`).
+        pub code: Option<String>,
+        /// omp's message about the failure, or the server's own error text (bounded). The whole
+        /// result stays the row's (or the bash call's) output.
+        pub message: String,
     }
 }
 
@@ -680,6 +719,9 @@ wire_struct! {
         /// cancelled it and `error` for a non-zero exit code. Apps before 0.9.4 ignore it and show
         /// the row as a call of the model's.
         pub user_run: Option<UserRun>,
+        /// A failed call of an MCP tool (hosts ≥ 0.10.0): its server and why it failed, from omp's
+        /// result. Apps before 0.10.0 ignore it and show the generic failed card.
+        pub mcp: Option<McpFailure>,
     }
 }
 

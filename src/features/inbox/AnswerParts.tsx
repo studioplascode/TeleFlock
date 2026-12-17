@@ -195,7 +195,7 @@ export function SkipButton({ onClick, disabled, sunset = false, className }: { o
       disabled={disabled}
       onClick={onClick}
       className={cn(
-        "pressable focus-ring inline-flex items-center gap-1.5 rounded-full px-2.5 py-1.5 text-xs font-bold disabled:opacity-50",
+        "pressable focus-ring relative touch-hit-tight inline-flex items-center gap-1.5 rounded-full px-2.5 py-1.5 text-xs font-bold disabled:opacity-50",
         sunset ? "text-white/85 hover:bg-black/20 hover:text-white" : "text-mute hover:bg-ink/5 hover:text-ink",
         className,
       )}
@@ -209,7 +209,7 @@ export function SkipButton({ onClick, disabled, sunset = false, className }: { o
 /** A quiet text button of an answer surface's last row (Skip, Skip question, Dismiss form). */
 const quietButton = (sunset: boolean) =>
   cn(
-    "pressable focus-ring inline-flex items-center gap-1.5 rounded-full px-2.5 py-1.5 text-xs font-bold disabled:opacity-50",
+    "pressable focus-ring relative touch-hit-tight inline-flex items-center gap-1.5 rounded-full px-2.5 py-1.5 text-xs font-bold disabled:opacity-50",
     sunset ? "text-white/85 hover:bg-black/20 hover:text-white" : "text-mute hover:bg-ink/5 hover:text-ink",
   );
 

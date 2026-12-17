@@ -1,22 +1,11 @@
 import { describe, expect, test } from "bun:test";
+import { memoryLocalStorage } from "@/core/test/memoryLocalStorage";
 
 // The store persists to localStorage, which bun doesn't provide: an in-memory stand-in, installed
 // before the store module loads (it hydrates at load). It holds what an app before the board saved.
-const mem: Record<string, string> = {
+const mem = memoryLocalStorage({
   "tf.ircSeen": JSON.stringify({ state: { seen: { "forge/pool": { QueryScout: 500, PoolBench: 900 }, "forge/push": { FcmScout: 40 } } }, version: 0 }),
-};
-globalThis.localStorage = {
-  getItem: (k: string) => mem[k] ?? null,
-  setItem: (k: string, v: string) => {
-    mem[k] = v;
-  },
-  removeItem: (k: string) => {
-    delete mem[k];
-  },
-  clear: () => {},
-  key: () => null,
-  length: 0,
-} as Storage;
+});
 const { MAX_SEEN_SESSIONS, markRead, readMark, seenScope, useIrcSeen } = await import("./seen");
 const { agentKey } = await import("@/core/keys");
 // Another test file in the same run may have loaded the store first (transcript rows import it), so it

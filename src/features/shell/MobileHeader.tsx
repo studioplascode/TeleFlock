@@ -46,10 +46,10 @@ export function MobileHeader({ title, subtitle, back = false, actions, className
         transition={spring.smooth}
       >
         <h1 className={cn("truncate font-display leading-tight font-bold tracking-[-0.02em]", back ? "text-lg" : "text-xl")}>{title}</h1>
-        {/* Padding it out (and pulling it back) gives a chip in the subtitle a full tap target inside the clip. */}
-        {subtitle && <div className="-my-1.5 truncate py-1.5 text-2xs leading-tight text-mute">{subtitle}</div>}
+        {/* Padding it out (and pulling it back) gives a chip in the subtitle a full 32 px tap target inside the clip. */}
+        {subtitle && <div className="-my-2 truncate py-2 text-2xs leading-tight text-mute">{subtitle}</div>}
       </motion.div>
-      {actions && <div className="flex shrink-0 items-center gap-1">{actions}</div>}
+      {actions && <div className="flex shrink-0 touch-hit-cluster items-center gap-1">{actions}</div>}
     </header>
   );
 }

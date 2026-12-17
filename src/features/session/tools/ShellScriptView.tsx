@@ -7,7 +7,7 @@ import { SessionCtx } from "../context";
 import { useOpenOnFind } from "../find/reveal";
 import { ansiCss, parseAnsi, stripAnsi } from "../lib/ansi";
 import { TOKEN_CLASS } from "../lib/highlight";
-import { HEADER_BUTTON, Highlighted, useCopy } from "../markdown/CodeBlock";
+import { HEADER_BUTTON, HEADER_ROW_TOUCH, Highlighted, useCopy } from "../markdown/CodeBlock";
 import { AnsiText } from "./AnsiText";
 import { CODE_FOLD_LINES } from "./CodeCard";
 import {
@@ -35,7 +35,7 @@ const FOLD_SLACK = 4;
 const FAINT = "opacity-50";
 /** An expanded output pane stops growing here and scrolls. */
 const OUTPUT_OPEN_MAX = 480;
-const TOGGLE = "touch-hit focus-ring rounded-xs px-1.5 py-0.5 font-semibold transition-colors";
+const TOGGLE = "relative touch-hit-tight focus-ring rounded-xs px-1.5 py-0.5 font-semibold transition-colors";
 
 /**
  * A bash call omp's shell engine traced, as omp's terminal shows it: the command as a script (one
@@ -53,8 +53,8 @@ export function ShellScriptBody({ item, view, script, output, commands }: { item
   return (
     <div>
       <div className="group/code relative mx-2 my-2 overflow-hidden rounded-md bg-bg-deep/80 shadow-[inset_0_0_0_1px_color-mix(in_srgb,var(--color-ink)_7%,transparent)]">
-        <div className="flex h-7 items-center gap-2 border-b border-line px-2 text-2xs text-mute-2 max-md:h-6 max-md:px-1.5">
-          <span data-find-skip role="group" aria-label="Command view" className="flex shrink-0 items-center gap-0.5">
+        <div className={cn("flex h-7 items-center gap-2 border-b border-line px-2 text-2xs text-mute-2 max-md:h-6 max-md:px-1.5", HEADER_ROW_TOUCH)}>
+          <span data-find-skip role="group" aria-label="Command view" className="flex shrink-0 touch-hit-cluster items-center gap-0.5">
             {(["script", "raw"] as const).map((v) => (
               <button
                 key={v}
@@ -301,8 +301,9 @@ function OutputTail({ text, onExpand }: { text: string; onExpand: () => void }) 
           "overflow-hidden px-3 pb-2 font-mono text-[11.5px] leading-[1.6] whitespace-pre-wrap text-(--term-fg) [overflow-wrap:anywhere] max-md:px-2.5",
           clipped ? "pt-0" : "pt-2",
         )}
-        // exactly the last rows: no padding above them, where the row before would peek in
-        style={clipped ? { maxHeight: `calc(${OUTPUT_TAIL_ROWS} * 1.6em + 0.5rem)` } : undefined}
+        // exactly the last rows: no padding above them, where the row before would peek in; a row is a line
+        // (text zoom grows lh in Blink, Android's WebView, and em in WebKitGTK's text-only zoom: the larger)
+        style={clipped ? { maxHeight: `calc(max(${OUTPUT_TAIL_ROWS * 1.6}em, ${OUTPUT_TAIL_ROWS}lh) + 0.5rem)` } : undefined}
       >
         {parseAnsi(text).map((s, i) => {
           const style = ansiCss(s.style);

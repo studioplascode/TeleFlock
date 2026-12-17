@@ -1,8 +1,9 @@
 import { KeyRound, X } from "lucide-react";
 import { motion } from "motion/react";
 import { create } from "zustand";
-import { persist } from "zustand/middleware";
+import { createJSONStorage, persist } from "zustand/middleware";
 import { navigate, useHosts } from "@/core";
+import { deviceStorage } from "@/core/deviceStorage";
 import type { LoginProvider } from "@/core/gen";
 import { Button, cn, IconButton, useIsMobile } from "@/design";
 import { NoticeLine, noticeRank, noticeRise, noticeRow, useNoticeView } from "@/features/board/notice";
@@ -11,7 +12,7 @@ import { type AccountsNeed, useAccountsNeeded, useAccountsStore } from "./store"
 
 /** Hosts whose board nudge the user hid (the host card keeps showing it). */
 const useHiddenNudges = create<{ hostIds: string[]; hide(hostId: string): void }>()(
-  persist((set) => ({ hostIds: [], hide: (hostId) => set((s) => ({ hostIds: [...s.hostIds, hostId] })) }), { name: "tf.accounts.nudge" }),
+  persist((set) => ({ hostIds: [], hide: (hostId) => set((s) => ({ hostIds: [...s.hostIds, hostId] })) }), { name: "tf.accounts.nudge", storage: createJSONStorage(() => deviceStorage) }),
 );
 
 interface NudgeText {

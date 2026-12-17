@@ -70,6 +70,26 @@ describe("queued message echo", () => {
     expect(reconcileQueue(landed.keep, empty, rows, true, 2010)).toEqual({ chips: [], keep: [] });
   });
 
+  test("what tf-hostd holds for the MCP reload comes last, apart from omp's queue and this client's sends", () => {
+    const f = send("and then the docs", { kind: "follow" });
+    const host = { steering: ["now"], followUp: ["later"], afterReload: ["I reloaded the `github` MCP server in this session. Please retry the `search_issues` call that failed."] };
+    const { chips, keep } = reconcileQueue([f], host, [], true, 10);
+    expect(chips.map((c) => [c.kind, c.pending])).toEqual([
+      ["steer", false],
+      ["follow", false],
+      ["follow", true],
+      ["afterReload", false],
+    ]);
+    // A send of the same words is no listing of the held one.
+    expect(keep).toEqual([f]);
+    expect(reconcileQueue([send(host.afterReload[0]!, { kind: "follow" })], host, [], true, 10).chips.map((c) => [c.kind, c.pending])).toEqual([
+      ["steer", false],
+      ["follow", false],
+      ["follow", true],
+      ["afterReload", false],
+    ]);
+  });
+
   test("a landed send hides only the oldest listing of its text, never a newer identical one", () => {
     const old = send("continue", { seen: true, landed: "u1" });
     const again = send("continue", { id: 2, sending: true, before: ["u1"] });

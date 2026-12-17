@@ -92,6 +92,7 @@ pub(crate) mod fixtures {
                 replies: None,
                 pr_feedback: None,
                 radar: None,
+                mcp_sign_ins: Vec::new(),
             },
             health: None,
             workspaces: vec![],

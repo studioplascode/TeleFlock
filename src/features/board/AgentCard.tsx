@@ -53,6 +53,7 @@ import { ProgressChip } from "./ProgressChip";
 import { LoadChip } from "./LoadChip";
 import { useNotableLoad } from "@/features/hosts/agentLoad";
 import { RadarChip, useHasRadar } from "@/features/radar/RadarChip";
+import { DevServerChip } from "@/features/preview/DevServerChip";
 
 const NUDGE_EVERY_MS = 20_000;
 
@@ -423,13 +424,14 @@ export function AgentCard({ agentKey, lane, selected = false, picked = false, fl
   const model = omp?.model;
   const thinking = omp?.thinking && omp.thinking !== "off" ? omp.thinking : undefined;
   const meters =
-    omp?.progress || omp?.context || subPct != null || omp?.jobs?.running || heavy || diff || radar || omp?.link === "notShared" || model || thinking ? (
+    omp?.progress || omp?.context || subPct != null || omp?.jobs?.running || omp?.devServers?.length || heavy || diff || radar || omp?.link === "notShared" || model || thinking ? (
       // fixed order; wraps onto a second line on narrow cards instead of hiding anything
       <div className="mt-2.5 flex min-w-0 flex-wrap items-center gap-x-2.5 gap-y-1 border-t border-line pt-2">
         <ProgressChip agentKey={agentKey} />
         {omp?.context && <ContextMeter ctx={omp.context} model={omp.model?.id} />}
         {subPct != null && <SubagentsDone pct={subPct} live={subs} />}
         {omp?.jobs && <JobsMeter jobs={omp.jobs} />}
+        <DevServerChip agentKey={agentKey} />
         {heavy && <LoadChip agentKey={agentKey} />}
         {diff && <DiffStat {...diff} muted={lane === "done"} />}
         {radar && <RadarChip agentKey={agentKey} />}
@@ -480,7 +482,18 @@ export function AgentCard({ agentKey, lane, selected = false, picked = false, fl
           {herdr ? herdrAgentWord(herdr) : agentStateWord({ ...agent, column: lane })}
           {lane === "running" && agent.live.tool && !stale && <span className="normal-case tracking-normal"> · {agent.live.tool.name}</span>}
         </span>
-        <StateTime agent={agent} state={state} stale={hostStale} herdr={herdr} className={cn("ml-auto shrink-0 text-2xs font-bold tabular", lane === "needs" && !isHero ? "text-sun-ink" : "text-mute")} />
+        {/* gives way to the hover actions, which take its corner (not glass over text) */}
+        <StateTime
+          agent={agent}
+          state={state}
+          stale={hostStale}
+          herdr={herdr}
+          className={cn(
+            "ml-auto shrink-0 text-2xs font-bold tabular transition-opacity",
+            !floating && "group-focus-within/card:opacity-0 group-hover/card:opacity-0 group-has-[[data-state=open]]/card:opacity-0",
+            lane === "needs" && !isHero ? "text-sun-ink" : "text-mute",
+          )}
+        />
       </div>
 
       {/* (2) identity + (3) title */}

@@ -141,7 +141,7 @@ export function FileDiffView({ file, defaultOpen = true, findRow }: { file: File
         type="button"
         onClick={() => setOpen((o) => !o)}
         aria-expanded={open}
-        className="focus-ring flex w-full items-center gap-2 px-3 py-1.5 text-left hover:bg-ink/[0.03]"
+        className="focus-ring flex w-full items-center gap-2 px-3 py-1.5 text-left hover:bg-ink/[0.03] [@media(hover:none)]:min-h-8"
       >
         <Icon className="size-3.5 shrink-0 text-mute" />
         <span className="min-w-0 flex-1 truncate font-mono text-[11.5px] text-ink-2" title={file.path}>
@@ -153,14 +153,15 @@ export function FileDiffView({ file, defaultOpen = true, findRow }: { file: File
         <ChevronDown className={cn("size-3.5 shrink-0 text-mute-2 transition-transform", !open && "-rotate-90")} />
       </button>
       {open && preview && (
-        <div data-find-skip className="flex gap-1 px-3 pb-1 text-2xs font-bold">
+        // on touch, room above and below for the toggles' 32 px hit areas (none reaches into the file's row)
+        <div data-find-skip className="flex gap-1 px-3 pb-1 text-2xs font-bold [@media(hover:none)]:py-1.5">
           {(["diff", "preview"] as const).map((m) => (
             <button
               key={m}
               type="button"
               onClick={() => setMode(m)}
               aria-pressed={mode === m}
-              className={cn("focus-ring rounded-xs px-1.5 py-0.5 capitalize", mode === m ? "bg-ink/10 text-ink" : "text-mute hover:text-ink")}
+              className={cn("focus-ring relative touch-hit-tight rounded-xs px-1.5 py-0.5 capitalize", mode === m ? "bg-ink/10 text-ink" : "text-mute hover:text-ink")}
             >
               {m}
             </button>

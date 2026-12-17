@@ -1,17 +1,18 @@
-import { Download, ExternalLink, Mic, RefreshCw, Trash2, X } from "lucide-react";
+import { Download, ExternalLink, Mic, RefreshCw, Trash2, Wifi, X } from "lucide-react";
 import { type ReactNode, useEffect, useRef, useState } from "react";
 import { core, toApiError } from "@/core";
 import type { AppMethods, DictationMicrophone, DictationModel, DictationState } from "@/core/gen";
 import { formatBytes } from "@/core/upload";
 import { Badge, Button, cn, IconButton, isAndroid, isTauri, SegmentedControl, Select, type SelectOption, Skeleton, toast } from "@/design";
 import { bringIntoView } from "@/features/refusal/focus";
-import { hasWebSpeech } from "@/features/session/composer/useDictation";
+import { checkRecognizer, hasWebSpeech } from "@/features/session/composer/useDictation";
 import { Row, Section } from "@/features/settings/parts";
 import { RamblerRows } from "@/features/settings/RamblerSettings";
 import { confirmAction } from "@/features/workspace/shared/overlays";
-import { downloadPercent, isSlow, languageNote, languageOptions, onDevicePick, takeoverAfterRemoving } from "./models";
+import { downloadLabel, downloadPercent, isSlow, type Link, languageNote, languageOptions, linkOf, onDevicePick, takeoverAfterRemoving, wifiHint } from "./models";
 import { applyDictationState, startDictation, useDictationModels } from "./store";
 import { useMicAccess } from "./useMicAccess";
+import { YourWordsRows } from "./YourWords";
 
 type StateMethod = "dictation.install" | "dictation.cancelInstall" | "dictation.remove" | "dictation.select" | "dictation.setLanguage" | "dictation.setMicrophone";
 
@@ -31,7 +32,9 @@ async function change<M extends StateMethod>(method: M, params: AppMethods[M]["p
  * Settings → Dictation: what keeps the microphone from TeleFlock when something does, which speech recognition
  * listens when you tap a composer's mic (the system's, or a speech model running on this device), the models
  * (download with progress, cancel, resume, delete, use), the language and the microphone, then Rambler's rows. An app
- * core without speech models (Android, older) says what listens.
+ * core without speech models (a devserver built without them, older) says what listens; a phone where the engine
+ * can't run says why. On a phone (`device` `phone`: the Android app) the sizes are on the buttons, big downloads get a
+ * Wi-Fi hint, and Android picks the microphone.
  */
 export function DictationSettings({ index }: { index: number }) {
   const state = useDictationModels((s) => s.state);
@@ -49,8 +52,15 @@ export function DictationSettings({ index }: { index: number }) {
     <div id="settings-dictation" ref={card} className="scroll-mt-4 max-md:scroll-mt-16">
       <Section index={index} icon={<Mic />} title="Dictation" description="Talking to the composers: what turns your speech into text, and Rambler.">
         <MicAccessRow />
-        {state?.supported ? <DeviceRows state={state} /> : <SystemRows missing={state ? { code: "unsupported", message: "" } : missing} />}
+        {state?.supported ? (
+          <DeviceRows state={state} />
+        ) : state?.unavailable ? (
+          <UnavailableRows state={state} />
+        ) : (
+          <SystemRows missing={state ? { code: "unsupported", message: "" } : missing} />
+        )}
         <RamblerRows />
+        <YourWordsRows />
       </Section>
     </div>
   );
@@ -93,19 +103,13 @@ function SystemRows({ missing }: { missing: { code: string; message: string } | 
       </Row>
     );
   }
-  const android = isTauri() && isAndroid;
-  const web = hasWebSpeech();
-  const listens = android
-    ? "Android's speech recognizer turns what you say into text: Google's, unless you chose another in Android's settings."
-    : web
-      ? "This browser's speech recognition turns what you say into text (Chrome and Edge send your voice to Google or Microsoft for it)."
-      : "This browser has no speech recognition, so the composers show no mic.";
+  const listens = hasWebSpeech()
+    ? "This browser's speech recognition turns what you say into text (Chrome and Edge send your voice to Google or Microsoft for it)."
+    : "This browser has no speech recognition, so the composers show no mic.";
   const models =
     missing.code === "unknown_method"
       ? "Speech models that run on the device came with TeleFlock 0.9.0: update this app core to use them."
-      : android
-        ? "Speech models that run on the device itself are in the desktop app."
-        : "Speech models that run on the device itself are in the desktop app.";
+      : "Speech models that run on the device itself are in the desktop and Android apps.";
   return (
     <Row label="Speech recognition" description={`${listens} ${models}`}>
       {null}
@@ -113,40 +117,141 @@ function SystemRows({ missing }: { missing: { code: string; message: string } | 
   );
 }
 
+/**
+ * Whether a phone has a speech recognizer: the Android app asks Android once per run (`checkRecognizer`); a page that
+ * plays a phone (the demo) has one.
+ */
+function usePhoneRecognizer(phone: boolean): boolean {
+  const [has, setHas] = useState(true);
+  useEffect(() => {
+    if (!phone || !(isTauri() && isAndroid)) return;
+    let live = true;
+    void checkRecognizer().then((ok) => {
+      if (live) setHas(ok);
+    });
+    return () => {
+      live = false;
+    };
+  }, [phone]);
+  return has;
+}
+
+/** What System is here: Android's recognizer on a phone (none on some), else the window's or the browser's speech recognition. */
+function systemRecognition(phone: boolean, recognizer: boolean): string {
+  if (phone) {
+    return recognizer ? "Android's speech recognizer (Google's, unless you chose another in Android's settings)." : "None on this phone: the composers' mic listens once you use a speech model.";
+  }
+  if (isTauri()) {
+    return hasWebSpeech() ? "The speech recognition built into this window." : "None in this window: the composers' mic listens once you use a speech model.";
+  }
+  return hasWebSpeech()
+    ? "This browser's speech recognition (Chrome and Edge send your voice to Google or Microsoft)."
+    : "None in this browser: the composers' mic listens once you use a speech model.";
+}
+
+/**
+ * The build carries the engine, but it can't run on this device (the Android app: its libraries didn't load, or ended
+ * the app while loading): what listens, why, and the models still on the device, to delete.
+ */
+function UnavailableRows({ state }: { state: DictationState }) {
+  const phone = state.device === "phone";
+  return (
+    <>
+      <Row
+        label="Speech recognition"
+        description={
+          <>
+            <span className="font-semibold text-warn">Speech models can't run on {phone ? "this phone" : "this device"}:</span> {state.unavailable}.{" "}
+            {phone ? "Dictation uses Android's speech recognizer." : "Dictation uses the system's speech recognition."}
+          </>
+        }
+        wide
+      >
+        {null}
+      </Row>
+      {state.models
+        .filter((m) => m.phase === "installed")
+        .map((m) => (
+          <ModelRow key={m.id} model={m} state={state} link="wifi" />
+        ))}
+    </>
+  );
+}
+
+/** What the phone is online through, followed while Settings shows (`navigator.connection`, where the webview has it). */
+function useLink(): Link {
+  const connection = typeof navigator === "undefined" ? undefined : (navigator as Navigator & { connection?: EventTarget & { type?: string } }).connection;
+  const [link, setLink] = useState<Link>(() => linkOf(connection?.type));
+  useEffect(() => {
+    if (!connection) return;
+    const changed = () => setLink(linkOf(connection.type));
+    connection.addEventListener("change", changed);
+    return () => connection.removeEventListener("change", changed);
+  }, [connection]);
+  return link;
+}
+
 function DeviceRows({ state }: { state: DictationState }) {
   const chosen = state.models.find((m) => m.id === state.selected) ?? null;
+  const phone = state.device === "phone";
+  const link = useLink();
+  const [more, setMore] = useState(false);
+  const { shown, hidden } = phone ? phoneModels(state.models) : { shown: state.models, hidden: [] };
   return (
     <>
       <EngineRow state={state} chosen={chosen} />
       <Row
         label="Speech models"
-        description={`They run on this device, offline: nothing you say leaves it. Downloaded from Hugging Face, every file checked against its pinned SHA-256. ${state.engine}.`}
+        description={`Downloaded once from Hugging Face, every file checked against its pinned SHA-256; then they work offline. ${state.engine}.`}
       >
         {null}
       </Row>
-      {state.models.map((m) => (
-        <ModelRow key={m.id} model={m} state={state} />
+      {(more ? [...shown, ...hidden] : shown).map((m) => (
+        <ModelRow key={m.id} model={m} state={state} link={link} />
       ))}
+      {hidden.length > 0 && (
+        <Row
+          label={more ? "Models for computers" : `${hidden.length} more for computers`}
+          description={`${hidden.map((m) => m.name).join(" and ")}: seconds per sentence on a phone, too slow for live dictation.`}
+        >
+          <Button size="sm" variant="ghost" aria-expanded={more} onClick={() => setMore(!more)}>
+            {more ? "Hide" : "Show"}
+          </Button>
+        </Row>
+      )}
       <LanguageRow state={state} chosen={chosen} />
-      <MicrophoneRow state={state} />
+      {!phone && <MicrophoneRow state={state} />}
     </>
   );
 }
 
+/** A phone's list: the models it can dictate with live, and every one it has or is getting; the slow ones (Whisper's large ones) behind "Show". */
+function phoneModels(models: DictationModel[]): { shown: DictationModel[]; hidden: DictationModel[] } {
+  const keep = (m: DictationModel) => !isSlow(m) || m.phase !== "available" || (m.downloaded ?? 0) > 0 || m.error != null;
+  return { shown: models.filter(keep), hidden: models.filter((m) => !keep(m)) };
+}
+
 function EngineRow({ state, chosen }: { state: DictationState; chosen: DictationModel | null }) {
   const pick = onDevicePick(state);
-  const system = isTauri()
-    ? hasWebSpeech()
-      ? "The speech recognition built into this window."
-      : "This window has none: the composers show no mic until you use a speech model."
-    : hasWebSpeech()
-      ? "This browser's speech recognition (Chrome and Edge send your voice to Google or Microsoft)."
-      : "This browser has none: the composers show no mic until you use a speech model.";
-  const description = chosen
-    ? `${chosen.name}, on this device: works offline.`
-    : pick
-      ? `${system} Or a downloaded speech model, on this device.`
-      : `${system} Download a speech model below to dictate on this device.`;
+  const phone = state.device === "phone";
+  const recognizer = usePhoneRecognizer(phone);
+  const where = phone ? "the phone" : "this device";
+  // The model that takes hotwords, by its family's name ("Parakeet TDT 0.6B v3" → Parakeet).
+  const words = state.models.find((m) => m.hotwords)?.name.split(" ", 1)[0];
+  const description = chosen ? (
+    `${chosen.name} listens on ${where}: offline and private, nothing you say leaves it.${chosen.hotwords ? " It knows your project's words: file names, identifiers, agents." : ""}`
+  ) : (
+    // The two choices, as the control names them; what On this device gives: offline, private, the project's words.
+    <>
+      <span className="block">
+        <b className="font-semibold text-ink-2">System:</b> {systemRecognition(phone, recognizer)}
+      </span>
+      <span className="block">
+        <b className="font-semibold text-ink-2">On this device:</b> {pick ? `${pick.name}, downloaded.` : "a speech model you download below."} Offline and private:
+        nothing you say leaves {where}.{words ? ` ${words} also knows your project's words.` : ""}
+      </span>
+    </>
+  );
   return (
     <Row label="Speech recognition" description={description} wide>
       <SegmentedControl<"system" | "device">
@@ -174,7 +279,8 @@ function Meter({ label, value }: { label: string; value: number }) {
   );
 }
 
-function ModelRow({ model, state }: { model: DictationModel; state: DictationState }) {
+function ModelRow({ model, state, link }: { model: DictationModel; state: DictationState; link: Link }) {
+  const phone = state.device === "phone";
   const [busy, setBusy] = useState(false);
   const run = async (f: () => Promise<unknown>) => {
     setBusy(true);
@@ -184,7 +290,8 @@ function ModelRow({ model, state }: { model: DictationModel; state: DictationSta
       setBusy(false);
     }
   };
-  const inUse = state.selected === model.id;
+  // Chosen, but nothing runs it where the engine can't: not in use.
+  const inUse = state.supported && state.selected === model.id;
   const pct = downloadPercent(model);
   const downloading = model.phase === "downloading";
   const resumable = model.phase === "available" && (model.downloaded ?? 0) > 0;
@@ -211,7 +318,7 @@ function ModelRow({ model, state }: { model: DictationModel; state: DictationSta
   } else if (model.phase === "installed") {
     actions = (
       <>
-        {!inUse && (
+        {!inUse && state.supported && (
           <Button size="sm" loading={busy} onClick={() => void run(() => change("dictation.select", { modelId: model.id }, `Couldn't use ${model.name}`))}>
             Use
           </Button>
@@ -222,16 +329,25 @@ function ModelRow({ model, state }: { model: DictationModel; state: DictationSta
       </>
     );
   } else {
+    const hint = phone ? wifiHint(model, link) : null;
     actions = (
-      <Button
-        size="sm"
-        variant={model.recommended && !state.selected ? "primary" : "secondary"}
-        icon={model.error ? <RefreshCw /> : <Download />}
-        loading={busy}
-        onClick={() => void run(() => change("dictation.install", { modelId: model.id }, `Couldn't download ${model.name}`))}
-      >
-        {model.error ? "Retry" : resumable ? "Resume" : "Download"}
-      </Button>
+      <>
+        {hint && (
+          <span className={cn("inline-flex items-center gap-1 text-2xs", link === "cellular" ? "font-semibold text-warn" : "text-mute-2")}>
+            <Wifi aria-hidden className="size-3" />
+            {hint}
+          </span>
+        )}
+        <Button
+          size="sm"
+          variant={model.recommended && !state.selected ? "primary" : "secondary"}
+          icon={model.error ? <RefreshCw /> : <Download />}
+          loading={busy}
+          onClick={() => void run(() => change("dictation.install", { modelId: model.id }, `Couldn't download ${model.name}`))}
+        >
+          {downloadLabel(model, phone)}
+        </Button>
+      </>
     );
   }
 
@@ -242,13 +358,15 @@ function ModelRow({ model, state }: { model: DictationModel; state: DictationSta
           <span className="text-sm font-bold text-ink">{model.name}</span>
           {inUse && <Badge tone="done">In use</Badge>}
           {model.recommended && <Badge tone="accent">Recommended</Badge>}
+          {model.hotwords && <Badge title="It listens for your project's words (file names, identifiers, agents) and spells them as they are.">Knows your words</Badge>}
           {isSlow(model) && <Badge className="bg-sun/16 text-sun-2">Slow for live dictation</Badge>}
         </div>
         <p className="mt-0.5 text-xs text-mute">
           {formatBytes(model.size)} · {model.languages} · about {model.ramMb >= 1000 ? `${(model.ramMb / 1000).toFixed(1)} GB` : `${model.ramMb} MB`} of memory
         </p>
         <p className="mt-1 text-xs text-mute-2">
-          {model.summary} {model.notes}
+          {/* The notes are measured on a desktop CPU: a phone shows the summary alone. */}
+          {phone ? model.summary : `${model.summary} ${model.notes}`}
         </p>
         <div className="mt-1.5 flex flex-wrap items-center gap-x-4 gap-y-1">
           <Meter label="Speed" value={model.speed} />

@@ -1,15 +1,16 @@
-import { Bot, ExternalLink, FolderGit2, GitBranch, GitPullRequest, Lock, Trash2 } from "lucide-react";
+import { Bot, ExternalLink, FolderGit2, GitBranch, GitPullRequest, Lock, Recycle, Trash2 } from "lucide-react";
 import { navigate, useCore } from "@/core";
 import { type ForgeWords, forgeWords, prForge } from "@/core/forge";
 import type { CleanupOwner, CleanupWorktree, Forge, WorktreeUse } from "@/core/gen";
 import { formatBytes } from "@/core/upload";
-import { Button, Chip, Tooltip, cn, formatAge } from "@/design";
+import { Button, Chip, Tooltip, cn } from "@/design";
 import type { Status } from "@/design/tokens";
 import { openExternal } from "@/features/hosts/ConnStatusCard";
 import { tildify } from "@/features/workspace/shared/paths";
 import { HOLD_WORDS } from "./actions";
-import type { Verdict, WorktreeKind } from "./classify";
+import { type Verdict, type WorktreeKind, ago } from "./classify";
 import { OWNER_STATE, ownerLabel } from "./groups";
+import { folderName, prunedLine, rebuildableBytes, showsRebuildable } from "./rebuild";
 
 /** What `activeAt` was, for the "used" tooltip. */
 const USE_WORDS: Record<WorktreeUse, string> = {
@@ -45,7 +46,7 @@ export function useRepoForge(hostId: string, root: string | undefined): Forge | 
 
 function prLine(w: CleanupWorktree, now: number, words: ForgeWords): { text: string; url?: string } {
   if (w.pr) {
-    const when = w.pr.closedAt ? ` ${formatAge(now - w.pr.closedAt)}` : "";
+    const when = w.pr.closedAt ? ` ${ago(now - w.pr.closedAt)}` : "";
     const state = w.pr.state === "MERGED" ? `merged${when}` : w.pr.state === "CLOSED" ? `closed${when}` : w.pr.draft ? "draft" : "open";
     return { text: `${words.ref(w.pr.number)} ${state}`, url: w.pr.url };
   }
@@ -70,6 +71,8 @@ export function WorktreeRow({
   wait,
   forgetOff,
   inAutomation,
+  onPrune,
+  pruneOff,
 }: {
   hostId: string;
   worktree: CleanupWorktree;
@@ -96,6 +99,13 @@ export function WorktreeRow({
   forgetOff?: string;
   /** Listed under the automation that made it: the row doesn't name it again, only marks its own worktree. */
   inAutomation?: boolean;
+  /**
+   * Prune its rebuildable folders (hosts ≥ 0.10.0): the row shows "4.2 GB rebuildable" with Prune while it is idle and
+   * they are big, and what makes them again once pruned. Absent on older hosts.
+   */
+  onPrune?(): void;
+  /** Why Prune waits: a prune runs on the host (one at a time). `wait` comes first. */
+  pruneOff?: string;
 }) {
   const repoForge = useRepoForge(hostId, w.repoRoot);
   const words = forgeWords(prForge(w.pr) ?? repoForge);
@@ -108,7 +118,22 @@ export function WorktreeRow({
   const agent = owner || inGroup ? undefined : w.lastAgent;
   const off = wait ?? (w.missing ? forgetOff : undefined);
   const canDelete = !w.busy && w.locked === undefined && off === undefined;
+  const rebuildable = onPrune && showsRebuildable(w) ? w.rebuildable : undefined;
+  const pruned = onPrune && !w.missing ? w.pruned : undefined;
   const why = w.busy ? HOLD_WORDS.busy : w.locked !== undefined ? `Locked${w.locked ? `: ${w.locked}` : ""}. Unlock it first (git worktree unlock).` : off;
+  // Two lines at most, never cut to one: the folders and what makes them again are the point of it. Phones give it the
+  // row's whole width (below), desktops its main column.
+  const prunedNote = pruned && (
+    <span
+      className="flex min-w-0 items-start gap-1.5 text-xs text-mute"
+      title={`Pruned ${ago(now - pruned.at)}: ${pruned.folders.map((f) => `${folderName(f.path)} (${formatBytes(f.bytes)}${f.rebuild ? `, ${f.rebuild} makes it again` : ""})`).join(", ")}`}
+    >
+      <Recycle className="mt-px size-3.5 shrink-0" aria-hidden />
+      <span className="line-clamp-2 min-w-0">
+        Pruned {formatBytes(pruned.bytes)} {ago(now - pruned.at)} · {prunedLine(pruned)}
+      </span>
+    </span>
+  );
   return (
     <li className={cn("flex flex-wrap items-start gap-x-4 gap-y-2 px-4 py-3 max-md:px-3.5", removing && "opacity-50")}>
       <Tooltip content={kind.about}>
@@ -167,10 +192,10 @@ export function WorktreeRow({
                 {liveAgent && owner.agentId ? (
                   <button
                     type="button"
-                    className="min-w-0 shrink-0 truncate rounded-sm text-left font-semibold text-ink-2 focus-ring hover:text-ink hover:underline"
+                    className="relative flex min-w-0 shrink-0 touch-hit-tight rounded-sm text-left font-semibold text-ink-2 focus-ring hover:text-ink hover:underline"
                     onClick={() => navigate({ name: "agent", hostId, agentId: owner.agentId as string })}
                   >
-                    {ownerLabel(owner)}
+                    <span className="truncate">{ownerLabel(owner)}</span>
                   </button>
                 ) : (
                   <span className="min-w-0 truncate font-semibold text-ink-2">{ownerLabel(owner)}</span>
@@ -188,16 +213,16 @@ export function WorktreeRow({
             {liveAgent && agent.agentId ? (
               <button
                 type="button"
-                className="min-w-0 truncate rounded-sm text-left font-semibold text-ink-2 focus-ring hover:text-ink hover:underline"
+                className="relative flex min-w-0 touch-hit-tight rounded-sm text-left font-semibold text-ink-2 focus-ring hover:text-ink hover:underline"
                 onClick={() => navigate({ name: "agent", hostId, agentId: agent.agentId as string })}
               >
-                {agent.name}
+                <span className="truncate">{agent.name}</span>
               </button>
             ) : (
               agent.name && <span className="shrink-0 font-semibold text-ink-2">{agent.name}</span>
             )}
             {agent.title && <span className="min-w-0 truncate">{agent.title}</span>}
-            <span className="shrink-0 text-mute-2">· {formatAge(now - agent.at)}</span>
+            <span className="shrink-0 text-mute-2">· {ago(now - agent.at)}</span>
           </div>
         )}
         {w.automation && !inAutomation && (
@@ -205,13 +230,15 @@ export function WorktreeRow({
             {w.automationKind === "dedicated" ? "own worktree of the automation" : "made by the automation"} “{w.automation}”
           </span>
         )}
+        {prunedNote && <div className="max-md:hidden">{prunedNote}</div>}
       </div>
+      {prunedNote && <div className="w-full md:hidden">{prunedNote}</div>}
       <div className="flex w-56 shrink-0 flex-col gap-0.5 text-xs text-mute max-md:w-full">
         <span className="flex min-w-0 items-center gap-1.5">
           <GitPullRequest className="size-3.5 shrink-0" aria-hidden />
           {pr.url ? (
-            <button type="button" className="inline-flex min-w-0 items-center gap-1 truncate rounded-sm font-semibold text-ink-2 focus-ring hover:underline" onClick={() => openExternal(pr.url as string)} title={w.pr?.title}>
-              {pr.text}
+            <button type="button" className="relative inline-flex min-w-0 touch-hit-tight items-center gap-1 rounded-sm font-semibold text-ink-2 focus-ring hover:underline" onClick={() => openExternal(pr.url as string)} title={w.pr?.title}>
+              <span className="truncate">{pr.text}</span>
               <ExternalLink className="size-3 shrink-0" aria-hidden />
             </button>
           ) : (
@@ -219,10 +246,10 @@ export function WorktreeRow({
           )}
         </span>
         <span>
-          {w.createdAt !== undefined && <>created {formatAge(now - w.createdAt)}</>}
+          {w.createdAt !== undefined && <>created {ago(now - w.createdAt)}</>}
           {idle !== undefined && w.activeAt !== undefined && (
             <span title={w.activeBy ? `Last use: ${USE_WORDS[w.activeBy]}` : undefined}>
-              {w.createdAt !== undefined && " · "}used {formatAge(now - idle)}
+              {w.createdAt !== undefined && " · "}used {ago(now - idle)}
             </span>
           )}
         </span>
@@ -236,6 +263,30 @@ export function WorktreeRow({
             </span>
           )}
         </span>
+        {rebuildable && (
+          <span className="flex min-w-0 items-center gap-1.5">
+            <Tooltip
+              content={`${rebuildable.folders.map((f) => `${folderName(f.path)} ${formatBytes(f.bytes)}${f.rebuild ? ` (${f.rebuild})` : ""}`).join(", ")}${rebuildable.more > 0 ? `, ${rebuildable.more} more` : ""}: a build or an install makes them again.`}
+            >
+              <span className="inline-flex min-w-0 items-center gap-1 font-semibold text-ink-2">
+                <Recycle className="size-3.5 shrink-0 text-accent-ink" aria-hidden />
+                <span className="truncate tabular">
+                  {rebuildable.partial ? "≥ " : ""}
+                  {formatBytes(rebuildableBytes(w))} rebuildable
+                </span>
+              </span>
+            </Tooltip>
+            <button
+              type="button"
+              disabled={wait !== undefined || pruneOff !== undefined || removing}
+              title={wait ?? pruneOff ?? "Delete just these folders, keep the worktree (shows exactly what goes first)"}
+              onClick={onPrune}
+              className="shrink-0 rounded-full bg-accent/12 px-2 py-px text-2xs font-bold text-accent-ink pressable focus-ring hover:bg-accent/20 disabled:opacity-45"
+            >
+              Prune…
+            </button>
+          </span>
+        )}
       </div>
       <div className="flex w-[148px] shrink-0 items-center justify-end gap-2 max-md:w-full max-md:justify-between">
         <span className="font-mono text-xs text-ink-2 tabular" title={w.sizePartial ? "Still counting: at least this much" : "Space it takes on disk"}>

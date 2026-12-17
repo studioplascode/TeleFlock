@@ -18,7 +18,7 @@ import {
   toast,
 } from "@/design";
 import { andList } from "@/features/cleanup/idleShells";
-import { versionBelow } from "@/features/hosts/kinds";
+import { versionBelow } from "@/features/hosts/version";
 import { ACTIONS } from "@/features/shell/vocab";
 import { paneName } from "@/features/terminal/panes";
 import { openPastSessions } from "../history/PastSessionsDialog";

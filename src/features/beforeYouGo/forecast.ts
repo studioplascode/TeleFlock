@@ -114,7 +114,7 @@ export function promptFate(a: AgentView, away: boolean, hostHasAway: boolean, no
   const left = cd.status === "counting" ? Math.max(0, (cd.deadline ?? now) - now) : (cd.remainingMs ?? 0);
   const stands = cd.decline || policy.onlyWhenNoApp;
   if (stands && cd.status === "waitingForNoApp" && !(away && hostHasAway)) {
-    return { fate: "waitsForApp", why: cd.decline ? "TeleFlock declines it only while no app is connected, and your phone stays" : "decide for me picks only while no app is connected, and your phone stays" };
+    return { fate: "waitsForApp", why: cd.decline ? "TeleFlock declines it only while no app is connected, and your phone stays connected" : "decide for me picks only while no app is connected, and your phone stays connected" };
   }
   if (!cd.decline) return null;
   return { fate: "declined", why: "nobody could be reached", at: now + left };

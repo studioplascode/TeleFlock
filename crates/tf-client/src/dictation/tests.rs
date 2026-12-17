@@ -231,6 +231,26 @@ fn a_start_that_fails_says_why_and_nothing_follows() {
 }
 
 #[test]
+fn an_engine_that_cant_run_refuses_the_start_and_sends_the_state_that_says_so() {
+    let dir = tempfile::tempdir().unwrap();
+    let engine = Arc::new(FakeEngine::default());
+    let (d, events) = dictation(dir.path(), &engine);
+    let states = || events.lock().unwrap().iter().filter(|e| matches!(e, AppEvent::Dictation { .. })).count();
+    // Another refusal changes nothing Settings shows.
+    *engine.fail.lock().unwrap() = Some(VoiceError::Permission("the user said no".into()));
+    let before = states();
+    call(&d, "dictation.start", json!({ "session": "s1" })).unwrap_err();
+    assert_eq!(states(), before);
+    // The engine's first load failed: the page hears the state (the mic goes back to the system's recognition).
+    *engine.fail.lock().unwrap() = Some(VoiceError::EngineUnavailable(tf_dictation::LoadError::Library("libonnxruntime.so: cannot open shared object file".into())));
+    let err = call(&d, "dictation.start", json!({ "session": "s2" })).unwrap_err();
+    assert_eq!(err.code, "engine_unavailable");
+    assert_eq!(states(), before + 1);
+    assert!(session_events(&events, "s2").is_empty());
+    assert!(d.live_sessions().is_empty());
+}
+
+#[test]
 fn a_closed_page_takes_its_sessions_along() {
     let dir = tempfile::tempdir().unwrap();
     let engine = Arc::new(FakeEngine::default());

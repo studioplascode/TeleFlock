@@ -1,9 +1,9 @@
 import { ArrowUp, ChevronRight, MoreVertical, PanelBottomOpen } from "lucide-react";
 import { AnimatePresence, animate, motion, useDragControls, useMotionValue, useTransform, type PanInfo } from "motion/react";
-import { type RefObject, useEffect, useRef, useState } from "react";
+import { type RefObject, useEffect, useLayoutEffect, useRef, useState } from "react";
 import { agentKey as makeKey, navigate, parseAgentKey, useAgent, useColumnKeys, useHosts, useInbox } from "@/core";
 import { isChat } from "@/core/chats";
-import { AgentGlyph, BottomSheet, cn, IconButton, Skeleton, spring, StatusOrb, StatusPill, useActivity, useCalmMotion, useIdleReady } from "@/design";
+import { AgentGlyph, BottomSheet, cn, IconButton, Skeleton, spring, StatusOrb, StatusPill, useActivity, useCalmMotion, useIdleReady, useStepFit } from "@/design";
 import { MobileHeader } from "@/features/shell/MobileHeader";
 import { haptic } from "@/features/shell/haptics";
 import { useFirstUse } from "@/features/shell/hints";
@@ -14,15 +14,17 @@ import { useHerdrDown } from "@/features/hosts/HerdrControls";
 import { HostBadge, HostName, useMultiHost } from "@/features/hosts/HostBadge";
 import { herdrAgentWord, herdrOrbStatus } from "@/features/hosts/herdrHealth";
 import { agentStatus, useBeat } from "../api";
-import { ActionsMenu, FastToggle, GoalChip, ModelThinkingChip, PlanToggle } from "../header/Controls";
+import { ActionsMenu, type ChipCompact, FastToggle, GoalChip, ModelThinkingChip, PlanToggle } from "../header/Controls";
 import { ProgressLine } from "../header/ProgressLine";
 import { InspectorTabs } from "../inspector/Inspector";
 import { AutoResumeStrip } from "../resume/AutoResumeStrip";
 import { RetryStrip } from "../resume/RetryStrip";
 import { RadarChip } from "@/features/radar/RadarChip";
+import { DevServerChip } from "@/features/preview/DevServerChip";
 import { ResumeButton } from "../resume/ResumeButton";
 import { SessionPane } from "../SessionPane";
 import { useSessionUi } from "../state";
+import { dotsFor, pagerWindow } from "./pager";
 
 const SWIPE_PX = 90;
 const SWIPE_VELOCITY = 520;
@@ -95,21 +97,38 @@ function SwipeHint({ doneRef }: { doneRef: RefObject<(() => void) | null> }) {
 }
 
 /**
- * Page indicator. Over a transcript it floats in the top fade so it costs no row (only the dots
- * take taps); `inline` gives it its own row where content starts at the very top (terminal view).
- * Every dot is a 24 px target; holding the dots opens the list of the pager's agents.
+ * Page indicator: a row of its own between the session's header and its transcript, so it never sits
+ * over text. Every dot is a 32 px target; the row shows as many as it holds, around the open agent
+ * (a smaller end dot where more go on). Holding the dots opens the list of all the pager's agents.
  */
-function PagerDots({ keys, current, inline = false, onList, hintDone }: { keys: string[]; current: string; inline?: boolean; onList: () => void; hintDone: RefObject<(() => void) | null> }) {
+function PagerDots({ keys, current, onList, hintDone }: { keys: string[]; current: string; onList: () => void; hintDone: RefObject<(() => void) | null> }) {
   const timer = useRef<number | undefined>(undefined);
   const held = useRef(false);
-  if (keys.length < 2) return null;
+  const row = useRef<HTMLDivElement>(null);
+  const [width, setWidth] = useState(0);
+  const paged = keys.length >= 2;
+  useLayoutEffect(() => {
+    const el = row.current;
+    if (!el) return;
+    // the content box, as the observer reports it
+    const cs = getComputedStyle(el);
+    setWidth(el.clientWidth - parseFloat(cs.paddingLeft) - parseFloat(cs.paddingRight));
+    if (typeof ResizeObserver === "undefined") return;
+    const ro = new ResizeObserver((entries) => {
+      const entry = entries[entries.length - 1];
+      if (entry) setWidth(entry.contentRect.width);
+    });
+    ro.observe(el);
+    return () => ro.disconnect();
+  }, [paged]);
+  if (!paged) return null;
   const cancel = () => window.clearTimeout(timer.current);
+  const shown = pagerWindow(keys, current, dotsFor(width));
   return (
-    // Floating: the hint sits beside the dots (one row) while they leave it room; else (12 dots on a narrow phone) it
-    // wraps whole onto a row of its own under them, over the top of the first message, never inside its pill.
-    <div className={cn("pointer-events-none flex items-center", inline ? "shrink-0 flex-col pb-1.5" : "absolute inset-x-0 top-0 z-raised flex-wrap justify-center gap-x-1.5 gap-y-1")}>
+    // The hint sits beside the dots while they leave it room, else on a line of its own under them.
+    <div ref={row} className="flex shrink-0 flex-wrap items-center justify-center gap-x-1.5 px-2 pb-0.5">
       <div
-        className={cn("pointer-events-auto mt-0.5 flex items-center rounded-full px-1 select-none", !inline && "bg-chrome/72 shadow-hairline backdrop-blur-md")}
+        className="flex items-center select-none"
         role="tablist"
         aria-label="Agents (hold for the list)"
         onPointerDown={() => {
@@ -133,8 +152,8 @@ function PagerDots({ keys, current, inline = false, onList, hintDone }: { keys: 
           e.stopPropagation();
         }}
       >
-        {keys.slice(0, 12).map((k) => (
-          <Dot key={k} k={k} on={k === current} />
+        {shown.keys.map((k, i) => (
+          <Dot key={k} k={k} on={k === current} end={(i === 0 && shown.before) || (i === shown.keys.length - 1 && shown.after)} />
         ))}
       </div>
       <SwipeHint doneRef={hintDone} />
@@ -142,17 +161,34 @@ function PagerDots({ keys, current, inline = false, onList, hintDone }: { keys: 
   );
 }
 
-function Dot({ k, on }: { k: string; on: boolean }) {
+function Dot({ k, on, end }: { k: string; on: boolean; end: boolean }) {
   const agent = useAgent(k);
   const herdr = useHerdrDown(agent?.hostId ?? "");
   const status = herdr ? herdrOrbStatus(herdr) : agentStatus(agent);
   return (
-    <button type="button" role="tab" aria-selected={on} aria-label={agent?.name ?? k} onClick={() => openKey(k)} className="grid h-6 min-w-6 place-items-center px-0.5 focus-ring">
+    <button type="button" role="tab" aria-selected={on} aria-label={agent?.name ?? k} onClick={() => openKey(k)} className="grid h-8 min-w-8 place-items-center focus-ring">
       <span
         data-status={status}
-        className={cn("h-1.5 rounded-full transition-all duration-300", on ? "w-5 st-fill" : "w-1.5 bg-ink/20", !on && status === "needs-you" && "st-fill opacity-70")}
+        className={cn("h-1.5 rounded-full transition-all duration-300", on ? "w-5 st-fill" : "w-1.5 bg-ink/20", !on && status === "needs-you" && "st-fill opacity-70", end && !on && "scale-[0.67]")}
       />
     </button>
+  );
+}
+
+/** How much of each control chip shows at a step of the row's fit (`useStepFit`); past the last, the row scrolls. */
+const CHIP_STEPS: readonly ChipCompact[] = [false, true, "icon"];
+
+/** The session's control chips: they step back to icons before the row scrolls. */
+function ControlRow({ agentKey }: { agentKey: string }) {
+  const row = useRef<HTMLDivElement>(null);
+  const compact = CHIP_STEPS[useStepFit(row, CHIP_STEPS.length - 1)];
+  return (
+    <div ref={row} className="flex shrink-0 gap-1 px-2 pb-1.5 scroll-row">
+      <ModelThinkingChip agentKey={agentKey} />
+      <PlanToggle agentKey={agentKey} compact={compact} />
+      <FastToggle agentKey={agentKey} compact={compact} />
+      <GoalChip agentKey={agentKey} compact={compact} />
+    </div>
   );
 }
 
@@ -294,8 +330,6 @@ export function MobileSession({ hostId, agentId }: { hostId: string; agentId: st
   const herdr = useHerdrDown(agent?.hostId ?? "");
   const status = herdr ? herdrOrbStatus(herdr) : agentStatus(agent);
   const omp = agent?.omp != null && agent.omp.link === "live";
-  // Non-omp agents open straight onto a terminal: its first row would sit under floating dots.
-  const terminal = agent != null && agent.omp == null;
   const multiHost = useMultiHost();
   // a chat has no repo or branch: the Chat tag, then its title
   const chat = isChat(agent);
@@ -345,26 +379,22 @@ export function MobileSession({ hostId, agentId }: { hostId: string; agentId: st
       />
       <AutoResumeStrip agentKey={key} mobile />
       <RetryStrip agentKey={key} mobile />
-      {omp && (
-        // scrolls sideways on narrow phones: the edge with more chips past it fades
-        <div className="flex shrink-0 gap-1 overflow-x-auto overscroll-x-contain px-2 pb-1.5 no-scrollbar scroll-fade-x">
-          <ModelThinkingChip agentKey={key} />
-          <PlanToggle agentKey={key} />
-          <FastToggle agentKey={key} />
-          <GoalChip agentKey={key} />
-        </div>
-      )}
-      <RadarChip agentKey={key} className="mx-3 mb-1.5 self-start" />
+      {omp && <ControlRow agentKey={key} />}
+      {/* Text-sized chips under the control row's: 32 px hit areas, and on a touch screen 4 px more room above, so the
+          areas end where the control row's chips do instead of reaching into them. */}
+      <div className="mx-3 mb-1.5 flex flex-wrap gap-1.5 [--tf-hit:32px] empty:hidden [@media(hover:none)]:pt-1">
+        <RadarChip agentKey={key} />
+        <DevServerChip agentKey={key} />
+      </div>
       {agent && <RecapLine agent={agent} lines={2} className="mx-3 mb-1.5 shrink-0" />}
       <ProgressLine agentKey={key} className="mx-3 mb-1.5 shrink-0" />
-      {terminal && <PagerDots keys={keys} current={key} inline onList={() => setList(true)} hintDone={hintDone} />}
+      <PagerDots keys={keys} current={key} onList={() => setList(true)} hintDone={hintDone} />
       <div
         ref={(el) => {
           if (el) width.current = el.clientWidth;
         }}
         className="relative min-h-0 flex-1 overflow-x-clip"
       >
-        {!terminal && <PagerDots keys={keys} current={key} onList={() => setList(true)} hintDone={hintDone} />}
         <motion.div
           drag="x"
           dragControls={controls}

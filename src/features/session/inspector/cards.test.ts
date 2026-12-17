@@ -1,21 +1,10 @@
 import { describe, expect, test } from "bun:test";
 import type { ChangedFile, Subagent, TodoPhase } from "@/core/gen";
+import { memoryLocalStorage } from "@/core/test/memoryLocalStorage";
 
 // The store persists to localStorage, which bun doesn't provide: an in-memory stand-in, installed
 // before the store module loads (it hydrates at load).
-const mem: Record<string, string> = {};
-globalThis.localStorage = {
-  getItem: (k: string) => mem[k] ?? null,
-  setItem: (k: string, v: string) => {
-    mem[k] = v;
-  },
-  removeItem: (k: string) => {
-    delete mem[k];
-  },
-  clear: () => {},
-  key: () => null,
-  length: 0,
-} as Storage;
+const mem = memoryLocalStorage();
 const { MAX_MARK_IDS, MAX_MARK_SESSIONS, markBtw, marksOf, markSub, sessionScope, subMarksOf, useInspectorCards, visibleBtw } = await import("./cards");
 const { btwSummary, filesSummary, overviewSummary, subagentsSummary, todosSummary, treeSummary } = await import("./summaries");
 

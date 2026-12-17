@@ -42,9 +42,14 @@ speed: number, accuracy: number,
  */
 notes: string, 
 /**
- * Recommended for this kind of device (`DictationState.device`).
+ * Recommended for this device (`DictationState.device`; on a phone also by its memory).
  */
-recommended: boolean, phase: DictationModelPhase, 
+recommended: boolean, 
+/**
+ * Takes the words a dictation is likely to hold as hotwords (`dictation.start {hotwords}`):
+ * the flock's names and the user's own, spelled as they are (app cores ≥ 0.10.0).
+ */
+hotwords?: boolean, phase: DictationModelPhase, 
 /**
  * Bytes on disk: of a download in progress (`downloading`), or of an interrupted one
  * that resumes from there (`available`).

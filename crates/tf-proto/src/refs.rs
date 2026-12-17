@@ -38,6 +38,60 @@ wire_enum! {
     pub enum ForgeReview { Approved, ChangesRequested, Required }
 }
 
+wire_enum! {
+    /// Who wrote an issue or a comment, to its repository (`forge.issue`, `suggest.work`; hosts ≥
+    /// 0.10.0): GitHub's author association, a member's or a collaborator's write access confirmed
+    /// by GitHub's permission check; GitLab's role in the project (its groups' included), for an
+    /// active user. The repository's team ([`ForgeRole::team`]) are those who may push to it:
+    /// GitHub's owner and the members and collaborators whose write access is confirmed, GitLab's
+    /// Developers, Maintainers and Owners. Only their comments may refine what a task on an issue
+    /// does. Everyone else writes from outside it.
+    pub enum ForgeRole {
+        /// GitHub: owns the repository. GitLab: the project's Owner.
+        Owner,
+        /// GitHub: a member of the organization that owns the repository, with write access to it
+        /// (GitHub's permission check: admin, maintain or write).
+        Member,
+        /// GitHub: a member of the organization that owns the repository whose write access to it
+        /// isn't confirmed: GitHub's permission check says read or triage, or couldn't be read.
+        MemberUnconfirmed,
+        /// GitHub: invited to collaborate on the repository, with write access to it.
+        Collaborator,
+        /// GitHub: invited to collaborate on the repository, write access not confirmed (as for
+        /// [`ForgeRole::MemberUnconfirmed`]).
+        CollaboratorUnconfirmed,
+        /// GitLab: Maintainer.
+        Maintainer,
+        /// GitLab: Developer.
+        Developer,
+        /// GitLab: Reporter (reads the project and manages its issues; may not push).
+        Reporter,
+        /// GitLab: Planner.
+        Planner,
+        /// GitLab: Guest.
+        Guest,
+        /// GitHub: has committed to the repository before.
+        Contributor,
+        /// GitHub: their first contribution to the repository.
+        FirstTimeContributor,
+        /// GitHub: has never contributed on GitHub before.
+        FirstTimer,
+        /// GitHub: a placeholder for an imported user.
+        Mannequin,
+        /// No association with the repository (GitLab: not a member, a membership not active yet, or
+        /// a user who is blocked, banned or deactivated).
+        None,
+    }
+}
+
+impl ForgeRole {
+    /// One of the repository's team, who may push to it: GitHub's owner, a member or collaborator
+    /// whose write access is confirmed; GitLab's Owner, Maintainer or Developer.
+    pub fn team(self) -> bool {
+        matches!(self, Self::Owner | Self::Member | Self::Collaborator | Self::Maintainer | Self::Developer)
+    }
+}
+
 wire_struct! {
     pub struct ForgeLabel {
         pub name: String,
@@ -169,7 +223,14 @@ wire_struct! {
 
 wire_struct! {
     pub struct ForgeComment {
+        /// The forge's id of the comment (GitHub's node id, GitLab's note id): with `rev`, what a
+        /// task's agent was given of it ([`SeenComment`]).
+        pub id: Option<String>,
+        /// A hash of its whole text as the forge keeps it (16 hex digits): an edit changes it.
+        pub rev: Option<String>,
         pub author: Option<String>,
+        /// The author's role in the repository (hosts ≥ 0.10.0; absent when the forge didn't say).
+        pub role: Option<ForgeRole>,
         pub at: Option<Millis>,
         /// As written (Markdown).
         pub body: String,
@@ -181,6 +242,9 @@ wire_struct! {
     pub struct ForgeIssue {
         pub repo: ForgeRepoRef,
         pub item: ForgeItem,
+        /// The issue's author's role in the repository (hosts ≥ 0.10.0; absent when the forge
+        /// didn't say).
+        pub author_role: Option<ForgeRole>,
         /// Its description as written (Markdown), at most 20 000 characters.
         pub body: String,
         /// Its comments, oldest first: the newest 50 (GitLab's system notes left out), each at
@@ -197,5 +261,39 @@ wire_struct! {
         /// The description or a comment was cut at its limit.
         #[serde(default)]
         pub cut: bool,
+        /// When tf-hostd read it from the forge (host clock; a cached answer: when it was read):
+        /// comments written after it are new to a task sent with it.
+        pub read_at: Option<Millis>,
+    }
+}
+
+wire_struct! {
+    /// A comment a task's first prompt carried (`ForgeComment.id` and `rev`).
+    pub struct SeenComment {
+        pub id: String,
+        pub rev: String,
+    }
+}
+
+wire_struct! {
+    /// An issue an agent starts from (`AgentSpec.issues`, hosts ≥ 0.10.0; older ones ignore the
+    /// field): Dispatch's tasks on issues (picked with `#`, Start one per issue, `#12` typed in the
+    /// task). tf-hostd keeps it with the agent through its restarts and resumes, and PR feedback
+    /// (§3.46) brings the agent the issue's later comments and their edits.
+    pub struct AgentIssue {
+        /// Absent: GitHub.
+        pub forge: Option<Forge>,
+        /// The issue's web address (`ForgeItem.url`): its forge host, repository and number.
+        pub url: String,
+        pub number: u32,
+        pub title: Option<String>,
+        /// When its text was read for the task (`ForgeIssue.readAt`): comments written after it
+        /// are new to the agent.
+        pub read_at: Option<Millis>,
+        /// The comments the first prompt carried: they never come to the agent again, an edit of
+        /// one does.
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        #[ts(as = "Option<Vec<SeenComment>>", optional)]
+        pub seen: Vec<SeenComment>,
     }
 }

@@ -224,7 +224,8 @@ function ActivityPulse({ events, now, group, onPick, mobile }: { events: HostAct
               <button
                 type="button"
                 onClick={() => t.link && navigate(t.link.route)}
-                className="absolute top-2 right-2 flex h-6 items-center gap-0.5 rounded-sm px-1.5 text-2xs font-bold text-mute transition-colors focus-ring hover:bg-ink/8 hover:text-ink"
+                // tight: the tile grid's gap is 8 px, a 48 px area would reach into the tile above
+                className="absolute top-2 right-2 flex h-6 touch-hit-tight items-center gap-0.5 rounded-sm px-1.5 text-2xs font-bold text-mute transition-colors focus-ring hover:bg-ink/8 hover:text-ink"
               >
                 {t.link.label}
                 <ChevronRight className="size-3" />
@@ -284,7 +285,7 @@ export function ActivityView() {
   const content = (
     <>
       <ActivityPulse events={events} now={now} group={group} onPick={setGroup} mobile={mobile} />
-      <SegmentedControl<Group> size="sm" value={group} onValueChange={setGroup} options={GROUPS} className={cn(mobile && "w-full overflow-x-auto")} />
+      <SegmentedControl<Group> size="sm" value={group} onValueChange={setGroup} options={GROUPS} className={cn(mobile && "w-full scroll-row")} />
       {rows.length === 0 ? (
         <EmptyState
           title={loaded ? "Nothing here yet" : "Loading activity…"}

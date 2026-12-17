@@ -198,7 +198,8 @@ export function PushChannelForm({ hostId, initial, onSaved }: { hostId: string; 
                 aria-pressed={on}
                 onClick={() => setKinds((k) => toggleChoice(k, c, !on))}
                 className={cn(
-                  "h-8 rounded-full px-3 text-xs font-bold transition-colors touch-hit focus-ring",
+                  // tight: the chips wrap 6 px apart
+                  "relative h-8 rounded-full px-3 text-xs font-bold transition-colors touch-hit-tight focus-ring",
                   on ? "bg-accent/18 text-accent-ink shadow-[inset_0_0_0_1px_color-mix(in_srgb,var(--color-accent)_50%,transparent)]" : "bg-ink/6 text-mute shadow-hairline hover:text-ink",
                 )}
               >

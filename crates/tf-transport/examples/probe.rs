@@ -51,6 +51,7 @@ async fn main() {
         auto_connect: false,
         relay_port: None,
         group: None,
+        preference: None,
     };
     let mut known_hosts = std::env::temp_dir().join("tf-probe-known_hosts");
     let mut forward: Option<(String, u16)> = None;

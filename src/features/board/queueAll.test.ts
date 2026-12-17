@@ -72,7 +72,7 @@ describe("why an agent can't take it", () => {
 
   test("an open session's capabilities tell a read-only link", () => {
     const s = state([agent("deps"), agent("pool")], { caps: { "forge::deps": CAPS_OFF, "forge::pool": { ...CAPS_OFF, followUp: true } } });
-    expect(queueBlock(s, "forge::deps")).toBe("Read-only session: it takes no messages");
+    expect(queueBlock(s, "forge::deps")).toBe("This session can't take messages right now");
     expect(queueBlock(s, "forge::pool")).toBeNull();
   });
 
@@ -91,9 +91,9 @@ describe("why an agent can't take it", () => {
       agent("docs", { column: "done", state: "idle", parked: { at: 0, sessionFile: "/s.jsonl" } as AgentView["parked"] }),
     ]);
     expect(queueBlock(s, "forge::hero")).toBeNull();
-    expect(queueBlock(s, "forge::push")).toBe("Waiting for your answer");
+    expect(queueBlock(s, "forge::push")).toBe("Answer its question first");
     expect(queueBlock(s, "forge::docs")).toBe("Closed: a message would resume it");
-    expect(queueBlock(s, "forge::gone")).toBe("It closed");
+    expect(queueBlock(s, "forge::gone")).toBe("The agent isn't on the board any more");
   });
 });
 

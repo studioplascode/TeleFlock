@@ -21,7 +21,7 @@
  *   catalog, one installed for ~/code/teleflock too, which shadows the user install there), two
  *   marketplaces with catalogs; refreshing them publishes one more update. Installs take seconds.
  * - Running sessions: the host's live omp agents (for a project change only those started in its
- *   folder); every change answers with what `/reload-plugins` did to them. Skill switches reload
+ *   folder); every change answers with what omp's plugins reload (`/reload keep`) did to them. Skill switches reload
  *   nothing (omp applies them itself) and say so in `note`.
  *
  * Demo knobs (the page's URL): `?demo&plugins=empty` (nothing installed, no marketplaces, an empty
@@ -57,7 +57,7 @@ export interface PluginsHostEnv {
   supported: boolean;
   clock: DemoClock;
   home: string;
-  /** The host's agents: live omp ones are the sessions `/reload-plugins` reaches. */
+  /** The host's agents: live omp ones are the sessions the plugins reload reaches. */
   agents(): Agent[];
   ompVersion(): string | undefined;
   /** Demo knob (`?demo&plugins=…`); read from the page URL when absent. */
