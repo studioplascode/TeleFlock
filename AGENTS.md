@@ -22,7 +22,8 @@ TeleFlock runs omp agents inside herdr panes, and it is usually developed by suc
 
 - Signal only processes you started, by PID, and check `/proc/<pid>/cmdline` right before signalling: PIDs get reused.
 - Never write the user's `~/.teleflock`, `~/.omp` (config, credentials, sessions) or `~/.config/herdr`.
-- Use your own `CARGO_TARGET_DIR` under `target/` when several agents build at once.
+- Agents building at once share one Cargo target dir (the default `target/`, or one `CARGO_TARGET_DIR` they all use). Don't create a target dir per agent: each one costs many GB. Cargo's lock runs one build at a time.
+- A shared target's binaries can be replaced by another agent's build at any moment. Copy the binaries a lab runs into the lab's directory right after building them, and start the lab only from those copies.
 
 ## Keeping up with omp
 
