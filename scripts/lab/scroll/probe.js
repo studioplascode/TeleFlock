@@ -383,7 +383,9 @@
     // An older page coming in makes the list thousands of pixels taller at once.
     let pages = 0;
     for (let i = 1; i < samples.length; i++) if (samples[i].sh - samples[i - 1].sh > 2000) pages++;
-    return { samples, painted, scrolls, anchor: what, anchors: rel(picked).slice(0, 12), steps: picked.length - 1, pages, churned: rel(churned), trace: traced ? rel(traced.log) : null };
+    // When the rows changed on purpose (a churn, a reader's step): a move then is not a flip.
+    const changes = [...churned.map((c) => c[0]), ...picked.slice(1).map((p) => p[0])];
+    return { samples, painted, scrolls, anchor: what, anchors: rel(picked).slice(0, 12), steps: picked.length - 1, pages, changes, churned: rel(churned), trace: traced ? rel(traced.log) : null };
   }
 
   /** Rows whose height changed while recorded, most changes first (what makes the list move). */
@@ -405,8 +407,14 @@
       .map(({ id, changes, min, max }) => ({ id, changes, min: +min.toFixed(2), max: +max.toFixed(2), text: el.querySelector(`[data-row-id="${CSS.escape(id)}"]`)?.textContent.slice(0, 60) ?? "" }));
   }
 
-  /** Mode (b): the anchor (`anchorOf`: at the start, and after each reader's step) must not move on screen; samples carry its move. */
-  function analyseAnchor(samples, anchor, t0) {
+  /**
+   * Mode (b): the anchor (`anchorOf`: at the start, and after each reader's step) must not move on
+   * screen by more than `q.limit`; samples carry its move. And what is left over of a row's change
+   * (a fraction of the scroll step) must neither grow (`maxAbsDev` stays within the limit for the
+   * whole run) nor show as a move and back (`flips`: the anchor moved by more than a layout unit and
+   * was back within two frames, with nothing changed in between, `changes`: churn, the reader's steps).
+   */
+  function analyseAnchor(samples, anchor, t0, q, changes = []) {
     const from = samples.findIndex((s) => s.anchor != null);
     if (!anchor || from < 0) return { error: "nothing to anchor on screen" };
     let max = 0;
@@ -414,18 +422,21 @@
     let excursions = 0;
     let inside = true;
     let missing = 0;
+    let carried = 0;
     const missed = [];
     const events = [];
-    for (const s of samples.slice(from)) {
+    const seen = samples.slice(from).filter((s) => {
       // Unmounted: the list scrolled it far away (its last jump is in `max`).
-      if (s.anchor == null) {
-        missing++;
-        if (missed.length < 10) missed.push(Math.round(s.t - t0));
-        continue;
-      }
+      if (s.anchor != null) return true;
+      missing++;
+      if (missed.length < 10) missed.push(Math.round(s.t - t0));
+      return false;
+    });
+    for (const s of seen) {
       const d = s.anchor;
       max = Math.max(max, Math.abs(d));
-      const out = Math.abs(d) > 0.5;
+      if (Math.abs(d) > q.unit) carried++;
+      const out = Math.abs(d) > q.limit;
       if (out) off++;
       if (out && inside) {
         excursions++;
@@ -433,11 +444,55 @@
       }
       inside = !out;
     }
-    return { anchor, maxAbsDev: +max.toFixed(2), samplesOff: off, excursions, missing, missed, events };
+    const quiet = (a, b) => !changes.some((t) => t > a && t <= b);
+    let flips = 0;
+    const flipped = [];
+    for (let i = 1; i + 1 < seen.length; i++) {
+      const [a, b] = [seen[i - 1], seen[i]];
+      if (Math.abs(b.anchor - a.anchor) <= q.unit) continue;
+      const back = seen.slice(i + 1, i + 3).find((c) => Math.abs(c.anchor - a.anchor) <= q.unit);
+      if (back && quiet(a.t, back.t)) {
+        flips++;
+        if (flipped.length < 10) flipped.push([Math.round(b.t - t0), +a.anchor.toFixed(2), +b.anchor.toFixed(2)]);
+      }
+    }
+    return { anchor, maxAbsDev: +max.toFixed(2), samplesOff: off, excursions, missing, missed, carried, flips, flipped, events };
   }
 
-  /** Mode (a): no row on screen may move down (the view moving up), and no move up may come back. */
-  function analyseFollow(samples, t0) {
+  /**
+   * What the browser keeps of a scroll position, measured on a scroller of the probe's own: fractional
+   * positions written and read back, the step between the positions it keeps (0: any), and the
+   * layout unit (box edges are multiples of it: 1/64 px in Chromium and WebKit). The keeper puts the
+   * list on the nearest kept position, so a fraction of a row's change can be left over: up to half a
+   * step, measured to a layout unit. That is `limit`, what no scroll logic can do better than here.
+   */
+  function quantum() {
+    const box = document.createElement("div");
+    box.style.cssText = "position:fixed;left:0;top:0;width:50px;height:50px;overflow:auto;visibility:hidden;pointer-events:none";
+    const fine = document.createElement("div");
+    fine.style.height = "0.3px";
+    const tall = document.createElement("div");
+    tall.style.height = "100000px";
+    box.append(fine, tall);
+    document.body.append(box);
+    const pairs = [1000.1, 1000.25, 1000.4, 1000.5, 1000.6, 1000.75, 1000.9, 1001.3].map((v) => {
+      box.scrollTop = v;
+      return [v, box.scrollTop];
+    });
+    const h = fine.getBoundingClientRect().height;
+    box.remove();
+    const exact = pairs.every(([v, r]) => Math.abs(v - r) < 1e-3);
+    const kept = [...new Set(pairs.map(([, r]) => r))].sort((a, b) => a - b);
+    const step = exact ? 0 : Math.min(1, ...kept.slice(1).map((r, i) => r - kept[i]));
+    let k = 0;
+    while (k < 12 && Math.abs(h * 2 ** k - Math.round(h * 2 ** k)) > 1e-6) k++;
+    const unit = 1 / 2 ** k;
+    const how = exact ? "keeps any" : pairs.every(([v, r]) => r <= v + 1e-6) ? "drops the fraction" : "rounds";
+    return { step: +step.toFixed(4), how, read: pairs.filter(([v]) => v === 1000.4 || v === 1000.6), unit, dpr: devicePixelRatio, limit: +(step / 2 + unit).toFixed(4) };
+  }
+
+  /** Mode (a): no row on screen may move down (the view moving up) by more than `limit`, and no move up may come back. */
+  function analyseFollow(samples, t0, limit) {
     let downs = 0;
     let maxDown = 0;
     let backs = 0;
@@ -455,10 +510,10 @@
         if (p === undefined) continue;
         down = Math.max(down, y - p);
         up = Math.max(up, p - y);
-        if (Math.abs(y - p) > 0.5) moved.push([id, +p.toFixed(1), +y.toFixed(1)]);
+        if (Math.abs(y - p) > limit) moved.push([id, +p.toFixed(1), +y.toFixed(1)]);
       }
-      if (up > 0.5) lastUp = i;
-      if (down > 0.5) {
+      if (up > limit) lastUp = i;
+      if (down > limit) {
         downs++;
         maxDown = Math.max(maxDown, down);
         // A move down within a few samples of a move up: it came back.
@@ -484,18 +539,21 @@
     async run({ mode = "follow", seconds = 60, card = "Audit every handler for per-request", settle = 1500, churn = 0, trace = false } = {}) {
       const el = scroller();
       if (!el) return { error: "no transcript" };
+      const q = quantum();
+      if (mode === "quantum") return { mode, kept: true, quantum: q };
       const placed = await place(el, mode, card);
       if (placed?.error) return { mode, ...placed };
       await sleep(settle);
       const following = !pill();
-      const { samples, painted, scrolls, anchor, anchors, steps, pages, churned, trace: log } = await record(el, seconds, churn, mode, trace);
+      const { samples, painted, scrolls, anchor, anchors, steps, pages, changes, churned, trace: log } = await record(el, seconds, churn, mode, trace);
       const frames = painted.length;
       const t0 = samples[0]?.t ?? 0;
-      const result = { ...(mode === "follow" ? analyseFollow(painted, t0) : analyseAnchor(painted, anchor, t0)), heightChanges: heightChanges(el, samples) };
+      const analyse = (s) => (mode === "follow" ? analyseFollow(s, t0, q.limit) : analyseAnchor(s, anchor, t0, q, changes));
+      const result = { ...analyse(painted), quantum: q, limit: q.limit, heightChanges: heightChanges(el, samples) };
       // The same checks on the samples taken in a task right after each frame: tasks that ran before
       // it (a React commit) can show states no frame painted (WebKit runs those first at times).
       const post = samples.filter((s) => s.phase === "post");
-      const afterFrame = mode === "follow" ? analyseFollow(post, t0) : analyseAnchor(post, anchor, t0);
+      const afterFrame = analyse(post);
       result.afterFrame = mode === "follow" ? { downMoves: afterFrame.downMoves, maxDown: afterFrame.maxDown } : { maxAbsDev: afterFrame.maxAbsDev, excursions: afterFrame.excursions };
       // The list must have stayed in the mode it was put in (a list that caught the bottom again measures nothing).
       const kept = following === (mode === "follow") && !pill() === following;

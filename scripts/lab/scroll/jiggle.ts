@@ -25,7 +25,11 @@
  *
  * Usage: bun scripts/lab/scroll/jiggle.ts [--engines chromium,webkit] [--modes follow,below-card,in-card,older]
  *          [--seconds 60] [--busy 24] [--churn 0] [--width 1400] [--height 900] [--url http://127.0.0.1:1461/]
- *          [--out results.json] [--trace]
+ *          [--out results.json] [--trace] [--dpr 1]
+ * `--modes quantum`: only what the engine keeps of a scroll position (written, read back) and the
+ * limit that makes; every result carries it, and the limit in its line: half the scroll step the
+ * engine keeps (the list goes to the nearest kept position, a fraction of a row's change is left
+ * over) plus a layout unit. The reading modes also count moves there and back (`flips`).
  * `--trace`: the result also holds, for the first moves, every scroll write (with where from), floor
  * change, scroll event, churn and sample in the half second before.
  * Without --url it serves the working tree itself (vite on a free port) and stops it at the end.
@@ -55,6 +59,8 @@ const trace = process.argv.includes("--trace");
 const sessionUrl = (base: string, mode: string) => `${base}?demo&busy=${busy}${mode === "older" ? "&long=400" : ""}#/agent/forge/pool`;
 /** What the probe runs. */
 const runOpts = (mode: string) => JSON.stringify({ mode, seconds, churn, trace });
+/** Device pixel ratio (WebKitGTK: GDK_SCALE, whole numbers only). */
+const dpr = Number(arg("dpr", "1"));
 const width = Number(arg("width", "1400"));
 const height = Number(arg("height", "900"));
 const out = arg("out", "");
@@ -179,7 +185,7 @@ async function chromium(base: string, mode: string): Promise<Json> {
     const { targetId } = await cdp.send("Target.createTarget", { url: "about:blank" });
     const { sessionId } = await cdp.send("Target.attachToTarget", { targetId, flatten: true });
     const page = (method: string, params: Json = {}) => cdp.send(method, params, sessionId);
-    await page("Emulation.setDeviceMetricsOverride", { width, height, deviceScaleFactor: 1, mobile: false });
+    await page("Emulation.setDeviceMetricsOverride", { width, height, deviceScaleFactor: dpr, mobile: false });
     await page("Page.navigate", { url: sessionUrl(base, mode) });
     const evaluate = async (expression: string) => {
       const r = await page("Runtime.evaluate", { expression, awaitPromise: true, returnByValue: true });
@@ -224,7 +230,7 @@ async function xvfb(): Promise<string> {
 async function webkit(base: string, mode: string): Promise<Json> {
   const display = await xvfb();
   const p = spawn(["python3", path.join(here, "webkit.py"), sessionUrl(base, mode), String(width), String(height), path.join(here, "probe.js"), runOpts(mode)], {
-    env: { ...process.env, ...mesa, DISPLAY: display, GDK_BACKEND: "x11" },
+    env: { ...process.env, ...mesa, DISPLAY: display, GDK_BACKEND: "x11", GDK_SCALE: String(dpr) },
     stdout: "pipe",
     stderr: "pipe",
   });
@@ -241,14 +247,27 @@ async function webkit(base: string, mode: string): Promise<Json> {
 
 // ---------------------------------------------------------------- checks
 
+/**
+ * The limit, and why: half the scroll step this browser keeps (measured in the page: what a
+ * fractional position written reads back as), as the list goes to the nearest kept position and a
+ * fraction of a row's change is left over, plus one layout unit.
+ */
+function limitWhy(q: Json): string {
+  const read = (q.read as [number, number][]).map(([v, r]) => `${v} reads back ${r}`).join(", ");
+  return `limit ${q.limit} px: this engine ${q.how === "keeps any" ? "keeps any scroll position" : `keeps scroll positions ${q.step} px apart and ${q.how} (${read}), the list goes to the nearest one, so up to half a step of a row's change is left over`}, plus a layout unit of ${q.unit} px`;
+}
+
 function verdict(r: Json): { ok: boolean; why: string } {
   if (r.error) return { ok: false, why: r.error };
+  if (r.mode === "quantum") return { ok: true, why: `${JSON.stringify(r.quantum)}; ${limitWhy(r.quantum)}` };
   if (!r.kept) return { ok: false, why: "the list did not stay in the mode it was put in" };
-  if (r.mode === "follow") return { ok: r.downMoves === 0, why: `${r.downMoves} frames moved rows down (max ${r.maxDown} px), ${r.cameBack} came back` };
+  if (r.mode === "follow") return { ok: r.downMoves === 0, why: `${r.downMoves} frames moved rows down by more than the limit (max ${r.maxDown} px), ${r.cameBack} came back (${limitWhy(r.quantum)})` };
   if (r.mode === "older" && r.pages < 2) return { ok: false, why: `${r.pages} older pages came in (2 wanted)` };
   return {
-    ok: r.maxAbsDev <= 0.5 && r.missing === 0,
-    why: `the anchor (${r.anchor?.tag} in row ${r.anchor?.row}) moved up to ${r.maxAbsDev} px in ${r.excursions} excursions${r.missing ? `, unmounted in ${r.missing} samples` : ""}`,
+    ok: r.maxAbsDev <= r.limit && r.missing === 0 && r.flips === 0,
+    why:
+      `the anchor (${r.anchor?.tag} in row ${r.anchor?.row}) moved up to ${r.maxAbsDev} px in ${r.excursions} excursions past the limit${r.missing ? `, unmounted in ${r.missing} samples` : ""}` +
+      ` (${limitWhy(r.quantum)}); a fraction left over in ${r.carried} of ${r.frames} painted frames, ${r.flips} moves there and back`,
   };
 }
 

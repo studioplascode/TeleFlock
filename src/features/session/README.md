@@ -330,10 +330,13 @@ correction, the keeper, scrolls in the frame a row changed by what the rows on s
 stays, also when the reader scrolled in the same frame: what they scrolled to; following the bottom: nothing moves
 down), the browser's own scroll anchoring is off and the virtualiser writes rows' places to the DOM itself. Live rows
 keep their height (subagent cards' live line and meters, the "Working…" footer), and each row keeps its first size
-estimate (`heldEstimates`: a streaming message's growing estimate moved the rows below it). Lab:
+estimate (`heldEstimates`: a streaming message's growing estimate moved the rows below it). Both engines keep scroll
+positions in whole CSS pixels: the keeper goes to the nearest one and carries the rest, so a fractional change leaves
+what the reader looks at within half a pixel of where they left it, never drifting. Lab:
 `bun scripts/lab/scroll/jiggle.ts` (`?demo&busy=24`, Chromium and WebKitGTK, what every frame painted for 60 s:
 following, the live card above and inside the view, `older` pages landing while the reader scrolls; `--churn 300`
-resizes a row every 300 ms besides).
+resizes a row every 300 ms besides; the limit, half the scroll step the engine keeps plus a layout unit, is measured in
+the page and printed with its reason; `--modes quantum` prints only that).
 
 Code in tool cards (`tools/CodeCard.tsx`, `tools/evalArgs.ts`, tested): an omp `eval` call opens on its code, as a bash
 call opens on its output: one card per cell (`{language, code, title}`, older omp's `{cells: […]}`) with the language

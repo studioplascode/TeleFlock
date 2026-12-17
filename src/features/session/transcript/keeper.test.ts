@@ -3,8 +3,8 @@ import { correction, type KeptView, type Placed, prepended, ScrollKeeper } from 
 
 /**
  * A list as the keeper sees it: rows with heights and a gap between them, a view `height` tall at
- * `scrollTop`. `whole` keeps scroll positions whole as browsers do (WebKit drops the fraction,
- * Chromium rounds); the content's floor is recorded.
+ * `scrollTop`. `whole` is what the browser keeps of a scroll position (`ENGINES`); the content's
+ * floor is recorded.
  */
 class Model implements KeptView<string> {
   rows: { id: string; h: number }[];
@@ -69,6 +69,18 @@ class Model implements KeptView<string> {
 
 const rows = (n: number, h = 100) => Array.from({ length: n }, () => h);
 
+/** What browsers keep of a scroll position, and how far from the one asked for the keeper may leave it. */
+const ENGINES: { name: string; keep: (v: number) => number; within: number }[] = [
+  // WebKit: whole pixels, the fraction dropped (the keeper writes the nearest one instead)
+  { name: "WebKit", keep: Math.trunc, within: 0.5 },
+  // Chromium at a device pixel ratio of 1: whole pixels, rounded
+  { name: "Chromium", keep: Math.round, within: 0.5 },
+  // Chromium at 125 %: device pixels, 0.8 CSS px apart
+  { name: "Chromium 125 %", keep: (v) => Math.round(v * 1.25) / 1.25, within: 0.4 },
+  // a browser that keeps any position
+  { name: "exact", keep: (v) => v, within: 0 },
+];
+
 describe("correction", () => {
   // Rows 100 px tall a 12 px gap apart; the view 600 px tall.
   const placed = (n: number): Placed<string>[] => Array.from({ length: n }, (_, i) => ({ probe: `r${i}`, y: i * 112, h: 100 }));
@@ -123,9 +135,9 @@ describe("prepended", () => {
 });
 
 describe("ScrollKeeper reading", () => {
-  test("rows above changing size leave the top row where it is, to the half pixel, with whole-pixel scrolling", () => {
-    for (const whole of [Math.floor, Math.round]) {
-      const m = new Model(rows(40), 600, whole);
+  test("rows above changing size leave the top row within half the browser's scroll step, never drifting", () => {
+    for (const { name, keep, within } of ENGINES) {
+      const m = new Model(rows(40), 600, keep);
       m.scrollTop = 2000;
       const k = new ScrollKeeper(m, () => false);
       k.keep();
@@ -135,11 +147,30 @@ describe("ScrollKeeper reading", () => {
       for (let i = 0; i < 400; i++) {
         const id = `r${i % 12}`;
         const r = m.rows.find((x) => x.id === id) as { h: number };
-        m.resize(id, r.h + [18.4, -18.4, 7.25, -3.6, 0.3][i % 5]!);
+        m.resize(id, r.h + [18.4, -18.4, 7.25, -3.6, 0.3, 0.55, -0.85][i % 7]!);
         k.keep();
-        expect(Math.abs(m.screen(anchor) - at)).toBeLessThanOrEqual(0.5);
+        // (to float error: the heights' fractions add up over the run)
+        expect({ name, off: Math.abs(m.screen(anchor) - at) <= within + 1e-6 }).toEqual({ name, off: true });
       }
     }
+  });
+
+  test("a fraction owed from before the reader scrolled is not paid on what they scrolled to", () => {
+    const m = new Model(rows(40), 600, Math.trunc);
+    m.scrollTop = 2000;
+    const k = new ScrollKeeper(m, () => false);
+    k.keep();
+    // half a pixel above: WebKit keeps 2000, the keeper owes half a pixel
+    m.resize("r0", 100.5);
+    k.keep();
+    // the reader scrolls up; what they see now stays within half a pixel while a row above grows 0.4
+    m.scrollTop = 1500;
+    k.keep(true);
+    const [anchor] = m.probes() as [string];
+    const at = m.screen(anchor);
+    m.resize("r1", 100.4);
+    k.keep();
+    expect(Math.abs(m.screen(anchor) - at)).toBeLessThanOrEqual(0.5);
   });
 
   test("an older page coming in above keeps the row the reader is on", () => {
@@ -231,18 +262,21 @@ describe("ScrollKeeper following the bottom", () => {
   });
 
   test("a row growing at the bottom before the list is taller keeps the rows below it", () => {
-    const m = new Model(rows(30), 600, Math.floor);
-    bottom(m);
-    const k = new ScrollKeeper(m, () => true);
-    k.keep();
-    const on = m.probes();
-    const below = on.at(-1) as string;
-    const at = m.screen(below);
-    // the row above the last one grows, the list is not taller yet: the floor makes the room
-    m.lag = 40;
-    m.resize(on.at(-2) as string, 140);
-    k.keep();
-    expect(m.screen(below)).toBe(at);
+    // the list not taller at all yet, or short of it by a single pixel
+    for (const lag of [40, 1]) {
+      const m = new Model(rows(30), 600, Math.floor);
+      bottom(m);
+      const k = new ScrollKeeper(m, () => true);
+      k.keep();
+      const on = m.probes();
+      const below = on.at(-1) as string;
+      const at = m.screen(below);
+      // the row above the last one grows, the list is not taller yet: the floor makes the room
+      m.lag = lag;
+      m.resize(on.at(-2) as string, 140);
+      k.keep();
+      expect({ lag, at: m.screen(below) }).toEqual({ lag, at });
+    }
   });
 
   test("a row above the view changing size moves nothing on screen", () => {

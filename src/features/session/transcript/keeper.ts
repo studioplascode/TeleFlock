@@ -22,10 +22,15 @@
  * Which probes those are it works out from where they sat when it last looked, for the view as it is
  * now: when the reader scrolled meanwhile (a wheel step in the frame a live row changed), what they
  * look at is what they scrolled to, where the frame they saw had it, moved by their scroll.
- * Browsers keep scroll positions whole (WebKit drops the fraction, Chromium rounds), so it scrolls
- * whole pixels and carries the fraction into the next correction. And it holds the content at least
- * as tall as the bottom of the view (`min-height`): rows shrinking under the view leave room there
- * instead of the browser pulling the view up to the new end.
+ * It writes the exact position and reads back what the browser kept: WebKit keeps whole pixels and
+ * drops the fraction (WebCore's `Element::setScrollTop` takes an int, on every platform), Chromium
+ * rounds to its device pixels (whole CSS pixels at a device pixel ratio of 1). Where the browser
+ * dropped more than half a pixel it writes the nearest whole pixel instead, and what was left out
+ * carries into the next correction, so what the reader looks at stays within half a scroll step of
+ * where they left it and never drifts. Until they scroll: what they see then is the reference, and a
+ * fraction owed from before is dropped. And it holds the content at least as tall as the bottom of
+ * the view (`min-height`): rows shrinking under the view leave room there instead of the browser
+ * pulling the view up to the new end.
  */
 
 /**
@@ -110,23 +115,36 @@ export class ScrollKeeper<P> {
   keep(scrolled = false): void {
     const now = this.view.where(this.probes.map((p) => p.probe));
     const before = this.view.scrollTop;
-    const want = correction(this.probes, now, before, this.view.height, this.following(), Math.abs(before - this.looked) < 0.5) + this.rest;
-    const step = Math.round(want);
-    if (step !== 0) {
-      this.view.scrollTop = before + step;
-      // Rows grew at the bottom before the list is taller (the virtualiser makes it so later in the
-      // frame), or into the room the floor holds: the floor makes the room, the write goes in.
-      if (this.view.scrollTop < before + step - 0.5 && step > 0) {
-        this.floored = Math.ceil(before + step + this.view.height);
-        this.view.floor(this.floored);
-        this.view.scrollTop = before + step;
-      }
-      this.wrote = this.view.scrollTop;
+    // The view where the keeper left it: nobody else scrolled (the reader, the browser at an edge).
+    const still = Math.abs(before - this.looked) < 0.5;
+    const want = correction(this.probes, now, before, this.view.height, this.following(), still) + (still ? this.rest : 0);
+    if (Math.abs(want) >= 0.01) {
+      this.wrote = this.put(before + want, want > 0);
       const done = this.wrote - before;
-      // A fraction a whole-pixel scroll left out carries over; what the list's top refused does not.
+      // What the browser's scroll step left out carries over; what the list's top refused does not.
       this.rest = Math.abs(want - done) < 1 ? want - done : 0;
     } else this.rest = want;
     this.look(scrolled);
+  }
+
+  /** Scrolls to `to` (`down`: further down the list); where the view is then. */
+  private put(to: number, down: boolean): number {
+    this.view.scrollTop = to;
+    let at = this.view.scrollTop;
+    if (Math.abs(at - to) > 0.5) {
+      const near = Math.round(to);
+      // Short of the nearest whole pixel going down: the list is not tall enough for it yet (rows grew
+      // at the bottom before the virtualiser makes it taller, later in the frame, or into the room the
+      // floor holds), by as little as a pixel, or the browser dropped the fraction (WebKit). The floor
+      // makes the room, the nearest whole pixel goes in.
+      if (down && at < near) {
+        this.floored = Math.ceil(to + this.view.height);
+        this.view.floor(this.floored);
+      }
+      this.view.scrollTop = near;
+      at = this.view.scrollTop;
+    }
+    return at;
   }
 
   /** The list scrolls itself (`write`: the glide, a jump): the corrections up to now, the write, the probes where it put the view. */
