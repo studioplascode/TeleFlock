@@ -92,4 +92,30 @@ describe("suggested replies", () => {
     expect(r.state.agents[key("purge")]?.replies).toBeUndefined();
     expect(r.state.hosts.forge?.state.info.replies).toEqual({ enabled: false });
   });
+
+  test("demo: a sure question waits until you act, whatever decide for me's wait; Dismiss puts it back in Review and sends nothing", async () => {
+    const r = rig();
+    // Decide for me on at its shortest wait: a ★ question would be answered within the minute.
+    await r.call("host.autoAnswerSet", { enabled: true, afterSecs: 60, onlyWhenNoApp: false });
+    const before = r.state.agents[key("retries")];
+    expect(before?.autoAnswer?.policy.enabled).toBe(true);
+    r.clock.advance(10 * 60_000);
+    const waiting = r.state.agents[key("retries")];
+    expect(waiting).toMatchObject({ column: "needs", needs: { requestId: "reply:retries-1" }, replies: { sure: true } });
+    expect(waiting?.autoAnswer?.countdown).toBeUndefined();
+    expect(waiting?.autoAnswer?.decline).toBeUndefined();
+    expect(waiting?.turns).toBe(before?.turns);
+
+    await r.call("agent.answer", { agentId: "retries", requestId: "reply:retries-1", answer: { choices: [], cancel: true, chat: false } });
+    r.clock.advance(30_000);
+    const dismissed = r.state.agents[key("retries")];
+    expect(dismissed?.column).toBe("review");
+    expect(dismissed?.needs).toBeUndefined();
+    expect(dismissed?.replies).toBeUndefined();
+    // Nothing reached the agent (no turn ran), and its follow-ups stay.
+    expect(dismissed?.turns).toBe(before?.turns);
+    expect(dismissed?.followUps).toHaveLength(2);
+    // The turn's one answer is taken: a reply after Dismiss is refused, not sent.
+    await expect(r.call("agent.answer", { agentId: "retries", requestId: "reply:retries-1", answer: { choices: ["r1"], cancel: false, chat: false } })).rejects.toMatchObject({ code: "stale" });
+  });
 });

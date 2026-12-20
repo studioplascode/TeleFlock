@@ -1,11 +1,12 @@
 import { create } from "zustand";
 import { core, getAgentViews, getWorkspacesSnapshot, navigate, parseAgentKey } from "@/core";
-import type { FollowUp, NeedsOption, NeedsYou } from "@/core/gen";
+import type { Answer, FollowUp, NeedsOption, NeedsYou } from "@/core/gen";
 import { toast } from "@/design";
 import { answerAgent, reportError } from "@/features/board/agentActions";
 import { type DispatchDraft, threadKey, useDispatch } from "@/features/dispatch/store";
 import { optionAnswer } from "@/features/inbox/answers";
 import { haptic } from "@/features/shell/haptics";
+import { ACTIONS } from "@/features/shell/vocab";
 import { draftText, draftThread, followUpsOf } from "./replies";
 
 /** A reply on its way from the composer's strip (a tap or a key), per agent: one per turn. */
@@ -13,6 +14,8 @@ interface ReplySend {
   requestId: string;
   label: string;
   done: boolean;
+  /** Dismiss, not a reply: the card goes back to Review and nothing is sent. */
+  dismissed: boolean;
 }
 
 export const useReplySends = create<{ sends: Record<string, ReplySend>; put(key: string, s: ReplySend | null): void }>()((set) => ({
@@ -30,15 +33,27 @@ export const useReplySends = create<{ sends: Record<string, ReplySend>; put(key:
  * Sends a suggested reply (`agent.answer` of its `reply:<turn>` request: the host sends its words
  * as the user's message). Once per turn: a second tap or key while it goes is ignored.
  */
-export async function sendReply(agentKey: string, ask: Pick<NeedsYou, "requestId">, option: Pick<NeedsOption, "id" | "label">): Promise<void> {
-  const requestId = ask.requestId;
+export function sendReply(agentKey: string, ask: Pick<NeedsYou, "requestId">, option: Pick<NeedsOption, "id" | "label">): Promise<void> {
+  return answerOnce(agentKey, ask.requestId, option.label, { ...optionAnswer(option.id), chat: false }, false);
+}
+
+/**
+ * Dismiss: the question leaves Needs you and the card goes back to Review (`agent.answer` cancel of
+ * its `reply:<turn>` request: the host drops the replies, nothing reaches the agent). It takes the
+ * turn's one answer, as a reply does.
+ */
+export function dismissReply(agentKey: string, ask: Pick<NeedsYou, "requestId">): Promise<void> {
+  return answerOnce(agentKey, ask.requestId, ACTIONS.dismissReply.label, { choices: [], cancel: true, chat: false }, true);
+}
+
+async function answerOnce(agentKey: string, requestId: string | undefined, label: string, answer: Answer, dismissed: boolean): Promise<void> {
   if (!requestId) return;
   const { sends, put } = useReplySends.getState();
   if (sends[agentKey]?.requestId === requestId) return;
-  put(agentKey, { requestId, label: option.label, done: false });
+  put(agentKey, { requestId, label, done: false, dismissed });
   try {
-    await answerAgent(agentKey, requestId, { ...optionAnswer(option.id), chat: false });
-    put(agentKey, { requestId, label: option.label, done: true });
+    await answerAgent(agentKey, requestId, answer);
+    put(agentKey, { requestId, label, done: true, dismissed });
   } catch {
     // answerAgent toasted why; the chips come back for another try.
     put(agentKey, null);

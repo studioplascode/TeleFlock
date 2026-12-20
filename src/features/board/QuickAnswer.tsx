@@ -6,9 +6,10 @@ import type { Answer, NeedsOption } from "@/core/gen";
 import { AnimatePresence, Kbd, Spinner, cn, popIn, spring } from "@/design";
 import { useRamblerDictation } from "@/features/dictation/useRamblerDictation";
 import { lessonFor } from "@/features/dictation/dictionaryLedger";
-import { FormActions, type OptionSkin, OptionTile, SkipButton, isTyping } from "@/features/inbox/AnswerParts";
+import { DismissButton, FormActions, type OptionSkin, OptionTile, SkipButton, isTyping } from "@/features/inbox/AnswerParts";
 import { formControls, needsOptions, optionAnswer, otherAnswer, skipOffered, stepLabel } from "@/features/inbox/answers";
 import { useHostsBrowser } from "@/features/browser/RequestCard";
+import { isReplyAsk } from "@/features/replies/replies";
 import { SecretQuickAnswer } from "@/features/session/secrets/SecretAnswer";
 import { answerAgent, openAgent, openAnswerHud, openTerminal } from "./agentActions";
 
@@ -86,6 +87,9 @@ function QuickAnswerControls({
   const agent = useAgent(agentKey);
   const needs = replies ? agent?.replies?.ask : agent?.needs;
   const requestId = needs?.requestId ?? "";
+  // A suggested reply waiting in Needs you (§6.31): Dismiss, in Skip's place, sends the card back to
+  // Review and nothing reaches the agent. A Review card's chips (`replies`) are there already.
+  const dismissible = !replies && isReplyAsk(needs);
   const live = !!needs?.answerable && requestId !== "";
   const step = needs?.step;
   const canBack = !!step?.canBack;
@@ -94,7 +98,7 @@ function QuickAnswerControls({
   // The answer this question already has (Back brought it up again): its options show picked, else
   // its typed text fills Other.
   const earlier = step?.choices?.filter((id) => needs?.options.some((o) => o.id === id)) ?? [];
-  const [sent, setSent] = useState<{ requestId: string; label: string; back?: boolean } | null>(null);
+  const [sent, setSent] = useState<{ requestId: string; label: string; back?: boolean; dismissed?: boolean } | null>(null);
   const [pending, setPending] = useState<string | null>(null);
   // Per request (cards outlive their questions); null = untouched: the "Other…" field shows on its own when a typed answer is waiting
   const [otherState, setOtherState] = useState<{ requestId: string; open: boolean } | null>(null);
@@ -142,7 +146,7 @@ function QuickAnswerControls({
     setPending(label);
     try {
       await answerAgent(agentKey, requestId, { choices: [], cancel: false, chat: false, ...answer });
-      setSent({ requestId, label, back: answer.back });
+      setSent({ requestId, label, back: answer.back, dismissed: dismissible && answer.cancel === true });
       clearOther();
       clearText();
       if (!answer.back) onAnswered?.();
@@ -252,7 +256,7 @@ function QuickAnswerControls({
             <path d="M2.5 6.2 5 8.5l4.5-5" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round" />
           </svg>
         </motion.span>
-        <span className="truncate">Sent · {sent.label}</span>
+        <span className="truncate">{sent.dismissed ? "Back in Review" : `Sent · ${sent.label}`}</span>
       </motion.div>
     );
   }
@@ -269,7 +273,7 @@ function QuickAnswerControls({
   // Roomy and phone layouts give Other / Chat their own row (half width each); cards keep chips.
   const rowed = full || appearance === "big";
   // Skip cancels, which omp reads as Deny / No: approvals and confirms have those as options, and omp refuses to dismiss a plan review remotely.
-  const skip = full && skipOffered(needs.kind) && (needs.options.length > 0 || editor) && !controls?.form;
+  const skip = !dismissible && full && skipOffered(needs.kind) && (needs.options.length > 0 || editor) && !controls?.form;
   // A form's own row: roomy and phone surfaces (the board's cards keep their chips).
   const formRow = rowed && (controls?.form || controls?.decline) ? <FormActions step={step} disabled={busy} className="justify-end" onAnswer={(a, label) => void send(label, a)} /> : null;
 
@@ -456,9 +460,13 @@ function QuickAnswerControls({
               </motion.form>
             )}
           </AnimatePresence>
-          {skip && (
+          {(skip || dismissible) && (
             <div className="flex justify-end">
-              <SkipButton disabled={busy} onClick={() => void send("Skipped", { cancel: true })} />
+              {dismissible ? (
+                <DismissButton sunset={appearance === "hero"} disabled={busy} onClick={() => void send("Dismissed", { cancel: true })} />
+              ) : (
+                <SkipButton disabled={busy} onClick={() => void send("Skipped", { cancel: true })} />
+              )}
             </div>
           )}
           {formRow}

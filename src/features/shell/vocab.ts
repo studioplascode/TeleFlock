@@ -141,6 +141,7 @@ export const ACTIONS = {
   browserDetach: { label: "Stop letting it use my browser", description: "Detach it: it can't drive your browser any more; its tabs stay until you close them" },
   review: { label: "Review", description: "Diff, then commit, push, pull request and merge" },
   answer: { label: "Answer…", shortcut: "A", description: "Answer its question or approval" },
+  dismissReply: { label: "Dismiss", description: "Back to Review without a reply: nothing is sent, and you can still answer in its session" },
   answerNext: { label: "Answer next", shortcut: "Ctrl J", description: "Everything waiting on you, oldest first" },
   markDone: { label: "Mark done", description: "Move it to Done; its pane closes once idle (see Settings) and the session resumes when needed" },
   markDoneRemove: { label: "Mark done & remove worktree…", description: "Also deletes the checkout folder (asks first)" },

@@ -1379,9 +1379,10 @@ export class DemoHost implements SimHost {
     const needs = sims.filter((s) => s.agent.state === "blocked" && !this.decide.holds(s));
     if (needs.length) this.noNeedsSince = now;
     if (running.length < 2) {
-      // an agent whose pull request is merged is finished: it keeps showing "Delete worktree"; a chat is the user's own conversation
+      // an agent whose pull request is merged is finished: it keeps showing "Delete worktree"; a chat is the user's own conversation;
+      // a question in its last message (suggested replies) waits for the user, so nobody else messages it
       const idle = sims
-        .filter((s) => (s.agent.state === "done" || s.agent.state === "idle") && !s.agent.chat && s.caps.prompt && s.agent.turns > 0 && now - s.agent.stateSince > 20_000 && this.prs.get(s.agent.workspaceId)?.state !== "MERGED" && !this.resumes.holds(s))
+        .filter((s) => (s.agent.state === "done" || s.agent.state === "idle") && !s.agent.chat && !s.agent.replies && s.caps.prompt && s.agent.turns > 0 && now - s.agent.stateSince > 20_000 && this.prs.get(s.agent.workspaceId)?.state !== "MERGED" && !this.resumes.holds(s))
         .sort((a, b) => Number(a.agent.archived) - Number(b.agent.archived) || a.agent.stateSince - b.agent.stateSince)[0];
       if (idle) idle.startTurn(DIRECTOR_PROMPTS[this.promptIdx++ % DIRECTOR_PROMPTS.length] as string, { author: OTHER_DEVICE });
     }

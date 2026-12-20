@@ -286,6 +286,13 @@ impl StateHandle {
         self.lock().omp_of.get(agent_id).cloned()
     }
 
+    /// The omp sessions of the agents in herdr's panes; `None` until the board was built from a
+    /// loaded herdr snapshot (it can't tell yet).
+    pub fn omp_sessions_in_use(&self) -> Option<HashSet<String>> {
+        let m = self.lock();
+        (m.mirror.ok && m.built_once).then(|| m.omp_of.values().cloned().collect())
+    }
+
     /// Sends `snapshot` + registers the client for patches (on hello). A client connecting also
     /// refreshes repo facts and host facts (the patches follow).
     pub fn attach_client(&self, client: &ClientHandle) {

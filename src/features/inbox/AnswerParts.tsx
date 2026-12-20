@@ -3,6 +3,7 @@ import { motion } from "motion/react";
 import { type ReactNode, useState } from "react";
 import type { Answer, AskStep, NeedsOption, OptionTone } from "@/core/gen";
 import { Button, Dialog, DialogContent, Spinner, cn, spring } from "@/design";
+import { ACTIONS } from "@/features/shell/vocab";
 import { answersText, dismissAsks, formControls } from "./answers";
 
 /*
@@ -10,7 +11,8 @@ import { answersText, dismissAsks, formControls } from "./answers";
  * Dispatch replies, phone Flock cards (`QuickAnswer`) and the session's ask card (`AskCard`).
  * Number badges 1…N where number keys work, "Other…" is N+1, recommended is an outline plus
  * "★ recommended" (never a fill: a filled tile means "picked"), the description sits inside the
- * button as a muted second line, and "Skip (answer nothing)" is a quiet text button.
+ * button as a muted second line, and "Skip (answer nothing)" is a quiet text button, as is a
+ * suggested reply's "Dismiss (back to Review)".
  */
 
 /** Where an option is drawn: board card chip, roomy desktop tile (Inbox/HUD), sunset hero, phone, session ask card. */
@@ -212,6 +214,20 @@ const quietButton = (sunset: boolean) =>
     "pressable focus-ring relative touch-hit-tight inline-flex items-center gap-1.5 rounded-full px-2.5 py-1.5 text-xs font-bold disabled:opacity-50",
     sunset ? "text-white/85 hover:bg-black/20 hover:text-white" : "text-mute hover:bg-ink/5 hover:text-ink",
   );
+
+/**
+ * A suggested reply's Dismiss (§6.31): the question waiting in Needs you goes back to Review and
+ * nothing reaches the agent (`agent.answer` cancel of its `reply:` request). It answers nothing, so
+ * it is as quiet as Skip.
+ */
+export function DismissButton({ onClick, disabled, sunset = false, className }: { onClick(): void; disabled?: boolean; sunset?: boolean; className?: string }) {
+  return (
+    <button type="button" disabled={disabled} onClick={onClick} className={cn(quietButton(sunset), className)} title={ACTIONS.dismissReply.description}>
+      <X className="size-3.5" aria-hidden />
+      {ACTIONS.dismissReply.label} <span className="font-semibold opacity-70">(back to Review)</span>
+    </button>
+  );
+}
 
 /**
  * Asks before a dismiss throws away the answers a form has (omp cancels the whole form and stops the

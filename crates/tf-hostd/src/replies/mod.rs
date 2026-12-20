@@ -54,9 +54,13 @@ const CAP: Duration = Duration::from_secs(300);
 const IDLE: Duration = Duration::from_secs(30);
 /// Changes are written at most this often.
 const SAVE_EVERY: Duration = Duration::from_secs(1);
-/// omp sessions untouched this long are forgotten, and at most [`SESSIONS_MAX`] are kept.
+/// omp sessions untouched this long are forgotten, and at most [`SESSIONS_MAX`] are kept, unless
+/// an agent in herdr's panes holds one ([`Replies::sweep`]).
 const FORGET_AFTER_MS: Millis = 30 * 24 * 3_600_000;
 const SESSIONS_MAX: usize = 400;
+/// How often old sessions are forgotten; the first time this long after the worker starts, when
+/// the board knows which sessions its agents hold.
+const SWEEP_EVERY: Duration = Duration::from_secs(3_600);
 /// Open follow-ups kept per agent, and handled words remembered.
 const FOLLOW_UPS_KEPT: usize = 12;
 const HANDLED_KEPT: usize = 200;
@@ -426,20 +430,25 @@ impl Replies {
         d.held.drain().map(|(_, h)| h.note).collect()
     }
 
-    /// Forgets omp sessions untouched for [`FORGET_AFTER_MS`], and the oldest beyond [`SESSIONS_MAX`].
-    fn sweep(&self, now: Millis) -> usize {
+    /// Forgets omp sessions untouched for [`FORGET_AFTER_MS`], and the oldest beyond [`SESSIONS_MAX`],
+    /// but never one an agent in herdr's panes holds (`keep`): its question waits in Needs you, and
+    /// its follow-ups stay, until the user acts, however long it rests.
+    fn sweep(&self, now: Millis, keep: &HashSet<String>) -> usize {
         let mut d = self.lock();
         let before = d.file.sessions.len();
-        d.file.sessions.retain(|_, s| now - s.at < FORGET_AFTER_MS);
-        if d.file.sessions.len() > SESSIONS_MAX {
+        d.file
+            .sessions
+            .retain(|k, s| keep.contains(k) || now - s.at < FORGET_AFTER_MS);
+        let extra = d.file.sessions.len().saturating_sub(SESSIONS_MAX);
+        if extra > 0 {
             let mut ages: Vec<(Millis, String)> = d
                 .file
                 .sessions
                 .iter()
+                .filter(|(k, _)| !keep.contains(*k))
                 .map(|(k, s)| (s.at, k.clone()))
                 .collect();
             ages.sort();
-            let extra = ages.len() - SESSIONS_MAX;
             for (_, k) in ages.into_iter().take(extra) {
                 d.file.sessions.remove(&k);
             }
@@ -633,7 +642,7 @@ pub fn start_session(ctx: &Arc<Ctx>) {
 
 async fn run(ctx: Arc<Ctx>, r: Replies) {
     let mut last_save: Option<Instant> = None;
-    let mut last_sweep: Option<Instant> = None;
+    let mut last_sweep = Instant::now();
     loop {
         let now = now_ms();
         for (agent_id, note) in r.due_notes(now) {
@@ -649,11 +658,14 @@ async fn run(ctx: Arc<Ctx>, r: Replies) {
         if let Some(job) = r.next_job() {
             tokio::spawn(classify(ctx.clone(), r.clone(), job));
         }
-        if last_sweep.is_none_or(|t| t.elapsed() >= Duration::from_secs(3_600)) {
-            last_sweep = Some(Instant::now());
-            let gone = r.sweep(now);
-            if gone > 0 {
-                info!(session = %r.inner.session, gone, "suggested replies: forgot old sessions");
+        if last_sweep.elapsed() >= SWEEP_EVERY {
+            last_sweep = Instant::now();
+            // Only a board built from a loaded herdr snapshot tells which sessions agents hold.
+            if let Some(keep) = ctx.state.omp_sessions_in_use() {
+                let gone = r.sweep(now, &keep);
+                if gone > 0 {
+                    info!(session = %r.inner.session, gone, "suggested replies: forgot old sessions");
+                }
             }
         }
         let mut sleep = r.next_due().map_or(IDLE, |at| {
@@ -843,6 +855,47 @@ mod tests {
         done.column = Column::Done;
         r.attach(&mut done, "s1", Some(50));
         assert!(done.replies.is_none());
+    }
+
+    #[test]
+    fn a_waiting_question_is_never_forgotten_while_its_agent_holds_the_session() {
+        let r = replies();
+        let key = sorted_turn(&r, "s1", true);
+        sorted_turn(&r, "s2", true);
+        // A month and a day later: s1's agent still rests in its pane, s2's pane is gone.
+        let now = FORGET_AFTER_MS + 86_400_000;
+        let keep: HashSet<String> = HashSet::from(["s1".to_string()]);
+        assert_eq!(r.sweep(now, &keep), 1);
+        let mut a = resting("s1");
+        r.attach(&mut a, "s1", Some(50));
+        assert_eq!(a.column, Column::Needs);
+        assert_eq!(
+            a.needs.and_then(|n| n.request_id),
+            Some(format!("reply:{key}"))
+        );
+        let mut gone = resting("s2");
+        r.attach(&mut gone, "s2", Some(50));
+        assert!(gone.needs.is_none() && gone.replies.is_none());
+        // Past the cap the oldest sessions go first, never the one an agent holds (the oldest of all).
+        {
+            let mut d = r.lock();
+            for i in 0..SESSIONS_MAX {
+                let at = now + i as Millis;
+                d.file.sessions.insert(
+                    format!("old{i:03}"),
+                    OmpReplies {
+                        at,
+                        ..OmpReplies::default()
+                    },
+                );
+            }
+        }
+        assert_eq!(r.sweep(now + 1_000, &keep), 1);
+        let d = r.lock();
+        assert_eq!(d.file.sessions.len(), SESSIONS_MAX);
+        assert!(d.file.sessions.contains_key("s1"));
+        assert!(!d.file.sessions.contains_key("old000"));
+        assert!(d.file.sessions.contains_key("old001"));
     }
 
     #[test]
