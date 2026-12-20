@@ -5,7 +5,7 @@ import {
   addTasks,
   clearSentTasks,
   clearTaskList,
-  MAX_TASK_CHARS,
+  MAX_LIST_CHARS,
   MAX_TASKS,
   parseTaskList,
   progressWords,
@@ -117,27 +117,43 @@ describe("reading a pasted list", () => {
     expect(parseTaskList("  \n\n## Notes\n---\n- [x] done").tasks).toEqual([]);
   });
 
-  test("the same task twice is one; tasks past the cap are counted, long ones cut", () => {
+  test("the same task twice is one; tasks past the cap are counted; long ones stay whole", () => {
     expect(parseTaskList("- Fix login\n-   fix   LOGIN  \n- Fix login").tasks).toEqual(["Fix login"]);
     const many = parseTaskList(Array.from({ length: MAX_TASKS + 20 }, (_, i) => `- Task ${i + 1}`).join("\n"));
     expect(many.tasks).toHaveLength(MAX_TASKS);
     expect(many.tasks.at(-1)).toBe(`Task ${MAX_TASKS}`);
     expect(many.over).toBe(20);
-    const [long] = parseTaskList(`- ${"x".repeat(MAX_TASK_CHARS + 500)}`).tasks;
-    expect(long).toHaveLength(MAX_TASK_CHARS);
+    // Two tasks the same for their first 4,000 characters are two, each as pasted: what goes out is never cut.
+    const head = "x".repeat(4000);
+    expect(parseTaskList(`- ${head} then a\n- ${head} then b\n- ${"y".repeat(9000)}`).tasks).toEqual([`${head} then a`, `${head} then b`, "y".repeat(9000)]);
   });
 });
 
 describe("a thread's task list", () => {
   test("a list is made, then added to: what it has already, or past the cap, is left out", () => {
-    expect(addTasks(THREAD, ["Fix login", "Dark mode"], 1000)).toEqual({ added: 2, known: 0, full: 0 });
-    expect(addTasks(THREAD, ["fix  LOGIN", "Docs"], 2000)).toEqual({ added: 1, known: 1, full: 0 });
+    expect(addTasks(THREAD, ["Fix login", "Dark mode"], 1000)).toEqual({ added: 2, known: 0, full: 0, tooLong: 0 });
+    expect(addTasks(THREAD, ["fix  LOGIN", "Docs"], 2000)).toEqual({ added: 1, known: 1, full: 0, tooLong: 0 });
     expect(texts()).toEqual(["Fix login", "Dark mode", "Docs"]);
     expect(progressWords(items())).toBe("3 of 3 left");
-    expect(addTasks(THREAD, Array.from({ length: MAX_TASKS }, (_, i) => `Task ${i}`), 3000)).toEqual({ added: MAX_TASKS - 3, known: 0, full: 3 });
+    expect(addTasks(THREAD, Array.from({ length: MAX_TASKS }, (_, i) => `Task ${i}`), 3000)).toEqual({ added: MAX_TASKS - 3, known: 0, full: 3, tooLong: 0 });
     expect(items()).toHaveLength(MAX_TASKS);
     // Other threads have lists of their own.
     expect(useTaskLists.getState().lists["h1\u0000/src/other"]).toBeUndefined();
+  });
+
+  test("tasks are kept whole, across a reload too; a list the device couldn't keep takes none of them", async () => {
+    const head = "x".repeat(4000);
+    expect(addTasks(THREAD, [`${head} then a`, `${head} then b`], 1000)).toEqual({ added: 2, known: 0, full: 0, tooLong: 0 });
+    expect(texts()).toEqual([`${head} then a`, `${head} then b`]);
+    const saved = mem["tf.dispatch.taskLists"];
+    useTaskLists.setState({ lists: {} });
+    mem["tf.dispatch.taskLists"] = saved ?? "";
+    await useTaskLists.persist.rehydrate();
+    expect(texts()).toEqual([`${head} then a`, `${head} then b`]);
+    // Past MAX_LIST_CHARS with the items it has: nothing is added (the panel keeps the paste and says why).
+    const had = texts().join("").length;
+    expect(addTasks(THREAD, ["Docs", "z".repeat(MAX_LIST_CHARS)], 2000)).toEqual({ added: 0, known: 0, full: 0, tooLong: had + 4 + MAX_LIST_CHARS });
+    expect(texts()).toEqual([`${head} then a`, `${head} then b`]);
   });
 
   test("an item put in the task box is sent with the draft while the draft still holds its first line", () => {
@@ -213,7 +229,7 @@ describe("a thread's task list", () => {
   });
 
   test("what is saved is bounded, and what is read back is checked", () => {
-    const list = (n: number, at: number): TaskList => ({ items: Array.from({ length: n }, (_, i) => ({ id: `${at}-${i}`, text: "x".repeat(MAX_TASK_CHARS) })), at });
+    const list = (n: number, at: number): TaskList => ({ items: Array.from({ length: n }, (_, i) => ({ id: `${at}-${i}`, text: "x".repeat(MAX_LIST_CHARS / 100) })), at });
     // The newest lists while they fit: one too big for what is left is skipped, an older smaller one still saved.
     expect(Object.keys(savedLists({ old: list(10, 1), mid: list(60, 2), new: list(60, 3) })).sort()).toEqual(["new", "old"]);
     expect(

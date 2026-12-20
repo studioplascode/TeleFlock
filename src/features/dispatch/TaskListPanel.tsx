@@ -2,13 +2,14 @@ import { motion } from "motion/react";
 import { ChevronDown, Circle, CircleCheck, CornerDownLeft, ListPlus, ListTodo, Lock, Send, X } from "lucide-react";
 import { type KeyboardEvent, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
 import { useDraft } from "@/core";
-import { Button, IconButton, Kbd, Textarea, cn, spring, toast, toastAnchorsChanged } from "@/design";
+import { Button, IconButton, Kbd, Textarea, cn, formatCompact, spring, toast, toastAnchorsChanged } from "@/design";
 import { isMac } from "@/design/lib/platform";
 import { holdsTask, useTaken } from "./taken";
 import {
   addTasks,
   clearSentTasks,
   clearTaskList,
+  MAX_LIST_CHARS,
   MAX_TASKS,
   parseTaskList,
   progressWords,
@@ -93,6 +94,15 @@ export function TaskListPanel({ thread, draftKey, repoName, mobile, blocked, onC
     if (!parsed.tasks.length) return;
     const fresh = !items.length;
     const r = addTasks(thread, parsed.tasks);
+    // Nothing added: the paste stays in the field, to be shortened or split.
+    if (r.tooLong) {
+      toast({
+        title: "Too long to keep",
+        description: `The list would hold ${formatCompact(r.tooLong)} characters; a task list keeps up to ${formatCompact(MAX_LIST_CHARS)}. Shorten or split the paste, then make it again.`,
+        status: "error",
+      });
+      return;
+    }
     clearPaste();
     setAdding(false);
     const out = parsed.over + r.full;

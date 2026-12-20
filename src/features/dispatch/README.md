@@ -104,11 +104,11 @@ export function shortChars(label): number;                          // what the 
 
 // src/features/dispatch/taskList.ts — a thread's task list (taskList.test.ts; zustand persist, localStorage "tf.dispatch.taskLists", v1)
 export const MAX_TASKS = 100;                                       // tasks a list holds, the sent ones included
-export const MAX_TASK_CHARS: number;                                // a task's characters at most: MAX_STORED_PROMPT (4000)
+export const MAX_LIST_CHARS = 400_000;                              // a list's characters at most, and what the device keeps of all lists (newest first); tasks are never cut
 export function parseTaskList(text): { tasks: string[]; over: number }; // the tasks a pasted list holds (Behaviour → Task list); over: past MAX_TASKS
 export const useTaskLists: UseBoundStore<…>;                        // { lists: Record<threadKey, { items: TaskItem[]; at }> }: 30 lists at most, the ones changed last; saved newest first within 400 000 characters
 export interface TaskItem { id; text; sent?; entry? }               // sent: when it went out; entry: the Dispatch entry it went out as (the last)
-export function addTasks(thread, tasks, now?): { added; known; full }; // after its items; left out: known (the list has it, sent or not; case and spacing aside), full (past MAX_TASKS)
+export function addTasks(thread, tasks, now?): { added; known; full; tooLong }; // after its items, each whole; left out: known (the list has it, sent or not; case and spacing aside), full (past MAX_TASKS); tooLong: the characters a list past MAX_LIST_CHARS would hold, and then none is added
 export function removeTask(thread, id, now?): RemovedTask | null;   // restoreTask(thread, removed): Undo, back where it was, never twice
 export function taskItemsSent(thread, went: { id; entry }[], now?): void;
 export function clearSentTasks(thread, now?): number;               // clearTaskList(thread): the list, for restoreTaskList(thread, list) (Undo: before what was added since)
@@ -412,7 +412,8 @@ scales images > 3 MB to ≤ 2560 px and adds them within the caps, as the sessio
   checkbox (`[ ]`; ticked ones, `[x]`, left out with their lines), and at each other line that is no item's; lines
   indented under an item (sub-items, continuation lines) and a line wrapped right under a bulleted one stay with it;
   headings (`#`, a line wholly in bold, an underlined line), rules and a line ending in ":" before a list are no items;
-  CRLF, trimmed, the same task twice once (case and spacing aside); at most 100 tasks of 4000 characters (more: said).
+  CRLF, trimmed, the same task twice once (case and spacing aside); at most 100 tasks (more: said), each whole as pasted;
+  a list past 400 000 characters is refused with a toast and the paste stays in the field.
   Each row: its text (2 lines, phones 3; Show all), where it stands, a paper plane ("Send as a task": a task of its own
   at once with the thread's options, `sendTask`; a refusal toasts and keeps it; off, with the composer's reason, while
   sending is impossible) and × (Delete, with Undo). Click/tap (Enter) → its text in the task box, which takes the focus

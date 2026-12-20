@@ -2,7 +2,6 @@ import { create } from "zustand";
 import { createJSONStorage, persist } from "zustand/middleware";
 import { deviceStorage } from "@/core/deviceStorage";
 import { draftKey } from "@/core/drafts";
-import { MAX_STORED_PROMPT } from "./store";
 
 /*
  * A thread's task list (Dispatch's ⋯ → Task list): a pasted list of tasks, worked through one by one. Each item goes
@@ -12,12 +11,13 @@ import { MAX_STORED_PROMPT } from "./store";
 
 /** Tasks a list holds at most, the sent ones included. */
 export const MAX_TASKS = 100;
-/** A task's characters at most: what a thread keeps of a prompt. */
-export const MAX_TASK_CHARS = MAX_STORED_PROMPT;
 /** Threads with a list at most: past it, the list changed longest ago goes. */
 const MAX_LISTS = 30;
-/** Characters of tasks saved at most, newest lists first (localStorage is ~5 MB, shared with the app). */
-const MAX_SAVED_CHARS = 400_000;
+/**
+ * Characters of tasks the device keeps, newest lists first (localStorage is ~5 MB, shared with the app), and so what one
+ * list may hold: the list being worked on is always kept. Tasks themselves are never cut: an item goes out as pasted.
+ */
+export const MAX_LIST_CHARS = 400_000;
 
 // ───────────────────────────── reading a pasted list ─────────────────────────────
 
@@ -71,13 +71,6 @@ interface Open {
   gap: boolean;
 }
 
-/** `text` cut to `max` characters, never between a surrogate pair's halves. */
-function cut(text: string, max: number): string {
-  if (text.length <= max) return text;
-  const end = /[\uD800-\uDBFF]/.test(text[max - 1] ?? "") ? max - 1 : max;
-  return text.slice(0, end).trimEnd();
-}
-
 /** What makes two tasks the same: their words, whatever the case and spacing. */
 export function taskKey(text: string): string {
   return text.toLowerCase().replace(/\s+/g, " ").trim();
@@ -90,7 +83,7 @@ export function taskKey(text: string): string {
  * blank line between them kept), and so does a line wrapped right under a bulleted item without a blank line between
  * (as in Markdown). Not tasks: ticked checkboxes (`[x]`, with the lines under them), headings (`#`, a line wholly in
  * bold, a line underlined with `===` or `---`), rules, blank lines, and a line ending in ":" that leads into a list
- * (`Backend:` before its items). Every task is cut to `MAX_TASK_CHARS`; the same task twice is one.
+ * (`Backend:` before its items). Every task is whole, as pasted; the same task twice is one.
  */
 export function parseTaskList(input: string): { tasks: string[]; over: number } {
   const lines = input.replace(/^\uFEFF/, "").split(/\r\n?|\n/).map(lineOf);
@@ -106,7 +99,7 @@ export function parseTaskList(input: string): { tasks: string[]; over: number } 
   let over = 0;
   let cur: Open | null = null;
   const close = (keep = true) => {
-    const text = cur && keep && !cur.done ? cut(cur.lines.join("\n").trim(), MAX_TASK_CHARS) : "";
+    const text = cur && keep && !cur.done ? cur.lines.join("\n").trim() : "";
     cur = null;
     const key = taskKey(text);
     if (!key || seen.has(key)) return;
@@ -190,13 +183,13 @@ function newest(lists: Record<string, TaskList>): Record<string, TaskList> {
   return Object.fromEntries(kept.map((k) => [k, lists[k] as TaskList]));
 }
 
-/** The lists as saved: the ones changed last while their tasks fit `MAX_SAVED_CHARS` (a list too big for what is left is skipped). */
+/** The lists as saved: the ones changed last while their tasks fit `MAX_LIST_CHARS` (a list too big for what is left is skipped). */
 export function savedLists(lists: Record<string, TaskList>): Record<string, TaskList> {
   const out: Record<string, TaskList> = {};
   let chars = 0;
   for (const [k, l] of Object.entries(newest(lists)).sort((a, b) => b[1].at - a[1].at)) {
     const size = l.items.reduce((n, i) => n + i.text.length, 0);
-    if (chars + size > MAX_SAVED_CHARS) continue;
+    if (chars + size > MAX_LIST_CHARS) continue;
     out[k] = l;
     chars += size;
   }
@@ -214,7 +207,7 @@ export function readLists(saved: unknown): Record<string, TaskList> {
     const items = l.items
       .filter((i): i is TaskItem => !!i && typeof i.id === "string" && typeof i.text === "string" && i.text.trim() !== "" && (i.sent === undefined || typeof i.sent === "number"))
       .slice(0, MAX_TASKS)
-      .map((i) => ({ id: i.id, text: cut(i.text, MAX_TASK_CHARS), ...(i.sent !== undefined ? { sent: i.sent } : {}), ...(typeof i.entry === "string" ? { entry: i.entry } : {}) }));
+      .map((i) => ({ id: i.id, text: i.text, ...(i.sent !== undefined ? { sent: i.sent } : {}), ...(typeof i.entry === "string" ? { entry: i.entry } : {}) }));
     if (items.length) out[k] = { items, at: l.at };
   }
   return newest(out);
@@ -246,17 +239,18 @@ function change(thread: string, f: (items: readonly TaskItem[]) => readonly Task
 }
 
 /**
- * Adds tasks to thread `thread`'s list (a new one, or after its items): `added`, and the ones left out, `known` (the
- * list has the task, sent or not) and `full` (past `MAX_TASKS`).
+ * Adds tasks to thread `thread`'s list (a new one, or after its items), each whole: `added`, and the ones left out,
+ * `known` (the list has the task, sent or not) and `full` (past `MAX_TASKS`). A list that would pass `MAX_LIST_CHARS`
+ * takes none of them (`tooLong`: the characters it would hold, else 0): the device couldn't keep it.
  */
-export function addTasks(thread: string, tasks: readonly string[], now = Date.now()): { added: number; known: number; full: number } {
+export function addTasks(thread: string, tasks: readonly string[], now = Date.now()): { added: number; known: number; full: number; tooLong: number } {
   const items = useTaskLists.getState().lists[thread]?.items ?? [];
   const keys = new Set(items.map((i) => taskKey(i.text)));
   const fresh: TaskItem[] = [];
   let known = 0;
   let full = 0;
   for (const task of tasks) {
-    const text = cut(task.trim(), MAX_TASK_CHARS);
+    const text = task.trim();
     const key = taskKey(text);
     if (!key) continue;
     if (keys.has(key)) known++;
@@ -266,8 +260,10 @@ export function addTasks(thread: string, tasks: readonly string[], now = Date.no
       fresh.push({ id: `${now.toString(36)}-${(seq++).toString(36)}`, text });
     }
   }
+  const chars = [...items, ...fresh].reduce((n, i) => n + i.text.length, 0);
+  if (chars > MAX_LIST_CHARS) return { added: 0, known, full, tooLong: chars };
   if (fresh.length) change(thread, (cur) => [...cur, ...fresh], now);
-  return { added: fresh.length, known, full };
+  return { added: fresh.length, known, full, tooLong: 0 };
 }
 
 /** An item taken off a list, and where it was: `restoreTask` puts it back (Undo). */
