@@ -71,7 +71,7 @@ export function InboxView() {
     <div className={cn("flex flex-col", mobile ? "gap-6" : "gap-8")}>
       <section aria-label={LANE_TITLE.needs} className={cn("flex flex-col", mobile ? "gap-3" : "gap-3.5")}>
         <SectionHeader title={LANE_TITLE.needs} meta={keys.length > 0 ? `${keys.length} · oldest first` : undefined} />
-        <FlightGroup id="inbox" arrangement={keys.join(" ")}>
+        <FlightGroup arrangement={keys.join(" ")}>
           <AnimatePresence mode="popLayout" initial={false}>
             {keys.map((k, i) => (
               <InboxItem key={k} agentKey={k} index={i} mobile={mobile} />

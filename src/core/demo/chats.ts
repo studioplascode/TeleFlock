@@ -49,6 +49,17 @@ export interface SeededChat {
   def: AgentDef;
   folder: string;
   steps: Step[];
+  /** The rest of the turn it is in the middle of (Running). */
+  turn?: Step[];
+}
+
+/** `?demo&chat=running`: forge also has a chat in the middle of a long web search, so the Flock shows a running chat row. */
+function runningChatKnob(): boolean {
+  try {
+    return typeof location !== "undefined" && new URLSearchParams(location.search).get("chat") === "running";
+  } catch {
+    return false;
+  }
 }
 
 /**
@@ -201,6 +212,36 @@ const LISBON: AgentDef = {
   title: "Three relaxed days in Lisbon", line: "Saved as itinerary.md in this chat's folder", files: [],
 };
 
+/** forge's running chat (`?demo&chat=running`): a name long enough to fill a phone row, 2:22 into a turn that searches for 15 minutes. */
+const HEAT_PUMP: AgentDef = {
+  id: "heat-pump-or-gas-boiler", kind: "omp", workspace: "", column: "running", model: "opus-5", thinking: "medium", since: 142, age: 160, ctxPct: 3, cost: 0.05,
+  title: "Heat pump or a new gas boiler?", line: "Comparing running costs for a 1970s semi", files: [],
+};
+
+const HEAT_PUMP_ASK = "Our gas boiler is 18 years old. Heat pump or a new gas boiler for a 1970s semi with cavity wall insulation? Rough running costs, please.";
+
+const HEAT_PUMP_TURN: Step[] = [
+  {
+    t: "tool",
+    spec: {
+      tool: "web_search",
+      title: "Heat pump vs gas boiler running costs, 1970s semi",
+      args: { query: "air source heat pump vs gas boiler running costs 1970s semi cavity wall" },
+      ms: 900_000,
+      view: {
+        type: "web",
+        query: "air source heat pump vs gas boiler running costs 1970s semi cavity wall",
+        answer: "A heat pump with a seasonal efficiency near 3 costs about the same to run as a new condensing boiler at today's prices, less with a heat-pump tariff.",
+        sources: [
+          { title: "Energy Saving Trust: air source heat pumps", url: "https://energysavingtrust.org.uk/advice/air-source-heat-pumps/", snippet: "Typical savings, grants and what a survey checks." },
+          { title: "Which?: heat pump running costs", url: "https://www.which.co.uk/reviews/ground-and-air-source-heat-pumps", snippet: "Real-world efficiency from owners, by house type." },
+        ],
+      },
+    },
+  },
+  say("Rough numbers for a 1970s semi (about 12,000 kWh of heat a year): a new condensing boiler costs about £850 a year to run, a heat pump about £800, or £650 on a heat-pump tariff."),
+];
+
 /** forge's chat in Done: a quick answer, marked done (parking parks it at seed); nothing in its folder. */
 const POSTCODES: AgentDef = {
   id: "postcodes", kind: "omp", workspace: "", column: "done", model: "sonnet-5", thinking: "low", since: 10_800, age: 11_400, ctxPct: 2, cost: 0.04,
@@ -270,7 +311,7 @@ export class DemoChats {
   /**
    * forge: `lisbon` in Review (its folder keeps the itinerary it wrote), `postcodes` in Done (parking parks it; its
    * folder is empty), and two older folders whose cards are gone (omp deleted their sessions): one keeps the recipes
-   * its chat wrote, the other holds only omp's plan.
+   * its chat wrote, the other holds only omp's plan. With `?demo&chat=running`, `heat-pump-or-gas-boiler` in Running too.
    */
   seed(): SeededChat[] {
     const now = this.host.now();
@@ -286,10 +327,13 @@ export class DemoChats {
       { path: "recipes.md", at: now - 40 * DAY, text: RECIPES },
     ]);
     dir("birthday-party-q2w9n4", now - 33 * DAY, [{ path: ".omp/plans/2026-09-29-birthday-party.md", at: now - 33 * DAY + 900_000, text: PARTY_PLAN }]);
-    return [
+    const seeded: SeededChat[] = [
       { def: LISBON, folder: lisbon, steps: LISBON_STEPS },
       { def: POSTCODES, folder: postcodes, steps: POSTCODES_STEPS },
     ];
+    if (runningChatKnob())
+      seeded.push({ def: HEAT_PUMP, folder: dir("heat-pump-or-gas-boiler-7tq4mz", now - HEAT_PUMP.age * 1000, []), steps: [{ t: "user", text: HEAT_PUMP_ASK }], turn: HEAT_PUMP_TURN });
+    return seeded;
   }
 
   /** A new empty folder for the chat `name`: `<chats>/<name>-<6 random [a-z0-9]>`. */

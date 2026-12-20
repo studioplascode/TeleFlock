@@ -3,12 +3,13 @@ import { flushSync } from "react-dom";
 import { createRambler, type Rambler, type RambleResult, type RambleState, prewarmRamble, suggestRamble, useCore, usePrefs } from "@/core";
 import { type Dictation, useDictation } from "@/features/session/composer/useDictation";
 import { type Correction, countUse, keepAsSaid, keptOf, type MadeWord, replaceWords, useWords, weakenWord, wordsNow } from "./dictionary";
-import { dropStretch, extendStretch, forgetBox, type LedgerMade, markPutBack, newStretch, setStretch, type Stretch } from "./dictionaryLedger";
+import { ramblerTeaches } from "./dictionaryLearn";
+import { dropStretch, extendStretch, forgetBox, type LedgerMade, markPutBack, newStretch, setStretch, type Stretch, termsFor } from "./dictionaryLedger";
 import { joiner, replaceRange, type SetText, type TextField } from "./edit";
 import { MicBlockedCard } from "./MicBlocked";
 import { RamblerCard, RamblerDropped, RamblerResult } from "./RamblerCard";
 import { type ReplacementMarks, useReplacementMarks } from "./ReplacementMarks";
-import { findReplacements, findYours, followReplacements, type Replacement, revertAll } from "./replacements";
+import { findYours, followReplacements, rambleReplacements, type Replacement, revertAll } from "./replacements";
 import { primeVocabulary, rambleContext, rambleTerms, type VocabTarget, vocabularyNow, wordsContext, wordsVocabulary } from "./vocabulary";
 
 export interface RamblerDictationOptions {
@@ -31,7 +32,8 @@ export interface RamblerDictationOptions {
   tone?: "sun";
   /**
    * The box's draft key: what dictation puts in is remembered under it (in memory, `./dictionaryLedger`), so the send
-   * learns the person's corrections (`lessonFor`, Your words). Unset: this box teaches nothing.
+   * learns the person's corrections and Rambler's fixes sent as written (`lessonFor`, Your words). Unset: this box
+   * teaches nothing.
    */
   box?: string;
 }
@@ -151,9 +153,10 @@ export function useRamblerDictation(o: RamblerDictationOptions): RamblerDictatio
   };
 
   /**
-   * `terms`: the vocabulary the rewrite was made with (its replacements are found and underlined); `yours`: what the
-   * person's words replaced in the transcript (underlined where the fill still has them). A replacement the person
-   * kept as said before is put back at once: Rambler was told, this makes sure.
+   * `terms`: the vocabulary the rewrite was made with (its replacements are found and underlined, and so are the slips
+   * it says it fixed that check out); `yours`: what the person's words replaced in the transcript (underlined where the
+   * fill still has them). A replacement the person kept as said before is put back at once: Rambler was told, this
+   * makes sure.
    */
   const apply = (res: RambleResult, terms: readonly string[] = [], yours: readonly Correction[] = []) => {
     const { field, setText, mobile, text, box, target } = latest.current;
@@ -162,12 +165,16 @@ export function useRamblerDictation(o: RamblerDictationOptions): RamblerDictatio
     const gap = joiner(before);
     const start = before.length + gap.length;
     let shown = res.text;
-    let reps = res.cleaned && terms.length ? findReplacements(shown, res.raw, terms) : [];
+    // A slip the rewrite says it fixed is judged as the person's corrections are, against the target's words.
+    const fixes = (res.cleaned && res.fixes) || [];
+    const judged = fixes.length ? termsFor(target) : undefined;
+    const find = (t: string) => (res.cleaned ? rambleReplacements(t, res.raw, terms, fixes, (h, w) => judged !== undefined && ramblerTeaches(h, w, judged)) : []);
+    let reps = find(shown);
     const kept = keptOf(wordsNow().entries);
     const putBack = reps.filter((r) => kept(r.said, r.term));
     if (putBack.length) {
       shown = revertAll(shown, putBack);
-      reps = findReplacements(shown, res.raw, terms);
+      reps = find(shown);
     }
     const mine = findYours(shown, yours, reps);
     if (reps.length) {

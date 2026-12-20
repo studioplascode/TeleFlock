@@ -41,7 +41,7 @@ import { FilterChip } from "./FilterChip";
 import { SelectionBar } from "./SelectionBar";
 import { useTodayUsage } from "./BentoRow";
 import { useBoard } from "./boardStore";
-import { FlockFab, HostChip, RepoChip, SortChip } from "./FlockActions";
+import { FlockFab, FlockHeaderChips } from "./FlockActions";
 import { LANE_BY_COLUMN, QUIET_AFTER_MS } from "./lanes";
 import { AutoResumeBadge } from "./AutoResumeBadge";
 import { JobsMeter, WaitingForJobs } from "./JobsMeter";
@@ -515,19 +515,16 @@ export function FlockHome() {
       <WhileAwayToast />
       <header className="flex items-center justify-between gap-2">
         <h1 className="shrink-0 font-display text-2xl font-bold text-ink">Flock</h1>
-        <div className="flex min-w-0 items-center gap-1.5">
-          <RepoChip />
-          <SortChip />
-          <HostChip />
+        <FlockHeaderChips>
           <KeepPostedToggle />
           <FlockMenuButton />
-        </div>
+        </FlockHeaderChips>
       </header>
       <PhoneNotices />
       <FilterChip className="self-start" />
       <AwayChip className="self-start" />
       <Widgets />
-      <FlightGroup id="flock" arrangement={[needs, running, review, done].map((keys) => keys.join(" ")).join("|")}>
+      <FlightGroup arrangement={[needs, running, review, done].map((keys) => keys.join(" ")).join("|")}>
         {empty && (q || repo) && (
           <EmptyState
             title="No matches"
@@ -574,7 +571,7 @@ export function FlockHome() {
             column="done"
             count={done.length}
             action={
-              <button type="button" onClick={toggleDone} aria-expanded={doneOpen} className="rounded-full px-2.5 py-1 text-xs font-bold text-mute pressable focus-ring">
+              <button type="button" onClick={toggleDone} aria-expanded={doneOpen} className="relative rounded-full px-2.5 py-1 text-xs font-bold text-mute pressable focus-ring touch-hit">
                 {doneOpen ? "Hide" : "Show"}
               </button>
             }

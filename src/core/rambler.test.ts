@@ -88,6 +88,16 @@ describe("one call, once the dictation ends", () => {
     expect(m.calls).toHaveLength(1);
   });
 
+  test("the slips the rewrite says it fixed come with it, unchecked; the raw fallback has none", async () => {
+    const h = host(async () => ({ text: "Ask Rambler to fix the login bug.\n<fixes>\nRambla → Rambler\n</fixes>", ms: 5 }));
+    const r = createRambler({ rewrite: h.rewrite });
+    r.push("ask Rambla to fix the login bug");
+    expect(await r.finish()).toEqual({ text: "Ask Rambler to fix the login bug.", raw: "ask Rambla to fix the login bug", cleaned: true, error: null, fixes: [{ heard: "Rambla", written: "Rambler" }], role: "tiny" });
+    const failed = createRambler({ rewrite: () => Promise.resolve<RambleOutcome>({ ok: false, failure: { why: "failed", message: "omp exited" } }) });
+    failed.push("ask Rambla");
+    expect((await failed.finish()).fixes).toBeUndefined();
+  });
+
   test("nothing said: no call, an empty result", async () => {
     const h = host(async () => ({ text: "x", ms: 1 }));
     const r = createRambler({ rewrite: h.rewrite });

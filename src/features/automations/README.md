@@ -5,7 +5,7 @@ prompt whenever one of its triggers fires (a schedule, a one-time run, a GitHub 
 hosts before 0.10.0: a schedule alone) or on Run now, in a fresh worktree of a repository each run, in
 the automation's own worktree (made when it is saved, reused by every run), or in a folder as is,
 whether or not an app is connected. Route `#/automations[/:hostId]` (`{ name: "automations", hostId? }`);
-sidebar item, phone More, palette view "Automations", `Ctrl 7`.
+sidebar icon button, phone More, palette view "Automations", `Ctrl 7`.
 
 ## Files
 

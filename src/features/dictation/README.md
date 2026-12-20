@@ -45,7 +45,8 @@ again once refused, and WebView2 (the Windows window's speech recognition) remem
   the ask card and Quick answer all show it), with the button and Hide.
 
 Rambler (the logic in `@/core/rambler`, `rambler.test.ts`, and `@/core/ai`: `suggestRamble`, `ramblePrompt`,
-`parseRamble`):
+`parseRamble`, and `parseRambleFixes`: the speech-recognition slips the model says it fixed, a `<fixes>` block after
+the prompt, which the result carries as `fixes`, unchecked):
 - `useRamblerDictation.tsx`: the hook every text box uses instead of `useDictation`. With Rambler off (Settings →
   Dictation) it is the plain dictation; on, it routes utterances to a `Rambler` session, which sends nothing while
   the person speaks (it only keeps the host's worker for the session's role warm: `ai.prewarm` at the start, then
@@ -71,40 +72,50 @@ Flock vocabulary (docs/architecture.md §6.16 "Hotwords", §3.47):
   agent's work from the board, the vocabulary with fresh host words, the person's corrections and keeps); a box
   without a target gets the person's words alone (`wordsVocabulary`, `wordsContext`).
 - `replacements.ts`: finds the vocabulary terms a Rambler rewrite holds where the transcript had other words, and the
-  words that were said (`findReplacements` with the call's own vocabulary, `rambleTerms`), where the person's own
-  words still are in a rewrite (`findYours`), puts them back (`revertAll`) and follows them through later edits
+  words that were said (`findReplacements` with the call's own vocabulary, `rambleTerms`), the slips it says it fixed
+  that check out (`findFixes`: the transcript has the heard words, the rewrite the written term outside the
+  vocabulary's marks, and `ramblerTeaches` takes the pair; `rambleReplacements` is both, in order), where the person's
+  own words still are in a rewrite (`findYours`), puts them back (`revertAll`) and follows them through later edits
   (`followReplacements`).
 - `ReplacementMarks.tsx` (`useReplacementMarks`, returned as `useRamblerDictation(…).marks`): a faint dotted
-  underline under each replaced term (Rambler's, and the person's own words'), drawn in a second mirror of the text
-  area next to the references' one (`useMirrorBox`, `Textarea`'s `backdrop`; the pointer handlers are merged with the
-  references'). The pointer on one shows "Heard “…”. Click to put it back"; a mouse click puts it back (one edit,
-  Ctrl+Z takes it back) and, while learning is on, Rambler keeps it as said next time (a keep) or, for one of the
-  person's words, counts it against that word. A tap only places the caret (no hover on a phone to say what it
-  would do; "Use raw transcript" swaps the whole fill).
+  underline under each replaced term (Rambler's terms and fixes, and the person's own words'), drawn in a second
+  mirror of the text area next to the references' one (`useMirrorBox`, `Textarea`'s `backdrop`; the pointer handlers
+  are merged with the references'). The pointer on one shows "Heard “…”. Click to put it back"; a mouse click puts
+  it back (one edit, Ctrl+Z takes it back) and, while learning is on, Rambler keeps it as said next time (a keep) or,
+  for one of the person's words, counts it against that word; one of Rambler's left as written can join Your words
+  when the box is sent. A tap only places the caret (no hover on a phone to say what it would do; "Use raw transcript"
+  swaps the whole fill).
   The fill with replacements is two edits, the words as said and then the terms over them, so one Ctrl+Z puts back
   what was said and a second one empties the fill. The ask card's and Quick answer's Other fields are inputs: they
   get the vocabulary and the two-step fill (Ctrl+Z), no underline.
 
 Your words (docs/architecture.md §6.16 "Your words"): the person's own dictionary on this device, learned from their
-corrections of dictated text and added in Settings; every source and Rambler on or off.
+corrections of dictated text and from Rambler's replacements they sent as written, and added in Settings; every
+source and Rambler on or off.
 - `dictionary.ts`: the list (`tf.dictation.words` v1 in localStorage, checked on every read, at most 300 entries,
-  `?demo` keeps its own) of words ("Rambla → Rambler", or a word alone) and keeps ("draft slots dot ts" stays as said,
-  not `@src/core/draftSlots.ts`); when a word replaces by itself (`isAuto`: added by hand, or the same correction
-  learned on two sends more often than put back; never a learned phrase of everyday words); the replacement step
-  (`replaceWords`: whole words, any case, Unicode, the written word as written) that `useRamblerDictation` runs on
-  every final and on the words being recognised; what leads the vocabulary (`wordsForVocabulary`) and Rambler's
-  `<corrections>` (`wordsForRambler`); `useWords` for Settings and the hook.
+  `?demo` keeps its own) of words ("Rambla → Rambler", or a word alone; `rambler` on one Rambler alone taught, until
+  the person's own correction or a save by hand makes it theirs) and keeps ("draft slots dot ts" stays as said,
+  not `@src/core/draftSlots.ts`; a Rambler fix against one teaches nothing); when a word replaces by itself (`isAuto`:
+  added by hand, or the same correction learned on two sends more often than put back; never a learned phrase of
+  everyday words); the replacement step (`replaceWords`: whole words, any case, Unicode, the written word as written)
+  that `useRamblerDictation` runs on every final and on the words being recognised; what leads the vocabulary
+  (`wordsForVocabulary`) and Rambler's `<corrections>` (`wordsForRambler`); `useWords` for Settings and the hook.
 - `dictionaryLearn.ts`: what a send teaches (`lessonOf`): each dictated stretch aligned word by word with the sent
   text (local alignment, so typing around and inside it is skipped), the differences of up to 6 words between
   common words, and `judge`: a mishearing (sounds alike, or written as a term) rather than a rewording, an addition,
-  another form of a word, or a change of numbers, spacing, punctuation or case.
+  another form of a word, or a change of numbers, spacing, punctuation or case. Rambler's replacements the sent text
+  still has as written where the stretch had them are `stayed`; `ramblerTeaches` says which of them, and of the slips
+  Rambler reports, may teach: within the bounds, not a change of case alone, no file reference with a path
+  (`@src/x.ts`: the repository's vocabulary brings it back there), and a mishearing by `judge`.
 - `dictionaryLedger.ts`: what dictation put into each box (by draft key, in memory, bounded) and `lessonFor`, which
   the session composer, Dispatch and the Other fields of the ask card and Quick answer call when they send: learned
-  once the send was delivered, a correction that now replaces by itself announced with Undo.
+  once the send was delivered (the person's corrections, and Rambler's replacements sent as written, each pair once,
+  none of a pair put back by typing or by its mark), one toast with Undo for a correction that now replaces by itself
+  and for Rambler's new words.
 - `dictionaryCommon.ts`: everyday English and German words (a correction between them is a rewording).
 - `YourWords.tsx`: Settings → Dictation → Your words (after Rambler's rows): the list, newest first, with Replaces and
-  Kept as said, Add / Edit, Delete with Undo, Clear all behind a confirm, a find field past 8 entries, and the
-  "Learn from my corrections" switch.
+  Kept as said ("Fixed by Rambler once" on one Rambler taught), Add / Edit, Delete with Undo, Clear all behind a
+  confirm, a find field past 8 entries, and the "Learn from corrections" switch (the person's and Rambler's).
 
 Surfaces: session `Composer`, `DispatchComposer` (Rambler's context: the thread's repository, none for a chat),
 `AskCard`'s Other field (the hook lives in the field, so closing it ends the session), `QuickAnswer`'s Other field
@@ -117,8 +128,10 @@ sessions that hear a canned English or German ramble; an Android user agent gets
 run here; `?demo&model=chosen`: the recommended model is installed and chosen from the start. The ramble says the
 demo worktree's names as words ("draft slots dot ts", "dispatch composer"); the forge host answers
 `session.vocabulary` (`src/core/demo/vocabulary.ts`) and the demo Rambler model spells them from the prompt's
-`<vocabulary>` (`@src/core/draftSlots.ts`, `DispatchComposer`), so the fill shows both underlined. studio-pc plays a
-host before 0.10.0 (`unknown_method`). `?demo&mic=denied`:
+`<vocabulary>` (`@src/core/draftSlots.ts`, `DispatchComposer`), so the fill shows both underlined. The ramble's
+"Rambla" the demo model writes as Rambler and reports in `<fixes>` (unless a keep says otherwise), so it is underlined
+too, and sending the fill adds "Rambla → Rambler" and "dispatch composer → DispatchComposer" to the demo's Your words
+as Rambler's (the file path stays out). studio-pc plays a host before 0.10.0 (`unknown_method`). `?demo&mic=denied`:
 Windows blocks the microphone (macOS on a Mac user agent), with Parakeet chosen so a composer's mic is there: a tap
 shows the notice, Settings shows the row, and Open Windows settings stands for turning the switch on there.
 `?demo&mic=webview`: the window's own Block, lifted by Allow the microphone.
@@ -127,6 +140,7 @@ Lab: `scripts/lab/dictation/context.ts <lab>`, on a lab started with `scripts/la
 repository with an omp agent in it, then one Rambler call as the session composer makes it (through tf-devserver,
 tf-hostd and omp to the Rambler lab's mock). It checks the host's vocabulary, the prompt's `<context>`, `<target>`,
 `<vocabulary>` and transcript, that the mock got the whole prompt, and the `@path` rule on the result; the report is
-`/tmp/tf-lab-<lab>/logs/context.json`.
+`/tmp/tf-lab-<lab>/logs/context.json`. The mock (`scripts/lab/rambler/mock.ts`) writes the slips it knows ("Rambla",
+"tea of host") as meant and lists them in a `<fixes>` block.
 
 Tests: `bun test src/features/dictation src/core/demo/dictation.test.ts src/core/demo/vocabulary.test.ts src/features/session/composer/useDictation.test.ts src/core/rambler.test.ts src/core/ai.test.ts src/core/ramblePrompt.test.ts` (Your words: `dictionary.test.ts`, `dictionaryLearn.test.ts`, `dictionaryLedger.test.ts`).

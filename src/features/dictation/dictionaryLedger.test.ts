@@ -1,7 +1,7 @@
 import { afterEach, beforeEach, describe, expect, test } from "bun:test";
 import { useToastStore } from "@/design";
 import { isAuto, learnCorrections, setLearning, setWordsIo, type WordEntry, wordsNow } from "./dictionary";
-import { extendStretch, lessonFor, markPutBack, newStretch, resetLedger } from "./dictionaryLedger";
+import { extendStretch, type LedgerMade, lessonFor, markPutBack, newStretch, resetLedger } from "./dictionaryLedger";
 
 const stored = new Map<string, string>();
 const rambler = () => wordsNow().entries.find((e): e is WordEntry => e.kind === "word" && e.written === "Rambler");
@@ -83,6 +83,57 @@ describe("learning when a box is sent", () => {
     setLearning(false);
     expect(newStretch("box", undefined, "ask Rambla", [])).toBeNull();
     lessonFor("box", "ask Rambler")();
+    expect(wordsNow().entries).toEqual([]);
+  });
+});
+
+describe("learning Rambler's replacements when a box is sent", () => {
+  const fill = "Ask Rambler to keep the drafts in @src/core/draftSlots.ts and test the DispatchComposer.";
+  const made = (): LedgerMade[] => [
+    { heard: "Rambla", written: "Rambler", by: "rambler" },
+    { heard: "draft slots dot ts", written: "@src/core/draftSlots.ts", by: "rambler" },
+    { heard: "dispatch composer", written: "DispatchComposer", by: "rambler" },
+  ];
+  const words = () => wordsNow().entries.flatMap((e) => (e.kind === "word" ? [`${e.heard} → ${e.written}${e.rambler ? " (Rambler)" : ""}`] : []));
+
+  test("sent as written, they join the person's words as Rambler's, a file path left out, in one toast whose Undo takes them back", () => {
+    newStretch("box", undefined, fill, made());
+    lessonFor("box", `${fill} Thanks!`)();
+    expect(words()).toEqual(["dispatch composer → DispatchComposer (Rambler)", "Rambla → Rambler (Rambler)"]);
+    const toasts = useToastStore.getState().toasts;
+    expect(toasts.map((t) => t.title)).toEqual(["2 of Rambler's fixes added to your words"]);
+    toasts[0]?.action?.onClick();
+    expect(wordsNow().entries).toEqual([]);
+  });
+
+  test("the same fix sent again replaces by itself from then on, announced as Rambler's", () => {
+    newStretch("box", undefined, "ask Rambler now", [{ heard: "Rambla", written: "Rambler", by: "rambler" }]);
+    lessonFor("box", "ask Rambler now")();
+    expect(useToastStore.getState().toasts.map((t) => t.title)).toEqual(["“Rambla” → “Rambler” added to your words"]);
+    expect(isAuto(rambler() as WordEntry)).toBe(false);
+    newStretch("box", undefined, "and Rambler later", [{ heard: "Rambla", written: "Rambler", by: "rambler" }]);
+    lessonFor("box", "and Rambler later")();
+    expect(isAuto(rambler() as WordEntry)).toBe(true);
+    const last = useToastStore.getState().toasts.at(-1);
+    expect(last?.title).toBe("“Rambla” → “Rambler” from now on");
+    expect(String(last?.description)).toMatch(/^Rambler fixed it again and you sent it/);
+  });
+
+  test("put back by its mark or by typing, or edited into something else: that one teaches nothing", () => {
+    newStretch("box", undefined, fill, made());
+    markPutBack("box", "Rambler", "Rambla");
+    lessonFor("box", fill.replace("Rambler", "Rambla"))();
+    expect(words()).toEqual(["dispatch composer → DispatchComposer (Rambler)"]);
+    resetLedger();
+    newStretch("other", undefined, fill, made());
+    lessonFor("other", fill.replace("Rambler", "Rambla").replace("DispatchComposer", "SessionComposer"))();
+    expect(words()).toEqual(["dispatch composer → DispatchComposer (Rambler)"]);
+  });
+
+  test("with learning off, nothing", () => {
+    setLearning(false);
+    expect(newStretch("box", undefined, fill, made())).toBeNull();
+    lessonFor("box", fill)();
     expect(wordsNow().entries).toEqual([]);
   });
 });

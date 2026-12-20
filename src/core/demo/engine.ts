@@ -27,8 +27,25 @@ export interface DemoEngineOptions {
   browser?: DemoBrowserKnob;
   /** Microsoft sign-in with the Windows account in Settings → Browser (`?demo&signin=…`); read from the page URL when absent. */
   signIn?: DemoSignInKnob;
+  /** forge alone, or held connecting (`?demo&hosts=one|connecting`); read from the page URL when absent. */
+  hosts?: DemoHostsKnob;
   /** forge low on disk (`?demo&disk=low`); read from the page URL when absent. */
   disk?: DemoDiskKnob;
+}
+
+/**
+ * `?demo&hosts=one`: forge alone (studio-pc isn't added), so the Flock's host chip shows one host's name and latency.
+ * `hosts=connecting`: forge alone and held connecting, its last snapshot shown stale (the chip says "Connecting").
+ */
+export type DemoHostsKnob = "one" | "connecting" | null;
+
+function readHostsKnob(): DemoHostsKnob {
+  try {
+    const v = typeof location === "undefined" ? null : new URLSearchParams(location.search).get("hosts");
+    return v === "one" || v === "connecting" ? v : null;
+  } catch {
+    return null;
+  }
 }
 
 const SETTINGS_KEY = "tf.demo.settings";
@@ -160,7 +177,8 @@ export class DemoEngine {
     this.carried = this.tailnet?.carriesHosts ?? false;
     this.power = opts.mode === "backend" ? new DemoPower({ emit: (e) => this.emit(e) }) : null;
     if (opts.mode === "backend" && !opts.empty) {
-      for (const p of DEMO_PROFILES) this.addHost(p, p.id === "studio-pc" ? "studio" : "forge", opts.autoStart !== false);
+      const hosts = opts.hosts === undefined ? readHostsKnob() : opts.hosts;
+      for (const p of DEMO_PROFILES) if (!hosts || p.id === "forge") this.addHost(p, p.id === "studio-pc" ? "studio" : "forge", opts.autoStart !== false, hosts === "connecting");
       this.forwards.seed();
       this.recordings.seed();
       this.browser?.seed();
@@ -191,7 +209,7 @@ export class DemoEngine {
     return this.tailnet?.carriesHosts ? { ...status, appTailnet: true } : status;
   }
 
-  private addHost(profile: HostProfile, variant: HostVariant, start: boolean): DemoHost {
+  private addHost(profile: HostProfile, variant: HostVariant, start: boolean, connecting = false): DemoHost {
     const host = new DemoHost(
       {
         clock: this.clock,
@@ -202,6 +220,7 @@ export class DemoEngine {
         notificationsRead: (hostId, ids) => this.notes.remoteRead(hostId, ids),
         device: () => this.settings.deviceName,
         disk: this.opts.disk,
+        connecting,
       },
       profile,
       variant,

@@ -97,7 +97,8 @@ function Item({ n, index, onOpen }: { n: HostNotification; index: number; onOpen
         n.resolved && "opacity-70",
       )}
     >
-      <div className="flex items-start gap-1">
+      {/* a cluster: on touch screens Mark read's hit area stops halfway to the row's button, not inside it */}
+      <div className="flex touch-hit-cluster items-start gap-1">
         <button type="button" onClick={onOpen} className="flex min-w-0 flex-1 items-start gap-3 rounded-sm text-left focus-ring">
           <StatusOrb status={n.resolved ? "done" : KIND_STATUS[n.kind]} size={9} className="mt-1.5" label={n.resolved ? "resolved" : n.kind} />
           <div className="min-w-0 flex-1">
@@ -162,7 +163,7 @@ function Item({ n, index, onOpen }: { n: HostNotification; index: number; onOpen
 export function UpdatesActions({ className }: { className?: string }) {
   const { items, unread, markRead, clear } = useNotifications();
   return (
-    <div className={cn("flex gap-0.5", className)}>
+    <div className={cn("flex touch-hit-cluster gap-0.5", className)}>
       <IconButton label="Mark all read" size="sm" disabled={unread === 0} onClick={markRead}>
         <CheckCheck />
       </IconButton>
@@ -191,7 +192,7 @@ export function UpdatesList({ items, limit = UPDATES_LIMIT, onNavigate, classNam
             navigate({ name: "activity" });
             onNavigate?.();
           }}
-          className="rounded-xs text-xs font-bold text-accent-ink hover:text-ink focus-ring"
+          className="relative rounded-xs text-xs font-bold text-accent-ink hover:text-ink focus-ring touch-hit"
         >
           Everything so far is in {VIEWS.activity.label} →
         </button>
@@ -222,7 +223,7 @@ export function UpdatesList({ items, limit = UPDATES_LIMIT, onNavigate, classNam
             navigate({ name: "activity" });
             onNavigate?.();
           }}
-          className="mt-2 self-start rounded-xs px-1 text-xs font-bold text-accent-ink hover:text-ink focus-ring"
+          className="relative mt-2 self-start rounded-xs px-1 text-xs font-bold text-accent-ink hover:text-ink focus-ring touch-hit"
         >
           {more} more in {VIEWS.activity.label} →
         </button>

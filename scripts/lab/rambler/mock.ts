@@ -6,8 +6,10 @@
  *
  * Answers like a (very simple) Rambler model: the text between <transcript> and </transcript> of the
  * newest user message with fillers dropped and sentences capitalised, prefixed with `[<model>]` so the
- * lab sees which role answered. Each model sleeps `MOCK_DELAY_<MODEL>` ms first (defaults: lab-tiny
- * 150, lab-smol 400, lab-big 900, lab-thinker 300), standing in for model time.
+ * lab sees which role answered; the slips it knows ("Rambla", "tea of host") written as meant and
+ * listed after it in a `<fixes>` block, as the Rambler system prompt asks. Each model sleeps
+ * `MOCK_DELAY_<MODEL>` ms first (defaults: lab-tiny 150, lab-smol 400, lab-big 900, lab-thinker
+ * 300), standing in for model time.
  *
  * lab-thinker is a reasoning model at a high effort: before that answer it streams its reasoning, one
  * `delta.reasoning_content` chunk (the field omp's openai-completions client reads as thinking) every
@@ -59,16 +61,28 @@ function textOf(content: unknown): string {
 	return "";
 }
 
+/** Speech-recognition slips the mock fixes (heard, in lower case → meant). */
+const SLIPS: Record<string, string> = { rambla: "Rambler", "tea of host": "tf-hostd" };
+
 function ramble(prompt: string): string {
 	const said = /<transcript>\n([\s\S]*?)\n<\/transcript>/.exec(prompt)?.[1];
 	if (said === undefined) return "Lab task";
-	return said
+	let text = said
 		.replace(/\b(?:u+m+|u+h+|you know|basically|like)\b,?\s*/gi, "")
 		.replace(/\s+/g, " ")
 		.trim()
 		.split(/(?<=[.!?])\s+/)
 		.map(s => s.charAt(0).toUpperCase() + s.slice(1))
 		.join(" ");
+	const fixes: string[] = [];
+	for (const [heard, meant] of Object.entries(SLIPS)) {
+		const slip = new RegExp(`\\b${heard.replace(/ /g, "\\s+")}\\b`, "gi");
+		const as = said.match(slip)?.[0];
+		if (!as) continue;
+		text = text.replace(slip, meant);
+		fixes.push(`${as} → ${meant}`);
+	}
+	return fixes.length ? `${text}\n<fixes>\n${fixes.join("\n")}\n</fixes>` : text;
 }
 
 /** One SSE `chat.completion.chunk` of response `n`: a delta (with a finish reason), or (`delta` null) the usage chunk. */

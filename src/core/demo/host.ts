@@ -26,6 +26,7 @@ import type {
   PulseKind,
   SessionEvent,
   SessionRoleModels,
+  SessionSnapshot,
   SetupIssue,
   SetupStatus,
   Started,
@@ -155,6 +156,21 @@ function readDiskKnob(): DemoDiskKnob {
   }
 }
 
+/**
+ * `?demo&lag=N` (ms, up to 10 s): `session.open` and `session.history` answer after N ms instead of
+ * 40, as from a host over a slow link, and a session the app opened before shows the rows it had when
+ * the app closed it at once, the answer following, as the device's session cache does (tf-client
+ * `session_cache.rs`: the cached rows as a `reset`, then the host's). 0: off.
+ */
+function readLagKnob(): number {
+  try {
+    const v = typeof location === "undefined" ? null : new URLSearchParams(location.search).get("lag");
+    return v === null ? 0 : Math.max(0, Math.min(10_000, Math.floor(Number(v)) || 0));
+  } catch {
+    return 0;
+  }
+}
+
 /** What `pi.getCommands()` returns on the demo host: a prompt template, a skill, an extension command. */
 const DEMO_CUSTOM_COMMANDS: CommandInfo[] = [
   { name: "review", description: "Review the current diff for bugs and risky changes", source: "prompt" },
@@ -178,6 +194,8 @@ export interface HostEnv {
   device?(): string;
   /** Demo knob (`?demo&disk=low`); read from the page URL when absent. */
   disk?: DemoDiskKnob;
+  /** `?demo&hosts=connecting` (`./engine`): forge never gets through connecting; its last snapshot shows meanwhile. */
+  connecting?: boolean;
 }
 
 const OTHER_DEVICE = "Pixel 9";
@@ -233,6 +251,10 @@ export class DemoHost implements SimHost {
   private readonly sims = new Map<string, AgentSim>();
   private readonly wss = new Map<string, WsModel>();
   private readonly subscribed = new Set<string>();
+  /** `?demo&lag=N` (`readLagKnob`). */
+  private readonly lag = readLagKnob();
+  /** With `lag`: what the app held of each session when it closed it (the device's session cache). */
+  private readonly cachedSessions = new Map<string, SessionSnapshot>();
   private readonly terms = new Map<string, DemoTerm>();
   /** Each pane's PTY grid: set by the controlling terminal, followed by observers (like hostd). */
   private readonly paneGrids = new Map<string, { cols: number; rows: number }>();
@@ -1076,14 +1098,17 @@ export class DemoHost implements SimHost {
 
   start(): void {
     this.stopTick = this.env.clock.every(TICK, () => this.tick());
-    if (this.variant === "forge") this.connectSequence(false);
+    if (this.variant === "forge" && !this.env.connecting) this.connectSequence(false);
     else {
-      // Cached snapshot shown stale while the host is unreachable.
-      this.status = { phase: "offline", since: this.now(), attempt: 0, lastOnlineAt: this.now() - 3 * 3600_000, message: "studio-pc is offline (last seen 3h ago)" };
+      // Cached snapshot shown stale while the host is unreachable (forge held connecting: a minute after it went).
+      this.status =
+        this.variant === "forge"
+          ? { phase: "connecting", since: this.now(), attempt: 1, lastOnlineAt: this.now() - 60_000, message: `Connecting to ${this.info.hostname}…` }
+          : { phase: "offline", since: this.now(), attempt: 0, lastOnlineAt: this.now() - 3 * 3600_000, message: "studio-pc is offline (last seen 3h ago)" };
       this.env.emit({ type: "hostStatus", hostId: this.id, status: this.status });
       this.rev += 1;
       this.env.emit({ type: "hostSnapshot", hostId: this.id, rev: this.rev, state: this.hostState() });
-      this.schedule(9000, () => this.studioCycle());
+      if (this.variant === "studio") this.schedule(9000, () => this.studioCycle());
     }
   }
 
@@ -1409,9 +1434,18 @@ export class DemoHost implements SimHost {
     // session.open takes its snapshot (and subscribes) as it answers: an event in between would
     // reach the app before the session it belongs to, and be dropped there.
     const open = method === "session.open";
+    const cached = open && typeof p.agentId === "string" ? this.cachedSessions.get(p.agentId) : undefined;
+    if (cached) this.env.emit({ type: "session", hostId: this.id, agentId: p.agentId as string, ev: { k: "reset", snapshot: cached } });
     const out = open ? undefined : this.dispatch(method, p);
     // Small, realistic latency so spinners show briefly (creating a worktree takes a moment).
-    const latency = method === "worktree.create" ? 350 : method.startsWith("git.") || method.startsWith("gh.") || method.startsWith("glab.") ? 180 : 40;
+    const latency =
+      this.lag > 0 && (open || method === "session.history")
+        ? this.lag
+        : method === "worktree.create"
+          ? 350
+          : method.startsWith("git.") || method.startsWith("gh.") || method.startsWith("glab.")
+            ? 180
+            : 40;
     await new Promise<void>((resolve) => this.env.clock.after(latency, resolve));
     return open ? this.dispatch(method, p) : out;
   }
@@ -1594,7 +1628,11 @@ export class DemoHost implements SimHost {
         return sim.snapshot(typeof p.limit === "number" ? p.limit : 200);
       }
       case "session.close":
-        if (typeof p.agentId === "string") this.subscribed.delete(p.agentId);
+        if (typeof p.agentId === "string") {
+          this.subscribed.delete(p.agentId);
+          const sim = this.sims.get(p.agentId);
+          if (this.lag > 0 && sim?.agent.omp?.link === "live") this.cachedSessions.set(p.agentId, sim.snapshot(200));
+        }
         return {};
       case "session.history":
         return this.ompSim(p.agentId).history(this.str(p, "cursor"), typeof p.limit === "number" ? p.limit : 100);
@@ -2537,11 +2575,16 @@ export class DemoHost implements SimHost {
   /** forge's chats (`./chats`), in the Chats workspace: `lisbon` in Review and `postcodes`, which parking parks at seed. */
   private seedChats(chats: DemoChats): void {
     const now = this.now();
-    for (const { def, folder, steps } of chats.seed()) {
+    for (const { def, folder, steps, turn } of chats.seed()) {
       const at = this.chatTab(folder, def.id, def.id);
       const sim = this.addAgent(def, at.workspaceId, at.paneId);
       Object.assign(sim.agent, { chat: true, cwd: folder, tabId: at.tabId });
       sim.seed(steps, now - def.age * 1000, now - def.since * 1000);
+      // a chat in the middle of its turn (`?demo&chat=running`); a chat gets no injected dialogs
+      if (turn) {
+        sim.agent.stateSince = now - def.since * 1000;
+        sim.resume(turn, 0, true);
+      }
     }
   }
 

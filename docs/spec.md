@@ -83,7 +83,7 @@ Liveness per agent is computed from the herdr state, the time since the last omp
 | subagents live | orbiting swarm dots (count = live subagents) |
 | needs you | sunset glow + pulse, a gentle nudge animation every 20s, the card lifts in the Needs-you lane, global ambient bloom turns warm, taskbar/tray badge |
 | quiet while "working" (no events for over 90s) | amber "quiet for 2m" chip and a flatline heartbeat, so the user knows it might be stuck |
-| done (transition) | the card flies to Review via a shared layout animation, plus a burst-ring sparkle |
+| done (transition) | the card flies to Review, plus a burst-ring sparkle |
 | idle / done done | calm, desaturated, static |
 | stale (host disconnected) | desaturated, with a "last seen" timestamp and a shimmer when reconnecting |
 
@@ -207,6 +207,8 @@ Fire tasks at a repository like messages in a chat. Pick a host — or a host gr
 
 A message that is a slash command runs as one in its new agent instead of reaching the model as text: `/` opens the session composer's command palette (commands, argument hints and choices, the folder's skills, prompt templates and extension commands), narrowed to what makes sense for a brand-new agent; `/plan add a settings page` starts an agent in plan mode on that task, a skill or prompt template expands as in omp, and a command that needs a session's history, leaves the session or shows only in omp's terminal is not offered and says why. The agent is named after the task the command gives (or the command itself). Needs tf-hostd 0.9.1 on the host.
 
+A pasted list of tasks becomes the thread's task list (the composer's ⋯ → Task list, on any thread): bullets, numbers and Markdown checkboxes are read (ticked ones left out, sub-items and wrapped lines kept with their task, headings and a lead-in line left out). Work through it: click an item to put it in the task box (it counts as sent once that message goes out), send it at once as a task of its own, or delete it (Undo). Sent items stay ticked until cleared; the list is kept per thread on the device across restarts.
+
 ### AI assistance (P1)
 TeleFlock's AI provider is omp itself: `ai.complete` runs one `omp --mode json` completion on the host with the `tiny` model role (falling back to `smol`), without tools, session, extensions or title, and stops the process as soon as the answer is in. It names Dispatch worktrees, wizard branches and agents, fan-out runs and templates, suggests renames, and drafts commit messages and PR titles/descriptions. Results are marked ✨, always editable, cached for 10 minutes, and replaced by a name from the user's own words when AI naming is off (Settings), unavailable or slow. Prompts are never logged or stored.
 
@@ -271,7 +273,7 @@ A single-agent zen view: just the stream and the composer.
 - Status: running = animated purple→blue, needs-you = sunset `#ff7a18 → #ff3d77`, review = cyan `#22d3ee`, done = lime `#a3e635`, warn/quiet = amber. **These hues mean state and nothing else.** Host identity uses a muted palette that shares no hue with them (`HOST_COLORS`), always next to the host's name; meters stay neutral until they reach a warning level.
 - Vocabulary: one word per lane, state and action (`src/features/shell/vocab.ts`); terms that need explaining carry a dotted underline (`<Term>`, `glossary.ts`).
 - Type: Sora (display), Manrope (UI), JetBrains Mono (code).
-- Motion: springs everywhere; shared-layout card flights; pointer tilt with a specular highlight; Calm by default (only change and needs-you move), Lively on request; reduced-motion fallbacks that keep the meaning (static color plus text) without the motion.
+- Motion: springs everywhere; cards fly between lanes; pointer tilt with a specular highlight; Calm by default (only change and needs-you move), Lively on request; reduced-motion fallbacks that keep the meaning (static color plus text) without the motion.
 
 ## 8. Non-goals (v1)
 iOS/macOS/Linux packaging (the codebase stays portable). Editing files directly (the agent edits). Multi-user collaboration. Public-internet relays.

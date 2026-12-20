@@ -284,7 +284,7 @@ export function Kanban({ lanes, selectedKey }: { lanes: LaneKeys; selectedKey: s
 
   return (
     <DndContext sensors={sensors} onDragStart={onStart} onDragOver={onOver} onDragEnd={onEnd} onDragCancel={() => setDrag(null)}>
-      <FlightGroup id="board" arrangement={arrangementOf(view)}>
+      <FlightGroup arrangement={arrangementOf(view)}>
         {/* Bleeds into the board padding so a narrow window scrolls lanes edge to edge instead of clipping them short. */}
         <div className="-mx-4 grid min-h-0 flex-1 snap-x scroll-px-4 grid-cols-[repeat(4,minmax(216px,1fr))] gap-3 overflow-x-auto overscroll-x-contain px-4 short:-mx-3 short:scroll-px-3 short:px-3 [&>section]:snap-start">
           {LANES.map((meta) => (

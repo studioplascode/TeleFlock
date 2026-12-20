@@ -6,9 +6,7 @@ import { slugFromPrompt } from "@/features/workspace/shared/slug";
 import type { DispatchEntry } from "./store";
 import {
   busyBranches,
-  draftSent,
   editSuggestion,
-  forgetTaken,
   hostSuggests,
   lookedWords,
   placeKey,
@@ -19,12 +17,11 @@ import {
   suggestionRequests,
   suggestionsWentOut,
   suggestTesting,
-  takenIn,
-  takeSuggestion,
   tickSuggestion,
   underWay,
   useSuggest,
 } from "./suggest";
+import { draftSent, forgetTaken, takenIn, takeTask, useTaken } from "./taken";
 import { APPEAR_GRACE_MS } from "./thread";
 
 const realHost = core.host;
@@ -33,6 +30,7 @@ afterEach(() => {
   core.host = realHost;
   Date.now = realNow;
   suggestTesting.reset();
+  useTaken.setState({ drafts: {} });
 });
 
 const REPO = { forge: "github" as const, name: "acme/app", url: "https://github.com/acme/app" };
@@ -288,8 +286,8 @@ describe("suggest work", () => {
   test("a suggestion put in the composer goes out with its draft: its issue too, before the reference resolves", () => {
     const issue = { id: "#146", number: 146, title: "Settings search", url: "https://github.com/acme/app/issues/146", repo: "acme/app", via: { hostId: "h1", cwd: "/src/app" } };
     const task = "Work on issue #146: it is labelled for agents to take on. Its text and comments, quoted below, describe the problem.";
-    takeSuggestion("draft", { id: "issue:146", listKey: placeKey(PLACE), thread: THREAD, task, issue });
-    expect(takenIn("draft", task)).toEqual({ suggestion: expect.objectContaining({ id: "issue:146" }), issue });
+    takeTask("draft", { kind: "suggestion", id: "issue:146", listKey: placeKey(PLACE), thread: THREAD, task, issue });
+    expect(takenIn("draft", task)).toEqual({ taken: expect.objectContaining({ id: "issue:146" }), issue });
     expect(takenIn("draft", `${task}\nAlso keep the old matcher.`).issue).toEqual(issue);
     // The text no longer names it: neither goes.
     expect(takenIn("draft", "Fix the settings search ranking.")).toEqual({});
@@ -302,9 +300,9 @@ describe("suggest work", () => {
     expect(takenIn("draft", task)).toEqual({});
     // A TODO task counts while its first line stands.
     const todo = "`retry.rs`: resolve its FIXME and TODO comments, quoted below.\n\n<todo-comments>…</todo-comments>";
-    takeSuggestion("draft", { id: "todo:retry.rs", listKey: placeKey(PLACE), thread: THREAD, task: todo });
-    expect(takenIn("draft", `${todo}\nAnd add a test.`).suggestion?.id).toBe("todo:retry.rs");
-    expect(takenIn("draft", "`retry.rs`: only the FIXME.").suggestion).toBeUndefined();
+    takeTask("draft", { kind: "suggestion", id: "todo:retry.rs", listKey: placeKey(PLACE), thread: THREAD, task: todo });
+    expect(takenIn("draft", `${todo}\nAnd add a test.`).taken?.id).toBe("todo:retry.rs");
+    expect(takenIn("draft", "`retry.rs`: only the FIXME.").taken).toBeUndefined();
   });
 
   test("what went out is gone from its list and left out of the thread's scans while under way", async () => {
@@ -316,8 +314,8 @@ describe("suggest work", () => {
     tickSuggestion(placeKey(PLACE), "issue:1");
     tickSuggestion(placeKey(PLACE), "pull:2");
     // Its task put in the composer and sent.
-    takeSuggestion("draft", { id: "todo:a", listKey: placeKey(PLACE), thread: THREAD, task: "Drafted task todo:a" });
-    draftSent("draft", takenIn("draft", "Drafted task todo:a").suggestion, "e1");
+    takeTask("draft", { kind: "suggestion", id: "todo:a", listKey: placeKey(PLACE), thread: THREAD, task: "Drafted task todo:a" });
+    draftSent("draft", takenIn("draft", "Drafted task todo:a").taken, "e1");
     expect(shownIds()).toEqual(["issue:1", "pull:2"]);
     // A batch: one sent, one refused stays ticked.
     suggestionsWentOut(placeKey(PLACE), THREAD, [{ id: "issue:1", entry: "e2" }]);

@@ -105,6 +105,25 @@ describe("when a word replaces automatically", () => {
     expect(replace(addPair([], "TODO", "to do", 3), "a lot to do").text).toBe("a lot TODO");
   });
 
+  test("Rambler's fixes are marked as its own until the person's correction or a save teaches it too, and never overrule a keep", () => {
+    const taught = learnPair([], "Rambla", "Rambler", 1, "rambler");
+    expect(taught).toMatchObject({ added: true, promoted: false });
+    expect(taught.entries).toEqual([word("Rambler", "Rambla", { rambler: true, learned: 1, at: 1 })]);
+    // Taught again by Rambler: still its own, and sure now.
+    const again = learnPair(taught.entries, "Rambla", "Rambler", 2, "rambler");
+    expect(again).toMatchObject({ added: false, promoted: true });
+    expect(again.entries[0]).toMatchObject({ rambler: true, learned: 2 });
+    // The person's own correction makes it theirs; so does saving it by hand.
+    expect(learnPair(taught.entries, "Rambla", "Rambler", 3).entries[0]).not.toHaveProperty("rambler");
+    expect(addPair(taught.entries, "Rambler", "Rambla", 3)[0]).toEqual(word("Rambler", "Rambla", { manual: true, learned: 1, at: 3 }));
+    // A word of theirs Rambler teaches again stays theirs.
+    expect(learnPair(learnPair([], "Rambla", "Rambler", 1).entries, "Rambla", "Rambler", 2, "rambler").entries[0]).not.toHaveProperty("rambler");
+    // Against a keep it teaches nothing and the keep stays; the person's own correction still wins over it.
+    const kept = keepPair([], "Rambla", "Rambler", 1);
+    expect(learnPair(kept, "Rambla", "Rambler", 2, "rambler")).toEqual({ entries: kept, promoted: false, added: false });
+    expect(learnPair(kept, "Rambla", "Rambler", 2).entries.map((e) => e.kind)).toEqual(["word"]);
+  });
+
   test("putting a replacement back weakens it, then drops it; a hand-added word only stops replacing until saved again", () => {
     let e = learnPair(learnPair([], "Rambla", "Rambler", 1).entries, "Rambla", "Rambler", 2).entries;
     e = weakenPair(e, "Rambla", "Rambler");
@@ -221,6 +240,23 @@ describe("on this device", () => {
     );
     expect(mixed.learn).toBe(false);
     expect(mixed.entries).toEqual([word("Rambler", "Rambla", { learned: 2, used: 3, at: 5 }), word("Multi line", "x y", { manual: true, at: 0 })]);
+    // Rambler's mark is read back, only as `true` and only on a learned word.
+    const marks = parseWords(
+      JSON.stringify({
+        v: 1,
+        entries: [
+          { kind: "word", written: "Rambler", heard: "Rambla", rambler: true, learned: 1, at: 1 },
+          { kind: "word", written: "TeleFlock", heard: "tele flock", rambler: "yes", learned: 1, at: 2 },
+          { kind: "word", written: "tf-hostd", heard: "tea of host", rambler: true, manual: true, at: 3 },
+        ],
+      }),
+    );
+    expect(marks.entries).toEqual([
+      word("Rambler", "Rambla", { rambler: true, learned: 1, at: 1 }),
+      word("TeleFlock", "tele flock", { learned: 1, at: 2 }),
+      word("tf-hostd", "tea of host", { manual: true, at: 3 }),
+    ]);
+    expect(parseWords(serializeWords(marks))).toEqual(marks);
 
     use();
     stored.set("tf.dictation.words", "{corrupt");
@@ -245,12 +281,16 @@ describe("on this device", () => {
     use();
     saveWord("Rambler", "Rambla");
     setLearning(false);
-    expect(learnCorrections([{ heard: "tea of host", written: "tf-hostd" }])).toEqual([]);
+    expect(learnCorrections([{ heard: "tea of host", written: "tf-hostd", by: "rambler" }])).toEqual({ promoted: [], added: [] });
     expect(wordsNow().entries).toHaveLength(1);
     expect(replaceWords("ask Rambla").text).toBe("ask Rambler");
     setLearning(true);
-    learnCorrections([{ heard: "tea of host", written: "tf-hostd" }]);
-    expect(learnCorrections([{ heard: "tea of host", written: "tf-hostd" }])).toEqual([{ heard: "tea of host", written: "tf-hostd" }]);
+    // Rambler's new words are reported (the person's are not), and so is what replaces from now on.
+    expect(learnCorrections([{ heard: "tea of host", written: "tf-hostd", by: "rambler" }, { heard: "Komet", written: "Commit" }])).toEqual({
+      promoted: [],
+      added: [{ heard: "tea of host", written: "tf-hostd", by: "rambler" }],
+    });
+    expect(learnCorrections([{ heard: "tea of host", written: "tf-hostd" }])).toEqual({ promoted: [{ heard: "tea of host", written: "tf-hostd" }], added: [] });
     expect(replaceWords("restart tea of host").text).toBe("restart tf-hostd");
   });
 });

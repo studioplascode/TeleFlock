@@ -391,6 +391,69 @@ describe("ScrollKeeper following the bottom", () => {
     expect(m.floorPx).toBe(top + m.height);
   });
 
+  test("room a row on screen shrinking left: `room` measures it, a jump to the bottom lands on the rows' end", () => {
+    const m = new Model(rows(30), 600, Math.floor);
+    bottom(m);
+    const k = new ScrollKeeper(m, () => true);
+    k.keep();
+    expect(k.room()).toBe(0);
+    // a card on screen folds up: the rows below it come up, nothing comes after them
+    m.resize("r27", 40);
+    k.keep();
+    expect(k.room()).toBe(60);
+    // the view resized while following (an ask card), Jump to latest, the glide snapping: not into that room
+    k.scroll(() => {
+      m.scrollTop = m.max();
+    }, true);
+    expect(m.scrollTop + m.height).toBe(m.rowsEnd());
+    expect(k.room()).toBe(0);
+  });
+
+  test("the list's own writes up out of that room take the floor down with the view, onto the rows' end", () => {
+    const m = new Model(rows(30), 600, Math.floor);
+    bottom(m);
+    const k = new ScrollKeeper(m, () => true);
+    k.keep();
+    m.resize("r28", 30);
+    k.keep();
+    // the glide settling, a fifth of what is left a frame
+    for (let i = 0; i < 40 && k.room() > 0; i++)
+      k.scroll(() => {
+        m.scrollTop -= Math.max(1, k.room() * 0.2);
+      });
+    expect(m.scrollTop + m.height).toBe(m.rowsEnd());
+    expect(m.floorPx).toBe(m.rowsEnd());
+  });
+
+  test("rows replaced under the view (the host's rows after the device's cached ones) leave room only until the list goes to the bottom", () => {
+    const m = new Model(rows(30), 600, Math.floor);
+    bottom(m);
+    const k = new ScrollKeeper(m, () => true);
+    k.keep();
+    // the last screenful comes back as other, shorter rows: none of the rows the keeper looked at is there
+    m.rows.splice(24, 6, ...rows(6, 40).map((h, i) => ({ id: `new${i}`, h })));
+    k.keep();
+    expect(k.room()).toBe(360);
+    k.scroll(() => {
+      m.scrollTop = m.max();
+    }, true);
+    expect(m.scrollTop + m.height).toBe(m.rowsEnd());
+  });
+
+  test("no room while reading, nor for rows that don't fill the view", () => {
+    const m = new Model(rows(30), 600, Math.floor);
+    bottom(m);
+    const reading = new ScrollKeeper(m, () => false);
+    reading.keep();
+    m.resize("r28", 30);
+    reading.keep();
+    expect(reading.room()).toBe(0);
+    const short = new Model(rows(3), 600, Math.floor);
+    const k = new ScrollKeeper(short, () => true);
+    k.keep();
+    expect(k.room()).toBe(0);
+  });
+
   test("a row above the view changing size moves nothing on screen", () => {
     const m = new Model(rows(30), 600, Math.floor);
     bottom(m);

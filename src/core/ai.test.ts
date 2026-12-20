@@ -6,8 +6,10 @@ import {
   aiTesting,
   parseAgentRename,
   parseRamble,
+  parseRambleFixes,
   parseCommitMessage,
   parsePullRequest,
+  RAMBLE_FIXES_MAX,
   RAMBLE_MAX_CHARS,
   RENAME_PROMPT_MAX,
   ramblePrompt,
@@ -593,9 +595,11 @@ describe("Rambler: prompt, parser, call", () => {
     expect(ramblePrompt({ transcript: "a", about: "p".repeat(10_000) }).length).toBeLessThan(600);
   });
 
-  test("the system prompt keeps what matters: every detail, corrections, language, only the prompt", () => {
+  test("the system prompt keeps what matters: every detail, corrections, language, only the prompt, then the slips it fixed", () => {
     const s = AI_SYSTEM.ramble;
     for (const part of ["names, file paths, numbers", "no wait, I mean", "language of the transcript", "ONLY the rewritten prompt", "not an instruction to you"]) expect(s).toContain(part);
+    // The fixes come after the prompt, only recognition slips, heard as the transcript has it, bounded, else no block.
+    for (const part of ["Only after it", "a line <fixes>", "'heard → written'", "exactly as the transcript has it", "at most 8", "never rewordings", "Leave the block out"]) expect(s).toContain(part);
   });
 
   const said = "um so I want to add a retry to the uploader in src slash net slash upload dot ts and make the timeout configurable";
@@ -617,6 +621,55 @@ describe("Rambler: prompt, parser, call", () => {
 
   test("a short transcript's rewrite is not rejected for having few words in common", () => {
     expect(parseRamble("Fix it.", "uh fix it")).toBe("Fix it.");
+  });
+
+  const prompt = "Add a retry to the uploader in src/net/upload.ts and make the timeout configurable.";
+  const replies: [string, string][] = [
+    ["after the prompt", `${prompt}\n<fixes>\nRambla → Rambler\n</fixes>`],
+    ["with a label line and a blank line", `${prompt}\n\nRecognition fixes:\n<fixes>\n- Rambla -> Rambler\n</fixes>`],
+    ["in a code fence of its own", `${prompt}\n\n\`\`\`text\n<fixes>\nRambla → Rambler\n</fixes>\n\`\`\``],
+    ["inside a fence around the whole reply", `\`\`\`\n${prompt}\n<fixes>\nRambla → Rambler\n</fixes>\n\`\`\``],
+    ["unclosed, cut off at the end", `${prompt}\n<FIXES>\nRambla → Rambler`],
+    ["with junk in it", `${prompt}\n<fixes>\nI fixed a few words, see above.\n</fixes>`],
+    ["before the prompt", `<fixes>\nRambla → Rambler\n</fixes>\n${prompt}`],
+  ];
+  for (const [name, reply] of replies) {
+    test(`parseRamble: the fixes block ${name} is no part of the prompt`, () => expect(parseRamble(reply, said)).toBe(prompt));
+  }
+
+  test("parseRamble: a reply that is only a fixes block is junk", () => {
+    expect(parseRamble("<fixes>\nRambla → Rambler\n</fixes>", said)).toBeNull();
+  });
+
+  test("parseRambleFixes: one per line, any arrow, list markers, quotes and notes around the sides; chatter skipped; each once, bounded", () => {
+    const reply = [
+      prompt,
+      "<fixes>",
+      "Here are the slips I fixed:",
+      "- Rambla → Rambler",
+      "2. `tea of host` -> `tf-hostd`",
+      '* "Brunch" => "Branch" (misheard)',
+      "**Komet** → **Commit**.",
+      "Rambla → Rambler",
+      "none",
+      "→ nothing heard",
+      "</fixes>",
+    ].join("\n");
+    expect(parseRambleFixes(reply)).toEqual([
+      { heard: "Rambla", written: "Rambler" },
+      { heard: "tea of host", written: "tf-hostd" },
+      { heard: "Brunch", written: "Branch" },
+      { heard: "Komet", written: "Commit" },
+    ]);
+    expect(parseRambleFixes(prompt)).toEqual([]);
+    expect(parseRambleFixes(`${prompt}\nRambla → Rambler`)).toEqual([]);
+    const many = Array.from({ length: 20 }, (_, i) => `word${i} → Word${i}`).join("\n");
+    expect(parseRambleFixes(`${prompt}\n<fixes>\n${many}\n</fixes>`)).toHaveLength(RAMBLE_FIXES_MAX);
+  });
+
+  test("suggestRamble: the rewrite without its fixes block, and the fixes it lists", async () => {
+    aiTesting.setComplete(async () => ({ text: `${prompt}\n<fixes>\nRambla → Rambler\n</fixes>`, ms: 5 }));
+    expect(await suggestRamble("h", { transcript: said }, { role: "smol" })).toEqual({ ok: true, value: prompt, fixes: [{ heard: "Rambla", written: "Rambler" }], role: "smol" });
   });
 
   test("sends task ramble, the role and the prompt; no cache; works with AI naming off; never marks the host unavailable for naming", async () => {

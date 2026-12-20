@@ -31,7 +31,7 @@ function markAt(mirror: HTMLDivElement | null, x: number, y: number): number | n
   return null;
 }
 
-/** What resting the pointer on a mark says (`learning`: Settings' "Learn from my corrections"). */
+/** What resting the pointer on a mark says (`learning`: Settings' "Learn from corrections"). */
 function markTitle(m: Replacement, learning: boolean): string {
   if (m.yours) return `Heard “${m.said}”: written as in your words. Click to put it back`;
   return learning ? `Heard “${m.said}”. Click to put it back: Rambler keeps it as said next time` : `Heard “${m.said}”. Click to put it back`;

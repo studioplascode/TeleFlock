@@ -1,4 +1,4 @@
-import { type Correction, fold, HEARD_MAX, WRITTEN_MAX } from "./dictionary";
+import { cleanSide, type Correction, fold, HEARD_MAX, WRITTEN_MAX } from "./dictionary";
 import { commonWordsOnly, isCommonWord } from "./dictionaryCommon";
 import { distance, SPOKEN_SEPARATORS, squash, type WordSpan, wordSpans } from "./replacements";
 import { identifiers, spokenWords } from "./vocabulary";
@@ -10,7 +10,8 @@ import { identifiers, spokenWords } from "./vocabulary";
  * both have words in common around a difference, what the stretch had there (heard) and what was sent instead
  * (written) is a candidate; at the stretch's ends the sent words next to the last common one are tried. A candidate
  * is learned only when it looks like a mishearing, not a rewording (`judge`), and never when it puts back a
- * replacement the app made (that counts against the replacement instead).
+ * replacement the app made (that counts against the replacement instead). A replacement of Rambler's the sent text
+ * still has as written, where the alignment puts it, teaches by the same judgement (`ramblerTeaches`).
  */
 
 /** A replacement the app made in a dictated stretch: by the person's words (`./dictionary`) or by Rambler. */
@@ -29,6 +30,8 @@ export interface Lesson<M extends MadeIn = MadeIn> {
   learn: Correction[];
   /** Replacements the person put back to what was heard. */
   reverted: M[];
+  /** Rambler's replacements the sent text still has as written, at the place the stretch had them (none of `reverted`). */
+  stayed: M[];
 }
 
 /** The flock's words, for judging what is a term: as written (files also by their name), and the parts of names (`Rambler` of `RamblerFix`). */
@@ -153,6 +156,20 @@ export function judge(heard: string, written: string, terms: Terms, strict = fal
   const rel = apart(heard, written);
   if (hw.length > WRITTEN_MAX.words && rel > 1 / 3) return null;
   return (!term ? rel <= 0.4 : strict ? rel < 1 / 2 : rel <= 2 / 3) ? rel : null;
+}
+
+/**
+ * Whether one of Rambler's replacements (a slip it says it fixed, or a vocabulary term it wrote for other words) may
+ * teach Your words: both sides within the dictionary's bounds, other words than were heard (a change of case alone is
+ * Rambler's style, not a slip), no file reference with a path (`@src/x.ts`, `src/x.ts`: the repository's own, which
+ * its vocabulary brings back there, and wrong in every other one), and a mishearing by the `judge` the person's
+ * corrections get.
+ */
+export function ramblerTeaches(heard: string, written: string, terms: Terms): boolean {
+  const h = cleanSide(heard, HEARD_MAX);
+  const w = cleanSide(written, WRITTEN_MAX);
+  if (!h || !w || fold(h) === fold(w) || w.startsWith("@") || /[/\\]/.test(w)) return false;
+  return judge(h, w, terms) !== null;
 }
 
 // ───────────────────────────── alignment ─────────────────────────────
@@ -285,6 +302,7 @@ const RUN_MAX = 6;
 export function lessonOf<M extends MadeIn>(ds: readonly Dictated<M>[], sent: string, terms: Terms): Lesson<M> {
   const learn = new Map<string, Correction>();
   const reverted = new Set<M>();
+  const stayed = new Set<M>();
   const b = tokens(sent.slice(0, SENT_CHARS_MAX)).slice(0, SENT_WORDS_MAX);
   // Words as ids, and where each word the sent text has only once is (-1: more than once).
   const ids = new Map<string, number>();
@@ -302,6 +320,8 @@ export function lessonOf<M extends MadeIn>(ds: readonly Dictated<M>[], sent: str
   for (const d of b.length ? ds : []) {
     const a = tokens(d.text);
     const ai = Int32Array.from(a, idOf);
+    // Rambler's replacements, each as the words of what it wrote.
+    const rambler = d.made.flatMap((m) => (m.by === "rambler" ? [{ m, words: wordSpans(m.written).map((w) => w.text) }] : [])).filter((x) => x.words.length > 0);
     for (let c = 0; c < a.length; c += CHUNK - OVERLAP) {
       const part = ai.subarray(c, c + CHUNK);
       const last = c + CHUNK >= a.length;
@@ -322,11 +342,25 @@ export function lessonOf<M extends MadeIn>(ds: readonly Dictated<M>[], sent: str
           if ("made" in f) reverted.add(f.made);
           else learn.set(`${fold(f.heard)}\u0001${f.written}`, f);
         }
+        if (pairs) for (const m of stayedAt(rambler, a, b, pairs, c)) stayed.add(m);
       }
       if (last) break;
     }
   }
-  return { learn: [...learn.values()], reverted: [...reverted] };
+  return { learn: [...learn.values()], reverted: [...reverted], stayed: [...stayed].filter((m) => !reverted.has(m)) };
+}
+
+/**
+ * Of Rambler's replacements in a stretch `a` (as the words each wrote), those whose words the sent text `b` has as
+ * written, one after another, where the alignment of the piece at `c` (`pairs`) puts the stretch's own.
+ */
+function stayedAt<M>(rambler: readonly { m: M; words: readonly string[] }[], a: readonly Tok[], b: readonly Tok[], pairs: readonly [number, number][], c: number): M[] {
+  if (!rambler.length) return [];
+  const to = new Map<number, number>();
+  for (const [i, j] of pairs) to.set(i + c, j);
+  return rambler.flatMap(({ m, words }) =>
+    pairs.some(([i, j]) => words.every((w, k) => a[i + c + k]?.text === w && to.get(i + c + k) === j + k && b[j + k]?.text === w)) ? [m] : [],
+  );
 }
 
 interface Run {

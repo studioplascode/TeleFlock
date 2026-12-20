@@ -220,17 +220,18 @@ const IDLE_END_MS = 60_000;
 /**
  * What a demo microphone "hears": a ramble, as utterances. It names the demo worktree's file and component as said
  * ("draft slots dot ts", "dispatch composer"): Rambler writes them as the agent's vocabulary has them (`./vocabulary`).
+ * And it mishears Rambler as "Rambla", which the demo Rambler fixes and reports (`./ai`).
  */
 export const DEMO_SPEECH: Record<"en" | "de", string[]> = {
   en: [
     "So um the composer should keep the draft when I switch agents",
     "and uh also keep the drafts in draft slots dot ts",
-    "oh and write a test for the session no wait I mean dispatch composer",
+    "oh and write a test for the session no wait I mean dispatch composer with Rambla on",
   ],
   de: [
     "Also der Composer soll den Entwurf behalten wenn ich den Agenten wechsle",
     "und äh leg die Entwürfe in draft slots punkt ts ab",
-    "und schreib bitte auch einen Test für den Dispatch Composer",
+    "und schreib bitte auch einen Test für den Dispatch Composer mit Rambla",
   ],
 };
 

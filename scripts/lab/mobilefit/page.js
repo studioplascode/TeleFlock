@@ -720,6 +720,53 @@
     return alphaOf(c.backgroundColor) > 0.04 || (c.backgroundImage && c.backgroundImage !== "none") || (c.boxShadow && c.boxShadow !== "none" && /inset/.test(c.boxShadow)) || parseFloat(c.borderTopWidth) > 0.4;
   }
 
+  /** A box that draws itself: a background, a border on any side, a shadow (a chip's tint, a pill's glass, a card's edge). */
+  function paints(c) {
+    if (alphaOf(c.backgroundColor) > 0.04 || (c.backgroundImage && c.backgroundImage !== "none") || (c.boxShadow && c.boxShadow !== "none")) return true;
+    return ["Top", "Right", "Bottom", "Left"].some((s) => parseFloat(c[`border${s}Width`]) > 0.4 && c[`border${s}Style`] !== "none" && alphaOf(c[`border${s}Color`]) > 0.04);
+  }
+
+  /**
+   * The painted box `el`'s content is drawn in: the nearest box that draws itself or is a control, from `el` itself (its
+   * text) or from its parent (its own box). null where an out-of-flow box comes first (absolute or fixed: set where it
+   * is on purpose, as a badge or a popover is) or none does.
+   */
+  function paintedOwner(el, self) {
+    for (let a = self ? el : el.parentElement; a && a !== document.body; a = a.parentElement) {
+      const c = css(a);
+      if (c.display === "contents") continue;
+      if (paints(c) || a.matches(INTERACTIVE)) return a;
+      if (c.position === "absolute" || c.position === "fixed") return null;
+    }
+    return null;
+  }
+
+  /**
+   * How far a text's glyphs sit inside its line box (Range rects are the font's whole ascent and descent: a box
+   * with tight leading holds them, not the glyphs' empty room above): the font's box less the ink's, at the top and
+   * the bottom, for this text's characters.
+   */
+  function inkInset(el, text) {
+    const ctx = (inkInset.ctx ??= document.createElement("canvas").getContext("2d"));
+    const c = css(el);
+    ctx.font = `${c.fontStyle} ${c.fontWeight} ${c.fontSize} ${c.fontFamily}`;
+    const m = ctx.measureText(text);
+    return { top: Math.max(0, m.fontBoundingBoxAscent - m.actualBoundingBoxAscent), bottom: Math.max(0, m.fontBoundingBoxDescent - m.actualBoundingBoxDescent) };
+  }
+
+  /**
+   * The stratum `el` is drawn in: its nearest out-of-flow ancestor (absolute, fixed or sticky: a bar the page scrolls
+   * under, a badge, a popup, a virtual list's row), else the flow (null). Things in different strata lie on each other
+   * on purpose; the floating checks above see to those.
+   */
+  function stratum(el) {
+    for (let a = el; a && a !== document.body; a = a.parentElement) {
+      const p = css(a).position;
+      if (p === "absolute" || p === "fixed" || p === "sticky") return a;
+    }
+    return null;
+  }
+
   /**
    * What floats over the content on purpose. The transcript's jump pills and message steppers, over the
    * log's bottom edge while it is scrolled up: they may lie on text given a backdrop that keeps them
@@ -1100,8 +1147,8 @@
     return out;
   }
 
-  /** What doesn't fit. `desktop`: a mouse points, so no tap-target sizes. */
-  function detect({ desktop = false } = {}) {
+  /** What doesn't fit. `desktop`: a mouse points, so no tap-target sizes. `board`: the board's cards and sections too. */
+  function detect({ desktop = false, board = false } = {}) {
     csCache.clear();
     const vw = window.innerWidth;
     const vh = window.innerHeight;
@@ -1359,6 +1406,140 @@
         const x = exemption("control-overlap", a, b) ?? exemption("control-overlap", b, a);
         if (x) excuse(x, "control-overlap", a.el, b.el);
         else add("control-overlap", a.el, a.r, `overlaps ${last(b.el)} "${snippet(b.el).slice(0, 30)}" by ${Math.round(ix)}×${Math.round(iy)}px`, { other: R(b.r) });
+      }
+    }
+
+    // what each text draws (its glyphs' boxes, each line's) where it shows, for the painted-box and overlap checks:
+    // every text node, drawn in a colour or by a background clipped to it (gradient text)
+    const inks = [];
+    const clipCache = new Map();
+    for (const root of roots) {
+      const walk = document.createTreeWalker(root, NodeFilter.SHOW_TEXT);
+      for (let t = walk.nextNode(); t; t = walk.nextNode()) {
+        const data = t.data.trim();
+        const el = t.parentElement;
+        if (!data || !el || el.closest("svg, script, style, textarea, .xterm, canvas, [data-mf-ignore]") || hiddenByAncestors(el)) continue;
+        const c = css(el);
+        if (alphaOf(c.webkitTextFillColor || c.color) <= 0.04 && !/text/.test(c.backgroundClip || c.webkitBackgroundClip || "")) continue;
+        const range = document.createRange();
+        range.selectNodeContents(t);
+        const rects = [...range.getClientRects()].filter((r) => r.width > 0.5 && r.height > 0.5);
+        if (rects.length === 0) continue;
+        const ink = inkInset(el, data);
+        if (!clipCache.has(el)) {
+          // a box that truncates or clamps its own text cuts it too (a Range's rects are the whole text's)
+          const own = !c.display.startsWith("inline") || /^inline-(block|flex|grid)$/.test(c.display) ? { el, c, x: clipsX(c), y: clipsY(c), sx: scrollsX(c), sy: scrollsY(c) } : null;
+          clipCache.set(el, own && (own.x || own.y) ? [own, ...clippers(el)] : clippers(el));
+        }
+        for (const r of rects) {
+          const v = visiblePart({ left: r.left, right: r.right, top: r.top + ink.top, bottom: Math.max(r.top + ink.top + 1, r.bottom - ink.bottom) }, clipCache.get(el));
+          if (v && intersects(v, screen)) inks.push({ el, v, text: data });
+        }
+      }
+    }
+
+    // text drawn outside the painted box it is in (a chip's word past its pill, an inline-flex chip's too), once per element
+    const spilled = new Set();
+    for (const t of inks) {
+      if (spilled.has(t.el)) continue;
+      const owner = paintedOwner(t.el, true);
+      if (!owner) continue;
+      const ob = owner.getBoundingClientRect();
+      const out = Math.max(ob.left - t.v.left, t.v.right - ob.right, ob.top - t.v.top, t.v.bottom - ob.bottom);
+      if (out <= 1.5) continue;
+      spilled.add(t.el);
+      add("outside-box", t.el, t.v, `text "${t.text.slice(0, 30)}" drawn ${Math.round(out)}px outside ${last(owner)}, the box it is in`, { clip: R(ob) });
+    }
+    // a box drawn outside the painted box it is in (an icon past its pill, a chip past its card): what draws itself in
+    // the flow (an out-of-flow box is set where it is on purpose: a badge, a popover)
+    for (const el of all) {
+      const svg = el instanceof SVGSVGElement;
+      if ((el instanceof SVGElement && !svg) || (svg && el.parentElement?.closest("svg"))) continue;
+      const c = css(el);
+      if (c.position === "absolute" || c.position === "fixed" || c.display === "contents") continue;
+      if (!svg && !/^(IMG|CANVAS|VIDEO)$/.test(el.tagName) && !paints(c)) continue;
+      if (el.closest(".xterm, [data-mf-ignore]") || hiddenByAncestors(el)) continue;
+      const v = visiblePart(el.getBoundingClientRect(), clippers(el));
+      if (!v || !intersects(v, screen)) continue;
+      const owner = paintedOwner(el, false);
+      if (!owner) continue;
+      const ob = owner.getBoundingClientRect();
+      const out = Math.max(ob.left - v.left, v.right - ob.right, ob.top - v.top, v.bottom - ob.bottom);
+      if (out > 1.5) add("outside-box", el, v, `its box drawn ${Math.round(out)}px outside ${last(owner)}, the box it is in`, { clip: R(ob) });
+    }
+
+    // text drawn over other text, or over a control it isn't part of, in one layer and stratum (`stratum`: in different
+    // ones they lie on each other on purpose: a bar over what scrolls under it, a popup), unless an exemption lets it through
+    const strata = new Map();
+    const stratumOf = (el) => {
+      if (!strata.has(el)) strata.set(el, stratum(el));
+      return strata.get(el);
+    };
+    const apart = (a, b) => a === b || a.contains(b) || b.contains(a) || layerOf(a) !== layerOf(b) || stratumOf(a) !== stratumOf(b);
+    const meet = (a, b) => {
+      const ix = Math.min(a.right, b.right) - Math.max(a.left, b.left);
+      const iy = Math.min(a.bottom, b.bottom) - Math.max(a.top, b.top);
+      return ix > 1.5 && iy > 1.5 ? { ix, iy } : null;
+    };
+    const byTop = [...inks].sort((a, b) => a.v.top - b.v.top);
+    for (let i = 0; i < byTop.length; i++) {
+      const a = byTop[i];
+      for (let j = i + 1; j < byTop.length && byTop[j].v.top < a.v.bottom; j++) {
+        const b = byTop[j];
+        const hit = meet(a.v, b.v);
+        if (!hit || apart(a.el, b.el)) continue;
+        const x = exemption("text-overlap", { el: a.el, r: a.v }, { el: b.el, r: b.v });
+        if (x) excuse(x, "text-overlap", a.el, b.el);
+        else add("text-overlap", a.el, a.v, `text "${a.text.slice(0, 30)}" drawn over the text "${b.text.slice(0, 30)}" (${Math.round(hit.ix)}×${Math.round(hit.iy)}px)`, { other: R(b.v) });
+      }
+    }
+    for (const ctl of live) {
+      // a link in a sentence is its line boxes, not the rectangle around them
+      const d = css(ctl.el).display;
+      const boxes = d === "inline" ? [...ctl.el.getClientRects()] : [ctl.v];
+      for (const t of inks) {
+        const hit = boxes.reduce((found, b) => found ?? meet(t.v, b), null);
+        if (!hit || apart(t.el, ctl.el)) continue;
+        const x = exemption("text-overlap", { el: t.el, r: t.v }, { el: ctl.el, r: ctl.r });
+        if (x) excuse(x, "text-overlap", t.el, ctl.el);
+        else add("text-overlap", t.el, t.v, `text "${t.text.slice(0, 30)}" drawn over ${last(ctl.el)} "${snippet(ctl.el).slice(0, 30)}", a control it isn't part of (${Math.round(hit.ix)}×${Math.round(hit.iy)}px)`, { other: R(ctl.r) });
+      }
+    }
+
+    // the board: each card (a Flock row, a Kanban card) drawn inside its own section, no two sections on each other
+    if (board) {
+      const bySection = new Map();
+      for (const card of document.querySelectorAll('[data-agent-key], [data-morph="surface"][data-morph-key]')) {
+        const s = card.closest("section");
+        if (!s || hiddenByAncestors(card)) continue;
+        if (!bySection.has(s)) bySection.set(s, []);
+        bySection.get(s).push(card);
+      }
+      for (const [s, cards] of bySection) {
+        const b = s.getBoundingClientRect();
+        for (const card of cards) {
+          const r = card.getBoundingClientRect();
+          // a lane that scrolls: a card scrolled out of it lies within its content, past the lane's box
+          let top = b.top;
+          let bottom = b.bottom;
+          for (let a = card.parentElement; a && a !== s; a = a.parentElement) {
+            if (!scrollsY(css(a))) continue;
+            const k = clipBox(a);
+            top = Math.min(top, k.top - a.scrollTop);
+            bottom = Math.max(bottom, k.top - a.scrollTop + a.scrollHeight);
+          }
+          const out = Math.max(b.left - r.left, r.right - b.right, top - r.top, r.bottom - bottom);
+          if (out > 2) add("board-card", card, r, `card drawn ${Math.round(out)}px outside its section ${last(s)}`, { clip: R(b) });
+        }
+      }
+      const sections = [...bySection.keys()];
+      for (let i = 0; i < sections.length; i++) {
+        for (let j = i + 1; j < sections.length; j++) {
+          const a = sections[i].getBoundingClientRect();
+          const b = sections[j].getBoundingClientRect();
+          const hit = meet(a, b);
+          if (hit) add("board-sections", sections[i], a, `overlaps the section ${last(sections[j])} by ${Math.round(hit.ix)}×${Math.round(hit.iy)}px`, { other: R(b) });
+        }
       }
     }
 

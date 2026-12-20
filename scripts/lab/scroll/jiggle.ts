@@ -19,9 +19,14 @@
  *               worth a frame) into the band again, while live rows come in at the bottom; two pages
  *               must come in, and the row at the view's top holds still between the reader's steps
  *               (after each, the row at the top then).
- *   open        navigating into a long transcript (from the board, by the address, as the sidebar
- *               does) lands on its last rows: no room in view below them once they are in, though the
- *               list was sized on estimates first (docs, reconnect and pricing, twice each).
+ *   open        opening a long transcript lands on its last rows and stays there: no room in view below
+ *               them once they are in, though the list was sized on estimates first, and never held in
+ *               such room for a second, the list following the bottom; the host answering 900 ms late
+ *               (`?demo&lag=900&long=400`). By the address, as the sidebar does (docs, reconnect and
+ *               pricing, twice each), and by a click on the card (pool and ci), then again once the
+ *               app closed them, the rows it held showing first and the host's replacing them; in
+ *               Chromium on the desktop and again on a phone (390×844 at 3×, touch, Android's user
+ *               agent: a tap on the Flock row).
  * One PASS/FAIL line per engine and mode, exit status 1 on any FAIL.
  * `--churn ms`: besides, every `ms` a row above the view, across its top edge, on screen (follow) or
  * below it changes size by a fractional amount (a spacer in or out): the scroll logic alone must
@@ -93,8 +98,16 @@ const APP_REDUCED = `try {
   localStorage.setItem("tf.demo.settings", JSON.stringify({ ...saved, motion: "system", motionOnBattery: "reduced", motionSaver: true }));
   localStorage.setItem("tf.motion", JSON.stringify({ state: { preference: "system", onBattery: "reduced", saver: true, power: { hasBattery: true, onBattery: true, saver: false } }, version: 0 }));
 } catch {}`;
+/**
+ * `open`: the host answers a session 900 ms late and a session opened before shows the rows the app
+ * held of it first (`?demo&lag`, the device's session cache), the long pool session among them.
+ */
+const OPEN_QUERY = "long=400&lag=900";
 /** The busy session; `older` pages older rows in, so the session needs more of them than its first page holds. */
-const sessionUrl = (base: string, mode: string) => `${base}?demo&busy=${busy}${mode === "older" ? "&long=400" : ""}${reducedApp ? "&power=battery" : ""}#/${route}`;
+const sessionUrl = (base: string, mode: string) =>
+  `${base}?demo&${mode === "open" ? OPEN_QUERY : `busy=${busy}${mode === "older" ? "&long=400" : ""}`}${reducedApp ? "&power=battery" : ""}#/${route}`;
+/** `open` in Chromium runs again on a phone (Android's WebView is Chromium): its screen, touch and user agent. */
+const PHONE = { width: 390, height: 844, dpr: 3, ua: "Mozilla/5.0 (Linux; Android 15; Pixel 8) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/143.0.0.0 Mobile Safari/537.36" };
 /** What the probe runs. */
 const runOpts = (mode: string) => JSON.stringify({ mode, seconds, churn, trace });
 /** Device pixel ratio (WebKitGTK: GDK_SCALE, whole numbers only). */
@@ -192,7 +205,7 @@ class Cdp {
   }
 }
 
-async function chromium(base: string, mode: string): Promise<Json> {
+async function chromium(base: string, mode: string, phone = false): Promise<Json> {
   const profile = fs.mkdtempSync(path.join(os.tmpdir(), "tf-scroll-chrome-"));
   const chrome = spawn(
     [
@@ -226,7 +239,11 @@ async function chromium(base: string, mode: string): Promise<Json> {
     const { targetId } = await cdp.send("Target.createTarget", { url: "about:blank" });
     const { sessionId } = await cdp.send("Target.attachToTarget", { targetId, flatten: true });
     const page = (method: string, params: Json = {}) => cdp.send(method, params, sessionId);
-    await page("Emulation.setDeviceMetricsOverride", { width, height, deviceScaleFactor: dpr, mobile: false });
+    if (phone) {
+      await page("Emulation.setDeviceMetricsOverride", { width: PHONE.width, height: PHONE.height, deviceScaleFactor: PHONE.dpr, mobile: true });
+      await page("Emulation.setTouchEmulationEnabled", { enabled: true, maxTouchPoints: 5 });
+      await page("Emulation.setUserAgentOverride", { userAgent: PHONE.ua });
+    } else await page("Emulation.setDeviceMetricsOverride", { width, height, deviceScaleFactor: dpr, mobile: false });
     if (reducedOs) await page("Emulation.setEmulatedMedia", { features: [{ name: "prefers-reduced-motion", value: "reduce" }] });
     if (layouts || reducedApp) await page("Page.enable");
     if (layouts) await page("Page.addScriptToEvaluateOnNewDocument", { source: RO_SPY });
@@ -433,7 +450,9 @@ function verdict(r: Json): { ok: boolean; why: string } {
   if (r.mode === "open")
     return {
       ok: r.ok,
-      why: `room in view below the last rows once in (want ≤ 1 px, at the content's end): ${(r.visits as Json[]).map((v) => `${v.route.split("/").pop()} ${v.blank} px, ${v.fromEnd} px from the end, ${v.roomyFrames} of ${v.frames} frames with room (max ${v.maxBlank} px)`).join("; ")}`,
+      why: `room in view below the last rows (want ≤ 1 px at the end, never held 1 s, following; by the address at the content's end): ${(r.visits as Json[])
+        .map((v) => `${v.layout ?? "desktop"} ${v.how} ${v.route.split("/").pop()} ${v.error ?? `${v.blank} px, ${v.fromEnd} px from the end, held ${v.heldMs} ms, ${v.roomyFrames} of ${v.frames} frames with room (max ${v.maxBlank} px)${v.following ? "" : ", not following"}`}`)
+        .join("; ")}`,
     };
   if (!r.kept) return { ok: false, why: "the list did not stay in the mode it was put in" };
   if (r.mode === "follow")
@@ -457,7 +476,13 @@ const results: Json[] = [];
 let failures = 0;
 for (const engine of engines) {
   for (const mode of modes) {
-    const r = await (engine === "webkit" ? webkit(base, mode) : chromium(base, mode)).catch((e: Error) => ({ engine, mode, error: e.message }));
+    const run = (phone: boolean): Promise<Json> => (engine === "webkit" ? webkit(base, mode) : chromium(base, mode, phone)).catch((e: Error) => ({ engine, mode, error: e.message }));
+    let r = await run(false);
+    if (mode === "open" && engine === "chromium" && !r.error) {
+      const p = await run(true);
+      const tag = (x: Json, layout: string) => ((x.visits ?? []) as Json[]).map((v) => ({ layout, ...v }));
+      r = { ...r, ok: r.ok && p.ok && !p.error, error: p.error, visits: [...tag(r, "desktop"), ...tag(p, "phone")] };
+    }
     results.push(r);
     const v = verdict(r);
     if (!v.ok) failures++;

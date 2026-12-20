@@ -17,7 +17,7 @@ browser also starts it.
 |---|---|
 | `tauri` | inside the Tauri webview (`window.__TAURI_INTERNALS__`) — `core_call` / `core_term_input` / `core_events(Channel)` |
 | `ws` | `?core=ws://127.0.0.1:7420/ws`, `VITE_TF_CORE`, or a production build served over http(s) (same-origin `/ws`, i.e. tf-devserver). Production builds ignore a cross-origin `?core=`. The devserver token comes from `<meta name="tf-token">` (injected by tf-devserver for loopback or token-bearing page loads) or the page's `?token=` (keep it in the URL for remote access) and is sent as `/ws?token=…`; a token already in the `?core=` URL is kept when the page has none. `vite dev` against a devserver needs `tf-devserver --allow-origin http://localhost:<port>`. Unreachable same-origin devserver → demo |
-| `demo` | `?demo` (or `?demo=empty` for zero profiles / onboarding), or the fallback (e.g. `vite dev`). `?demo&long=2000` seeds `forge::pool` with N extra history rows cycling every item kind and ToolView type (long-transcript perf testing; pages via `session.history`) |
+| `demo` | `?demo` (or `?demo=empty` for zero profiles / onboarding), or the fallback (e.g. `vite dev`). `?demo&long=2000` seeds `forge::pool` with N extra history rows cycling every item kind and ToolView type (long-transcript perf testing; pages via `session.history`). `?demo&lag=900`: `session.open` / `session.history` answer after N ms, and a session opened before shows the rows it held at its close first, as a device's session cache does (`demo/host.ts`) |
 
 Host profiles with `kind: "demo"` always route to the in-process demo engine, even with a real
 backend (offline “Try the demo”). Events the real core emits about demo hosts are ignored.
@@ -276,6 +276,9 @@ Deterministic seed, time-based progression (`DemoClock`; `ManualClock` in tests)
   arrives 40 s after the Needs-you lane empties (rotating planReview → editor → approval →
   select → confirm), unanswered questions get answered from “Pixel 9” after 4 min, review > 3
   archives the oldest.
+- `?demo&hosts=one`: forge alone (studio-pc isn't added), so the phone Flock's host chip shows one host's name and
+  latency; `?demo&hosts=connecting`: forge alone, held in `connecting` from the start with its snapshot shown stale
+  (`lastOnlineAt` a minute back; `hosts.connect` leaves it there). `demo/engine.ts` `DemoHostsKnob`.
 - **studio-pc**: stale cached snapshot; cycles offline → reconnecting (attempt, `nextRetryAt`)
   → connecting → then, on odd cycles until trusted, hostKey (`ConnStatus.hostKey`: address,
   `ssh-ed25519`, `SHA256:` fingerprint; unconfirmed for 20 s → error), otherwise authenticating
@@ -322,7 +325,8 @@ conversational replies (a fetch of a link in the prompt, a web search for someth
 edit, a test or a commit), and the director neither prompts it nor injects questions. Mark done parks it like any agent;
 resuming reopens it in a new `Chats` tab at its folder. Seeds: `lisbon` in Review (its folder keeps `itinerary.md`),
 `postcodes` parked in Done (empty folder), and two folders whose cards are gone: `birthday-party-…` (only omp's
-`.omp/plans/…`) and `dinner-ideas-…` (keeps `recipes.md`). `chat.list` lists the folders newest first, with the card that
+`.omp/plans/…`) and `dinner-ideas-…` (keeps `recipes.md`); with `?demo&chat=running` also `heat-pump-or-gas-boiler` in
+Running (a name that fills a phone row, 2:22 into a web search that lasts 15 minutes). `chat.list` lists the folders newest first, with the card that
 uses each (a live one first) and what keeps it (`.omp/` never does). `chat.delete` takes an agent (live, parked or ended)
 or a chat folder (the agent using it goes too); `dryRun` changes nothing (`working`: a live agent mid-turn); otherwise the
 agent stops, its pane and card go, `HostInfo.pruned` lists it, its session stays in Past sessions, and the folder is

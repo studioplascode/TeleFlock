@@ -143,13 +143,36 @@ function spell(prompt: string, text: string): string {
   return out;
 }
 
+/** Speech-recognition slips the demo model knows (heard → meant, heard in lower case): the canned ramble's "Rambla". */
+const SLIPS: Record<string, string> = { rambla: "Rambler" };
+
+/**
+ * The demo model's fixes of the slips it knows (`SLIPS`): each one the transcript says is written as meant, unless a
+ * `<corrections>` keep says to keep it as said, and listed in a `<fixes>` block after the prompt, heard as the
+ * transcript has it, as the system prompt asks.
+ */
+function fixSlips(prompt: string, text: string): string {
+  const said = inner(prompt, "transcript");
+  const corrections = prompt.includes("<corrections>") ? inner(prompt, "corrections").toLowerCase() : "";
+  const fixes: string[] = [];
+  let out = text;
+  for (const [heard, meant] of Object.entries(SLIPS)) {
+    const as = new RegExp(`\\b${heard}\\b`, "i").exec(said)?.[0];
+    if (!as || corrections.includes(`${heard}: keep as said, not ${meant.toLowerCase()}`)) continue;
+    out = out.replace(new RegExp(`\\b${heard}\\b`, "gi"), meant);
+    fixes.push(`${as} → ${meant}`);
+  }
+  return fixes.length ? `${out}\n<fixes>\n${fixes.join("\n")}\n</fixes>` : out;
+}
+
 /**
  * The demo `ramble` model: the transcript with fillers dropped, one-word self-corrections applied, spoken paths and
  * identifiers written out ("src slash net slash upload dot ts"), and capitalised sentences, split where a new
- * request starts; then spelled with the prompt's `<vocabulary>` (`spell`).
+ * request starts; then spelled with the prompt's `<vocabulary>` (`spell`), its known slips fixed and reported
+ * (`fixSlips`).
  */
 function ramble(prompt: string): string {
-  return spell(prompt, tidy(prompt));
+  return fixSlips(prompt, spell(prompt, tidy(prompt)));
 }
 
 function tidy(prompt: string): string {

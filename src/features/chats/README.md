@@ -10,8 +10,9 @@ Cleanup page's Chats section.
 
 ```ts
 // ChatTag.tsx — the "Chat" chip (MessagesSquare + "Chat", neutral; white on a dark tint on the sunset hero card),
-// tooltip with the folder `~`-shortened. board/RepoTag renders it for `chat`; the desktop session header and the
-// phone session's subtitle use it directly.
+// tooltip with the folder `~`-shortened. Squeezed (a phone row's long name), the word truncates and the icon stays, as
+// the repo chip's name does. board/RepoTag renders it for `chat`; the desktop session header, the phone session's
+// subtitle and Dispatch entries use it directly.
 export function ChatTag(props: { hostId?: string; folder?: string; sunset?: boolean; className?: string }): JSX.Element;
 
 // actions.tsx — Delete chat: dry run, confirm, delete, toast. Never rejects; null when cancelled, refused or failed.

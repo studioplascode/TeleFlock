@@ -485,7 +485,7 @@ async function page(r: Json): Promise<void> {
 			await until("the repository menu", 10, () => p.eval(`[...document.querySelectorAll('[role="menuitem"]')].some(m => m.textContent.includes("lab-app"))`));
 			await p.click(`[...document.querySelectorAll('[role="menuitem"]')].find(m => m.textContent.includes("lab-app"))`, "lab-app in the menu");
 		}
-		const more = `document.querySelector('textarea[aria-label="Task"] ~ div button[aria-label="More: Suggest work"]')`;
+		const more = `document.querySelector('textarea[aria-label="Task"] ~ div button[aria-label^="More: Suggest work"]')`;
 		await until("the composer's ⋯ (repository threads)", 30, () => p.eval(`!!${more} && !${more}.disabled`));
 		await p.click(more, "⋯");
 		const item = `[...document.querySelectorAll('[role="menuitem"]')].find(m => m.textContent.includes("Suggest work"))`;

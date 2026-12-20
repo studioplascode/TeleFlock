@@ -115,7 +115,9 @@ function ActionTip({ def }: { def: ActionDef }) {
  * Monitoring views in the nav; Hosts and Settings live in the HOSTS header and the footer, Flock Wrapped in Usage (which
  * stays lit while it is open). The browser runs on a computer only.
  */
-const NAV = ["board", "inbox", "pulls", "activity", "usage", "automations", "wall", "browser"] as const;
+const NAV = ["board", "inbox", "pulls"] as const;
+/** The rarely-used views: one row of icon buttons under the nav rows (a column in the rail). */
+const NAV_ICONS = ["activity", "usage", "automations", "wall", "browser"] as const;
 
 /** `badge`: a count (sunset: something needs you; `calm`: only decided-for-you questions to review). */
 function NavItem({ id, collapsed, active, badge, calm = false, unread }: { id: (typeof NAV)[number]; collapsed: boolean; active: boolean; badge?: number; calm?: boolean; unread?: number }) {
@@ -148,6 +150,28 @@ function NavItem({ id, collapsed, active, badge, calm = false, unread }: { id: (
           ) : (
             <CountBadge count={badge} className={cn("relative", calm && "bg-tile-5 text-ink shadow-[inset_0_0_0_1px_var(--color-line-2)]")} />
           ))}
+      </button>
+    </Tooltip>
+  );
+}
+
+/** A view as an icon-only button (tinted pill when active; its own pill, so none flies between a row and an icon). */
+function NavIcon({ id, active }: { id: (typeof NAV_ICONS)[number]; active: boolean }) {
+  const def: ViewDef = VIEWS[id];
+  const Icon = def.icon;
+  return (
+    <Tooltip content={<ActionTip def={def} />} shortcut={def.shortcut} side="right">
+      <button
+        type="button"
+        onClick={() => navigate({ name: id } as Route)}
+        aria-label={def.label}
+        aria-current={active ? "page" : undefined}
+        className={cn(
+          "grid size-9 place-items-center rounded-md transition-colors pressable focus-ring",
+          active ? "bg-accent/18 text-accent-hi shadow-[inset_0_0_0_1px_color-mix(in_srgb,var(--color-accent)_40%,transparent)]" : "text-mute hover:bg-ink/6 hover:text-ink",
+        )}
+      >
+        <Icon className="size-4" />
       </button>
     </Tooltip>
   );
@@ -811,7 +835,7 @@ export function Sidebar() {
       </div>
 
       <div className={cn("flex flex-col gap-0.5 border-t border-line p-2", collapsed && "items-center")}>
-        {NAV.filter((id) => (id !== "browser" || !isAndroid) && (id !== "pulls" || pulls !== undefined)).map((id) => (
+        {NAV.filter((id) => id !== "pulls" || pulls !== undefined).map((id) => (
           <NavItem
             key={id}
             id={id}
@@ -822,6 +846,11 @@ export function Sidebar() {
             unread={id === "inbox" ? unread : undefined}
           />
         ))}
+        <div className={cn("mt-0.5 flex", collapsed ? "flex-col items-center gap-0.5" : "justify-between")}>
+          {NAV_ICONS.filter((id) => id !== "browser" || !isAndroid).map((id) => (
+            <NavIcon key={id} id={id} active={route.name === id || parentRoute(route)?.name === id} />
+          ))}
+        </div>
       </div>
 
       {collapsed ? (

@@ -8,9 +8,9 @@ import {
   Card,
   CardFlight,
   Elapsed,
+  FlightGroup,
   GlowBorder,
   Heartbeat,
-  LayoutGroup,
   NumberTicker,
   ProgressRing,
   STATUS,
@@ -342,13 +342,13 @@ export function SharedLayoutSection() {
       return cs.map((c) => (c.id === pick.id ? { ...c, status: to } : c));
     });
   return (
-    <Section id="flight" kicker="07 · Shared layout" title="Cards fly between lanes" description="Wrap each card in <CardFlight flightId> inside one <LayoutGroup>; a status change re-parents the card and it springs to its new lane. Click a card to advance it.">
+    <Section id="flight" kicker="07 · Card flights" title="Cards fly between lanes" description="Wrap each card in <CardFlight flightId> inside one <FlightGroup arrangement>; a status change re-parents the card and it springs to its new lane. Click a card to advance it.">
       <div className="mb-3 flex gap-2">
         <Button size="sm" variant="primary" icon={<Shuffle />} onClick={shuffle}>
           Random move
         </Button>
       </div>
-      <LayoutGroup>
+      <FlightGroup arrangement={LANES.map((lane) => cards.filter((c) => c.status === lane).map((c) => c.id).join(" ")).join("|")}>
         <div className="grid grid-cols-2 gap-3 lg:grid-cols-4">
           {LANES.map((lane) => {
             const inLane = cards.filter((c) => c.status === lane);
@@ -392,7 +392,7 @@ export function SharedLayoutSection() {
             );
           })}
         </div>
-      </LayoutGroup>
+      </FlightGroup>
     </Section>
   );
 }

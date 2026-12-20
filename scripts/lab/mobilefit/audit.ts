@@ -37,34 +37,15 @@
  * first viewport and scale and prints what it returns (to look into a finding).
  * Without --url it serves the working tree (vite on a free port, no hot reload) and stops it at the end.
  * Chromium: $CHROME or the newest ~/.cache/ms-playwright/chromium-*. WebKit: python3-gi with WebKit2 4.1 and Xvfb.
+ * The server, Chromium and a scene's loading are harness.ts's (the layout test's too).
  */
-import { spawn, type Subprocess } from "bun";
+import { spawn } from "bun";
 import fs from "node:fs";
-import net from "node:net";
-import os from "node:os";
 import path from "node:path";
+import { chromium, children, cleanup, DESKTOP_UA, type Engine, initScript, type Json, type Page, prepare, type Scene, serve, UA, type Viewport } from "./harness";
 import { scenes as allScenes } from "./scenes.js";
 
-type Json = Record<string, any>;
-interface Scene {
-  name: string;
-  surface: string;
-  url: string;
-  ready?: string;
-  storage?: Record<string, string>;
-  prepare?: (h: Json) => Promise<unknown>;
-  /** Engines the scene needs a feature of (e.g. Chromium's ClipboardEvent with files). */
-  engines?: string[];
-  /** Audit the screen's main scroller (the page's, or the open sheet's) a screen at a time, not only its first screen. */
-  scroll?: boolean;
-}
-interface Viewport {
-  w: number;
-  h: number;
-}
-
 const here = import.meta.dir;
-const repo = path.resolve(here, "../../..");
 const arg = (name: string, def: string) => {
   const i = process.argv.indexOf(`--${name}`);
   return i > 0 && process.argv[i + 1] ? (process.argv[i + 1] as string) : def;
@@ -87,13 +68,6 @@ const desktop = arg("desktop", "");
 const desktopAudit = desktop !== "" && process.argv.includes("--audit");
 const crossMode = process.argv.includes("--crosscheck");
 const evalBody = arg("eval", "");
-const UA = "Mozilla/5.0 (Linux; Android 15; NX809J Build/AQ3A.240812.002; wv) AppleWebKit/537.36 (KHTML, like Gecko) Version/4.0 Chrome/143.0.7499.34 Mobile Safari/537.36";
-const DESKTOP_UA = "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/143.0.0.0 Safari/537.36";
-const pageJs = fs.readFileSync(path.join(here, "page.js"), "utf8");
-const children: Subprocess[] = [];
-const cleanup = () => {
-  for (const c of children) c.kill();
-};
 process.on("exit", cleanup);
 process.on("SIGINT", () => process.exit(130));
 process.on("SIGTERM", () => process.exit(143));
@@ -104,196 +78,7 @@ if (scenes.length === 0) {
   process.exit(64);
 }
 
-// ---------------------------------------------------------------- server
-
-function freePort(): Promise<number> {
-  const { promise, resolve, reject } = Promise.withResolvers<number>();
-  const s = net.createServer();
-  s.listen(0, "127.0.0.1", () => {
-    const port = (s.address() as net.AddressInfo).port;
-    s.close(() => resolve(port));
-  });
-  s.on("error", reject);
-  return promise;
-}
-
-async function waitPort(port: number, ms: number): Promise<void> {
-  const end = Date.now() + ms;
-  while (Date.now() < end) {
-    const { promise, resolve } = Promise.withResolvers<boolean>();
-    const c = net.connect(port, "127.0.0.1", () => {
-      c.end();
-      resolve(true);
-    });
-    c.on("error", () => resolve(false));
-    if (await promise) return;
-    await Bun.sleep(200);
-  }
-  throw new Error(`nothing listens on ${port}`);
-}
-
-async function serve(): Promise<string> {
-  const given = arg("url", "");
-  if (given) return given.endsWith("/") ? given : `${given}/`;
-  const port = await freePort();
-  children.push(spawn(["bunx", "vite", "--config", path.join(here, "vite.config.ts"), "--host", "127.0.0.1", "--port", String(port), "--strictPort"], { cwd: repo, stdout: "ignore", stderr: "ignore" }));
-  await waitPort(port, 60_000);
-  // the first request compiles the app; later page loads are fast
-  await fetch(`http://127.0.0.1:${port}/`).catch(() => undefined);
-  return `http://127.0.0.1:${port}/`;
-}
-
-// ---------------------------------------------------------------- engines
-
-/** One page in an engine: what the audit does to it. */
-interface Page {
-  /** Runs `body` as an async function in the page and returns its JSON-able result. */
-  run(body: string): Promise<any>;
-  load(url: string): Promise<void>;
-  viewport(v: Viewport): Promise<void>;
-  /** Text scale (1 = the system default). */
-  scale(s: number): Promise<void>;
-  shot(file: string, clip?: { x: number; y: number; w: number; h: number }): Promise<void>;
-  close(): Promise<void>;
-}
-
-interface Engine {
-  name: string;
-  open(v: Viewport, init: string, opts: { desktop?: boolean }): Promise<Page>;
-  stop(): Promise<void>;
-}
-
-function chromeBinary(): string {
-  if (process.env.CHROME) return process.env.CHROME;
-  const cache = path.join(os.homedir(), ".cache/ms-playwright");
-  const dirs = fs.existsSync(cache) ? fs.readdirSync(cache).filter((d) => /^chromium-\d+$/.test(d)) : [];
-  dirs.sort((a, b) => Number(b.split("-")[1]) - Number(a.split("-")[1]));
-  for (const d of dirs) {
-    const bin = path.join(cache, d, "chrome-linux64/chrome");
-    if (fs.existsSync(bin)) return bin;
-  }
-  throw new Error("no Chromium: set CHROME or install Chrome for Testing (bunx playwright install chromium)");
-}
-
-class Cdp {
-  private id = 0;
-  private pending = new Map<number, { resolve: (v: Json) => void; reject: (e: Error) => void }>();
-  private constructor(private ws: WebSocket) {
-    ws.onmessage = (ev) => {
-      const msg = JSON.parse(String(ev.data)) as Json;
-      const p = msg.id != null ? this.pending.get(msg.id) : undefined;
-      if (!p) return;
-      this.pending.delete(msg.id);
-      if (msg.error) p.reject(new Error(JSON.stringify(msg.error)));
-      else p.resolve(msg.result as Json);
-    };
-  }
-  static open(url: string): Promise<Cdp> {
-    const { promise, resolve, reject } = Promise.withResolvers<Cdp>();
-    const ws = new WebSocket(url);
-    ws.onopen = () => resolve(new Cdp(ws));
-    ws.onerror = () => reject(new Error(`cannot reach ${url}`));
-    return promise;
-  }
-  send(method: string, params: Json = {}, sessionId?: string): Promise<Json> {
-    const id = ++this.id;
-    const { promise, resolve, reject } = Promise.withResolvers<Json>();
-    this.pending.set(id, { resolve, reject });
-    this.ws.send(JSON.stringify({ id, method, params, sessionId }));
-    return promise;
-  }
-  close(): void {
-    this.ws.close();
-  }
-}
-
-async function chromium(): Promise<Engine> {
-  const profile = fs.mkdtempSync(path.join(os.tmpdir(), "tf-mobilefit-chrome-"));
-  const chrome = spawn(
-    [
-      chromeBinary(),
-      "--headless=new",
-      "--no-sandbox",
-      "--remote-debugging-port=0",
-      `--user-data-dir=${profile}`,
-      "--hide-scrollbars",
-      "--disable-background-timer-throttling",
-      "--disable-renderer-backgrounding",
-      "--disable-backgrounding-occluded-windows",
-      "--font-render-hinting=none",
-      "about:blank",
-    ],
-    { stdout: "ignore", stderr: "pipe" },
-  );
-  children.push(chrome);
-  let log = "";
-  const reader = chrome.stderr.getReader();
-  const dec = new TextDecoder();
-  while (!/DevTools listening on (ws:\S+)/.test(log)) {
-    const { value, done } = await reader.read();
-    if (done) throw new Error(`Chromium exited: ${log}`);
-    log += dec.decode(value);
-  }
-  reader.releaseLock();
-  const cdp = await Cdp.open(/DevTools listening on (ws:\S+)/.exec(log)?.[1] as string);
-  return {
-    name: "chromium",
-    async open(v, init, opts) {
-      const { browserContextId } = await cdp.send("Target.createBrowserContext", { disposeOnDetach: true });
-      const { targetId } = await cdp.send("Target.createTarget", { url: "about:blank", browserContextId });
-      const { sessionId } = await cdp.send("Target.attachToTarget", { targetId, flatten: true });
-      const send = (method: string, params: Json = {}) => cdp.send(method, params, sessionId);
-      await send("Page.enable");
-      await send("Runtime.enable");
-      const mobile = !opts.desktop;
-      const metrics = (vp: Viewport) => send("Emulation.setDeviceMetricsOverride", { width: vp.w, height: vp.h, deviceScaleFactor: mobile ? 2 : 1, mobile, screenWidth: vp.w, screenHeight: vp.h });
-      await metrics(v);
-      if (mobile) await send("Emulation.setTouchEmulationEnabled", { enabled: true, maxTouchPoints: 5 });
-      await send("Emulation.setUserAgentOverride", { userAgent: mobile ? UA : DESKTOP_UA, platform: mobile ? "Linux armv8l" : "Linux x86_64" });
-      await send("Emulation.setEmulatedMedia", { features: [{ name: "prefers-reduced-motion", value: "reduce" }] });
-      // headless Chromium has no pointing device (hover: none): a desktop page gets a mouse's media features
-      await send("Page.addScriptToEvaluateOnNewDocument", { source: mobile ? init : `${init}\n;window.__mf.touch.install("mouse");` });
-      const page: Page = {
-        async run(body) {
-          const r = await send("Runtime.evaluate", { expression: `(async () => {\n${body}\n})()`, awaitPromise: true, returnByValue: true });
-          if (r.exceptionDetails) throw new Error((r.exceptionDetails.exception?.description ?? JSON.stringify(r.exceptionDetails)).slice(0, 800));
-          return r.result.value;
-        },
-        async load(url) {
-          await send("Page.navigate", { url });
-          // the document's load: the app then renders on its own
-          for (let i = 0; i < 200; i++) {
-            const r = await send("Runtime.evaluate", { expression: "document.readyState", returnByValue: true }).catch(() => null);
-            if (r?.result?.value === "complete") break;
-            await Bun.sleep(100);
-          }
-        },
-        viewport: async (vp) => {
-          await metrics(vp);
-          await Bun.sleep(150);
-        },
-        async scale(s) {
-          await page.run(`__mf.scaler.set(${s});`);
-        },
-        async shot(file, clip) {
-          const r = await send("Page.captureScreenshot", { format: "png", ...(clip ? { clip: { x: clip.x, y: clip.y, width: clip.w, height: clip.h, scale: 1 } } : {}) });
-          fs.writeFileSync(file, Buffer.from(r.data as string, "base64"));
-        },
-        async close() {
-          await cdp.send("Target.closeTarget", { targetId }).catch(() => undefined);
-          await cdp.send("Target.disposeBrowserContext", { browserContextId }).catch(() => undefined);
-        },
-      };
-      return page;
-    },
-    async stop() {
-      cdp.close();
-      chrome.kill();
-      await chrome.exited;
-      fs.rmSync(profile, { recursive: true, force: true });
-    },
-  };
-}
+// ---------------------------------------------------------------- WebKitGTK (Chromium: harness.ts)
 
 /** Mesa's GL for Xvfb and WebKit: a host with NVIDIA's EGL loaded by default crashes Xvfb's GLX. */
 const mesa = { __EGL_VENDOR_LIBRARY_FILENAMES: "/usr/share/glvnd/egl_vendor.d/50_mesa.json", __GLX_VENDOR_LIBRARY_NAME: "mesa" };
@@ -413,31 +198,6 @@ const selfTest: string[] = [];
 let selfTestChecked = 0;
 const keyOf = (engine: string, scene: string, i: Json) => `${engine}|${scene}|${i.kind}|${i.selector}|${String(i.text).replace(/\d+([.,:]\d+)*/g, "#")}`;
 
-function initScript(scene: Scene): string {
-  const storage = JSON.stringify(scene.storage ?? {});
-  return `${pageJs}\n;try { if (!sessionStorage.getItem("__mfInit")) { const s = ${storage}; for (const k in s) localStorage.setItem(k, s[k]); sessionStorage.setItem("__mfInit", "1"); } } catch {}`;
-}
-
-async function prepare(page: Page, base: string, scene: Scene): Promise<void> {
-  const ready = scene.ready ?? "#root > *";
-  const wait = `for (let i = 0; i < 600; i++) { if (document.querySelector(${JSON.stringify(ready)})) return true; await new Promise((r) => setTimeout(r, 100)); } return false;`;
-  // a page that never got ready (a busy machine, an edit in flight) gets one more load
-  let ok = false;
-  for (let attempt = 0; attempt < 2 && !ok; attempt++) {
-    // (a URL that differs only in its hash would not load again)
-    if (attempt > 0) await page.load("about:blank");
-    await page.load(base + scene.url);
-    ok = await page.run(wait);
-  }
-  if (!ok) {
-    const why = (await page.run("return [...(window.__mfErrors ?? []), document.body?.innerText.slice(0, 160)].join(' | ');").catch(() => "")) as string;
-    throw new Error(`not ready: nothing matches ${ready} (${why})`);
-  }
-  await page.run("await __mf.settle(900);");
-  if (scene.prepare) await page.run(`return await (${scene.prepare.toString()})(window.__mf.h);`);
-  await page.run("await __mf.settle(500);");
-}
-
 const pad = (r: Json, vp: Viewport, extra?: Json) => {
   let x0 = r.x;
   let y0 = r.y;
@@ -476,7 +236,7 @@ async function audit(engine: Engine, base: string, scene: Scene, log: (s: string
         for (let at = 0; at < positions; at++) {
           if (at > 0) await page.run(`const el = __mf.scroller(); if (el) el.scrollTop = ${at} * el.clientHeight * 0.8; await __mf.settle(350);`);
           // the scaler's self-test on exactly what the detection saw
-          const res = (await page.run(`const d = __mf.detect(${desktopAudit ? "{ desktop: true }" : ""});${chromium ? " d.verify = __mf.scaler.verify();" : ""} return d;`)) as Json;
+          const res = (await page.run(`const d = __mf.detect(${JSON.stringify({ desktop: desktopAudit, board: scene.board })});${chromium ? " d.verify = __mf.scaler.verify();" : ""} return d;`)) as Json;
           if (res.verify) {
             selfTestChecked += res.verify.checked;
             if (res.verify.bad || res.verify.running) selfTest.push(`${scene.name} ${where}${positions > 1 ? ` (scrolled ${at})` : ""}: ${res.verify.bad} of ${res.verify.checked} sizes off, ${res.verify.running} font transitions running; ${JSON.stringify(res.verify.worst.slice(0, 3))}`);
@@ -677,7 +437,7 @@ const started = Date.now();
 fs.rmSync(path.join(outDir, "crops"), { recursive: true, force: true });
 fs.rmSync(path.join(outDir, "full"), { recursive: true, force: true });
 fs.mkdirSync(outDir, { recursive: true });
-const base = await serve();
+const base = await serve(arg("url", ""));
 const t0 = Date.now();
 const log = (s: string) => console.log(`[${((Date.now() - t0) / 1000).toFixed(0).padStart(4)}s] ${s}`);
 

@@ -1,5 +1,5 @@
 import { AnimatePresence, motion } from "motion/react";
-import { ArrowUp, Check, ClipboardList, Cpu, Goal, Hash, Layers, LayoutTemplate, Lightbulb, Lock, Mic, MicOff, MoreHorizontal, Paperclip, Slash, SlidersHorizontal, Sparkles, Split, X } from "lucide-react";
+import { ArrowUp, Check, ClipboardList, Cpu, Goal, Hash, Layers, LayoutTemplate, Lightbulb, ListTodo, Lock, Mic, MicOff, MoreHorizontal, Paperclip, Slash, SlidersHorizontal, Sparkles, Split, X } from "lucide-react";
 import { type ClipboardEvent, type DragEvent, forwardRef, type KeyboardEvent, type ReactNode, useImperativeHandle, useMemo, useRef, useState } from "react";
 import { type DraftImage, useAiNaming, useAiSuggestion, useCore, useDraft, useDraftImages, useHosts, useSettings } from "@/core";
 import { attachImages, dragHasFiles, splitAttachments, transferFiles } from "@/core/clipboardImages";
@@ -66,6 +66,8 @@ import { dispatchTools, hasMenu, menuLabel, shortChars } from "./toolPlan";
 const DEFAULT = "default";
 const NO_MODELS: readonly ModelInfo[] = [];
 const NO_ROLES: readonly RoleBinding[] = [];
+/** ⋯ without what it always offers: whether anything stepped into it. */
+const NO_OFFER = { suggest: false, tasks: false };
 /** A footer toggle that is on (Plan, Goal, More agent options with something set), and a phone's ⋯ while one inside it is. */
 const ON = "bg-accent/18 text-accent-hi shadow-[inset_0_0_0_1px_color-mix(in_srgb,var(--color-accent)_40%,transparent)]";
 
@@ -128,7 +130,12 @@ export interface DispatchComposerProps {
    * the repository (`about`: what it reads, shown under it); `blocked` says why it can't now (an older host).
    */
   suggest?: { open(): void; about: string; blocked?: string | null };
-  /** Shown above the box while no `/` palette or `#` picker is open: Suggest work's panel (keyed, for its exit). */
+  /**
+   * Present for a thread: the footer's ⋯ offers "Task list" (`open`), the thread's pasted list of tasks (`about`: how
+   * far it is, shown under it). Usable while sending is impossible.
+   */
+  tasks?: { open(): void; about: string };
+  /** Shown above the box while no `/` palette or `#` picker is open: Suggest work's panel or the task list (keyed, for its exit). */
   overlay?: ReactNode;
   placeholder: string;
   mobile: boolean;
@@ -142,15 +149,16 @@ export interface DispatchComposerProps {
  * the host (their paths go with the first prompt). `/` opens the session composer's command
  * palette, narrowed to what a new agent can run; a message that is a command (no attachments) is
  * run by its agent as such, and a line under the text says so, or why it can't be. The footer
- * holds the per-dispatch options: template or model + thinking, and plan mode, and (a repository
- * thread, `suggest`) a ⋯ after the mic whose "Suggest work" opens Suggest work's panel, which sits
- * above the box (`overlay`) and gives way to the `/` palette and `#` picker while they are open;
+ * holds the per-dispatch options: template or model + thinking, and plan mode, and a ⋯ after the
+ * mic whose "Task list" (`tasks`) opens the thread's task list and "Suggest work" (a repository
+ * thread, `suggest`) Suggest work's panel; either sits above the box (`overlay`) and gives way to
+ * the `/` palette and `#` picker while they are open;
  * beside the send button (desktop), "Fan out" (`onFanOut`) hands the task to the Fan out dialog instead.
  * On phones the footer steps back to fit its row (`toolPlan.ts`: words first, then controls into ⋯;
  * the model pill and the send button stay), and why sending is impossible is the placeholder.
  */
 export const DispatchComposer = forwardRef<DispatchComposerHandle, DispatchComposerProps>(function DispatchComposer(
-  { hostId, repo, folder = false, draftKey, uploadHost, options, onOptionsChange, onSend, onIssues, disabledReason, onFanOut, suggest, overlay, placeholder, mobile },
+  { hostId, repo, folder = false, draftKey, uploadHost, options, onOptionsChange, onSend, onIssues, disabledReason, onFanOut, suggest, tasks, overlay, placeholder, mobile },
   ref,
 ) {
   const [text, setText, clearText] = useDraft(draftKey);
@@ -185,13 +193,14 @@ export const DispatchComposer = forwardRef<DispatchComposerHandle, DispatchCompo
   const pill = useModelPill(hostId, options);
   const offer = { mic: dictation.supported, summary: summary !== "" };
   // fitted afresh when what the row holds changes (a model whose label is shorter, the catalog's label arriving)
-  const fitContent = `${pill.label}\n${summary}\n${dictation.supported}\n${!!suggest}`;
+  const fitContent = `${pill.label}\n${summary}\n${dictation.supported}\n${!!suggest}\n${!!tasks}`;
   const tools = dispatchTools(useStepFit(toolsRow, mobile ? dispatchTools(0, offer).last : 0, fitTools, fitContent), offer);
   const attachOff = disabled || (images.length >= MAX_TASK_IMAGES && uploads.length >= MAX_DRAFT_UPLOADS);
   const listeningInMenu = dictation.listening && tools.mic === "menu";
   // ⋯ is tinted while a toggle in it is on, and usable while anything in it is
   const onInMenu = (options.plan && tools.plan === "menu") || (!!options.goal && tools.goal === "menu") || (summary !== "" && tools.options === "menu");
-  const menuOff = disabled && tools.plan !== "menu" && tools.goal !== "menu" && (tools.options !== "menu" || !hostId);
+  const menuOff = disabled && !tasks && tools.plan !== "menu" && tools.goal !== "menu" && (tools.options !== "menu" || !hostId);
+  const menuOffer = { suggest: !!suggest, tasks: !!tasks };
   // The `/` palette: omp's commands a new agent can run, and the folder's skills, prompt templates and extension commands.
   const known = useNewAgentCommands(hostId, repo);
   const palette = useSlashPalette({ custom: known.commands, setText, ta, mobile, offer: NEW_AGENT_OFFER, badge: (c) => (c.source === "omp" || c.source === "teleflock" ? null : c.source) });
@@ -473,11 +482,11 @@ export const DispatchComposer = forwardRef<DispatchComposerHandle, DispatchCompo
                   {dictation.listening ? <MicOff /> : <Mic />}
                 </IconButton>
               )}
-              {hasMenu(tools, !!suggest) && (
+              {hasMenu(tools, menuOffer) && (
                 <DropdownMenu>
                   <DropdownMenuTrigger asChild>
                     <IconButton
-                      label={menuLabel(tools, !!suggest)}
+                      label={menuLabel(tools, menuOffer)}
                       size={mobile ? "md" : "sm"}
                       variant={listeningInMenu ? "sunset" : "ghost"}
                       disabled={menuOff}
@@ -513,7 +522,19 @@ export const DispatchComposer = forwardRef<DispatchComposerHandle, DispatchCompo
                         <span className="block truncate text-[11px] font-medium text-mute-2">{suggest.blocked ?? suggest.about}</span>
                       </DropdownMenuItem>
                     )}
-                    {suggest && hasMenu(tools, false) && <DropdownMenuSeparator />}
+                    {tasks && (
+                      <DropdownMenuItem
+                        icon={<ListTodo />}
+                        onSelect={() => {
+                          afterMenu.current = () => tasks.open();
+                        }}
+                        className="h-auto py-2"
+                      >
+                        <span className="block truncate">Task list</span>
+                        <span className="block truncate text-[11px] font-medium text-mute-2">{tasks.about}</span>
+                      </DropdownMenuItem>
+                    )}
+                    {(suggest || tasks) && hasMenu(tools, NO_OFFER) && <DropdownMenuSeparator />}
                     {tools.attach === "menu" && (
                       <DropdownMenuItem icon={<Paperclip />} disabled={attachOff} onSelect={() => fileInput.current?.click()}>
                         Attach files

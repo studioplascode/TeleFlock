@@ -31,6 +31,15 @@ const ROW_GAP_DENSE = 8;
 export const TRANSCRIPT_MAX_WIDTH = 1120;
 /** Growth larger than this while following is a jump (session switch, big paste), not a glide. */
 const GLIDE_MAX_PX = 900;
+/**
+ * Following the bottom, room a row shrinking on screen leaves below the last row (`ScrollKeeper.room`)
+ * stays while the list keeps changing, so what comes next in a running turn fills it with nothing on
+ * screen moving (a reply after its thinking folded up); once the list has held still this long, the
+ * glide takes the view up onto the rows' end.
+ */
+const SETTLE_MS = 300;
+/** Room below the rows from this on is a row's shrink, not the floor's rounding to whole pixels. */
+const ROOM_PX = 2;
 /** Where a jump to a row's start lands its top: under the faded top edge. */
 const JUMP_TOP_PX = 28;
 /** A row whose top is this close to that spot is already there: no pill. */
@@ -294,6 +303,11 @@ export function TranscriptLog({
   // Count 0, not ids.length: a transcript mounting with rows already loaded lands at the bottom instantly.
   const lastShown = useRef<ListMark>({ count: 0, lastId: undefined, view });
   const glideRaf = useRef(0);
+  // When the list last changed (rows in, out or resized, the footer or the view resized), the timer that
+  // glides out of room below the rows once it has held still since, and whether the glide is doing that.
+  const changedAt = useRef(0);
+  const settleTimer = useRef(0);
+  const settling = useRef(false);
   const settled = useIdleReady(400);
   const settledRef = useRef(settled);
   settledRef.current = settled;
@@ -423,38 +437,60 @@ export function TranscriptLog({
   // The list scrolling itself (`write`), with the keeper's corrections up to then and its probes after.
   const scrollList = (write: () => void) => (keeper.current ? keeper.current.scroll(write) : write());
 
+  // To the rows' end, never into room the keeper's floor holds below them (`ScrollKeeper.scroll`).
   // `smooth`: Jump to latest, a sent message; reduced motion snaps there too.
   const toBottom = (smooth = false) => {
     const el = scrollRef.current;
     if (!el) return;
-    if (smooth && document.documentElement.dataset.motion !== "reduced") el.scrollTo({ top: el.scrollHeight, behavior: "smooth" });
-    else
-      scrollList(() => {
-        el.scrollTop = el.scrollHeight;
-      });
+    const write =
+      smooth && document.documentElement.dataset.motion !== "reduced"
+        ? () => el.scrollTo({ top: el.scrollHeight, behavior: "smooth" })
+        : () => {
+            el.scrollTop = el.scrollHeight;
+          };
+    if (keeper.current) keeper.current.scroll(write, true);
+    else write();
   };
 
   // Follow the bottom with an eased glide instead of snapping on every streamed line, so text
-  // rolls up smoothly. Reduced motion, big jumps and the first moments after opening (rows still
-  // measuring in) snap, so opening never plays a scroll animation.
+  // rolls up smoothly; and once the list has held still for SETTLE_MS, up out of room a row shrinking
+  // on screen left below the last row (`ROOM_PX` or more, then all of it). Reduced motion, big jumps and
+  // the first moments after opening (rows still measuring in) snap, so opening never plays a scroll
+  // animation.
   const glide = () => {
     if (glideRaf.current) return;
     const step = () => {
       glideRaf.current = 0;
       const el = scrollRef.current;
       if (!el || !stick.current) return;
-      const gap = el.scrollHeight - el.clientHeight - el.scrollTop;
-      if (gap <= 0.5) return;
-      if (gap > GLIDE_MAX_PX || !settledRef.current || document.documentElement.dataset.motion === "reduced") {
+      // Opening (rows still measuring in), at once: the view lands on the rows' end, as the glide snaps then.
+      const room = settledRef.current && performance.now() - changedAt.current < SETTLE_MS ? 0 : (keeper.current?.room() ?? 0);
+      settling.current = room >= (settling.current ? 1 : ROOM_PX);
+      const gap = settling.current ? -room : el.scrollHeight - el.clientHeight - el.scrollTop;
+      if (Math.abs(gap) <= 0.5) return;
+      if (Math.abs(gap) > GLIDE_MAX_PX || !settledRef.current || document.documentElement.dataset.motion === "reduced") {
+        settling.current = false;
         toBottom();
         return;
       }
       scrollList(() => {
-        el.scrollTop += Math.max(1, gap * 0.2);
+        el.scrollTop += Math.sign(gap) * Math.max(1, Math.abs(gap) * 0.2);
       });
       glideRaf.current = requestAnimationFrame(step);
     };
     glideRaf.current = requestAnimationFrame(step);
+  };
+
+  // The list changed: room below the rows waits until it has held still for SETTLE_MS, then the glide
+  // takes the view out of it (`glide`).
+  const changed = () => {
+    changedAt.current = performance.now();
+    if (!settleTimer.current) settleTimer.current = window.setTimeout(heldStill, SETTLE_MS);
+  };
+  const heldStill = () => {
+    const left = changedAt.current + SETTLE_MS - performance.now();
+    settleTimer.current = left > 0 ? window.setTimeout(heldStill, left) : 0;
+    if (left <= 0 && stick.current) glide();
   };
 
   // Follow growth (the list's in the virtualiser's onChange above; the footer's here) while stuck to
@@ -478,6 +514,8 @@ export function TranscriptLog({
       ro.disconnect();
       cancelAnimationFrame(glideRaf.current);
       glideRaf.current = 0;
+      clearTimeout(settleTimer.current);
+      settleTimer.current = 0;
     };
   }, []);
 
@@ -485,6 +523,7 @@ export function TranscriptLog({
   useLayoutEffect(() => {
     const prev = lastShown.current;
     lastShown.current = { count: ids.length, lastId: ids[ids.length - 1], view };
+    changed();
     if (stick.current) {
       // First paint of a session lands at the bottom instantly; later rows glide in.
       if (prev.count === 0) toBottom();
@@ -591,7 +630,11 @@ export function TranscriptLog({
     aimBack();
     setNav(navAt());
   };
-  resized.current = () => (stick.current ? glide() : locate());
+  resized.current = () => {
+    changed();
+    if (stick.current) glide();
+    else locate();
+  };
   // A new target (rows streaming in), rows paged in, or the list let go of the bottom / caught it.
   useLayoutEffect(() => locate(), [ids, jumpBack?.id, stuck, hasMore]);
 

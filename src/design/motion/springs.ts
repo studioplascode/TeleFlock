@@ -13,7 +13,7 @@ export const spring = {
   bouncy: { type: "spring", visualDuration: 0.5, bounce: 0.38 },
   /** Slow, weighty drift (ambient, big panels). */
   gentle: { type: "spring", visualDuration: 0.8, bounce: 0.05 },
-  /** Cards flying between kanban columns (shared layout). */
+  /** Cards flying between kanban columns (`CardFlight`). */
   flight: { type: "spring", visualDuration: 0.55, bounce: 0.22 },
   /** Bottom sheets and drawers. */
   sheet: { type: "spring", visualDuration: 0.42, bounce: 0.08 },

@@ -15,10 +15,10 @@ const findable = (e: WordsEntry) => fold(e.kind === "word" ? `${e.heard ?? ""} $
 
 /**
  * Settings → Dictation → Your words (docs/architecture.md §6.16 "Your words"): the person's own dictionary on this
- * device, newest first, each correction as "heard → written" with how it was learned and used, the ones written in as
- * you speak marked Replaces, keeps as such; Add (written required, what dictation writes now optional), Edit,
- * Delete with Undo, Clear all behind a confirm, and the "Learn from my corrections" switch. Rows only; the section
- * around them belongs to the Dictation settings.
+ * device, newest first, each correction as "heard → written" with how it was learned (by them, or from Rambler's
+ * fixes) and used, the ones written in as you speak marked Replaces, keeps as such; Add (written required, what
+ * dictation writes now optional), Edit, Delete with Undo, Clear all behind a confirm, and the "Learn from corrections"
+ * switch. Rows only; the section around them belongs to the Dictation settings.
  */
 export function YourWordsRows() {
   const { learn, entries } = useWords();
@@ -37,7 +37,7 @@ export function YourWordsRows() {
     const n = entries.length;
     const ok = await confirmAction({
       title: "Clear all your words?",
-      body: `The ${n === 1 ? "entry" : `${n} entries`} this device learned or you added ${n === 1 ? "goes" : "go"}. Dictation keeps the flock's own words, and learns yours again from your corrections${learn ? "" : " once learning is on"}.`,
+      body: `The ${n === 1 ? "entry" : `${n} entries`} this device learned or you added ${n === 1 ? "goes" : "go"}. Dictation keeps the flock's own words, and learns yours again from your corrections and Rambler's fixes${learn ? "" : " once learning is on"}.`,
       confirmLabel: "Clear all",
       danger: true,
     });
@@ -63,7 +63,9 @@ export function YourWordsRows() {
       {entries.length === 0 ? (
         editing !== "new" && (
           <p className="py-2.5 text-xs text-mute-2" data-your-words="empty">
-            {learn ? "Nothing yet. Fix a dictated word before you send it and it shows up here; fix it twice and dictation writes it for you." : "Nothing yet. Add a word, or turn on learning below."}
+            {learn
+              ? "Nothing yet. Fix a dictated word before you send it, or send a word Rambler fixed, and it shows up here; the second time, dictation writes it for you."
+              : "Nothing yet. Add a word, or turn on learning below."}
           </p>
         )
       ) : (
@@ -122,17 +124,18 @@ export function YourWordsRows() {
           </div>
         </div>
       )}
-      <Row label="Learn from my corrections" description="When you fix a dictated word before you send it, or put back a word Rambler replaced, this device remembers it here.">
-        <Switch checked={learn} onCheckedChange={setLearning} label="Learn from my corrections" />
+      <Row label="Learn from corrections" description="When you fix a dictated word before you send it, send a word Rambler fixed, or put back a word Rambler replaced, this device remembers it here.">
+        <Switch checked={learn} onCheckedChange={setLearning} label="Learn from corrections" />
       </Row>
     </>
   );
 }
 
-/** How a word came to be and what it does, in a few words. */
+/** How a word came to be (added by hand, corrected, or from Rambler's fixes alone) and what it does, in a few words. */
 function wordNote(e: WordEntry): string {
+  const times = e.learned === 1 ? "once" : `${e.learned}×`;
   const how = [
-    e.manual ? "Added by you" : e.learned === 1 ? "Corrected once" : `Corrected ${e.learned}×`,
+    e.manual ? "Added by you" : e.rambler ? `Fixed by Rambler ${times}` : `Corrected ${times}`,
     e.used > 0 && `written ${e.used === 1 ? "once" : `${e.used}×`}`,
     e.reverted > 0 && `put back ${e.reverted === 1 ? "once" : `${e.reverted}×`}`,
   ].filter(Boolean);

@@ -39,6 +39,12 @@
  * them, down or up, and for a view past the floor the floor follows only as far as the rows reach
  * (room it holds, a row on screen having shrunk, it carries along). And the floor comes down with a
  * view that moved up (a row above it shrank), so the glide never follows into room below the rows.
+ * Room it holds below the last row while following (`room`: a row on screen shrank, the footer went,
+ * the rows on screen were replaced by shorter ones, as a session's cached rows are by the host's) is
+ * the list's to let go: it stays while rows keep changing, so what comes next fills it with nothing on
+ * screen moving, and once they have held still the list glides up onto the rows' end; a write to the
+ * bottom (`scroll` with `bottom`: Jump to latest, the first rows, the view resized while following)
+ * lets go of it first and lands on the rows' end, not in that room.
  */
 
 /**
@@ -170,12 +176,32 @@ export class ScrollKeeper<P> {
     return at;
   }
 
-  /** The list scrolls itself (`write`: the glide, a jump): the corrections up to now, the write, the probes where it put the view. */
-  scroll(write: () => void): void {
+  /**
+   * The list scrolls itself (`write`: the glide, a jump): the corrections up to now, the write, the
+   * probes where it put the view. `bottom`: the write goes to the bottom (Jump to latest, the first
+   * rows, the view resized while following), so the floor lets go of room below the rows first and the
+   * view lands on the rows' end, not in that room.
+   */
+  scroll(write: () => void, bottom = false): void {
     this.keep();
+    const end = bottom ? this.view.end() : null;
+    if (end !== null && this.floored > Math.ceil(end)) this.setFloor(Math.ceil(end));
     write();
     this.wrote = this.view.scrollTop;
     this.look(false);
+  }
+
+  /**
+   * Following the bottom, how far the view could come up onto the rows' end (whole px, rounded as
+   * the floor is): room the floor holds below the last row, a row on screen having shrunk (or what
+   * follows the rows) with nothing come after it. 0 while reading, while the last row isn't rendered,
+   * and for rows that don't fill the view.
+   */
+  room(): number {
+    const end = this.following() ? this.view.end() : null;
+    if (end === null) return 0;
+    const top = this.view.scrollTop;
+    return Math.max(0, Math.min(Math.floor(top), Math.ceil(top + this.view.height) - Math.ceil(end)));
   }
 
   /** Looks at the probes from where the view is now; `past`: the view was past the floor before (`keep`). */

@@ -21,7 +21,7 @@ const NAV = [
   ["space", "Space & depth"],
   ["liveness", "Liveness"],
   ["motion", "Motion kit"],
-  ["flight", "Shared layout"],
+  ["flight", "Card flights"],
   ["actions", "Actions"],
   ["forms", "Inputs"],
   ["overlays", "Overlays"],

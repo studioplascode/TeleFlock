@@ -1,12 +1,15 @@
-import { trailingNonWord } from "./dictionary";
+import type { RambleFix } from "@/core/ai";
+import { fold, trailingNonWord } from "./dictionary";
 import { spokenWords } from "./vocabulary";
 
 /*
  * Rambler's replacements: the vocabulary terms its rewrite holds where the transcript had other words ("fetch user
- * by ID" → `fetchUserById`, "Rambla fix" → `RamblerFix`, "middleware punkt ts" → `@src/auth/middleware.ts`). The
- * composer underlines them faintly; a click on one, or Ctrl+Z once right after the fill, puts back what was said.
- * Found by comparing letters, not trusted from the model: a term the transcript holds as written is no replacement,
- * and a term nothing in the transcript sounds like is none either.
+ * by ID" → `fetchUserById`, "Rambla fix" → `RamblerFix`, "middleware punkt ts" → `@src/auth/middleware.ts`), and the
+ * speech-recognition slips it says it fixed ("Rambla" → `Rambler`, its `<fixes>`). The composer underlines them
+ * faintly; a click on one, or Ctrl+Z once right after the fill, puts back what was said. Not trusted from the model:
+ * terms are found by comparing letters (a term the transcript holds as written is no replacement, and a term nothing in
+ * the transcript sounds like is none either), and a fix counts only where the transcript and the rewrite have it and
+ * Your words would take it as a mishearing.
  */
 
 export interface Replacement {
@@ -23,6 +26,11 @@ export interface Replacement {
 
 /** Words that stand for a separator when an identifier or a path is spoken. */
 export const SPOKEN_SEPARATORS: Record<string, true> = { dot: true, punkt: true, slash: true, underscore: true, unterstrich: true, dash: true, minus: true, bindestrich: true, hyphen: true };
+
+/** `term` written whole in a text: not inside a word, an identifier, a path or a file name. */
+function termRe(term: string): RegExp {
+  return new RegExp(`(?<![\\p{L}\\p{N}_@/.-])${term.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")}(?![\\p{L}\\p{N}_])`, "gu");
+}
 
 /** Letters and digits only, lower case: what is compared. */
 export function squash(s: string): string {
@@ -79,8 +87,7 @@ export function findReplacements(rewrite: string, raw: string, terms: readonly s
   const taken: [number, number][] = [];
   for (const term of candidates) {
     if (raw.includes(term.replace(/^@/, ""))) continue;
-    const escaped = term.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
-    for (const m of rewrite.matchAll(new RegExp(`(?<![\\p{L}\\p{N}_@/.-])${escaped}(?![\\p{L}\\p{N}_])`, "gu"))) {
+    for (const m of rewrite.matchAll(termRe(term))) {
       const start = m.index;
       const end = start + term.length;
       if (taken.some(([s, e]) => start < e && s < end)) continue;
@@ -133,14 +140,62 @@ export function findYours(text: string, made: readonly { heard: string; written:
   const out: Replacement[] = [];
   const busy = (s: number, e: number) => [...taken, ...out].some((r) => s < r.end && r.start < e);
   for (const m of made) {
-    const escaped = m.written.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
-    for (const x of text.matchAll(new RegExp(`(?<![\\p{L}\\p{N}_@/.-])${escaped}(?![\\p{L}\\p{N}_])`, "gu"))) {
+    for (const x of text.matchAll(termRe(m.written))) {
       if (busy(x.index, x.index + m.written.length)) continue;
       out.push({ start: x.index, end: x.index + m.written.length, term: m.written, said: m.heard, yours: true });
       break;
     }
   }
   return out.sort((a, b) => a.start - b.start);
+}
+
+/**
+ * Where the slips Rambler says it fixed (`fixes`, its `<fixes>`) are in its rewrite, as far as they check out: the
+ * transcript `raw` has the heard words (whole words, compared as Your words compare them, `fold`), the rewrite has the
+ * written term outside `taken` (the vocabulary's replacements) and the fixes before it, and `teaches` takes the pair
+ * (`dictionaryLearn`'s `ramblerTeaches`: bounds, other words, no file path, a mishearing). Each place the transcript
+ * says it marks the nearest free place of the term, past as many as the transcript said as written already; what was
+ * said is the transcript's own words.
+ */
+export function findFixes(rewrite: string, raw: string, fixes: readonly RambleFix[], taken: readonly Replacement[], teaches: (heard: string, written: string) => boolean): Replacement[] {
+  const spans = wordSpans(raw);
+  const keys = spans.map((w) => fold(w.text));
+  const out: Replacement[] = [];
+  const free = (s: number, e: number) => ![...taken, ...out].some((r) => s < r.end && r.start < e);
+  for (const fix of fixes) {
+    const term = fix.written;
+    const words = fold(fix.heard).split(" ").filter(Boolean);
+    // Where the transcript says it, as its own words.
+    const places: [number, number][] = [];
+    for (let i = 0; words.length && i + words.length <= keys.length; i++) {
+      const first = spans[i];
+      const last = spans[i + words.length - 1];
+      if (first && last && words.every((k, j) => keys[i + j] === k)) places.push([first.start, last.end]);
+    }
+    const [one] = places;
+    if (!one || !teaches(raw.slice(one[0], one[1]), term)) continue;
+    const spots = Array.from(rewrite.matchAll(termRe(term)), (m) => m.index).filter((s) => free(s, s + term.length));
+    let left = spots.length - Array.from(raw.matchAll(termRe(term))).length;
+    for (const [from, to] of places) {
+      if (left-- <= 0) break;
+      const at = from / Math.max(1, raw.length);
+      const away = (s: number) => Math.abs(s / Math.max(1, rewrite.length) - at);
+      const best = spots.filter((s) => free(s, s + term.length)).reduce<number | undefined>((b, s) => (b === undefined || away(s) < away(b) ? s : b), undefined);
+      if (best === undefined) break;
+      out.push({ start: best, end: best + term.length, term, said: raw.slice(from, to) });
+    }
+  }
+  return out.sort((a, b) => a.start - b.start);
+}
+
+/**
+ * Rambler's replacements in its rewrite of `raw`, in order: the vocabulary terms it wrote for other words
+ * (`findReplacements` with the call's `terms`) and the slips it says it fixed that check out (`findFixes`); a fix where
+ * a vocabulary term is marked already is that one.
+ */
+export function rambleReplacements(rewrite: string, raw: string, terms: readonly string[], fixes: readonly RambleFix[], teaches: (heard: string, written: string) => boolean): Replacement[] {
+  const vocabulary = terms.length ? findReplacements(rewrite, raw, terms) : [];
+  return fixes.length ? [...vocabulary, ...findFixes(rewrite, raw, fixes, vocabulary, teaches)].sort((a, b) => a.start - b.start) : vocabulary;
 }
 
 /** `text` with every replacement put back to what was said. */

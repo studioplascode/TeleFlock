@@ -15,10 +15,12 @@ The home of the app: the "is everything alive?" surface.
 // hero treatment) · Running (header: "Queue for all", see below) · Review · Done (footer: Older → Activity, Closed panes → Past sessions).
 export function BoardView(): JSX.Element;
 // src/features/board/FlockHome.tsx — mobile home (same routes on mobile). Mounts <WhileAwayToast/> itself.
-// Header: repo chip (FlockActions.tsx `RepoChip`: shown once the agents in view span 2+ repos, or while one is picked;
-// its sheet sets useBoard().repo, the same filter as the desktop toolbar) and host chip (one host → Hosts; several →
-// host-filter sheet driving useHosts().setFilter), "+" FAB above the bottom nav → create sheet (new worktree / agent,
-// fan out, open folder, past sessions).
+// Header (FlockActions.tsx `FlockHeaderChips`): repo chip (shown once the agents in view span 2+ repos, or while one is
+// picked; its sheet sets useBoard().repo, the same filter as the desktop toolbar), sort chip, host chip (one host: name
+// and latency or phase → Hosts; several: the filter and "1/2 online" → host-filter sheet driving useHosts().setFilter),
+// Keep me posted, ⋯. Measured, they step back until they fit (`useStepFit`): "Repos", the host's name, the sort's word,
+// a picked repo's name, then the host's detail truncates (never under 3 characters) and goes; icons, orbs and chevrons
+// stay, nothing spills. "+" FAB above the bottom nav → create sheet (new worktree / agent, fan out, open folder, past sessions).
 // Acting tiles: "need you · Answer →" opens the HUD, "running ↓" scrolls to Running (counts quiet agents: working,
 // no events for QUIET_AFTER_MS), "$ … today ›" opens Usage. Above them <PhoneNotices/> (Notices.tsx): every notice folded
 // into one line until expanded. Rows: name · RepoTag, ⋯ (CardMenuButton mobile; Review/Done rows add "Delete worktree…" once the PR

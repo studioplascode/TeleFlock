@@ -56,7 +56,7 @@ export { Swarm } from "./motion/Swarm";
 export { Sparkline } from "./motion/Sparkline";
 export { FlockSky } from "./motion/FlockSky";
 export { Skeleton } from "./motion/Skeleton";
-export { CardFlight, cardLayoutId, FlightGroup, LayoutGroup, AnimatePresence } from "./motion/layout";
+export { CardFlight, FlightGroup, AnimatePresence } from "./motion/layout";
 export { morphTo, MORPH_PARTS } from "./motion/morph";
 export type { MorphPart } from "./motion/morph";
 

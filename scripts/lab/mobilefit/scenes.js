@@ -3,8 +3,9 @@
 // use only its argument `h`, page.js's helpers, and browser globals) after `ready` matches; `scroll`
 // audits the screen's main scroller (the page's, or the open sheet's) a screen at a time.
 
-const SESSION = '[role="log"][aria-label="Transcript"] [data-row-id]';
-const FLOCK = '[data-morph="surface"]';
+// what a session and the Flock show once ready (layout.test.ts waits for them too)
+export const SESSION = '[role="log"][aria-label="Transcript"] [data-row-id]';
+export const FLOCK = '[data-morph="surface"]';
 /** Rambler on (Settings → Dictation): the composer's dictation shows its card. */
 const RAMBLER = { "tf.prefs": JSON.stringify({ state: { hints: true, aiNaming: true, rambler: true, ramblerRole: "tiny" }, version: 0 }) };
 

@@ -2,6 +2,10 @@
 
 Tokens (`styles/tokens.css`, `tokens.ts`), primitives (`ui/`), motion (`motion/`), themes (`theme/`) and the hooks layouts share (`lib/`). Import everything from `@/design`. The rendering budget and the theme rules are in `docs/architecture.md` §6.3 and §6.9.
 
+## Card flights
+
+`FlightGroup {arrangement}` around the lanes, `CardFlight {flightId, grounded?}` (a `motion.div`) around each card, rendered once in its current lane (`motion/layout.tsx`). When `arrangement` (every lane's keys in order) changes, the cards' boxes are read right before and right after the commit, and each card that moved flies from where it was drawn: a Web Animation of `translate`, no fill, timed by `spring.flight`. The browser ends it, so no card stays away from its slot whatever the page's frames do; nothing flies across mounts of a group, under Reduced motion, while the window is inactive, for a `grounded` card (dnd-kit drags it) or outside a FlightGroup.
+
 ## Phone layouts hold at any text size
 
 Android's WebView grows text with the system font size (up to 1.3× at "Largest" on most phones) while boxes keep their size: px widths don't grow, the text in them does. Layouts must hold that at 360–412 px, so:
@@ -18,4 +22,4 @@ Android's WebView grows text with the system font size (up to 1.3× at "Largest"
 - **Sizes from `getComputedStyle` are already zoomed**: copied into an inline style they are zoomed again, so a copy divides font size and line height by `textZoom()` (`unzoomed()`; `lib/textZoom.ts`: a probe's computed size over its own, 1 in WebKitGTK, whose computed sizes leave the zoom out). Text measured on a canvas at its CSS size is narrower than the page draws it: multiply by `useTextZoom()`. em and rem stay at the unzoomed size, so a box sized in em doesn't grow with its text: a box that holds lines is `max(N em, N lh)` (Blink grows lh, WebKitGTK's text-only zoom em), a tile `min-h-*`, not `h-*`.
 - **A label that is its row's own** (a glossary `Term` naming a checklist line or a section) makes the row its target on touch: `touch-hit-row`, with the row `relative` (`<Term row>`).
 
-Check a change with the text-scale audit, `bun scripts/lab/mobilefit/audit.ts` (`scripts/lab/mobilefit/README.md`).
+Check a change with the layout test, `bun test scripts/lab/mobilefit` (part of `bun test`: the demo's phone surfaces at 360–412 px at text 1 and 1.3, and desktop ones at 1280–1920 px, in headless Chromium), and every surface at every text size in two engines with the text-scale audit, `bun scripts/lab/mobilefit/audit.ts` (`scripts/lab/mobilefit/README.md`).

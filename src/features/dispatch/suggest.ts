@@ -2,7 +2,6 @@ import { create } from "zustand";
 import { core, toApiError } from "@/core";
 import type { ApiError, ForgeRepoRef, HostProfile, HostState, Suggestion, SuggestionSource, SuggestWorkParams, WorkSuggestions } from "@/core/gen";
 import { versionBelow } from "@/features/hosts/version";
-import { scanRefs } from "@/features/refs/tokens";
 import type { DispatchIssue } from "./issues";
 import type { SendRequest } from "./send";
 import { type DispatchEntry, entryHost, entryRepo, inWorktree } from "./store";
@@ -12,8 +11,9 @@ import { APPEAR_GRACE_MS, resolveAgent } from "./thread";
  * Suggest work (architecture §6.39, host side §3.49): Dispatch's ⋯ asks the work host for a few
  * concrete tasks in the thread's repository (`suggest.work`, hosts ≥ 0.10.0). The answer, with the
  * user's edits and ticks, is kept per place for a while, so the panel opens again as it was left.
- * What went out is remembered while it is under way, so it isn't offered again. Nothing is asked
- * for without the user, and nothing is stored on disk.
+ * What went out is remembered while it is under way, so it isn't offered again; a suggestion's task
+ * in the composer goes out with its draft (`taken.ts`). Nothing is asked for without the user, and
+ * nothing is stored on disk.
  */
 
 /** Hosts before this answer `suggest.work` with `unknown_method`. */
@@ -345,54 +345,9 @@ export function suggestionsWentOut(key: string, thread: string, went: readonly {
   useSuggest.setState((s) => ({ sent: [...s.sent, ...went.map((w) => ({ id: w.id, thread, entry: w.entry }))].slice(-SENT_MAX) }));
 }
 
-// ───────────────────────────── a suggestion in the composer ─────────────────────────────
-
-/** A suggestion's task put in a composer's draft: it goes out with the draft's next send. */
-export interface TakenSuggestion {
-  id: string;
-  /** Its place's list (`placeKey`) and its thread. */
-  listKey: string;
-  thread: string;
-  task: string;
-  /** An issue suggestion's issue: its text and comments go with the task. */
-  issue?: DispatchIssue;
-}
-
-const taken = new Map<string, TakenSuggestion>();
-
-/** Suggestion `t`'s task is now draft `draftKey`'s text. */
-export function takeSuggestion(draftKey: string, t: TakenSuggestion): void {
-  taken.set(draftKey, t);
-}
-
-/** The draft went back to what it was (Undo): no suggestion is in it. */
-export function forgetTaken(draftKey: string): void {
-  taken.delete(draftKey);
-}
-
-/**
- * Draft `draftKey` going out as `prompt`: the suggestion taken into it, while the text still holds its
- * task's first line or names its issue, and that issue while the text names it outside TeleFlock's quoted
- * blocks, so its text and comments go with the task even before the composer resolved the reference.
- */
-export function takenIn(draftKey: string, prompt: string): { suggestion?: TakenSuggestion; issue?: DispatchIssue } {
-  const t = taken.get(draftKey);
-  if (!t) return {};
-  const issue = t.issue && scanRefs(prompt, { bang: t.issue.forge === "gitlab", message: true, skipQuoted: true }).some((r) => r.id === t.issue?.id) ? t.issue : undefined;
-  const lead = t.task.split("\n", 1)[0]?.trim();
-  return { ...(issue || (lead && prompt.includes(lead)) ? { suggestion: t } : {}), ...(issue ? { issue } : {}) };
-}
-
-/** Draft `draftKey` went out as Dispatch entry `entry`, with suggestion `went` in it (`takenIn`). */
-export function draftSent(draftKey: string, went: TakenSuggestion | undefined, entry: string): void {
-  taken.delete(draftKey);
-  if (went) suggestionsWentOut(went.listKey, went.thread, [{ id: went.id, entry }]);
-}
-
 export const suggestTesting = {
   reset(): void {
     useSuggest.setState({ lists: {}, sent: [], hosts: {} });
     asked.clear();
-    taken.clear();
   },
 };

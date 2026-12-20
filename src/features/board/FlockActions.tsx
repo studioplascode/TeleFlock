@@ -1,9 +1,9 @@
 import { ArrowDownUp, Bot, Check, ChevronDown, FolderGit2, FolderOpen, GitBranchPlus, GitFork, History, MessagesSquare, Plus, Send, Server } from "lucide-react";
 import { AnimatePresence, motion } from "motion/react";
-import type { ReactNode } from "react";
+import { type ReactNode, useRef } from "react";
 import { navigate, useCore, useHostIds, useHosts, useUi } from "@/core";
 import type { ConnPhase, ConnStatus } from "@/core/gen";
-import { cn, formatAge, spring, StatusOrb, useCalmMotion } from "@/design";
+import { cn, type FitMeasure, formatAge, readableWidth, spring, StatusOrb, useCalmMotion, useStepFit } from "@/design";
 import { openChat } from "@/features/dispatch/openChat";
 import { openNewAgent } from "@/features/workspace/NewAgentDialog";
 import { haptic } from "@/features/shell/haptics";
@@ -180,13 +180,62 @@ function HostFilterList() {
   );
 }
 
+/** What the Flock header's chips leave out, one more per step (`FlockHeaderChips`). */
+const CHIP_STEPS = 6;
+
+/**
+ * The header row's room against what its chips take side by side (`justify-end` sends an overflow past the row's start,
+ * where `scrollWidth` doesn't count it). A squeezed host chip (`data-fit`) takes at least its detail's first three
+ * characters and an ellipsis.
+ */
+const chipsNeed: FitMeasure = (row) => {
+  const gap = parseFloat(getComputedStyle(row).columnGap) || 0;
+  let need = 0;
+  let shown = 0;
+  for (const child of row.children) {
+    if (!(child instanceof HTMLElement) || child.getClientRects().length === 0) continue;
+    const width = child.getBoundingClientRect().width;
+    const text = child.dataset.fit ? child.querySelector<HTMLElement>("[data-fit-text]") : null;
+    const label = text?.firstChild;
+    need += text && label instanceof Text ? width - text.getBoundingClientRect().width + readableWidth(label, 3) : width;
+    shown++;
+  }
+  return { room: row.clientWidth, need: need + gap * Math.max(0, shown - 1) };
+};
+
+/**
+ * The phone Flock header's chips beside the title (repo filter, sort, host), then `children` (Keep me posted, ⋯). They
+ * step back until they fit (`useStepFit`, measured: Android's text zoom grows their words, not the room): 1 the repo
+ * filter's "Repos" goes (its icon says it), 2 the host's name, 3 the sort's word, 4 the picked repo's name, 5 the host's
+ * detail truncates, 6 it goes (the notice row under the header says it in full). Icons, orbs and chevrons stay.
+ */
+export function FlockHeaderChips({ children }: { children: ReactNode }) {
+  const row = useRef<HTMLDivElement>(null);
+  const filter = useHosts((s) => s.filter);
+  const many = useRepoNames(filter).length > 1;
+  const repo = useBoard((s) => s.repo);
+  const sort = useBoard((s) => s.sort);
+  // what the host chip says, less its latency: a refit for every ping would be wasted
+  const phases = useHosts((s) => Object.values(s.status).map((st) => st.phase).join(","));
+  const step = useStepFit(row, CHIP_STEPS, chipsNeed, `${many}|${repo}|${sort}|${filter}|${phases}`);
+  return (
+    <div ref={row} className="flex min-w-0 flex-1 items-center justify-end gap-1.5">
+      {(many || repo !== null) && <RepoChip repo={repo} named={step < (repo === null ? 1 : 4)} />}
+      <SortChip named={step < 3} />
+      <HostChip named={step < 2} detail={step < 6} squeeze={step === 5} />
+      {children}
+    </div>
+  );
+}
+
 /**
  * Flock header host chip. One host: its health, tapping opens Hosts. Several: the current filter
  * ("All hosts" or one host), tapping opens the host-filter sheet. The orb is honest, like the
  * desktop HostPill: the worst phase across the hosts in view, amber with "1/2 online" when a host
- * is down; never green over a dead host.
+ * is down; never green over a dead host. `named`, `detail`: the host's name, its latency or phase;
+ * `squeeze`: the chip takes what the row leaves, its detail truncating.
  */
-export function HostChip() {
+function HostChip({ named, detail: detailed, squeeze }: { named: boolean; detail: boolean; squeeze: boolean }) {
   const ids = useHostIds();
   const filter = useHosts((s) => s.filter);
   const hostId = filter !== "all" ? filter : ids[0];
@@ -209,10 +258,11 @@ export function HostChip() {
       aria-haspopup={multi ? "dialog" : undefined}
       aria-label={multi ? `Host filter: ${all ? "all hosts" : name}, ${detail}` : `${name}, ${detail}, open hosts`}
       onClick={() => (multi ? openSheet({ title: "Hosts", description: "Show agents from", content: <HostFilterList /> }) : navigate({ name: "hosts" }))}
+      data-fit={squeeze || undefined}
       className={cn(
-        // relative: touch-hit's 48 px target must hug the chip, not cover the header beside it. min-w-0: on a
-        // narrow phone the host's name gives way (truncates) before the chips beside it lose their icons.
-        "relative flex min-h-9 min-w-0 items-center gap-1.5 rounded-full glass px-3 py-1.5 text-xs font-bold text-ink pressable focus-ring touch-hit",
+        // relative: touch-hit's 48 px target must hug the chip, not cover the header beside it
+        "relative flex min-h-9 items-center gap-1.5 rounded-full glass px-3 py-1.5 text-xs font-bold text-ink pressable focus-ring touch-hit",
+        squeeze ? "min-w-0" : "shrink-0",
         down && (bad ? "shadow-[inset_0_0_0_1px_color-mix(in_srgb,var(--color-error)_45%,transparent)]" : "shadow-[inset_0_0_0_1px_color-mix(in_srgb,var(--color-warn)_40%,transparent)]"),
       )}
     >
@@ -221,8 +271,12 @@ export function HostChip() {
       ) : (
         <StatusOrb status={orb} size={7} label={null} />
       )}
-      <span className="min-w-0 truncate">{all ? "All hosts" : name}</span>
-      <span className={cn("shrink-0 tabular", !down ? "text-mute" : bad ? "text-error-ink" : "text-warn")}>{detail}</span>
+      {named && <span className="whitespace-nowrap">{all ? "All hosts" : name}</span>}
+      {detailed && (
+        <span data-fit-text className={cn("min-w-0 truncate tabular", !down ? "text-mute" : bad ? "text-error-ink" : "text-warn")}>
+          {detail}
+        </span>
+      )}
       {multi && <ChevronDown className="size-3.5 shrink-0 text-mute" aria-hidden />}
     </button>
   );
@@ -265,23 +319,19 @@ function RepoFilterList() {
 /**
  * Flock header repo filter, the phone twin of the board toolbar's repo select (both drive `useBoard().repo`):
  * shown once the agents in view span two or more repos (or while one is picked); opens the repo sheet.
+ * `named`: the picked repo's name (a long one truncated), or "Repos", beside the icon.
  */
-export function RepoChip() {
-  const hostFilter = useHosts((s) => s.filter);
-  const many = useRepoNames(hostFilter).length > 1;
-  const repo = useBoard((s) => s.repo);
-  if (!many && repo === null) return null;
+function RepoChip({ repo, named }: { repo: string | null; named: boolean }) {
   return (
     <button
       type="button"
       aria-haspopup="dialog"
       aria-label={`Repo filter: ${repo ?? "all repos"}`}
       onClick={() => openSheet({ title: "Repos", description: "Show agents from", content: <RepoFilterList /> })}
-      // min-w-16: the name truncates away, the icon and chevron stay
-      className="relative flex min-h-9 min-w-16 items-center gap-1.5 rounded-full glass px-3 py-1.5 text-xs font-bold text-ink pressable focus-ring touch-hit"
+      className="relative flex min-h-9 shrink-0 items-center gap-1.5 rounded-full glass px-3 py-1.5 text-xs font-bold text-ink pressable focus-ring touch-hit"
     >
       <FolderGit2 className={cn("size-3.5 shrink-0", repo === null && "text-mute")} style={repo !== null ? { color: repoAccent(repo) } : undefined} aria-hidden />
-      <span className="min-w-0 truncate">{repo ?? "Repos"}</span>
+      {named && <span className="max-w-32 truncate">{repo ?? "Repos"}</span>}
       <ChevronDown className="size-3.5 shrink-0 text-mute" aria-hidden />
     </button>
   );
@@ -311,8 +361,11 @@ function SortList() {
   );
 }
 
-/** Flock header sort, the phone twin of the board toolbar's sort select (both drive `useBoard().sort`); named while not the lane order. */
-export function SortChip() {
+/**
+ * Flock header sort, the phone twin of the board toolbar's sort select (both drive `useBoard().sort`); `named`: the
+ * order's name beside the icon while it isn't the lane order.
+ */
+function SortChip({ named }: { named: boolean }) {
   const sort = useBoard((s) => s.sort);
   const label = sort === "lane" ? null : SORTS.find((o) => o.value === sort)?.label;
   return (
@@ -321,11 +374,10 @@ export function SortChip() {
       aria-haspopup="dialog"
       aria-label={`Sort: ${SORTS.find((o) => o.value === sort)?.label ?? "Lane order"}`}
       onClick={() => openSheet({ title: "Sort", description: "Order the agents in each section by", content: <SortList /> })}
-      // min-w-[38px]: the label truncates away, the icon stays
-      className="relative flex min-h-9 min-w-[38px] items-center gap-1.5 rounded-full glass px-3 py-1.5 text-xs font-bold text-ink pressable focus-ring touch-hit"
+      className="relative flex min-h-9 shrink-0 items-center gap-1.5 rounded-full glass px-3 py-1.5 text-xs font-bold text-ink pressable focus-ring touch-hit"
     >
       <ArrowDownUp className={cn("size-3.5 shrink-0", !label && "text-mute")} aria-hidden />
-      {label && <span className="min-w-0 truncate">{label}</span>}
+      {named && label && <span className="whitespace-nowrap">{label}</span>}
     </button>
   );
 }

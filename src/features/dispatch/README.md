@@ -98,9 +98,31 @@ export function recentFolders(threads, folders, hostId): { root; at }[];  // fol
 
 // src/features/dispatch/toolPlan.ts — the phone composer footer's steps (toolPlan.test.ts)
 export function dispatchTools(step, offer: { mic; summary }): DispatchToolsPlan; // where each control is at a step of the footer's fit (useStepFit): Plan's word, More options' summary, More options and Goal into ⋯, the model pill short, attach, Plan, the mic; `last`
-export function hasMenu(plan, suggest): boolean;                    // the footer has ⋯: Suggest work (a repository thread), or what stepped into it
-export function menuLabel(plan, suggest): string;                   // ⋯'s name: what is in it, in its order ("More: Suggest work, agent options, goal")
+export function hasMenu(plan, offer: { suggest; tasks }): boolean;   // the footer has ⋯: Suggest work (a repository thread), Task list (a thread), or what stepped into it
+export function menuLabel(plan, offer): string;                     // ⋯'s name: what is in it, in its order ("More: Suggest work, task list, agent options, goal")
 export function shortChars(label): number;                          // what the model pill keeps of its label at its shortest: its first word, 4 to 8 characters
+
+// src/features/dispatch/taskList.ts — a thread's task list (taskList.test.ts; zustand persist, localStorage "tf.dispatch.taskLists", v1)
+export const MAX_TASKS = 100;                                       // tasks a list holds, the sent ones included
+export const MAX_TASK_CHARS: number;                                // a task's characters at most: MAX_STORED_PROMPT (4000)
+export function parseTaskList(text): { tasks: string[]; over: number }; // the tasks a pasted list holds (Behaviour → Task list); over: past MAX_TASKS
+export const useTaskLists: UseBoundStore<…>;                        // { lists: Record<threadKey, { items: TaskItem[]; at }> }: 30 lists at most, the ones changed last; saved newest first within 400 000 characters
+export interface TaskItem { id; text; sent?; entry? }               // sent: when it went out; entry: the Dispatch entry it went out as (the last)
+export function addTasks(thread, tasks, now?): { added; known; full }; // after its items; left out: known (the list has it, sent or not; case and spacing aside), full (past MAX_TASKS)
+export function removeTask(thread, id, now?): RemovedTask | null;   // restoreTask(thread, removed): Undo, back where it was, never twice
+export function taskItemsSent(thread, went: { id; entry }[], now?): void;
+export function clearSentTasks(thread, now?): number;               // clearTaskList(thread): the list, for restoreTaskList(thread, list) (Undo: before what was added since)
+export function progressWords(items): string;                       // "3 of 7 left", "All 7 sent" ("Sent", one task)
+export function taskListDraftKey(thread): string;                   // the paste field's draft (`@/core/drafts`)
+export function savedLists(lists); export function readLists(saved); export function taskKey(text): string; // what is saved; what is read back (malformed left out, caps applied); what makes two tasks the same
+
+// src/features/dispatch/taken.ts — a list's task in the composer's draft: Suggest work's or a task list's (zustand persist, localStorage "tf.dispatch.taken", v1: task list items only)
+export type Taken = { kind: "suggestion"; id; listKey; thread; task; issue? } | { kind: "item"; id; thread; task };
+export const useTaken: UseBoundStore<…>;                            // { drafts: Record<draftKey, Taken> }: one per draft
+export function takeTask(draftKey, t): void; export function forgetTaken(draftKey): void;
+export function holdsTask(text, task): boolean;                     // text holds the task's first line
+export function takenIn(draftKey, prompt): { taken?; issue? };      // what the draft took, while the prompt holds its first line or names its suggestion's issue (outside TeleFlock's quoted blocks); that issue
+export function draftSent(draftKey, went, entry): void;             // forgets it; its list counts it gone (suggestionsWentOut, taskItemsSent)
 ```
 
 Shared helpers used here: `@/core/clipboardImages` (`transferFiles(clipboardData | dataTransfer)` reads
@@ -354,7 +376,7 @@ scales images > 3 MB to ≤ 2560 px and adds them within the caps, as the sessio
   issue, the host it goes to (Auto: `planSpread`, each counting the ones before), agents already on a branch named
   after it, and the note every task gets (the rest of the draft). The card shows its issues as origin chips.
 - Suggest work (`suggest.ts`, `SuggestPanel.tsx`, architecture §6.39, host §3.49; hosts ≥ 0.10.0): the composer's ⋯
-  ("More: Suggest work", repository threads) → **Suggest work**, or the same button in a repository thread before its
+  (repository threads) → **Suggest work**, or the same button in a repository thread before its
   first message, asks a host for 3–6 tasks in the repository at the thread's base (in place: its working tree). The host
   is fixed when the panel opens (`suggestHost`: the one the thread read on last while it can, else Auto's next send's
   host when it runs 0.10, else another online one with the repository); only the user's base or launch mode moves it.
@@ -366,7 +388,7 @@ scales images > 3 MB to ≤ 2560 px and adds them within the caps, as the sessio
   source chips (a file's lines in one chip, `retry.rs:14 :19 :24`, each peeking at its line, in place through
   `suggest.peek`, which reads only tracked files inside the checkout; the rest open on the forge), the comments a TODO
   task quotes (open once ticked) and its task, editable. Click/tap one → its task fills the composer (Undo brings the draft back)
-  and goes out with the draft's next send (`takenIn`: an issue's with the issue while the text names it, before `#146`
+  and goes out with the draft's next send (`taken.ts` `takenIn`: an issue's with the issue while the text names it, before `#146`
   resolves too); tick several → **Send N tasks**, each a task of its own (an issue's carries the issue, so its text goes
   with it and it is named after it), spread as Auto spreads sends; a refusal keeps the panel open with those left
   ticked. Work agents already do (their branches, `issue-<n>-…`; Dispatch's tasks only while on their way, then their
@@ -381,6 +403,25 @@ scales images > 3 MB to ≤ 2560 px and adds them within the caps, as the sessio
   provider, a fake `gh`, a repository with TODO clusters: the ranked suggestions with their sources, then the page's
   ⋯ → Suggest work, its keys, Send 3 tasks, opened again, Look again, an issue used and sent at once, and what each
   agent's first prompt holds); `scripts/lab/stop suggest --purge`.
+- Task list (`taskList.ts`, `TaskListPanel.tsx`, `taken.ts`, architecture §6.40): the composer's ⋯ (every thread:
+  repository, folder, chat; usable while sending is impossible) → **Task list** ("Paste a list, send it item by item", or
+  how far the thread's list is: "3 of 7 left") opens a panel where Suggest work's goes (one of the two at a time, the
+  same caps, the list scrolling inside). No list yet: a field to paste into (focused; kept as a draft) with "One task per
+  line; bullets, numbers and checkboxes are fine", the count it reads, and **Make list** (Ctrl/⌘+Enter). Reading it
+  (`parseTaskList`): an item at each bullet (`-` `*` `+` `•` `·` `–` `—`), number or letter (`1.` `1)` `(1)` `a)`) or
+  checkbox (`[ ]`; ticked ones, `[x]`, left out with their lines), and at each other line that is no item's; lines
+  indented under an item (sub-items, continuation lines) and a line wrapped right under a bulleted one stay with it;
+  headings (`#`, a line wholly in bold, an underlined line), rules and a line ending in ":" before a list are no items;
+  CRLF, trimmed, the same task twice once (case and spacing aside); at most 100 tasks of 4000 characters (more: said).
+  Each row: its text (2 lines, phones 3; Show all), where it stands, a paper plane ("Send as a task": a task of its own
+  at once with the thread's options, `sendTask`; a refusal toasts and keeps it; off, with the composer's reason, while
+  sending is impossible) and × (Delete, with Undo). Click/tap (Enter) → its text in the task box, which takes the focus
+  (a draft it replaces comes back with Undo); the row says "In the task box" while the draft holds its first line, and
+  the draft's send marks it sent (`taken.ts`, as a suggestion's task goes out; remembered across reloads). Sent items
+  stay, ticked and struck, until **Clear sent**; the header says "3 of 7 left"; **Add more** appends the same way (what
+  the list has already is left out, a toast says so); **Clear list** (Undo); ✕/Esc close it, the list kept; sends leave
+  it open. Keys: ↑↓, Enter, Delete/Backspace, Esc. Kept per thread on the device (`tf.dispatch.taskLists` v1: 30 lists,
+  the ones changed last; 400 000 characters saved). Tests: `bun test src/features/dispatch/taskList.test.ts`.
 - Sends never wait for each other: up to 3 creates per thread run at once, more wait as "Queued".
   The composer clears and keeps focus. Enter dispatches on desktop (Shift+Enter newline); on phones
   Enter is a newline and the send button dispatches. Ctrl/⌘+Z and Ctrl/⌘+Shift+Z (Ctrl+Y) undo and redo every edit

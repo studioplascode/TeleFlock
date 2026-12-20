@@ -58,13 +58,17 @@
     }
   }
 
-  /** The "Jump to latest" pill shows while the list does not follow the bottom. */
-  const pill = () => [...document.querySelectorAll("button")].some((b) => /Jump to latest|Streaming|\d+ new/.test(b.textContent ?? ""));
+  /**
+   * The "Jump to latest" pill shows while the list does not follow the bottom (the transcript's own:
+   * an ask card's option can say "Streaming" too).
+   */
+  const pill = () => [...(scroller()?.parentElement?.querySelectorAll("button") ?? [])].some((b) => /Jump to latest|Streaming|\d+ new/.test(b.textContent ?? ""));
 
   /**
    * Room in view below a transcript's rows (px): from below its last rendered row, its footer and the
    * content's padding down to the view's bottom (none for rows that don't fill the view); and how far
-   * the view is from the content's end.
+   * the view is from the content's end. Null while the list ends below its last rendered row (its last
+   * rows are on their way in).
    */
   function room(el) {
     const rows = [...el.querySelectorAll("[data-row-id]")];
@@ -72,48 +76,108 @@
     if (!last) return null;
     const content = el.firstElementChild;
     const list = last.parentElement;
+    const bottom = last.getBoundingClientRect().bottom;
+    if (list.getBoundingClientRect().bottom - bottom > 1.5) return null;
     const after = content.lastElementChild;
     const tail = (after && after !== list ? after.getBoundingClientRect().height : 0) + (Number.parseFloat(getComputedStyle(content).paddingBottom) || 0);
     const top = el.getBoundingClientRect().top;
-    const end = last.getBoundingClientRect().bottom + tail;
+    const end = bottom + tail;
     const short = end - top + el.scrollTop <= el.clientHeight + 1;
     return { blank: short ? 0 : top + el.clientHeight - end, fromEnd: el.scrollHeight - el.clientHeight - el.scrollTop };
   }
 
+  /** Room below the rows held this long at a stretch is not the list letting it go (it does once the rows held still a moment). */
+  const ROOM_HELD_MS = 1000;
+  /** The app closes a session this long after it was last shown (its 8 s linger, and a little). */
+  const CLOSED_MS = 9500;
+
+  /** A click on `key`'s card (the board's; the phone's Flock row), as a person opens a session there. */
+  function clickCard(key) {
+    const card = document.querySelector(`[data-morph="surface"][data-morph-key="${CSS.escape(key)}"]`);
+    const target = card?.querySelector('[data-morph="name"]') ?? card?.querySelector("span");
+    if (!target) return false;
+    target.scrollIntoView({ block: "center" });
+    target.click();
+    return true;
+  }
+
   /**
-   * Mode `open`: navigating into a long transcript lands on its last rows. From the board, by the
-   * address (as the sidebar and the board open a session), into each of `routes`, `rounds` times:
-   * every frame for 2.5 s once its first rows are in, the room in view below its rows (estimates the
-   * list was sized on, then measured shorter, must not leave the view in empty room under them).
+   * One visit: `open()` and, every frame for 2.5 s once the transcript's first rows are in, the room in
+   * view below its rows: the most, the longest stretch it stayed (ms), and where the view ended.
    */
-  async function openInto(routes, rounds) {
+  async function visit(label, open) {
+    if (!open()) return { ...label, error: "no card to click" };
+    const start = performance.now();
+    while (!scroller()?.querySelector("[data-row-id]") && performance.now() - start < 15000) await frame();
+    const t0 = performance.now();
+    let worst = 0;
+    let roomy = 0;
+    let frames = 0;
+    let last = null;
+    let held = 0;
+    let since = null;
+    while (performance.now() - t0 < 2500) {
+      await frame();
+      const el = scroller();
+      last = el && room(el);
+      if (!last) continue;
+      frames++;
+      worst = Math.max(worst, last.blank);
+      if (last.blank > 1) {
+        roomy++;
+        since ??= performance.now();
+        held = Math.max(held, performance.now() - since);
+      } else since = null;
+    }
+    return {
+      ...label,
+      frames,
+      roomyFrames: roomy,
+      maxBlank: +worst.toFixed(1),
+      heldMs: Math.round(held),
+      blank: last ? +last.blank.toFixed(1) : null,
+      fromEnd: last ? +last.fromEnd.toFixed(1) : null,
+      following: !pill(),
+    };
+  }
+
+  /**
+   * Mode `open`: opening a long transcript lands on its last rows, and stays on them. From the board
+   * (the phone's Flock):
+   * - by the address (as the sidebar opens a session), into each of `routes`, `rounds` times;
+   * - by a click on the card of each of `cards` (on the phone a tap on its row: the card flies into
+   *   the header, the session slides in), then once more after the app closed it: with the demo's
+   *   `?lag=N` the host answers N ms late and what the app held of the session shows first, as a
+   *   device's session cache does, replaced by the host's rows once they come.
+   * Every frame for 2.5 s once the first rows are in: the room in view below the rows (estimates the
+   * list was sized on, then measured shorter; rows that render shorter a moment later or come back
+   * shorter from the host) must not keep the view in empty room under them: none at the end, and
+   * never for `ROOM_HELD_MS` at a stretch, the list still following the bottom.
+   */
+  async function openInto(routes, rounds, cards) {
     const visits = [];
     for (let round = 0; round < rounds; round++) {
       for (const route of routes) {
         location.hash = "#/";
         await sleep(1200);
-        location.hash = `#/${route}`;
-        const start = performance.now();
-        while (!scroller()?.querySelector("[data-row-id]") && performance.now() - start < 15000) await frame();
-        const t0 = performance.now();
-        let worst = 0;
-        let roomy = 0;
-        let frames = 0;
-        let last = null;
-        while (performance.now() - t0 < 2500) {
-          await frame();
-          const el = scroller();
-          last = el && room(el);
-          if (!last) continue;
-          frames++;
-          worst = Math.max(worst, last.blank);
-          if (last.blank > 1) roomy++;
-        }
-        visits.push({ route, frames, roomyFrames: roomy, maxBlank: +worst.toFixed(1), blank: last ? +last.blank.toFixed(1) : null, fromEnd: last ? +last.fromEnd.toFixed(1) : null });
+        visits.push(
+          await visit({ how: "address", route }, () => {
+            location.hash = `#/${route}`;
+            return true;
+          }),
+        );
       }
     }
-    // Settled on the rows' end every time: no room below them, at the content's end.
-    const ok = visits.every((v) => v.blank !== null && v.blank <= 1 && v.fromEnd <= 1);
+    for (const key of cards) {
+      for (const how of ["card", "card again"]) {
+        location.hash = "#/";
+        await sleep(how === "card" ? 1200 : CLOSED_MS);
+        visits.push(await visit({ how, route: `agent/${key.replace("::", "/")}` }, () => clickCard(key)));
+      }
+    }
+    // Settled on the rows' end every time: no room below them, at the content's end (a live session's
+    // view following its rows in), never held in room for long.
+    const ok = visits.every((v) => !v.error && v.blank !== null && v.blank <= 1 && v.heldMs < ROOM_HELD_MS && v.following && (v.how !== "address" || v.fromEnd <= 1));
     return { ok, visits };
   }
 
@@ -641,9 +705,10 @@
     if (!el) return { error: "no transcript" };
     const q = quantum();
     if (mode === "quantum") return { mode, kept: true, quantum: q };
-    // Sessions that hold still (a live one may keep room a shrinking row left on purpose): the docs one's
-    // code card is estimated a screen taller than it is.
-    if (mode === "open") return { mode, kept: true, quantum: q, ...(await openInto(["agent/forge/docs", "agent/forge/reconnect", "agent/forge/pricing"], 2)) };
+    // By the address, sessions that hold still: the docs one's code card is estimated a screen taller than
+    // it is. By their cards, live ones whose last rows change while the app has them closed and right
+    // after they show (`?long`'s pool: board messages and replies; ci's running turn).
+    if (mode === "open") return { mode, kept: true, quantum: q, ...(await openInto(["agent/forge/docs", "agent/forge/reconnect", "agent/forge/pricing"], 2, ["forge::pool", "forge::ci"])) };
     const placed = await place(el, mode, card);
     if (placed?.error) return { mode, ...placed };
     await sleep(settle);

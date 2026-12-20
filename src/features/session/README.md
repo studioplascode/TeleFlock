@@ -328,7 +328,11 @@ short session with its first rows missing and a gap in their place).
 It holds still while rows change size (`transcript/keeper.ts`, tested; architecture §6.26 "Holding still"): one
 correction, the keeper, scrolls in the frame a row changed by what the rows on screen moved (scrolled up: the top one
 stays, also when the reader scrolled in the same frame: what they scrolled to; following the bottom: nothing moves
-down), the browser's own scroll anchoring is off and the virtualiser writes rows' places to the DOM itself. Live rows
+down), the browser's own scroll anchoring is off and the virtualiser writes rows' places to the DOM itself. Following
+the bottom, room a shrink leaves below the last row (a card folding up, the "Working…" footer going, a reopened
+session's cached rows replaced by the host's shorter ones) stays only while rows keep changing: once they have held
+still for 300 ms the list glides up onto the rows' end, and a jump to the bottom (the first rows, Jump to latest, an ask
+card or the composer resizing the view) lands on the rows' end, not in that room. Live rows
 keep their height (subagent cards' live line and meters, the "Working…" footer), and each row keeps its first size
 estimate (`heldEstimates`: a streaming message's growing estimate moved the rows below it). The list's growth is
 followed from the virtualiser's `onChange`, not a resize observer on the content (the browser held that observer's

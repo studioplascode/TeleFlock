@@ -8,7 +8,7 @@ view stops at two panes; the wall is the screen you leave open on the second mon
 export function WallView(): JSX.Element;
 ```
 
-Entry points: sidebar nav (Wall), the palette (Views › Wall; while open: Wall: 2×2 / 3×3 / unpin every tile).
+Entry points: sidebar icon row (Wall), the palette (Views › Wall; while open: Wall: 2×2 / 3×3 / unpin every tile).
 
 ## Tiles
 

@@ -29,7 +29,8 @@ export function ChatTag({ hostId, folder, sunset = false, className }: ChatTagPr
       )}
     >
       <MessagesSquare className={cn("size-3 shrink-0", !sunset && "text-mute")} aria-hidden />
-      Chat
+      {/* its own box: a squeezed chip truncates the word and keeps its icon (a flex row's bare text can't shrink) */}
+      <span className="truncate">Chat</span>
     </span>
   );
 }

@@ -1,6 +1,6 @@
 import { describe, expect, test } from "bun:test";
 import { fold } from "./dictionary";
-import { type Dictated, judge, lessonOf, type MadeIn, termsOf } from "./dictionaryLearn";
+import { type Dictated, judge, lessonOf, type MadeIn, ramblerTeaches, termsOf } from "./dictionaryLearn";
 
 const none = termsOf([]);
 const flock = termsOf(["RamblerFix", "useRamblerDictation", "src/core/draftSlots.ts", "tf-hostd"]);
@@ -62,8 +62,26 @@ describe("learning from what the person sent", () => {
     const l = lessonOf([d], "ask Rambla to keep the drafts in draft slots dot ts today", flock);
     expect(l.learn).toEqual([]);
     expect(l.reverted).toEqual(made);
-    // Edited into something else: no mishearing of the engine's to learn either.
-    expect(lessonOf([d], "ask RamblerFix to keep the drafts in @src/core/draftSlots.ts today", flock)).toEqual({ learn: [], reverted: [] });
+    // Edited into something else: no mishearing of the engine's to learn either (Rambler's file reference stayed as written).
+    expect(lessonOf([d], "ask RamblerFix to keep the drafts in @src/core/draftSlots.ts today", flock)).toEqual({ learn: [], reverted: [], stayed: [made[1]] });
+  });
+
+  test("Rambler's replacements the sent text still has as written, where the stretch had them, stay; put back or edited away, they don't", () => {
+    const made: MadeIn[] = [
+      { heard: "Rambla", written: "Rambler", by: "rambler" },
+      { heard: "dispatch composer", written: "DispatchComposer", by: "rambler" },
+      { heard: "tea of host", written: "tf-hostd", by: "words" },
+    ];
+    const d: Dictated = { text: "Ask Rambler to write a test for the DispatchComposer and restart tf-hostd.", made };
+    const stayed = (sent: string) => lessonOf([d], sent, flock).stayed.map((m) => m.written);
+    expect(stayed("Hi! Ask Rambler to write a test for the DispatchComposer and restart tf-hostd. Thanks.")).toEqual(["Rambler", "DispatchComposer"]);
+    // Put back by typing: reverted, not stayed; edited into something else: neither.
+    const back = lessonOf([d], "Ask Rambla to write a test for the DispatchComposer and restart tf-hostd.", flock);
+    expect(back.stayed.map((m) => m.written)).toEqual(["DispatchComposer"]);
+    expect(back.reverted.map((m) => m.written)).toEqual(["Rambler"]);
+    expect(stayed("Ask Rambler to write a test for the SessionComposer and restart tf-hostd.")).toEqual(["Rambler"]);
+    // The stretch deleted for the most part: nothing of it stays, though the word is in the text.
+    expect(stayed("Rambler: never mind, I will do it myself tomorrow.")).toEqual([]);
   });
 
   test("names spelled otherwise that sound the same are learned, in short sentences and alone", () => {
@@ -132,6 +150,17 @@ describe("what counts as a mishearing", () => {
     expect(judge("Ramble", "Rambler", none)).not.toBeNull();
     expect(judge("Ramblers", "Rambler", flock)).toBeNull();
     expect(judge("Fehler", "Bericht", none)).toBeNull();
+  });
+
+  test("Rambler's replacements teach by the same judgement, never a change of case alone or a file reference with a path", () => {
+    expect(ramblerTeaches("Rambla", "Rambler", none)).toBe(true);
+    expect(ramblerTeaches("dispatch composer", "DispatchComposer", none)).toBe(true);
+    expect(ramblerTeaches("draft slots dot ts", "draftSlots.ts", flock)).toBe(true);
+    expect(ramblerTeaches("update", "upgrade", none)).toBe(false);
+    expect(ramblerTeaches("ios", "iOS", none)).toBe(false);
+    expect(ramblerTeaches("draft slots dot ts", "@src/core/draftSlots.ts", flock)).toBe(false);
+    expect(ramblerTeaches("draft slots dot ts", "src/core/draftSlots.ts", flock)).toBe(false);
+    expect(ramblerTeaches("fetch the user by the I D", "fetchUserById", none)).toBe(false);
   });
 
   test("bounds: the written side as short as a hotword, a long heard side only when it sounds like the term", () => {

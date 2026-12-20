@@ -8,7 +8,7 @@
  * long to send leaves the raw transcript with the reason. Nothing said, or a cancelled session: no call at all.
  */
 import type { AiProgress } from "./gen";
-import type { RambleInput, RambleOutcome } from "./ai";
+import type { RambleFix, RambleInput, RambleOutcome } from "./ai";
 import { RAMBLE_GIVE_UP_MS, RAMBLE_MAX_CHARS, rambleWho } from "./ai";
 
 /** What the rewrite is told besides the transcript and `about`: the target, its agent's work, the vocabulary. */
@@ -43,6 +43,8 @@ export interface RambleResult {
   cleaned: boolean;
   /** Why `text` is the raw transcript; null for a rewrite, nothing said or a cancelled session. */
   error: string | null;
+  /** The speech-recognition slips the rewrite says it fixed (its `<fixes>`, unchecked); only with a rewrite. */
+  fixes?: RambleFix[];
   /** The role that wrote the rewrite (`smol` after a fallback) and its model, when the host said. */
   role?: string;
   model?: string;
@@ -164,7 +166,15 @@ export function createRambler(o: RambleOptions): Rambler {
           (out) =>
             settle?.(
               out.ok
-                ? { text: out.value, raw, cleaned: true, error: null, ...(out.role ? { role: out.role } : {}), ...(out.model ? { model: out.model } : {}) }
+                ? {
+                    text: out.value,
+                    raw,
+                    cleaned: true,
+                    error: null,
+                    ...(out.fixes?.length ? { fixes: out.fixes } : {}),
+                    ...(out.role ? { role: out.role } : {}),
+                    ...(out.model ? { model: out.model } : {}),
+                  }
                 : kept(out.failure.message),
             ),
           (e: unknown) => settle?.(kept(e instanceof Error ? e.message : String(e))),

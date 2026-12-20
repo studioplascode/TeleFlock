@@ -8,11 +8,11 @@ import { commonWordsOnly } from "./dictionaryCommon";
  * Your words: the person's own dictionary for dictation, on this device (Settings → Dictation → Your words;
  * docs/architecture.md §6.16 "Your words"). Two kinds of entries:
  * - a word: how something is written (`Rambler`, `tf-hostd`, `fetchUserById`), with what speech recognition wrote for
- *   it when that is known (`Rambla`, `tea of host`). Learned from the person's corrections of dictated text
- *   (`./dictionaryLearn`, `./dictionaryLedger`) or added by hand. Every word goes first into the vocabulary (Parakeet's
- *   hotwords, Android's biasing strings, Rambler's names) and, with what was heard, into Rambler's corrections; once it
- *   is sure (added by hand, or the same correction learned twice) recognised text gets it in place of what was heard
- *   (`replaceWords`), whatever the engine.
+ *   it when that is known (`Rambla`, `tea of host`). Learned from the person's corrections of dictated text and from
+ *   Rambler's fixes they sent as written (`./dictionaryLearn`, `./dictionaryLedger`), or added by hand. Every word
+ *   goes first into the vocabulary (Parakeet's hotwords, Android's biasing strings, Rambler's names) and, with what was
+ *   heard, into Rambler's corrections; once it is sure (added by hand, or the same correction learned twice)
+ *   recognised text gets it in place of what was heard (`replaceWords`), whatever the engine.
  * - a keep: words the person put back after a rewrite had written a term for them ("draft slots dot ts" stays, not
  *   `@src/core/draftSlots.ts`). Rambler is told so, a fill that does it anyway is put back, and a word that would make
  *   the same replacement goes.
@@ -44,6 +44,11 @@ export interface WordEntry {
   heard?: string;
   /** Added or edited by hand in Settings. */
   manual?: true;
+  /**
+   * Taught by Rambler alone: learned only from its fixes the person sent as written (their own correction of it, or
+   * saving it by hand, makes it theirs).
+   */
+  rambler?: true;
   /** How often the same correction was learned (once per send). */
   learned: number;
   /** How often the person put back what was heard after it was replaced. */
@@ -66,7 +71,7 @@ export interface KeepEntry {
 export type WordsEntry = WordEntry | KeepEntry;
 
 export interface Words {
-  /** Settings' "Learn from my corrections" (on by default): off, only the person's own changes in Settings change the list. */
+  /** Settings' "Learn from corrections" (on by default; the person's and Rambler's): off, only the person's own changes in Settings change the list. */
   learn: boolean;
   entries: readonly WordsEntry[];
 }
@@ -74,6 +79,11 @@ export interface Words {
 export interface Correction {
   heard: string;
   written: string;
+}
+
+/** A correction a send teaches: the person's own, or (`by`) one of Rambler's replacements they sent as written. */
+export interface Taught extends Correction {
+  by?: "rambler";
 }
 
 const EMPTY: Words = { learn: true, entries: [] };
@@ -170,19 +180,23 @@ function withoutKeepsAgainst(entries: readonly WordsEntry[], heard: string, writ
 }
 
 /**
- * One correction learned from an edit (`heard` → `written`): counted again when it is known, else a new word; a keep
- * that said the opposite goes (the newest signal wins). `promoted`: it replaces automatically from now on.
+ * One correction learned from a send (`heard` → `written`): counted again when it is known, else a new word (`added`);
+ * a keep that said the opposite goes (the newest signal wins). `by` `rambler`: one of Rambler's fixes the person sent
+ * as written, which never overrules them: against one of their keeps it teaches nothing, and a new word is marked as
+ * Rambler's until their own correction teaches it too. `promoted`: it replaces automatically from now on.
  */
-export function learnPair(entries: readonly WordsEntry[], heard: string, written: string, now: number): { entries: WordsEntry[]; promoted: boolean } {
+export function learnPair(entries: readonly WordsEntry[], heard: string, written: string, now: number, by?: "rambler"): { entries: WordsEntry[]; promoted: boolean; added: boolean } {
   const h = cleanSide(heard, HEARD_MAX);
   const w = cleanSide(written, WRITTEN_MAX);
-  if (!h || !w || h === w) return { entries: [...entries], promoted: false };
+  if (!h || !w || h === w || (by && keptOf(entries)(h, w))) return { entries: [...entries], promoted: false, added: false };
   const rest = withoutKeepsAgainst(entries, h, w);
   const key = wordKey(w, h);
   const known = rest.find((e): e is WordEntry => isWord(e) && entryKey(e) === key);
-  if (!known) return { entries: [{ kind: "word", written: w, heard: h, learned: 1, reverted: 0, used: 0, at: now }, ...rest], promoted: false };
-  const next: WordEntry = { ...known, learned: known.learned + 1, at: now };
-  return { entries: change(rest, key, () => next), promoted: !isAuto(known) && isAuto(next) };
+  if (!known) return { entries: [{ kind: "word", written: w, heard: h, ...(by ? { rambler: true as const } : {}), learned: 1, reverted: 0, used: 0, at: now }, ...rest], promoted: false, added: true };
+  // Their own correction makes it theirs: no longer Rambler's alone.
+  const { rambler: _rambler, ...theirs } = known;
+  const next: WordEntry = { ...(by ? known : theirs), learned: known.learned + 1, at: now };
+  return { entries: change(rest, key, () => next), promoted: !isAuto(known) && isAuto(next), added: false };
 }
 
 /** The last learn of a correction taken back (a promotion's Undo): it guides again without replacing. */
@@ -238,10 +252,10 @@ export function addPair(entries: readonly WordsEntry[], written: string, heard: 
     heard ?? "",
     written,
   );
-  const next: WordEntry = known
-    ? { ...known, manual: true, reverted: 0, at: now }
-    : { kind: "word", written, ...(heard ? { heard } : {}), manual: true, learned: 0, reverted: 0, used: 0, at: now };
-  return [next, ...rest];
+  if (!known) return [{ kind: "word", written, ...(heard ? { heard } : {}), manual: true, learned: 0, reverted: 0, used: 0, at: now }, ...rest];
+  // Saved by hand: the person's own, no longer Rambler's alone.
+  const { rambler: _rambler, ...theirs } = known;
+  return [{ ...theirs, manual: true, reverted: 0, at: now }, ...rest];
 }
 
 /** Each word of `made` (replacements in one final) was used once more. */
@@ -268,6 +282,7 @@ interface StoredEntry {
   written?: unknown;
   heard?: unknown;
   manual?: unknown;
+  rambler?: unknown;
   learned?: unknown;
   reverted?: unknown;
   used?: unknown;
@@ -289,7 +304,8 @@ function entryOf(x: StoredEntry): WordsEntry | null {
   const written = cleanSide(x.written, WRITTEN_MAX);
   if (!written) return null;
   const heard = typeof x.heard === "string" ? cleanSide(x.heard, HEARD_MAX) : null;
-  const e: WordEntry = { kind: "word", written, ...(heard && heard !== written ? { heard } : {}), ...(x.manual === true ? { manual: true as const } : {}), learned: count(x.learned), reverted: count(x.reverted), used: count(x.used), at };
+  const by = x.manual === true ? { manual: true as const } : x.rambler === true ? { rambler: true as const } : {};
+  const e: WordEntry = { kind: "word", written, ...(heard && heard !== written ? { heard } : {}), ...by, learned: count(x.learned), reverted: count(x.reverted), used: count(x.used), at };
   // A learned word with nothing left of it (or no heard side, which learning always has) is no entry.
   return e.manual || (e.heard && score(e) > 0) ? e : null;
 }
@@ -537,23 +553,28 @@ export function countUse(made: readonly Correction[]): void {
   if (made.length) update((w, now) => ({ ...w, entries: usePairs(w.entries, made, now) }));
 }
 
-/** Corrections learned from one send; the ones that replace automatically from now on. Nothing while learning is off. */
-export function learnCorrections(pairs: readonly Correction[]): Correction[] {
-  const promoted: Correction[] = [];
-  if (!pairs.length || !wordsNow().learn) return promoted;
+/**
+ * Corrections learned from one send (the person's and Rambler's, each once); `promoted`: the ones that replace
+ * automatically from now on, `added`: Rambler's that are new words. Nothing while learning is off.
+ */
+export function learnCorrections(pairs: readonly Taught[]): { promoted: Taught[]; added: Taught[] } {
+  const promoted: Taught[] = [];
+  const added: Taught[] = [];
+  if (!pairs.length || !wordsNow().learn) return { promoted, added };
   update((w, now) => {
     let entries: WordsEntry[] = [...w.entries];
     for (const p of pairs) {
-      const r = learnPair(entries, p.heard, p.written, now);
+      const r = learnPair(entries, p.heard, p.written, now, p.by);
       entries = r.entries;
       if (r.promoted) promoted.push(p);
+      if (r.added && p.by) added.push(p);
     }
     return { ...w, entries };
   });
-  return promoted;
+  return { promoted, added };
 }
 
-/** A promotion's Undo: those corrections guide again without replacing. */
+/** The Undo of what a send taught (a promotion, Rambler's new words): each correction learned once less; a word with no learn left goes. */
 export function unlearnCorrections(pairs: readonly Correction[]): void {
   update((w) => ({ ...w, entries: pairs.reduce<WordsEntry[]>((e, p) => unlearnPair(e, p.heard, p.written), [...w.entries]) }));
 }

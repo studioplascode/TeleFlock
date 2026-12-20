@@ -2,13 +2,18 @@ import { describe, expect, test } from "bun:test";
 import { type DispatchToolsPlan, dispatchTools, hasMenu, menuLabel, shortChars } from "./toolPlan";
 
 const everything = { mic: true, summary: true };
+const NONE = { suggest: false, tasks: false };
+const REPO = { suggest: true, tasks: true };
 
 describe("phone Dispatch footer", () => {
-  test("a row with room shows every control whole; ⋯ only for Suggest work", () => {
+  test("a row with room shows every control whole; ⋯ only for what it offers", () => {
     const plan = dispatchTools(0, everything);
     expect(plan).toMatchObject({ attach: "row", mic: "row", plan: "word", goal: "row", options: "summary", model: "whole" });
-    expect(hasMenu(plan, false)).toBe(false);
-    expect(menuLabel(plan, true)).toBe("More: Suggest work");
+    expect(hasMenu(plan, NONE)).toBe(false);
+    expect(menuLabel(plan, REPO)).toBe("More: Suggest work, task list");
+    // A chat or a folder thread: no Suggest work, the task list still.
+    expect(hasMenu(plan, { suggest: false, tasks: true })).toBe(true);
+    expect(menuLabel(plan, { suggest: false, tasks: true })).toBe("More: task list");
   });
 
   test("toggles lose their words first, then More agent options and Goal go into ⋯, before the model pill shortens", () => {
@@ -24,7 +29,7 @@ describe("phone Dispatch footer", () => {
     expect(dispatchTools(7, everything)).toMatchObject({ plan: "menu", mic: "row" });
     const last = dispatchTools(99, everything);
     expect(last).toEqual({ attach: "menu", mic: "menu", plan: "menu", goal: "menu", options: "menu", model: "short", last: 8 });
-    expect(menuLabel(last, true)).toBe("More: Suggest work, attach, dictate, agent options, plan, goal");
+    expect(menuLabel(last, REPO)).toBe("More: Suggest work, task list, attach, dictate, agent options, plan, goal");
   });
 
   test("steps exist only for what is there: nothing set in More agent options, no microphone", () => {
@@ -32,7 +37,7 @@ describe("phone Dispatch footer", () => {
     expect(dispatchTools(0, bare)).toEqual({ attach: "row", mic: null, plan: "word", goal: "row", options: "icon", model: "whole", last: 6 });
     expect(dispatchTools(2, bare)).toMatchObject({ options: "menu", goal: "row" });
     expect(dispatchTools(99, bare)).toMatchObject({ attach: "menu", plan: "menu", mic: null });
-    expect(menuLabel(dispatchTools(99, bare), false)).toBe("More: attach, agent options, plan, goal");
+    expect(menuLabel(dispatchTools(99, bare), NONE)).toBe("More: attach, agent options, plan, goal");
   });
 
   test("every step shows less than the one before", () => {

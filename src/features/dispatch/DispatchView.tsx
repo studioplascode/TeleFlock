@@ -61,8 +61,6 @@ import { useAutoQuotas } from "./quota";
 import { SuggestPanel } from "./SuggestPanel";
 import {
   busyBranches,
-  draftSent,
-  forgetTaken,
   hostSuggests,
   placeKey,
   rememberSuggestHost,
@@ -72,12 +70,13 @@ import {
   suggestionIssue,
   suggestionRequests,
   suggestionsWentOut,
-  takeSuggestion,
-  takenIn,
   underWay,
   useSuggest,
 } from "./suggest";
 import type { Suggestion } from "@/core/gen";
+import { draftSent, forgetTaken, type Taken, takenIn, takeTask, useTaken } from "./taken";
+import { TaskListPanel } from "./TaskListPanel";
+import { progressWords, type TaskItem, taskItemsSent, useTaskLists } from "./taskList";
 import { CHAT_CHOICE, recentFolders, recentRepos, resolveAgent, threadBase } from "./thread";
 
 const EMPTY: DispatchEntry[] = [];
@@ -262,18 +261,18 @@ export function DispatchView() {
       toast({ title: sent.title, description: sent.description, status: "error" });
       return null;
     }
-    // Suggest work's panel goes away on a send.
+    // Suggest work's panel goes away on a send (the task list stays: it is worked through item by item).
     setSuggesting(null);
     return sent.entry;
   };
-  // The composer's send. A suggestion's task put in its draft goes out with it: no longer offered while under way,
-  // and an issue's with the issue while the text names it, its text and comments too before the composer resolved
-  // `#146` (or when it can't).
+  // The composer's send. A suggestion's task or a task list's item put in its draft goes out with it (`taken.ts`): the
+  // suggestion no longer offered while under way, the item sent; an issue's with the issue while the text names it, its
+  // text and comments too before the composer resolved `#146` (or when it can't; a command carries no issue).
   const send = (prompt: string, images: readonly DraftImage[], uploads: readonly string[], command?: FirstCommand, issues?: DispatchIssue[]): boolean => {
-    const taken = command ? {} : takenIn(draft, prompt);
-    const carried = taken.issue && !issues?.some((i) => i.number === taken.issue?.number) ? [...(issues ?? []), taken.issue] : issues;
+    const { taken, issue } = takenIn(draft, prompt);
+    const carried = issue && !command && !issues?.some((i) => i.number === issue.number) ? [...(issues ?? []), issue] : issues;
     const entry = dispatchOne(prompt, images, uploads, command, carried);
-    if (entry) draftSent(draft, taken.suggestion, entry.id);
+    if (entry) draftSent(draft, taken, entry.id);
     return !!entry;
   };
 
@@ -396,7 +395,13 @@ export function DispatchView() {
   const [suggesting, setSuggesting] = useState<{ thread: string; place: SuggestPlace } | null>(null);
   const suggestAt = suggesting && suggesting.thread === key ? suggesting.place : null;
   const listKey = suggestAt ? placeKey(suggestAt) : null;
-  useEffect(() => setSuggesting(null), [key]);
+  // The thread's task list (`taskList.ts`) shows in the same place, one of the two at a time.
+  const [listing, setListing] = useState<string | null>(null);
+  const tasksOpen = !!key && listing === key;
+  useEffect(() => {
+    setSuggesting(null);
+    setListing(null);
+  }, [key]);
   // The user picked another base or launch mode while it shows: the same host's list for them (a branch list loading
   // never moves it).
   const followChoice = useEffectEvent(() =>
@@ -428,6 +433,7 @@ export function DispatchView() {
       ? () => {
           if (!suggestOn) return;
           rememberSuggestHost(key, suggestOn);
+          setListing(null);
           setSuggesting({ thread: key, place: { hostId: suggestOn, cwd: roots[suggestOn] ?? repo, inPlace, ...(suggestBase ? { base: suggestBase } : {}) } });
         }
       : null;
@@ -435,27 +441,32 @@ export function DispatchView() {
     setSuggesting(null);
     requestAnimationFrame(focusComposer);
   };
-  // A suggestion's task into the composer (the draft it replaces comes back with Undo, or Ctrl+Z); it goes out with the
-  // draft's next send (`send`), an issue's with the issue.
+  // A list's task into the composer (`t`: a suggestion's or a task list's item), what it took before forgotten; the
+  // draft and what it held come back with Undo (or Ctrl+Z). It goes out with the draft's next send (`send`).
+  const fillDraft = (t: Taken, replaced: string) => {
+    const before = drafts.get(draft);
+    const held = useTaken.getState().drafts[draft];
+    drafts.set(draft, t.task);
+    takeTask(draft, t);
+    if (!before.trim() || before.trim() === t.task.trim()) return;
+    toast({
+      title: replaced,
+      action: {
+        label: "Undo",
+        onClick: () => {
+          drafts.set(draft, before);
+          if (held) takeTask(draft, held);
+          else forgetTaken(draft);
+        },
+      },
+    });
+  };
+  // A suggestion's task: an issue's goes with the issue.
   const putSuggestion = (s: Suggestion, task: string) => {
     if (!suggestAt || !listKey || !key) return;
-    const before = drafts.get(draft);
-    drafts.set(draft, task);
     const issue = suggestionIssue(s, useSuggest.getState().lists[listKey]?.result?.repo, { hostId: suggestAt.hostId, cwd: suggestAt.cwd });
-    takeSuggestion(draft, { id: s.id, listKey, thread: key, task, ...(issue ? { issue } : {}) });
+    fillDraft({ kind: "suggestion", id: s.id, listKey, thread: key, task, ...(issue ? { issue } : {}) }, "The suggestion replaced your draft");
     closeSuggest();
-    if (before.trim() && before.trim() !== task.trim()) {
-      toast({
-        title: "The suggestion replaced your draft",
-        action: {
-          label: "Undo",
-          onClick: () => {
-            drafts.set(draft, before);
-            forgetTaken(draft);
-          },
-        },
-      });
-    }
   };
   const suggestRequests = (list: readonly Suggestion[]) => {
     if (!target || !repo || !suggestAt || !listKey) return [];
@@ -492,6 +503,37 @@ export function DispatchView() {
     if (refused) toast({ title: refused.title, description: refused.description, status: "error" });
     suggestionsWentOut(listKey, key, went);
     if (went.length && !refused) setSuggesting(null);
+  };
+
+  // The task list: the composer's ⋯ opens it (Suggest work's panel goes), ✕ or Esc closes it; sends leave it open.
+  const taskItems = useTaskLists((s) => (key ? s.lists[key]?.items : undefined));
+  const openTasks = () => {
+    setSuggesting(null);
+    setListing(key);
+  };
+  const closeTasks = () => {
+    setListing(null);
+    requestAnimationFrame(focusComposer);
+  };
+  // An item into the task box, which takes the focus; the list stays open and shows it there.
+  const putItem = (item: TaskItem) => {
+    if (!key) return;
+    fillDraft({ kind: "item", id: item.id, thread: key, task: item.text }, "The task replaced your draft");
+    requestAnimationFrame(focusComposer);
+  };
+  // An item as it is, a task of its own; a refusal toasts and keeps it. The task box gives the item up when it holds it
+  // unchanged, so it doesn't go out twice.
+  const sendItem = (item: TaskItem): boolean => {
+    if (!key) return false;
+    const entry = dispatchOne(item.text, [], []);
+    if (!entry) return false;
+    taskItemsSent(key, [{ id: item.id, entry: entry.id }]);
+    const held = useTaken.getState().drafts[draft];
+    if (held?.kind === "item" && held.id === item.id && drafts.get(draft).trim() === item.text.trim()) {
+      drafts.set(draft, "");
+      forgetTaken(draft);
+    }
+    return true;
   };
 
   // Why the target can't start a chat (an older daemon, not known yet): the chip's choice says so.
@@ -666,7 +708,7 @@ export function DispatchView() {
       }
     />
   ) : (
-    <Thread key={key} entries={entries} resolved={resolved} ctx={ctx} empty={{ ...threadEmpty, hidden: !!suggestAt }} mobile={mobile} />
+    <Thread key={key} entries={entries} resolved={resolved} ctx={ctx} empty={{ ...threadEmpty, hidden: !!suggestAt || tasksOpen }} mobile={mobile} />
   );
 
   // Fan out (beside Send; on phones under the composer, so the footer keeps its model pill readable): a repository
@@ -695,6 +737,7 @@ export function DispatchView() {
       disabledReason={disabledReason}
       onFanOut={mobile ? undefined : fanOut}
       suggest={openSuggest ? { open: openSuggest, about: `TODOs, issues and failing checks in ${repoName}`, blocked: suggestBlocked } : undefined}
+      tasks={key ? { open: openTasks, about: taskItems ? progressWords(taskItems) : "Paste a list, send it item by item" } : undefined}
       overlay={
         suggestAt && listKey && key ? (
           <SuggestPanel
@@ -712,6 +755,18 @@ export function DispatchView() {
             onUse={putSuggestion}
             onSend={sendSuggestions}
             spread={suggestSpread}
+          />
+        ) : tasksOpen && key ? (
+          <TaskListPanel
+            key="tasks"
+            thread={key}
+            draftKey={draft}
+            repoName={repoName ?? ""}
+            mobile={mobile}
+            blocked={disabledReason}
+            onClose={closeTasks}
+            onUse={putItem}
+            onSend={sendItem}
           />
         ) : undefined
       }
@@ -886,7 +941,7 @@ function Thread({
   entries: readonly DispatchEntry[];
   resolved: Readonly<Record<string, string>>;
   ctx: ThreadContext;
-  /** What the thread says before its first message (`action`: Suggest work, for a repository; `hidden` while its panel covers the thread). */
+  /** What the thread says before its first message (`action`: Suggest work, for a repository; `hidden` while a panel above the composer covers the thread). */
   empty: { icon: ReactNode; title: string; description: string; action?: ReactNode; hidden?: boolean };
   mobile: boolean;
 }) {

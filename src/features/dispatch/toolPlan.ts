@@ -2,9 +2,9 @@
  * The phone Dispatch composer's footer steps back, one step at a time, when its row is too narrow for it
  * (`useStepFit`, as the session composer's tools do: `session/composer/toolPlan.ts`), what a dispatch needs least
  * first: Plan drops its word and More agent options what is set (their tint still says they are on), then More
- * agent options and Goal go into ⋯ (beside Suggest work, in a repository thread), then the model pill may shorten
- * to its first word (`shortChars`), then attach, Plan and the microphone go into ⋯ too. The model pill, ⋯ and the
- * send button never leave the row.
+ * agent options and Goal go into ⋯ (beside Task list and, in a repository thread, Suggest work), then the model pill
+ * may shorten to its first word (`shortChars`), then attach, Plan and the microphone go into ⋯ too. The model pill,
+ * ⋯ and the send button never leave the row.
  */
 export type ToolPlace = "row" | "menu";
 
@@ -46,10 +46,17 @@ export function dispatchTools(step: number, offer: DispatchToolsOffer): Dispatch
   return { ...(plans[Math.max(0, Math.min(step, plans.length - 1))] as DispatchToolsPlan), last: plans.length - 1 };
 }
 
-/** What is in ⋯ at this plan, in its order: Suggest work (`suggest`: a repository thread), then what stepped into it, in the row's order. */
-function inMenu(plan: DispatchToolsPlan, suggest: boolean): string[] {
+/** What ⋯ holds whatever the row's room: Suggest work (a repository thread), Task list (a thread). */
+export interface MenuOffer {
+  suggest: boolean;
+  tasks: boolean;
+}
+
+/** What is in ⋯ at this plan, in its order: what it offers (`offer`), then what stepped into it, in the row's order. */
+function inMenu(plan: DispatchToolsPlan, offer: MenuOffer): string[] {
   const items = [
-    suggest && "Suggest work",
+    offer.suggest && "Suggest work",
+    offer.tasks && "task list",
     plan.attach === "menu" && "attach",
     plan.mic === "menu" && "dictate",
     plan.options === "menu" && "agent options",
@@ -59,14 +66,14 @@ function inMenu(plan: DispatchToolsPlan, suggest: boolean): string[] {
   return items.filter((i): i is string => !!i);
 }
 
-/** Whether the footer has ⋯ at this plan: for Suggest work, or for what stepped into it. */
-export function hasMenu(plan: DispatchToolsPlan, suggest: boolean): boolean {
-  return inMenu(plan, suggest).length > 0;
+/** Whether the footer has ⋯ at this plan: for what it offers, or for what stepped into it. */
+export function hasMenu(plan: DispatchToolsPlan, offer: MenuOffer): boolean {
+  return inMenu(plan, offer).length > 0;
 }
 
-/** ⋯'s name: what is in it, in its order ("More: Suggest work, agent options, goal"). */
-export function menuLabel(plan: DispatchToolsPlan, suggest: boolean): string {
-  return `More: ${inMenu(plan, suggest).join(", ")}`;
+/** ⋯'s name: what is in it, in its order ("More: Suggest work, task list, agent options, goal"). */
+export function menuLabel(plan: DispatchToolsPlan, offer: MenuOffer): string {
+  return `More: ${inMenu(plan, offer).join(", ")}`;
 }
 
 /** How many characters the model pill keeps at its shortest: its first word, 4 to 8 of them ("opus-5", "@slow", "Default"). */

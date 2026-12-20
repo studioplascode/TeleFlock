@@ -1,12 +1,13 @@
 import { toast } from "@/design";
-import { type Correction, fold, learnCorrections, unlearnCorrections, weakenWord, wordsNow } from "./dictionary";
-import { type Dictated, lessonOf, type MadeIn, termsOf } from "./dictionaryLearn";
+import { type Correction, fold, learnCorrections, type Taught, unlearnCorrections, weakenWord, wordsNow } from "./dictionary";
+import { type Dictated, type Lesson, lessonOf, type MadeIn, ramblerTeaches, type Terms, termsOf } from "./dictionaryLearn";
 import { type VocabTarget, vocabularyNow } from "./vocabulary";
 
 /*
  * What dictation put into each text box (by the box's draft key) until it is sent or emptied: the stretches a send
- * aligns with what it sends to learn the person's corrections (`lessonFor`, `./dictionaryLearn`; docs/architecture.md
- * §6.16 "Your words"). In memory only, bounded, and nothing at all while learning is off.
+ * aligns with what it sends to learn the person's corrections and the fixes of Rambler's they sent as written
+ * (`lessonFor`, `./dictionaryLearn`; docs/architecture.md §6.16 "Your words"). In memory only, bounded, and nothing at
+ * all while learning is off.
  */
 
 /** A replacement the app made in a stretch; `done`: the person put it back by its mark, which counted already. */
@@ -113,19 +114,23 @@ export function resetLedger(): void {
   boxes.clear();
 }
 
+/** What is a term in a box writing to `target`: its flock vocabulary (the person's own words don't vouch for themselves). */
+export function termsFor(target: VocabTarget | undefined): Terms {
+  return termsOf(target ? vocabularyNow(target).terms.flatMap((t) => (t.kind === "word" ? [] : [t.text])) : []);
+}
+
 /**
  * What sending `sent` from `box` teaches, worked out now (the box may change while the send is on its way); the
- * returned function learns it once the send went through: the corrections (`learnCorrections`), and the replacements
- * of the person's words that were put back to what was heard (each counts against its word). Those stretches are spent:
- * the lesson is learned only while every one of them is still the box's, so the same words sent twice (a second
- * Enter during the round trip) teach once. A correction that replaces automatically from now on is announced, with Undo.
+ * returned function learns it once the send went through: the corrections (`learnCorrections`), Rambler's replacements
+ * sent as written (`ramblerLessons`), and the replacements of the person's words that were put back to what was heard
+ * (each counts against its word). Those stretches are spent: the lesson is learned only while every one of them is
+ * still the box's, so the same words sent twice (a second Enter during the round trip) teach once. A correction that
+ * replaces automatically from now on, and a new word from Rambler, is announced, with Undo.
  */
 export function lessonFor(box: string | undefined, sent: string): () => void {
   const b = box ? boxes.get(box) : undefined;
   if (!box || !b?.stretches.length || !wordsNow().learn) return noop;
-  // The flock's words say what is a term; the person's own words don't vouch for themselves.
-  const vocabulary = b.target ? vocabularyNow(b.target).terms.filter((t) => t.kind !== "word") : [];
-  const terms = termsOf(vocabulary.map((t) => t.text));
+  const terms = termsFor(b.target);
   const spent = [...b.stretches];
   const lesson = lessonOf(spent, sent, terms);
   // A replacement of Rambler's put back by typing (or a Ctrl+Z over the whole fill) is no per-term choice: only its mark makes a keep.
@@ -138,19 +143,54 @@ export function lessonFor(box: string | undefined, sent: string): () => void {
       m.done = true;
       weakenWord(m.heard, m.written);
     }
-    const promoted = learnCorrections(lesson.learn);
-    if (promoted.length) announce(promoted);
+    const { promoted, added } = learnCorrections([...lesson.learn, ...ramblerLessons(spent, lesson, terms)]);
+    if (promoted.length || added.length) announce(promoted, added);
   };
 }
 
-/** The corrections that replace automatically from now on, with Undo (they go back to guiding only). */
-function announce(pairs: readonly Correction[]): void {
-  const one = pairs.length === 1 ? pairs[0] : undefined;
-  toast({
-    title: one ? `“${one.heard}” → “${one.written}” from now on` : `${pairs.length} of your words from now on`,
-    description: one ? "You corrected it twice, so dictation writes it this way as you speak. Your words are in Settings → Dictation." : `${pairs.map((p) => `${p.heard} → ${p.written}`).join(" · ")}: you corrected each twice.`,
-    status: "done",
-    action: { label: "Undo", onClick: () => unlearnCorrections(pairs) },
-    duration: 8_000,
-  });
+/**
+ * What Rambler's replacements in `spent` teach: each pair the sent text still has as written (`lesson.stayed`), once,
+ * that looks like a mishearing (`ramblerTeaches`) and isn't one of the person's corrections in the same send; none of a
+ * pair put back anywhere in it (by typing, or by its mark).
+ */
+function ramblerLessons(spent: readonly Stretch[], lesson: Lesson<LedgerMade>, terms: Terms): Taught[] {
+  const key = (c: Correction) => `${fold(c.heard)}\u0001${c.written}`;
+  const skip = new Set([...lesson.learn, ...lesson.reverted, ...spent.flatMap((s) => s.made.filter((m) => m.done))].map(key));
+  const out = new Map<string, Taught>();
+  for (const m of lesson.stayed) {
+    const k = key(m);
+    if (m.by !== "rambler" || skip.has(k) || out.has(k) || !ramblerTeaches(m.heard, m.written, terms)) continue;
+    out.set(k, { heard: m.heard, written: m.written, by: "rambler" });
+  }
+  return [...out.values()];
+}
+
+/**
+ * One toast for what a send taught: the corrections that replace automatically from now on and Rambler's new words,
+ * with Undo (a promotion goes back to guiding only, a new word goes).
+ */
+function announce(promoted: readonly Taught[], added: readonly Taught[]): void {
+  const all = [...promoted, ...added];
+  const one = all.length === 1 ? all[0] : undefined;
+  const list = (pairs: readonly Taught[]) => pairs.map((p) => `${p.heard} → ${p.written}`).join(" · ");
+  const where = "Your words are in Settings → Dictation.";
+  let title: string;
+  let description: string;
+  if (one && promoted.length) {
+    title = `“${one.heard}” → “${one.written}” from now on`;
+    description = `${one.by ? "Rambler fixed it again and you sent it" : "You corrected it twice"}, so dictation writes it this way as you speak. ${where}`;
+  } else if (one) {
+    title = `“${one.heard}” → “${one.written}” added to your words`;
+    description = `Rambler fixed what dictation heard and you sent it, so it now helps speech recognition and Rambler spell it. ${where}`;
+  } else if (!added.length) {
+    title = `${promoted.length} of your words from now on`;
+    description = `${list(promoted)}: each corrected twice.`;
+  } else if (!promoted.length) {
+    title = `${added.length} of Rambler's fixes added to your words`;
+    description = `${list(added)}: Rambler fixed what dictation heard and you sent them. ${where}`;
+  } else {
+    title = `${all.length} changes to your words`;
+    description = `From now on: ${list(promoted)}. Added from Rambler's fixes: ${list(added)}.`;
+  }
+  toast({ title, description, status: "done", action: { label: "Undo", onClick: () => unlearnCorrections(all) }, duration: 8_000 });
 }
