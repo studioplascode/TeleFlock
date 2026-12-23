@@ -35,7 +35,8 @@ quietStart?: string, quietEnd?: string,
  * Android: Keep me posted. On: TeleFlock stays connected in the background (a foreground
  * service with a silent, minimized notification), so agents' notifications arrive while
  * the app is closed. Off: connections end 30 s after the app leaves the screen. Absent:
- * off (the app core loads a saved `keepAlive` of apps before 0.10.0 into it).
+ * off (the app core loads a saved `keepAlive` of apps before 0.10.0 into it, and turns it
+ * on when it updates such an app that never saved any settings).
  */
 keepPosted: boolean, terminalFontSize: number, defaultModel?: string, defaultThinking?: ThinkingLevel, defaultPlan: boolean, 
 /**

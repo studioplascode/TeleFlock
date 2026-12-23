@@ -163,6 +163,23 @@ describe("sessions", () => {
     expect(s.sessions["h::a"]?.items.u1).toBeUndefined();
   });
 
+  test("a reset after a reconnect keeps unchanged rows and the older pages the reader loaded", () => {
+    const meta = { ...snap([]).meta, sessionId: "s1" };
+    let s = open(base(), [user("u3"), asst("a3")], { meta, hasMore: true, cursor: "u3" });
+    s = reduceEvents(s, [{ type: "$history", hostId: "h", agentId: "a", page: { items: [user("u2"), asst("a2")], hasMore: true, cursor: "u2" } }]).state;
+    const before = s.sessions["h::a"];
+    const changed = { ...asst("a3"), text: "more" } as TranscriptItem;
+    const after = open(s, [user("u3"), changed, user("u4")], { meta, hasMore: true, cursor: "u3" }).sessions["h::a"];
+    expect(after?.itemIds).toEqual(["u2", "a2", "u3", "a3", "u4"]);
+    expect(after?.items.u3).toBe(before?.items.u3);
+    expect(after?.items.a3).toEqual(changed);
+    expect([after?.hasMore, after?.cursor]).toEqual([true, "u2"]);
+    // Nothing older on the host, rows it doesn't share, or another omp session: only what the host sent.
+    expect(open(s, [user("u3")], { meta, hasMore: false }).sessions["h::a"]?.itemIds).toEqual(["u3"]);
+    expect(open(s, [user("u9")], { meta, hasMore: true, cursor: "u9" }).sessions["h::a"]?.itemIds).toEqual(["u9"]);
+    expect(open(s, [user("u3")], { meta: { ...meta, sessionId: "s2" }, hasMore: true, cursor: "u3" }).sessions["h::a"]?.itemIds).toEqual(["u3"]);
+  });
+
   test("append keeps itemIds and other rows identical (per-row subscriptions)", () => {
     const s0 = open(base(), [user("u1"), asst("a1")]);
     const s1 = reduceEvents(s0, [{ type: "session", hostId: "h", agentId: "a", ev: { k: "append", id: "a1", field: "text", text: "x" } }]).state;

@@ -655,6 +655,28 @@ async fn remote_disconnect_mid_spawn() {
     assert_eq!(closed, TransportEvent::Closed(Some("host disconnected: server shutting down".into())));
 }
 
+/// Poor reception: a large answer takes far longer than the ping deadlines, and the ping replies
+/// wait behind it. The connection is slow, not lost, and the answer arrives whole.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_slow_transfer_outlasts_the_keepalive() {
+    let home = TempDir::new("home");
+    let srv = TestServer::start(KEY_A, AuthMode::Accept, home.0.clone()).await;
+    let proxy = Proxy::start(srv.addr).await;
+    let dir = TempDir::new("kh");
+    let mut o = opts(&dir);
+    o.ping_interval = Duration::from_millis(50);
+    o.ping_timeout = Duration::from_millis(200);
+    o.ping_max_misses = 2;
+    let ev = Events::new();
+    let t = connect(&profile(proxy.addr), &o, ev.tx.clone()).await.unwrap();
+    proxy.set(ProxyState::Slow);
+    let t0 = Instant::now();
+    let out = tokio::time::timeout(T * 2, t.exec(&Cmd::new(["head", "-c", "200000", "/dev/zero"]))).await.unwrap().unwrap();
+    assert_eq!(out.stdout.len(), 200_000);
+    assert!(t0.elapsed() > Duration::from_millis(1000), "slow enough to miss pings: {:?}", t0.elapsed());
+    assert!(!ev.all().iter().any(|e| matches!(e, TransportEvent::Closed(_))));
+}
+
 #[tokio::test(flavor = "multi_thread")]
 async fn keepalive_latency_and_stall_detection() {
     let home = TempDir::new("home");
