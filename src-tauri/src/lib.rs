@@ -506,8 +506,8 @@ pub fn run() {
                     u.foreground();
                 }
                 if let Some(core) = window.try_state::<CoreState>() {
-                    // Desktop focus comes with every alt-tab: only quiet links are checked, and
-                    // given longer (`Resume::Focus`). Android keeps its 5 s check of every link.
+                    // Focus comes with every alt-tab (Android: every dialog closed): only quiet
+                    // links are checked (`Resume`).
                     core.engine.resume(if cfg!(desktop) { Resume::Focus } else { Resume::Foreground });
                 }
             }

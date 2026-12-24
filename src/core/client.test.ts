@@ -153,6 +153,26 @@ describe("client pipeline", () => {
     closeSession("lab::b");
   });
 
+  test("a reconnect that drops again before the session re-opened keeps the transcript on show", async () => {
+    const release = openSession("lab::c");
+    await settle();
+    flushCoreEvents();
+    expect(coreStore.getState().sessions["lab::c"]?.status).toBe("live");
+    const lost = Promise.reject({ code: "not_connected", message: "connection to tf-hostd lost", retryable: true });
+    lost.catch(() => {});
+    openAnswers.push(lost);
+    emit({ type: "hostStatus", hostId: "lab", status: { phase: "reconnecting", since: 2, attempt: 1 } });
+    emit({ type: "hostStatus", hostId: "lab", status: { phase: "online", since: 3, attempt: 0 } });
+    flushCoreEvents();
+    await settle();
+    flushCoreEvents();
+    expect(openAnswers).toHaveLength(0);
+    expect(coreStore.getState().sessions["lab::c"]?.status).toBe("live");
+    expect(coreStore.getState().sessions["lab::c"]?.itemIds).toEqual(["u1"]);
+    release();
+    closeSession("lab::c");
+  });
+
   test("demo-kind hosts route to the embedded demo engine", async () => {
     clock.advance(2000);
     flushCoreEvents();

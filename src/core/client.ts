@@ -313,7 +313,7 @@ const healer = new SessionHealer({
   reopen: (key) => void loadSession(key, { keepOnError: true }),
 });
 
-/** `session.open` → reset. A failed open shows its error, unless `keepOnError` (a self-heal): the transcript stays as it was. */
+/** `session.open` → reset. A failed open shows its error, unless `keepOnError` (a self-heal, a reconnect): a transcript on show stays as it was. */
 async function loadSession(key: string, opts: { keepOnError?: boolean } = {}): Promise<void> {
   const { hostId, agentId } = parseAgentKey(key);
   const load = Symbol(key);
@@ -325,7 +325,7 @@ async function loadSession(key: string, opts: { keepOnError?: boolean } = {}): P
     pushInternal({ type: "session", hostId, agentId, ev: { k: "reset", snapshot } });
   } catch (err) {
     if (!sessionRefs.has(key) || sessionLoads.get(key) !== load) return;
-    if (opts.keepOnError) {
+    if (opts.keepOnError && coreStore.getState().sessions[key]?.status === "live") {
       console.warn(`[core] re-opening ${key} failed; its transcript stays as it was`, err);
       return;
     }
@@ -386,7 +386,8 @@ function reopenSessions(hostId: string | null): void {
   for (const [key, n] of sessionRefs) {
     if (n <= 0) continue;
     if (hostId !== null && parseAgentKey(key).hostId !== hostId) continue;
-    void loadSession(key);
+    // The connection can drop again before the answer: the next one re-opens it, the core retries meanwhile.
+    void loadSession(key, { keepOnError: true });
   }
 }
 

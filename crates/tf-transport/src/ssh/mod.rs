@@ -16,7 +16,7 @@ mod known_hosts;
 
 use std::net::{IpAddr, SocketAddr};
 use std::pin::Pin;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, Weak};
 use std::task::{Context, Poll, ready};
 use std::time::{Duration, Instant};
@@ -64,6 +64,42 @@ struct Shared {
     reason: Mutex<Option<String>>,
     /// Flipped to `true` on finish; stops the ping task.
     stop: watch::Sender<bool>,
+    /// Bytes received on the connection ([`Heard`]).
+    rx: AtomicU64,
+}
+
+/// The connection's stream, counting what arrives: on a slow link the reply to a ping waits behind
+/// everything the host sent before it, and the arriving bytes say it is still there.
+struct Heard {
+    stream: BoxedStream,
+    shared: Arc<Shared>,
+}
+
+impl AsyncRead for Heard {
+    fn poll_read(mut self: Pin<&mut Self>, cx: &mut Context<'_>, buf: &mut ReadBuf<'_>) -> Poll<std::io::Result<()>> {
+        let before = buf.filled().len();
+        let r = Pin::new(&mut self.stream).poll_read(cx, buf);
+        self.shared.rx.fetch_add((buf.filled().len() - before) as u64, Ordering::Relaxed);
+        r
+    }
+}
+
+impl AsyncWrite for Heard {
+    fn poll_write(mut self: Pin<&mut Self>, cx: &mut Context<'_>, buf: &[u8]) -> Poll<std::io::Result<usize>> {
+        Pin::new(&mut self.stream).poll_write(cx, buf)
+    }
+    fn poll_flush(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<std::io::Result<()>> {
+        Pin::new(&mut self.stream).poll_flush(cx)
+    }
+    fn poll_shutdown(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<std::io::Result<()>> {
+        Pin::new(&mut self.stream).poll_shutdown(cx)
+    }
+    fn poll_write_vectored(mut self: Pin<&mut Self>, cx: &mut Context<'_>, bufs: &[std::io::IoSlice<'_>]) -> Poll<std::io::Result<usize>> {
+        Pin::new(&mut self.stream).poll_write_vectored(cx, bufs)
+    }
+    fn is_write_vectored(&self) -> bool {
+        self.stream.is_write_vectored()
+    }
 }
 
 impl Shared {
@@ -316,7 +352,9 @@ impl SshTransport {
             closed_by_app: AtomicBool::new(false),
             reason: Mutex::new(None),
             stop: watch::Sender::new(false),
+            rx: AtomicU64::new(0),
         });
+        let stream = Heard { stream, shared: shared.clone() };
         let banners = Arc::new(Mutex::new(Vec::new()));
         let handler = ClientHandler {
             shared: shared.clone(),
@@ -589,6 +627,7 @@ async fn keepalive(handle: Weak<Handle<ClientHandler>>, shared: Arc<Shared>, opt
     loop {
         let Some(h) = handle.upgrade() else { return };
         let t0 = Instant::now();
+        let heard = shared.rx.load(Ordering::Relaxed);
         let r = tokio::select! {
             r = tokio::time::timeout(opts.ping_timeout, h.send_ping()) => r,
             _ = stop.wait_for(|s| *s) => return,
@@ -601,6 +640,11 @@ async fn keepalive(handle: Weak<Handle<ClientHandler>>, shared: Arc<Shared>, opt
             }
             // The session ended; the handler reports why.
             Ok(Err(_)) => return,
+            // Slow, not gone: the reply is still behind other data.
+            Err(_) if shared.rx.load(Ordering::Relaxed) != heard => {
+                misses = 0;
+                continue;
+            }
             Err(_) => {
                 misses += 1;
                 log::warn!("ssh keepalive: no reply ({misses}/{})", opts.ping_max_misses);

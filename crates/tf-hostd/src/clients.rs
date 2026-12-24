@@ -16,7 +16,7 @@ use std::time::Duration;
 
 use async_compression::tokio::bufread::ZstdDecoder;
 use async_compression::tokio::write::ZstdEncoder;
-use tokio::io::{AsyncBufRead, AsyncBufReadExt, AsyncWrite, AsyncWriteExt, BufReader};
+use tokio::io::{AsyncBufRead, AsyncBufReadExt, AsyncRead, AsyncWrite, AsyncWriteExt, BufReader, ReadBuf};
 use tokio::sync::Notify;
 use tokio_util::sync::CancellationToken;
 use tracing::{debug, info, warn};
@@ -34,11 +34,16 @@ use crate::ops::{self, Ctx};
 const PULSE_HIGH_WATER: usize = 32;
 /// A client with this many pending lines is too slow and gets disconnected.
 const HARD_LIMIT: usize = 8192;
-/// Either side drops the link after this much silence.
+/// The daemon drops a client after this much silence: not one byte came from it, or not one
+/// [`WRITE_STEP`] got through to it.
 const SILENCE: Duration = Duration::from_secs(45);
 /// Client silence is counted in steps of at most this much of the daemon's own running time
 /// (`read_or_silence`).
 const SILENCE_STEP: Duration = Duration::from_secs(5);
+/// Outbound batches are written in steps of this size, each within [`SILENCE`]: a large batch over
+/// a slow connection takes longer than that in all, and dropping the client only makes it
+/// reconnect and ask for the same again.
+const WRITE_STEP: usize = 16 * 1024;
 /// Max inbound line (images are base64 inside prompts).
 const MAX_LINE: usize = 64 * 1024 * 1024;
 /// zstd window of the outbound stream (2 MiB, zstd's own choice for its default level).
@@ -246,9 +251,26 @@ struct CtlLine {
     text: Option<String>,
 }
 
+/// Counts what is read from a client: a large line over a slow connection (images in a prompt) is
+/// a sign of life long before it is complete.
+struct Heard {
+    read: BoxRead,
+    bytes: Arc<AtomicU64>,
+}
+
+impl AsyncRead for Heard {
+    fn poll_read(mut self: Pin<&mut Self>, cx: &mut std::task::Context<'_>, buf: &mut ReadBuf<'_>) -> std::task::Poll<std::io::Result<()>> {
+        let before = buf.filled().len();
+        let r = self.read.as_mut().poll_read(cx, buf);
+        self.bytes.fetch_add((buf.filled().len() - before) as u64, Ordering::Relaxed);
+        r
+    }
+}
+
 /// Serves one accepted connection until it closes.
 pub async fn serve(daemon: Arc<Daemon>, read: BoxRead, mut write: BoxWrite) {
-    let mut reader = BufReader::with_capacity(64 * 1024, read);
+    let heard = Arc::new(AtomicU64::new(0));
+    let mut reader = BufReader::with_capacity(64 * 1024, Heard { read, bytes: heard.clone() });
     let mut first = String::new();
     match tokio::time::timeout(Duration::from_secs(30), read_line(&mut reader, &mut first)).await {
         Ok(Ok(true)) => {}
@@ -331,7 +353,7 @@ pub async fn serve(daemon: Arc<Daemon>, read: BoxRead, mut write: BoxWrite) {
     let features = Features::negotiate(requested.as_deref());
     let client = ClientHandle::with_features(client_id.clone(), client_info, features);
     let _counted = daemon.count_client();
-    info!(client = %client_id, app = %client.info().app, device = %client.info().device, session = %session, clients = daemon.clients(), ?features, "client connected");
+    info!(client = %client_id, app = %client.info().app, version = %client.info().version, device = %client.info().device, session = %session, clients = daemon.clients(), ?features, "client connected");
 
     // The welcome is the last plain line; with `zstd`, both directions are zstd streams after it.
     write_now(
@@ -353,28 +375,23 @@ pub async fn serve(daemon: Arc<Daemon>, read: BoxRead, mut write: BoxWrite) {
     let shutdown = daemon.shutdown.clone();
 
     let mut line = String::new();
-    loop {
+    // Why it ended, for the log.
+    let reason: String = loop {
         line.clear();
         let next = tokio::select! {
-            r = read_or_silence(read_line(&mut reader, &mut line)) => r,
-            _ = client.closed() => break,
+            r = read_or_silence(read_line(&mut reader, &mut line), &heard) => r,
+            _ = client.closed() => break "too slow: its queue overflowed or a write stalled".into(),
             _ = shutdown.cancelled() => {
                 client.send(ServerMsg::Error {
                     error: ApiError::new("shutting_down", "tf-hostd is restarting").retryable(),
                 });
-                break;
+                break "tf-hostd stops".into();
             }
         };
         match next {
-            None => {
-                debug!(client = %client_id, "silent for 45 s; dropping");
-                break;
-            }
-            Some(Err(e)) => {
-                debug!(client = %client_id, "read: {e}");
-                break;
-            }
-            Some(Ok(false)) => break,
+            None => break format!("silent for {} s", SILENCE.as_secs()),
+            Some(Err(e)) => break format!("read: {e}"),
+            Some(Ok(false)) => break "connection lost".into(),
             Some(Ok(true)) => {}
         }
         let msg = match serde_json::from_str::<ClientMsg>(&line) {
@@ -416,9 +433,9 @@ pub async fn serve(daemon: Arc<Daemon>, read: BoxRead, mut write: BoxWrite) {
             ClientMsg::Hello { .. } => {
                 client.send(ServerMsg::Error { error: ApiError::new("invalid_params", "duplicate hello") });
             }
-            ClientMsg::Bye => break,
+            ClientMsg::Bye => break "bye".into(),
         }
-    }
+    };
 
     // Give queued messages (e.g. the shutdown error) a moment to flush.
     let _ = tokio::time::timeout(Duration::from_millis(500), async {
@@ -436,7 +453,7 @@ pub async fn serve(daemon: Arc<Daemon>, read: BoxRead, mut write: BoxWrite) {
     ctx.auto_answer.clients_changed();
     ops::agent::client_gone(&ctx, &client_id);
     ops::term::client_gone(&ctx, &client_id).await;
-    info!(client = %client_id, "client disconnected");
+    info!(client = %client_id, %reason, "client disconnected");
 }
 
 async fn dispatch_req(ctx: &Arc<Ctx>, method: &str, params: serde_json::Value, client: &ClientHandle) -> Result<serde_json::Value, ApiError> {
@@ -483,20 +500,20 @@ pub async fn write_loop<W: AsyncWrite + Send + Unpin + 'static>(client: ClientHa
             buf.extend_from_slice(line.as_bytes());
             buf.push(b'\n');
         }
-        let res = tokio::time::timeout(SILENCE, async {
-            write.write_all(&buf).await?;
-            write.flush().await
-        })
-        .await;
-        match res {
-            Ok(Ok(())) => {}
-            _ => {
-                client.close();
-                break;
-            }
+        if write_steadily(&mut write, &buf).await.is_err() {
+            client.close();
+            break;
         }
     }
     let _ = write.shutdown().await;
+}
+
+/// Writes and flushes `buf`; fails once one [`WRITE_STEP`] of it, not the whole, took [`SILENCE`].
+async fn write_steadily<W: AsyncWrite + Unpin + ?Sized>(write: &mut W, buf: &[u8]) -> std::io::Result<()> {
+    for step in buf.chunks(WRITE_STEP) {
+        tokio::time::timeout(SILENCE, write.write_all(step)).await??;
+    }
+    tokio::time::timeout(SILENCE, write.flush()).await?
 }
 
 async fn write_now(write: &mut BoxWrite, msg: &ServerMsg) {
@@ -507,20 +524,28 @@ async fn write_now(write: &mut BoxWrite, msg: &ServerMsg) {
     }
 }
 
-/// Waits for `read`; `None` once [`SILENCE`] of this daemon's running time passed without it.
+/// Waits for `read`; `None` once [`SILENCE`] of this daemon's running time passed without it and
+/// without a byte arriving meanwhile (`heard`, the bytes read so far).
 /// Silence is counted in steps of at most [`SILENCE_STEP`]: after the daemon itself did not run
 /// (system sleep, which Windows' clock counts; a stopped process, whose first wake-up on Linux
 /// fires overdue timers before it reads the socket), the overdue step counts once, and the line
 /// the client queued meanwhile (its ping) is read before silence is judged again.
-async fn read_or_silence<T>(read: impl Future<Output = T>) -> Option<T> {
+async fn read_or_silence<T>(read: impl Future<Output = T>, heard: &AtomicU64) -> Option<T> {
     tokio::pin!(read);
     let mut silent = Duration::ZERO;
+    let mut before = heard.load(Ordering::Relaxed);
     loop {
         let step = tokio::time::Instant::now();
         tokio::select! {
             biased;
             r = &mut read => return Some(r),
             _ = tokio::time::sleep(SILENCE_STEP) => {
+                let now = heard.load(Ordering::Relaxed);
+                if now != before {
+                    before = now;
+                    silent = Duration::ZERO;
+                    continue;
+                }
                 silent += step.elapsed().min(SILENCE_STEP);
                 if silent >= SILENCE {
                     return None;
@@ -599,7 +624,7 @@ mod tests {
     #[tokio::test(start_paused = true)]
     async fn silence_counts_running_time_only() {
         let (ping, queued) = tokio::sync::oneshot::channel::<()>();
-        let reader = tokio::spawn(read_or_silence(async { queued.await.is_ok() }));
+        let reader = tokio::spawn(async { read_or_silence(async { queued.await.is_ok() }, &AtomicU64::new(0)).await });
         tokio::time::sleep(Duration::from_secs(3)).await;
         tokio::time::advance(Duration::from_secs(120)).await;
         // The reader wakes first and finds its timer overdue, before the ping is readable.
@@ -608,7 +633,47 @@ mod tests {
         assert_eq!(reader.await.unwrap(), Some(true), "the client is kept and its ping read");
 
         let t0 = tokio::time::Instant::now();
-        assert_eq!(read_or_silence(std::future::pending::<()>()).await, None);
+        assert_eq!(read_or_silence(std::future::pending::<()>(), &AtomicU64::new(0)).await, None);
+        assert_eq!(t0.elapsed(), SILENCE);
+    }
+
+    /// A slow connection is not a silent one: a line whose bytes trickle in for minutes is read,
+    /// and a batch that takes minutes to get through is written. A client that stops taking or
+    /// sending anything is dropped after 45 s.
+    #[tokio::test(start_paused = true)]
+    async fn slow_transfers_are_not_silence() {
+        let (mut tx, rx) = tokio::io::duplex(1 << 16);
+        let bytes = Arc::new(AtomicU64::new(0));
+        let mut reader = BufReader::new(Heard { read: Box::pin(rx), bytes: bytes.clone() });
+        tokio::spawn(async move {
+            for _ in 0..10 {
+                tx.write_all(b"xxxx").await.unwrap();
+                tokio::time::sleep(Duration::from_secs(20)).await;
+            }
+            tx.write_all(b"\nhalf").await.unwrap();
+            std::future::pending::<()>().await;
+        });
+        let mut line = String::new();
+        assert!(matches!(read_or_silence(read_line(&mut reader, &mut line), &bytes).await, Some(Ok(true))));
+        assert_eq!(line.len(), 40);
+        assert!(read_or_silence(read_line(&mut reader, &mut line), &bytes).await.is_none(), "it stopped mid-line");
+
+        let batch = vec![b'x'; 10 * WRITE_STEP];
+        let (mut w, mut slow) = tokio::io::duplex(1024);
+        let slowly = tokio::spawn(async move {
+            let mut step = vec![0u8; WRITE_STEP];
+            for _ in 0..10 {
+                tokio::time::sleep(Duration::from_secs(20)).await;
+                tokio::io::AsyncReadExt::read_exact(&mut slow, &mut step).await.unwrap();
+            }
+            slow
+        });
+        let t0 = tokio::time::Instant::now();
+        write_steadily(&mut w, &batch).await.unwrap();
+        assert!(t0.elapsed() > SILENCE * 3, "{:?}", t0.elapsed());
+        let _stuck = slowly.await.unwrap();
+        let t0 = tokio::time::Instant::now();
+        assert!(write_steadily(&mut w, &batch).await.is_err(), "nobody reads");
         assert_eq!(t0.elapsed(), SILENCE);
     }
 

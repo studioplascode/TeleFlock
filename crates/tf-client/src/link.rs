@@ -29,12 +29,17 @@ pub const TERM_OPEN_TIMEOUT: Duration = Duration::from_secs(15);
 /// (up to 90 s), plus the worktree for `worktree.create`.
 pub const LAUNCH_TIMEOUT: Duration = Duration::from_secs(180);
 pub const PING_EVERY: Duration = Duration::from_secs(15);
-/// The link is dead once nothing at all arrived since a ping sent this long ago (`Pings`).
+/// The link is dead once not one byte arrived since a ping sent this long ago (`Pings`).
 pub const PING_DEADLINE: Duration = Duration::from_secs(30);
 /// `attach` waits up to 30 s for a daemon it starts, the daemon then creates the herdr session
 /// context (starting herdr waits up to 15 s) before it welcomes the client; slow hosts need it.
 pub const WELCOME_TIMEOUT: Duration = Duration::from_secs(60);
-pub const SNAPSHOT_TIMEOUT: Duration = Duration::from_secs(30);
+/// How long the host may send nothing before its snapshot is complete. Not a limit on the whole
+/// transfer: over a slow connection a large one takes longer, and giving up on it only starts the
+/// same download again.
+pub const SNAPSHOT_SILENCE: Duration = Duration::from_secs(30);
+/// How long past its timeout a request waits at the most while messages keep arriving.
+const SLOW_ANSWER: Duration = Duration::from_secs(300);
 /// `accounts.unlink` runs omp's RPC logout on the host (up to 90 s), then reads the accounts again
 /// with a fresh quota report (`omp usage`, up to 45 s) and omp's config (`omp config list`, up to
 /// 20 s); `accounts.prefer` reads and writes omp's config around the accounts (a quota report
@@ -160,13 +165,21 @@ impl Features {
     }
 }
 
-/// Bytes that crossed the link: on the wire (compressed with `zstd`) and as JSON lines.
-#[derive(Debug, Default)]
+/// Bytes that crossed the link: on the wire (compressed with `zstd`) and as JSON lines. `rx` is
+/// also the link's sign of life: a large message on a slow connection takes longer to complete
+/// than any ping deadline, and the pong waits behind it, but its bytes keep arriving.
+#[derive(Debug)]
 struct WireStats {
     rx: AtomicU64,
     tx: AtomicU64,
     rx_plain: AtomicU64,
     tx_plain: AtomicU64,
+    /// When the last bytes arrived, in ms since `born`. tokio's clock: monotonic (unlike the wall
+    /// clock, it never jumps), paused in tests.
+    last_rx: AtomicU64,
+    /// `rx` as the last message was complete: bytes since belong to one on its way.
+    whole: AtomicU64,
+    born: Instant,
 }
 
 /// [`Link::totals`].
@@ -179,6 +192,36 @@ pub struct WireTotals {
 }
 
 impl WireStats {
+    fn new() -> Self {
+        Self {
+            rx: AtomicU64::new(0),
+            tx: AtomicU64::new(0),
+            rx_plain: AtomicU64::new(0),
+            tx_plain: AtomicU64::new(0),
+            last_rx: AtomicU64::new(0),
+            whole: AtomicU64::new(0),
+            born: Instant::now(),
+        }
+    }
+
+    fn received(&self, bytes: usize) {
+        if bytes > 0 {
+            self.rx.fetch_add(bytes as u64, Ordering::Relaxed);
+            self.last_rx.store(self.born.elapsed().as_millis() as u64, Ordering::Relaxed);
+        }
+    }
+
+    /// How long ago the last bytes arrived.
+    fn silent_for(&self) -> Duration {
+        self.born.elapsed().saturating_sub(Duration::from_millis(self.last_rx.load(Ordering::Relaxed)))
+    }
+
+    /// Part of a message is here. The rest comes, after whatever pause (a lost packet holds up all
+    /// that follow it for seconds), or the ping rule closes the link.
+    fn arriving(&self) -> bool {
+        self.rx.load(Ordering::Relaxed) > self.whole.load(Ordering::Relaxed)
+    }
+
     fn totals(&self) -> WireTotals {
         WireTotals {
             rx: self.rx.load(Ordering::Relaxed),
@@ -199,7 +242,7 @@ impl<R: AsyncRead + Unpin> AsyncRead for Counted<R> {
     fn poll_read(mut self: Pin<&mut Self>, cx: &mut Context<'_>, buf: &mut ReadBuf<'_>) -> Poll<std::io::Result<()>> {
         let before = buf.filled().len();
         let r = Pin::new(&mut self.inner).poll_read(cx, buf);
-        self.stats.rx.fetch_add((buf.filled().len() - before) as u64, Ordering::Relaxed);
+        self.stats.received(buf.filled().len() - before);
         r
     }
 }
@@ -226,12 +269,6 @@ pub struct Link {
     out: mpsc::UnboundedSender<String>,
     pending: Mutex<HashMap<u64, Pending>>,
     next_id: AtomicU64,
-    /// Messages received so far: did anything arrive since a ping?
-    rx_count: AtomicU64,
-    /// When the last message arrived, in ms since `born`. tokio's clock: monotonic (unlike the
-    /// wall clock, it never jumps), paused in tests.
-    last_rx: AtomicU64,
-    born: Instant,
     closed_tx: watch::Sender<Option<String>>,
     stderr_tail: Arc<Mutex<VecDeque<String>>>,
     pub hostd_version: String,
@@ -254,6 +291,7 @@ fn not_connected(reason: &str) -> ApiError {
 async fn next_msg(lines: &mut Reader, stats: &WireStats) -> std::io::Result<Option<ServerMsg>> {
     loop {
         let Some(l) = lines.next_line().await? else { return Ok(None) };
+        stats.whole.store(stats.rx.load(Ordering::Relaxed), Ordering::Relaxed);
         stats.rx_plain.fetch_add(l.len() as u64 + 1, Ordering::Relaxed);
         let l = l.trim();
         if l.is_empty() {
@@ -268,6 +306,23 @@ async fn next_msg(lines: &mut Reader, stats: &WireStats) -> std::io::Result<Opti
 
 fn tail_text(tail: &Mutex<VecDeque<String>>) -> String {
     tail.lock().unwrap().iter().cloned().collect::<Vec<_>>().join(" | ")
+}
+
+/// `fut`, given up on (`None`) once nothing at all arrived for `quiet`, however long it takes.
+async fn unless_silent<T>(stats: &WireStats, quiet: Duration, fut: impl Future<Output = T>) -> Option<T> {
+    tokio::pin!(fut);
+    let start = Instant::now();
+    loop {
+        let left = quiet.saturating_sub(stats.silent_for().min(start.elapsed()));
+        if left.is_zero() {
+            return None;
+        }
+        tokio::select! {
+            biased;
+            r = &mut fut => return Some(r),
+            _ = tokio::time::sleep(left) => {}
+        }
+    }
 }
 
 async fn wait_closed(rx: &mut watch::Receiver<Option<String>>) {
@@ -341,7 +396,7 @@ impl Link {
             });
         }
 
-        let stats = Arc::new(WireStats::default());
+        let stats = Arc::new(WireStats::new());
         let mut w = Counted { inner: stdin, stats: stats.clone() };
         let (closed_tx, closed_rx) = watch::channel::<Option<String>>(None);
         let plain: Pin<Box<dyn AsyncBufRead + Send>> = Box::pin(BufReader::new(Counted { inner: stdout, stats: stats.clone() }));
@@ -422,9 +477,6 @@ impl Link {
             out: out_tx,
             pending: Mutex::new(HashMap::new()),
             next_id: AtomicU64::new(1),
-            rx_count: AtomicU64::new(0),
-            last_rx: AtomicU64::new(0),
-            born: Instant::now(),
             closed_tx,
             stderr_tail: tail,
             hostd_version,
@@ -435,7 +487,7 @@ impl Link {
         });
 
         // First snapshot.
-        let first = tokio::time::timeout(SNAPSHOT_TIMEOUT, async {
+        let first = unless_silent(&link.stats, SNAPSHOT_SILENCE, async {
             loop {
                 match next_msg(&mut lines, &link.stats).await {
                     Ok(Some(ServerMsg::Snapshot { rev, state })) => return Ok((rev, state)),
@@ -448,16 +500,15 @@ impl Link {
         })
         .await;
         let (rev, state) = match first {
-            Ok(Ok(s)) => s,
-            Ok(Err(e)) => return Err(link.close_with(e)),
-            Err(_) => {
+            Some(Ok(s)) => s,
+            Some(Err(e)) => return Err(link.close_with(e)),
+            None => {
                 return Err(link.close_with(
-                    ApiError::new("timeout", format!("no snapshot from tf-hostd within {}s", SNAPSHOT_TIMEOUT.as_secs()))
+                    ApiError::new("timeout", format!("tf-hostd sent nothing for {}s before its snapshot was complete", SNAPSHOT_SILENCE.as_secs()))
                         .retryable(),
                 ));
             }
         };
-        link.heard();
         sink.snapshot(rev, state);
 
         tokio::spawn(link.clone().read_loop(lines, rev, sink.clone()));
@@ -526,28 +577,22 @@ impl Link {
         self.out.send(line(msg)).map_err(|_| not_connected("writer stopped"))
     }
 
-    /// Something arrived from the host.
-    fn heard(&self) {
-        self.rx_count.fetch_add(1, Ordering::Relaxed);
-        self.last_rx.store(self.born.elapsed().as_millis() as u64, Ordering::Relaxed);
-    }
-
     /// How long ago the host last sent anything: a live link hears at least the pong to the ping
     /// sent every [`PING_EVERY`].
     pub fn silent_for(&self) -> Duration {
-        self.born.elapsed().saturating_sub(Duration::from_millis(self.last_rx.load(Ordering::Relaxed)))
+        self.stats.silent_for()
     }
 
     /// Liveness probe (app resumed / network changed): ping and close the link when nothing
     /// arrives within `timeout`.
     pub async fn check(&self, timeout: Duration) {
-        let before = self.rx_count.load(Ordering::Relaxed);
+        let before = self.stats.rx.load(Ordering::Relaxed);
         if self.send(&ClientMsg::Ping { ts: now_ms() }).is_err() {
             return;
         }
         let deadline = Instant::now() + timeout;
         while Instant::now() < deadline {
-            if self.is_closed() || self.rx_count.load(Ordering::Relaxed) != before {
+            if self.is_closed() || self.stats.rx.load(Ordering::Relaxed) != before {
                 return;
             }
             tokio::time::sleep(Duration::from_millis(100)).await;
@@ -564,14 +609,35 @@ impl Link {
             self.pending.lock().unwrap().remove(&id);
             return Err(e);
         }
-        match tokio::time::timeout(timeout, rx).await {
-            Ok(Ok(r)) => r,
-            Ok(Err(_)) => Err(not_connected("closed")),
-            Err(_) => {
+        match self.answer(rx, timeout).await {
+            Some(Ok(r)) => r,
+            Some(Err(_)) => Err(not_connected("closed")),
+            None => {
                 self.pending.lock().unwrap().remove(&id);
                 Err(ApiError::new("timeout", format!("{method}: no response from tf-hostd within {}s", timeout.as_secs()))
                     .retryable())
             }
+        }
+    }
+
+    /// What `rx` gets; `None` once `timeout` passed without it. While a message is on its way then,
+    /// it may be the answer or one ahead of it: over a slow connection a large one (a transcript)
+    /// takes longer than any timeout, and giving up only starts the same download again. So the
+    /// request waits on, [`SLOW_ANSWER`] at the most, until nothing has been arriving for a second
+    /// (between two messages it looks that way for a moment).
+    async fn answer<T>(&self, mut rx: oneshot::Receiver<T>, timeout: Duration) -> Option<Result<T, oneshot::error::RecvError>> {
+        let start = Instant::now();
+        let mut until = start + timeout;
+        let mut quiet = 0;
+        loop {
+            if let Ok(r) = tokio::time::timeout_at(until, &mut rx).await {
+                return Some(r);
+            }
+            quiet = if self.stats.arriving() { 0 } else { quiet + 1 };
+            if quiet == 3 || start.elapsed() >= timeout + SLOW_ANSWER {
+                return None;
+            }
+            until = Instant::now() + Duration::from_millis(500);
         }
     }
 
@@ -658,7 +724,6 @@ impl Link {
                     return;
                 }
             };
-            self.heard();
             match msg {
                 ServerMsg::Snapshot { rev, state } => {
                     last_rev = rev;
@@ -725,7 +790,7 @@ impl Link {
             if stalled {
                 log::info!("tf-hostd: no ping for {}s (system sleep or a stopped app); asking the host", gap.as_secs());
             }
-            let rx = self.rx_count.load(Ordering::Relaxed);
+            let rx = self.stats.rx.load(Ordering::Relaxed);
             if self.send(&ClientMsg::Ping { ts: now_ms() }).is_err() {
                 return;
             }
@@ -737,18 +802,18 @@ impl Link {
     }
 }
 
-/// Liveness by unanswered pings: the link is dead once nothing at all arrived since a ping sent
+/// Liveness by unanswered pings: the link is dead once not one byte arrived since a ping sent
 /// [`PING_DEADLINE`] ago. Pings sent before a stall are not judged: while the app did not run
 /// (system sleep, which Windows' monotonic clock counts and Linux's does not), the host could not
 /// answer either, so the ping sent on waking starts afresh.
 #[derive(Default)]
 struct Pings {
-    /// The oldest ping nothing arrived after: when it was sent, and the receive count before it.
+    /// The oldest ping nothing arrived after: when it was sent, and the bytes received before it.
     oldest: Option<(Instant, u64)>,
 }
 
 impl Pings {
-    /// Records a ping sent at `at` (`rx`: messages received before it; `stalled`: its tick came a
+    /// Records a ping sent at `at` (`rx`: bytes received before it; `stalled`: its tick came a
     /// whole period late or more). Returns how long the oldest ping went unanswered once that
     /// reaches [`PING_DEADLINE`].
     fn sent(&mut self, at: Instant, rx: u64, stalled: bool) -> Option<Duration> {
@@ -968,6 +1033,109 @@ mod tests {
         let reason = link.closed().await;
         assert_eq!(reason, "no answer from tf-hostd for 30s");
         assert_eq!(t0.elapsed(), Duration::from_secs(44));
+    }
+
+    /// A slow connection: the snapshot, then a large message, each trickle in for minutes. No pong
+    /// gets past them, yet the link stays up (the ping rule, and the check on resume) because bytes
+    /// keep arriving; once they stop, the ping rule closes it.
+    #[tokio::test(start_paused = true)]
+    async fn a_slow_transfer_is_not_a_dead_link() {
+        async fn trickle(w: &mut DuplexStream, m: &ServerMsg, secs: usize) {
+            let s = format!("{}\n", serde_json::to_string(m).unwrap());
+            for part in s.as_bytes().chunks(s.len().div_ceil(secs)) {
+                tokio::time::sleep(Duration::from_secs(1)).await;
+                w.write_all(part).await.unwrap();
+            }
+        }
+        let (client_w, server_r) = tokio::io::duplex(1 << 16);
+        let (mut server_w, client_r) = tokio::io::duplex(1 << 16);
+        let (stop_tx, stop) = oneshot::channel::<()>();
+        tokio::spawn(async move {
+            // Pings are read, never answered: their pongs would wait behind the message.
+            let _reads = server_r;
+            send(&mut server_w, &ServerMsg::Welcome { protocol: PROTOCOL_VERSION, hostd_version: "0.1.0".into(), client_id: "c1".into(), features: None }).await;
+            trickle(&mut server_w, &ServerMsg::Snapshot { rev: 1, state: host_state() }, 90).await;
+            let big = ServerMsg::Res { id: 99, result: Some("x".repeat(4000).into()), error: None };
+            trickle(&mut server_w, &big, 120).await;
+            let _ = stop.await;
+        });
+        let t0 = Instant::now();
+        let link = Link::establish(Box::new(client_w), Box::new(client_r), None, hello(), Arc::new(Rec::default())).await.unwrap();
+        assert!(t0.elapsed() > SNAPSHOT_SILENCE, "the snapshot took {:?}", t0.elapsed());
+
+        tokio::time::sleep(Duration::from_secs(60)).await;
+        link.check(Duration::from_secs(5)).await;
+        tokio::time::sleep(Duration::from_secs(50)).await;
+        assert!(!link.is_closed(), "{:?}", link.closed_tx.borrow());
+
+        assert_eq!(link.closed().await, "no answer from tf-hostd for 30s");
+        drop(stop_tx);
+    }
+
+    /// A large answer over a slow connection arrives for minutes, with pauses, and is worth waiting
+    /// for, behind another message too. A request whose answer never comes times out as before on a
+    /// link that is busy with other messages; one whose answer stops half-way ends with the link.
+    #[tokio::test(start_paused = true)]
+    async fn a_request_waits_while_its_answer_arrives() {
+        let (client_w, server_r) = tokio::io::duplex(1 << 16);
+        let (mut server_w, client_r) = tokio::io::duplex(1 << 16);
+        let big = |id: u64| format!("{}\n", serde_json::to_string(&ServerMsg::Res { id, result: Some("x".repeat(4000).into()), error: None }).unwrap());
+        tokio::spawn(async move {
+            let mut lines = BufReader::new(server_r).lines();
+            lines.next_line().await.unwrap();
+            send(&mut server_w, &ServerMsg::Welcome { protocol: PROTOCOL_VERSION, hostd_version: "0.1.0".into(), client_id: "c1".into(), features: None }).await;
+            send(&mut server_w, &ServerMsg::Snapshot { rev: 1, state: host_state() }).await;
+            let mut asked = 0;
+            while let Ok(Some(l)) = lines.next_line().await {
+                let Ok(ClientMsg::Req { id, .. }) = serde_json::from_str(&l) else { continue };
+                asked += 1;
+                // 41 bytes a second, 20 s of nothing once a minute.
+                let (bytes, secs) = match asked {
+                    1 => (format!("{}{}", big(900), big(id)), usize::MAX),
+                    // Never answered, on a link that hears whole messages all the time.
+                    2 => {
+                        for _ in 0..60 {
+                            tokio::time::sleep(Duration::from_millis(700)).await;
+                            send(&mut server_w, &ServerMsg::Pong { ts: 0 }).await;
+                        }
+                        continue;
+                    }
+                    _ => (big(id), 20),
+                };
+                for (i, part) in bytes.as_bytes().chunks(41).take(secs).enumerate() {
+                    tokio::time::sleep(Duration::from_secs(if i % 40 == 39 { 20 } else { 1 })).await;
+                    server_w.write_all(part).await.unwrap();
+                }
+            }
+        });
+        let link = Link::establish(Box::new(client_w), Box::new(client_r), None, hello(), Arc::new(Rec::default())).await.unwrap();
+        let t0 = Instant::now();
+        let ask = || link.request("session.open", serde_json::json!({}), DEFAULT_TIMEOUT);
+        assert_eq!(ask().await.unwrap().as_str().map(str::len), Some(4000));
+        assert!(t0.elapsed() > Duration::from_secs(250), "{:?}", t0.elapsed());
+
+        let t0 = Instant::now();
+        assert_eq!(ask().await.unwrap_err().code, "timeout");
+        let took = t0.elapsed();
+        assert!(took >= DEFAULT_TIMEOUT && took < Duration::from_secs(33), "{took:?}");
+
+        let t0 = Instant::now();
+        assert_eq!(ask().await.unwrap_err().code, "not_connected");
+        assert!(t0.elapsed() < Duration::from_secs(90), "{:?}", t0.elapsed());
+        assert_eq!(link.closed().await, "no answer from tf-hostd for 30s");
+    }
+
+    /// A host that stops in the middle of its snapshot is given up on.
+    #[tokio::test(start_paused = true)]
+    async fn a_snapshot_that_stalls_times_out() {
+        let (client_w, _server_r) = tokio::io::duplex(1 << 16);
+        let (mut server_w, client_r) = tokio::io::duplex(1 << 16);
+        send(&mut server_w, &ServerMsg::Welcome { protocol: PROTOCOL_VERSION, hostd_version: "0.1.0".into(), client_id: "c1".into(), features: None }).await;
+        server_w.write_all(b"{\"t\":\"snapshot\",").await.unwrap();
+        let t0 = Instant::now();
+        let e = Link::establish(Box::new(client_w), Box::new(client_r), None, hello(), Arc::new(Rec::default())).await.err().unwrap();
+        assert_eq!((e.code.as_str(), e.retryable), ("timeout", true));
+        assert_eq!(t0.elapsed().as_secs(), SNAPSHOT_SILENCE.as_secs());
     }
 
     #[test]

@@ -166,7 +166,7 @@ Differences from the architecture sketch:
 
 - russh's `keepalive_interval` and `inactivity_timeout` are off: before 0.65, setting `keepalive_interval` busy-looped while auth was pending, and an inactivity timeout would end a check-mode hold.
 - After auth, our own `send_ping` task emits `Latency(ms)`.
-- The link is declared lost after `ping_max_misses` unanswered pings in a row.
+- The link is declared lost after `ping_max_misses` unanswered pings in a row. A ping during which any bytes arrived is no miss: on a slow link its reply waits behind the data.
 
 **Port forwarding**
 

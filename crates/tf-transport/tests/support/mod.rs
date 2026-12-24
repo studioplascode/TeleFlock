@@ -472,6 +472,8 @@ pub fn dead_port() -> (tokio::net::TcpSocket, u16) {
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum ProxyState {
     Flowing,
+    /// 4 KiB every 50 ms per direction (poor reception): what the host sent queues up here.
+    Slow,
     /// Keep sockets open but stop forwarding (a stalled network path).
     Frozen,
     /// Drop every connection (abrupt network loss).
@@ -517,6 +519,15 @@ async fn forward(mut r: tokio::net::tcp::OwnedReadHalf, mut w: tokio::net::tcp::
         // Hold bytes while frozen; drop everything when cut.
         match state.wait_for(|s| *s != ProxyState::Frozen).await.map(|s| *s) {
             Ok(ProxyState::Flowing) => {}
+            Ok(ProxyState::Slow) => {
+                for part in buf[..n].chunks(4096) {
+                    tokio::time::sleep(Duration::from_millis(50)).await;
+                    if w.write_all(part).await.is_err() {
+                        return;
+                    }
+                }
+                continue;
+            }
             _ => return,
         }
         if w.write_all(&buf[..n]).await.is_err() {

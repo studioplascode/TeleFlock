@@ -123,5 +123,6 @@ for target in "${TARGETS[@]}"; do
 done
 
 for lib in "$OUT"/jniLibs/arm64-v8a/libtf_tailnet.so "$OUT"/linux-amd64/libtf_tailnet.so; do
-  [ -f "$lib" ] && log "$(numfmt --to=iec --suffix=B "$(stat -c %s "$lib")")  ${lib#"$ROOT"/}"
+  # `if`, not `&&`: a target that wasn't built must not become the script's exit status.
+  if [ -f "$lib" ]; then log "$(numfmt --to=iec --suffix=B "$(stat -c %s "$lib")")  ${lib#"$ROOT"/}"; fi
 done

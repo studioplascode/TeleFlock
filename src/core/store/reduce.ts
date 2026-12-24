@@ -336,11 +336,24 @@ function applySession(
   const d0 = draft();
   const cur = d0.sessions[key];
   if (ev.k === "reset") {
+    // Every reconnect resets the open sessions, mostly to what they show already: unchanged rows keep
+    // their identity (nothing re-renders), and the older pages the reader loaded stay above them.
+    const sessionId = ev.snapshot.meta.sessionId;
+    const same = cur && sessionId !== undefined && cur.meta?.sessionId === sessionId ? cur : undefined;
+    const first = ev.snapshot.items[0]?.id;
+    const olderCount = same && ev.snapshot.hasMore && first !== undefined ? Math.max(0, same.itemIds.indexOf(first)) : 0;
     const items: Record<string, TranscriptItem> = {};
     const itemIds: string[] = [];
+    for (const id of same?.itemIds.slice(0, olderCount) ?? []) {
+      const item = same?.items[id];
+      if (!item) continue;
+      items[id] = item;
+      itemIds.push(id);
+    }
     for (const item of ev.snapshot.items) {
       if (!(item.id in items)) itemIds.push(item.id);
-      items[item.id] = item;
+      const old = same?.items[item.id];
+      items[item.id] = old && JSON.stringify(old) === JSON.stringify(item) ? old : item;
     }
     d0.sessions = tx.own(d0.sessions);
     d0.sessions[key] = tx.fresh<SessionEntry>({
@@ -349,8 +362,8 @@ function applySession(
       itemIds,
       items,
       ui: ev.snapshot.ui ?? null,
-      hasMore: ev.snapshot.hasMore,
-      cursor: ev.snapshot.cursor,
+      hasMore: same && olderCount > 0 ? same.hasMore : ev.snapshot.hasMore,
+      cursor: same && olderCount > 0 ? same.cursor : ev.snapshot.cursor,
       // Side conversations belong to one omp session: a rotation (/new, /resume, /fork) drops them.
       btw: cur && cur.meta?.sessionId === ev.snapshot.meta.sessionId ? cur.btw : {},
     });

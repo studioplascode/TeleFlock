@@ -59,13 +59,17 @@ const CACHE_FLUSH_EVERY: Duration = Duration::from_secs(60);
 /// Changed session mirrors are written to the session cache on this tick (big ones less often,
 /// see `sessions::persist_due`), and whenever they close, at a disconnect and at shutdown.
 const SESSION_CACHE_EVERY: Duration = Duration::from_secs(15);
-/// Window focus leaves a link alone that the host spoke on this recently: the ping loop watches
-/// it anyway, and a live link hears a pong every `PING_EVERY` (15 s).
-const FOCUS_FRESH: Duration = Duration::from_secs(20);
-/// Window focus gives a quiet link this long to answer: a busy WSL VM is slow, not gone.
-const FOCUS_CHECK: Duration = Duration::from_secs(15);
-/// Android resume or a network change: every live link answers this fast or reconnects.
-const RESUME_CHECK: Duration = Duration::from_secs(5);
+/// Coming back leaves a link alone that the host spoke on this recently: the ping loop watches it
+/// anyway, and a live link hears a pong every `PING_EVERY` (15 s).
+const FRESH: Duration = Duration::from_secs(20);
+/// A quiet link gets this long to answer: a busy WSL VM is slow, not gone, and so is a phone on
+/// poor reception or one just handed from Wi-Fi to cellular, where TCP takes seconds to get a lost
+/// packet through. Closing such a link costs a whole new sign-in over the same bad connection.
+const CHECK: Duration = Duration::from_secs(15);
+/// tf-hostd drops a client it heard nothing from for this long (`tf-hostd`'s `SILENCE`)…
+const HOST_GIVES_UP: Duration = Duration::from_secs(45);
+/// …so a phone's link quiet for longer is almost surely gone: a short check, then connect again.
+const GONE_CHECK: Duration = Duration::from_secs(5);
 
 /// What made the embedder call [`Engine::resume`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -82,9 +86,9 @@ pub enum Resume {
 /// (`None`: no check).
 fn resume_check(why: Resume, silent: Duration) -> Option<Duration> {
     match why {
-        Resume::Focus if silent < FOCUS_FRESH => None,
-        Resume::Focus => Some(FOCUS_CHECK),
-        Resume::Foreground | Resume::Network => Some(RESUME_CHECK),
+        Resume::Foreground | Resume::Network if silent >= HOST_GIVES_UP => Some(GONE_CHECK),
+        Resume::Focus | Resume::Foreground if silent < FRESH => None,
+        _ => Some(CHECK),
     }
 }
 
@@ -1204,8 +1208,8 @@ impl Engine {
         }
     }
 
-    /// Window focus, foreground or network change: verify live links (window focus only the ones
-    /// the host has been quiet on, see [`Resume`]) and retry waiting hosts now. Nothing while
+    /// Window focus, foreground or network change: verify live links (focus and foreground only
+    /// the ones the host has been quiet on, [`resume_check`]) and retry waiting hosts now. Nothing while
     /// connections are parked (a network change in the background).
     pub fn resume(&self, why: Resume) {
         if self.inner.parked() {
@@ -2058,8 +2062,9 @@ mod tests {
         assert_eq!(saved()[0]["preference"], "sometimes");
     }
 
-    /// Window focus checks only links the host has been quiet on (a live one hears a pong every
-    /// 15 s), and gives them 15 s; Android resume and network changes check every link with 5 s.
+    /// Coming back checks only links the host has been quiet on (a live one hears a pong every
+    /// 15 s), a network change every link, and each gets 15 s; only a phone's link quiet for so long
+    /// that tf-hostd dropped it gets 5 s.
     #[test]
     fn resume_checks() {
         let s = Duration::from_secs;
@@ -2067,9 +2072,12 @@ mod tests {
         assert_eq!(resume_check(Resume::Focus, Duration::from_millis(19_999)), None);
         assert_eq!(resume_check(Resume::Focus, s(20)), Some(s(15)));
         assert_eq!(resume_check(Resume::Focus, s(600)), Some(s(15)));
+        assert_eq!(resume_check(Resume::Foreground, s(0)), None);
+        assert_eq!(resume_check(Resume::Foreground, s(20)), Some(s(15)));
+        assert_eq!(resume_check(Resume::Network, s(0)), Some(s(15)));
         for why in [Resume::Foreground, Resume::Network] {
-            assert_eq!(resume_check(why, s(0)), Some(s(5)));
-            assert_eq!(resume_check(why, s(600)), Some(s(5)));
+            assert_eq!(resume_check(why, s(44)), Some(s(15)));
+            assert_eq!(resume_check(why, s(45)), Some(s(5)));
         }
     }
 
