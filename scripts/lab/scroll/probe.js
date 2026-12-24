@@ -182,6 +182,38 @@
   }
 
   /**
+   * Mode `output`: following the bottom while calls end whose output is hundreds of lines, shown cut to
+   * its last ones. Every painted frame, the room in view below the rows: the most, and the longest
+   * stretch it was `HELD_PX` or more; `ended`: how many such calls ended meanwhile.
+   */
+  async function outputEnds(el, seconds) {
+    const HELD_PX = 40;
+    await follow(el);
+    await sleep(1500);
+    const cut = () => [...el.querySelectorAll("[data-row-id]")].filter((row) => [...row.querySelectorAll("button")].some((b) => /^\D*\d{3}.*Show all$/.test(b.textContent ?? ""))).map((row) => row.dataset.rowId);
+    const before = new Set(cut());
+    const ended = new Set();
+    let worst = 0;
+    let held = 0;
+    let since = null;
+    let frames = 0;
+    const t0 = performance.now();
+    while (performance.now() - t0 < seconds * 1000) {
+      await frame();
+      frames++;
+      const blank = room(el)?.blank;
+      if (blank === undefined) continue;
+      worst = Math.max(worst, blank);
+      if (blank >= HELD_PX) {
+        since ??= performance.now();
+        held = Math.max(held, performance.now() - since);
+      } else since = null;
+      for (const id of cut()) if (!before.has(id)) ended.add(id);
+    }
+    return { kept: !pill(), frames, ended: ended.size, maxBlank: +worst.toFixed(1), most: Math.round(el.clientHeight / 4) + 1, heldMs: Math.round(held) };
+  }
+
+  /**
    * Mode `follow`: stuck to the bottom. `below-card`: scrolled up so the live task card sits just
    * above the view. `in-card`: the view's top in the middle of the card. `history`: a third of the way down.
    */
@@ -709,6 +741,7 @@
     // it is. By their cards, live ones whose last rows change while the app has them closed and right
     // after they show (`?long`'s pool: board messages and replies; ci's running turn).
     if (mode === "open") return { mode, kept: true, quantum: q, ...(await openInto(["agent/forge/docs", "agent/forge/reconnect", "agent/forge/pricing"], 2, ["forge::pool", "forge::ci"])) };
+    if (mode === "output") return { mode, seconds, quantum: q, ...(await outputEnds(el, seconds)) };
     const placed = await place(el, mode, card);
     if (placed?.error) return { mode, ...placed };
     await sleep(settle);

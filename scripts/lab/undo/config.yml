@@ -1,0 +1,25 @@
+# Undo lab omp settings (isolated agent dir; setup.sh copies this in): every role on the lab model.
+# No approvals, no setup wizard, no update checks.
+modelRoles:
+  default: undo-lab/lab-claude
+  smol: undo-lab/lab-claude
+  slow: undo-lab/lab-claude
+  vision: undo-lab/lab-claude
+  plan: undo-lab/lab-claude
+  commit: undo-lab/lab-claude
+  tiny: undo-lab/lab-claude
+  memory: undo-lab/lab-claude
+  task: undo-lab/lab-claude
+  advisor: undo-lab/lab-claude
+  widget: undo-lab/lab-claude
+  judge: undo-lab/lab-claude
+disabledProviders: [ollama, lm-studio, llama.cpp, apple, web]
+tools:
+  approvalMode: yolo
+setupVersion: 2
+startup:
+  setupWizard: false
+  checkUpdate: false
+  changelogMode: hidden
+dev:
+  autoqaConsent: denied

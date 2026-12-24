@@ -11,7 +11,7 @@
  *      sorted once by the tiny role (one sorting call): the agent waits in Needs you with the reply
  *      ask `reply:<turn>` (its two replies, own words allowed, nothing recommended), the question in
  *      the agent's words, and its named next steps as follow-ups.
- *   3. One notification for that turn (the Needs one, its replies as actions), no "finished" first.
+ *   3. One notification for that turn: "finished", like any turn's. The question in Needs you sends none.
  *   4. Decide for me, on at 1 min while an app is connected, never counts down on it or answers it.
  *   5. Two taps on "Yes, go ahead" at once: one goes out, the other is `stale`; the agent gets
  *      exactly one "Yes, go ahead".
@@ -193,8 +193,7 @@ await desk.hold(100, () => {
 a = desk.agent(ask)!;
 const told = desk.about(ask);
 note(`notifications about the ask agent: ${JSON.stringify(told.map(n => ({ kind: n.kind, title: n.title, body: n.body, requestId: n.requestId, actions: n.actions?.map((x: Json) => x.label) })))}`);
-check(told.length === 1 && told[0]?.kind === "needs" && told[0]?.requestId === requestId, "exactly one notification for the turn: Needs you, for the reply ask", told);
-check(JSON.stringify(told[0]?.actions?.map((x: Json) => x.label) ?? []).includes("Yes, go ahead"), "the notification offers the replies as actions", told[0]?.actions);
+check(told.length === 1 && told[0]?.kind === "finished", "exactly one notification for the turn: finished, none for the question in Needs you", told);
 check(countdown === undefined, "decide for me never counted down on the reply ask", countdown);
 check(a.needs?.requestId === requestId && turnsSaying("Yes, go ahead").length === 0, `after ${Math.round((Date.now() - sortedAt) / 1000)} s with decide for me on at 1 min, the reply ask still waits unanswered`, { needs: a.needs, autoAnswer: a.autoAnswer });
 

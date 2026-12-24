@@ -16,6 +16,9 @@ modelRoles:
 disabledProviders: [ollama, lm-studio, llama.cpp, apple, web]
 tools:
   approvalMode: yolo
+# omp's line about a reply's request (and TeleFlock's) shows after 5 s, not a minute: drive.ts reads it.
+display:
+  requestStatusDelaySeconds: 5
 setupVersion: 2
 startup:
   setupWizard: false

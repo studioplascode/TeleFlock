@@ -55,7 +55,10 @@ up() {
 
 	mkdir -p "$LAB_DIR"/{user/.local/bin,hostd-home,omp-agent,sshd,client,devserver}
 	chmod 755 "$LAB_DIR"
-	useradd -M -U -d "$LAB_DIR/user" -s /bin/bash -c "TeleFlock remote sign-in lab" "$LAB_USER"
+	# A uid of its own: useradd's next free one can be the uid a container's processes run as.
+	local uid=47000
+	while getent passwd "$uid" >/dev/null || getent group "$uid" >/dev/null || ps -eo uid= | grep -qw "$uid"; do uid=$((uid + 1)); done
+	useradd -M -U -u "$uid" -d "$LAB_DIR/user" -s /bin/bash -c "TeleFlock remote sign-in lab" "$LAB_USER"
 	usermod -p '*' "$LAB_USER" # no password, but not locked (sshd refuses locked accounts)
 	cp "$omp" "$LAB_DIR/user/.local/bin/omp"
 	[ -x "$herdr" ] && cp "$herdr" "$LAB_DIR/user/.local/bin/herdr"
@@ -117,18 +120,21 @@ EOF
 status() {
 	ip netns list | grep -w "$NS" || echo "no namespace $NS"
 	[ -d "$LAB_DIR" ] && echo "lab dir $LAB_DIR" || echo "no lab dir"
-	getent passwd "$LAB_USER" >/dev/null && echo "user $LAB_USER: $(pgrep -u "$LAB_USER" -c || true) processes" || echo "no user $LAB_USER"
+	getent passwd "$LAB_USER" >/dev/null && echo "user $LAB_USER" || echo "no user $LAB_USER"
 	ip netns pids "$NS" 2>/dev/null | xargs -r ps -o pid=,user=,args= -p || true
 }
 
 down() {
 	[ "$(id -u)" = 0 ] || die "run as root"
-	if getent passwd "$LAB_USER" >/dev/null; then
-		pkill -KILL -u "$LAB_USER" || true
-	fi
 	[ -f "$LAB_DIR/oauth.pid" ] && kill "$(cat "$LAB_DIR/oauth.pid")" 2>/dev/null || true
 	if ip netns list | grep -qw "$NS"; then
-		ip netns pids "$NS" | xargs -r kill -KILL || true
+		# Everything the lab ran came in through this namespace's sshd. Never by user: processes of a
+		# container can have the same uid.
+		for _ in 1 2 3 4 5 6 7 8 9 10; do
+			[ -n "$(ip netns pids "$NS")" ] || break
+			ip netns pids "$NS" | xargs -r kill -KILL 2>/dev/null || true
+			sleep 0.2
+		done
 		ip netns del "$NS"
 	fi
 	ip link del "${VETH}0" 2>/dev/null || true
@@ -136,7 +142,6 @@ down() {
 		# shellcheck disable=SC2086
 		while iptables -t "$table" -C "$chain" $spec 2>/dev/null; do iptables -t "$table" -D "$chain" $spec; done
 	done < <(nat_rules)
-	for _ in 1 2 3 4 5; do pgrep -u "$LAB_USER" >/dev/null 2>&1 || break; sleep 0.2; done
 	getent passwd "$LAB_USER" >/dev/null && userdel "$LAB_USER"
 	getent group "$LAB_USER" >/dev/null && groupdel "$LAB_USER"
 	rm -rf "$LAB_DIR"

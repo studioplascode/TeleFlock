@@ -6,11 +6,18 @@
  *           (`via: request`); the mock sees attempt 2 of the same prompt and the turn finishes.
  *   stop    a prompt stopped (`agent.abort`) before any text: the card says `retryable`, no row shows
  *           the stop; F5 (`via: retry`) asks again with the same user messages and the turn finishes.
+ *   unseen  the request in flight as omp traces it (`OmpInfo.request`, bridge ≥ 2.11.0), in the app's
+ *           words: refused and waiting to retry, then a reply that streams without anything to show
+ *           (no stall while its events come in), then silence, which the app calls a stall after 30 s;
+ *           F5 restarts it, and with the answer the card has no request any more.
  * Usage (inside the lab): scripts/lab/run <lab> -- bun scripts/lab/f5/drive.ts --lab-env /tmp/tf-lab-<lab>/lab.env
  * Exit 0: every check held; 2: a check failed; 1: error.
  */
 import { existsSync, readFileSync } from "node:fs";
 import { sleep } from "bun";
+import type { RequestTrace } from "../../../src/core/gen";
+import { requestLine } from "../../../src/features/session/resume/requestWords";
+import { type F5Facts, f5Offer, STALL_AFTER_MS, stalledSince, stallText } from "../../../src/features/session/resume/words";
 
 type Json = Record<string, any>;
 const argv = process.argv.slice(2);
@@ -46,6 +53,8 @@ const pending = new Map<number, (m: Json) => void>();
 const welcome = Promise.withResolvers<void>();
 let nextId = 1;
 let host: Json = { agents: [] };
+/** Sees every card a patch brings, as it arrives. */
+let onCard: (card: Json) => void = () => {};
 const rows = new Map<string, Json[]>();
 function call(method: string, params: Json, ms = 60_000): Promise<Json> {
 	const { promise, resolve, reject } = Promise.withResolvers<Json>();
@@ -76,7 +85,11 @@ function call(method: string, params: Json, ms = 60_000): Promise<Json> {
 			if (m.t === "welcome") welcome.resolve();
 			else if (m.t === "snapshot") host = m.state;
 			else if (m.t === "patch") {
-				for (const op of m.ops ?? []) if (op.op === "agent") host.agents = [...(host.agents ?? []).filter((a: Json) => a.id !== op.id), ...(op.value ? [op.value] : [])];
+				for (const op of m.ops ?? []) {
+					if (op.op !== "agent") continue;
+					host.agents = [...(host.agents ?? []).filter((a: Json) => a.id !== op.id), ...(op.value ? [op.value] : [])];
+					if (op.value) onCard(op.value);
+				}
 			} else if (m.t === "res") pending.get(m.id)?.(m);
 			else if (m.t === "session") {
 				const ev = m.ev;
@@ -114,7 +127,7 @@ async function main(): Promise<number> {
 	const snap = await call("session.open", { agentId: id, limit: 300 });
 	rows.set(id, [...(snap.items ?? [])]);
 	note("setup", `agent ${id} live, omp ${agent().omp?.version}, bridge ${agent().omp?.bridge}`);
-	check(agent().omp?.requestRestart === true, "the card says F5 mid-request works (OmpInfo.requestRestart)", agent().omp?.requestRestart);
+	check(!agent().omp?.request && !agent().omp?.requestRestart, "an idle agent has no request to restart", agent().omp);
 
 	// ── stall: F5 restarts the request in flight ──
 	const run = Date.now() % 100_000;
@@ -123,6 +136,7 @@ async function main(): Promise<number> {
 	await until("the stalled first attempt", 60_000, () => attemptsOf(stall).length === 1);
 	await sleep(3000);
 	check(agent().column === "running", "the agent works on the stalled request", agent().column);
+	check(agent().omp?.requestRestart === true, "the card says F5 mid-request works (OmpInfo.requestRestart)", agent().omp?.requestRestart);
 	const r1 = await call("agent.retry", { agentId: id });
 	note("F5", `agent.retry → ${JSON.stringify(r1)}`);
 	check(r1.started === true && r1.via === "request", "F5 mid-request restarts the request (via: request)", r1);
@@ -154,6 +168,46 @@ async function main(): Promise<number> {
 	check(s2!.users === s1!.users, "the retry carries no new user message", [s1, s2]);
 	await until("the retried turn to end", 60_000, () => agent().column !== "running" && (rows.get(id) ?? []).some(r => /Answered on attempt 2\./.test(r.text ?? "") && r.at > userAt));
 	check(agent().omp?.retryable === false, "nothing left to retry once it answered", agent().omp?.retryable);
+
+	// ── unseen: the request in flight, as omp traces it ──
+	const unseen = `F5-LAB unseen ${run}: think it through`;
+	const seen: { at: number; card: Json; request: RequestTrace }[] = [];
+	let told = "";
+	onCard = card => {
+		const request: RequestTrace | undefined = card.id === id ? card.omp?.request : undefined;
+		if (!request || JSON.stringify(request) === told) return;
+		told = JSON.stringify(request);
+		const at = Date.now();
+		seen.push({ at, card, request });
+		note("card", `${requestLine(request, at, false)?.text ?? "(no line yet)"}   frames=${request.frames} pings=${request.pings} last event ${((at - (card.live?.lastEventAt ?? at)) / 1000).toFixed(1)}s ago`);
+	};
+	await call("agent.prompt", { agentId: id, text: unseen, images: [], delivery: "auto" });
+	const refused = await until("the refusal in the trace", 30_000, () => seen.find(s => s.request.retries?.length));
+	const retry = refused.request.retries![0]!;
+	check(retry.status === 429 && retry.delayMs >= 3000 && !refused.request.response, "a refused attempt: its status and wait, no answer", refused.request);
+	const first = await until("the first event", 30_000, () => seen.find(s => s.request.firstFrameAt !== undefined));
+	check(first.request.startedAt === refused.request.startedAt && first.request.response?.status === 200, "the same request, answered on its next attempt", first.request);
+	await until("the reply to stop arriving", 30_000, () => mockLines().some(l => / SILENT$/.test(l)));
+	const streamed = seen.filter(s => s.at >= first.at);
+	const secs = (Date.now() - first.at) / 1000;
+	check(streamed.at(-1)!.request.frames >= 30, `its events are counted while they come (${streamed.at(-1)!.request.frames} in ${secs.toFixed(0)} s)`);
+	check(streamed.length <= secs * 1.5 + 2, `about once a second, not per event (${streamed.length} updates)`);
+	check(!(rows.get(id) ?? []).some(r => r.kind === "assistant" && r.at > refused.request.startedAt), "nothing of the reply shows");
+	check(streamed.every(s => s.at - s.card.live.lastEventAt < 5000 && f5Offer(s.card as F5Facts, s.at) === null), "every event is the agent's last one, and nothing offers a restart");
+	check(requestLine(streamed.at(-1)!.request, Date.now(), false)?.text.startsWith("Receiving the reply") === true, "the line says the reply is coming in");
+	const lastFrameAt = await until("the silence", 60_000, () => f5Offer(agent() as F5Facts, Date.now()) === "restart" && stalledSince(agent() as F5Facts));
+	const quiet: RequestTrace = agent().omp.request;
+	const ping = stallText(Date.now() - lastFrameAt, quiet, Date.now());
+	note("strip", [ping.text, ping.ping].filter(Boolean).join(" · "));
+	check(lastFrameAt === quiet.lastFrameAt && Date.now() - lastFrameAt < STALL_AFTER_MS + 3000, "silent for 30 s, counted from the last event: a stall", quiet);
+	check((quiet.lastPingAt ?? 0) > lastFrameAt && ping.ping !== undefined, "its pings go on, and the strip says so", quiet);
+	const r3 = await call("agent.retry", { agentId: id });
+	check(r3.started === true && r3.via === "request", "F5 restarts it", r3);
+	const again = await until("the request sent again", 60_000, () => attemptsOf(unseen).length >= 3 && seen.find(s => s.request.startedAt > quiet.startedAt));
+	check(f5Offer(again.card as F5Facts, again.at) === null, "the new request starts its own count", again.request);
+	await until("the turn to end", 60_000, () => agent().column !== "running");
+	check(!agent().omp?.request && !agent().omp?.requestRestart, "the request is over: nothing left of it on the card", agent().omp?.request);
+	onCard = () => {};
 	for (const l of mockLines().filter(l => /#\d+ /.test(l))) note("mock", l.replace(/^\S+ /, ""));
 	return failures.length ? 2 : 0;
 }

@@ -11,6 +11,7 @@ type Json = Record<string, any>;
 const lab = process.argv[2] ?? "";
 const root = `/tmp/tf-lab-${lab}`;
 const repo = path.resolve(import.meta.dir, "../../..");
+const BRIDGE_VERSION = /const BRIDGE_VERSION = "([^"]+)"/.exec(fs.readFileSync(`${repo}/host/teleflock-bridge/teleflock-bridge.ts`, "utf8"))?.[1] ?? "?";
 const fifo = fs.openSync(`${root}/probe.fifo`, "a");
 let failures = 0;
 let reqId = 7000;
@@ -56,7 +57,7 @@ function pane(name: string): void {
 
 const omp = Bun.spawnSync(["omp", "--version"]).stdout.toString().trim();
 const hello = await waitFor(() => frames().find(f => f.t === "hello"), 90_000);
-check(`hello from bridge 2.10.0 on ${omp}`, hello?.bridgeVersion === "2.10.0" && /19\.7\./.test(String(hello?.ompVersion)), { bridge: hello?.bridgeVersion, omp: hello?.ompVersion, caps: hello?.caps });
+check(`hello from bridge ${BRIDGE_VERSION} on ${omp}`, hello?.bridgeVersion === BRIDGE_VERSION && /19\.7\./.test(String(hello?.ompVersion)), { bridge: hello?.bridgeVersion, omp: hello?.ompVersion, caps: hello?.caps });
 const resync = await waitFor(() => frames().find(f => f.t === "resync"), 30_000);
 check("the live feed starts (liveSubscribe → resync)", !!resync, resync ? Object.keys(resync) : "no resync");
 await Bun.sleep(1500);

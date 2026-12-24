@@ -15,7 +15,7 @@
  */
 import { afterAll, beforeAll, describe, expect, test } from "bun:test";
 import { chromium, cleanup, type Engine, findChrome, initScript, type Json, NO_CHROME, prepare, type Scene, serve, type Viewport } from "./harness";
-import { FLOCK, SESSION } from "./scenes.js";
+import { FLOCK, SESSION, scenes } from "./scenes.js";
 
 const PHONES: Viewport[] = [
   { w: 360, h: 800 },
@@ -40,6 +40,13 @@ interface Case extends Scene {
   large?: boolean;
   /** After the first screen, each of these scrolled to the screen's top in turn, one look each (`scroll`: every screen). */
   focus?: string[];
+}
+
+/** One of audit.ts's scenes, visited here too. */
+function scene(name: string): Scene {
+  const s = (scenes as Scene[]).find((x) => x.name === name);
+  if (!s) throw new Error(`scenes.js has no "${name}"`);
+  return s;
 }
 
 /** The running chat `?demo&chat=running` adds on forge, and its Flock row. */
@@ -99,7 +106,9 @@ const FLIGHT_STALLED: Omit<Case, "name" | "surface"> = {
  * The surfaces, each in the state that tests it hardest, the longest first (LANES of them run at once). The phone
  * Flock as the user's reports show it (both demo hosts; one host connecting; one online with its latency) with a
  * running chat row among running, review and done rows, every screen of it on the narrowest phone; a session (header
- * chips, the chat's chip, the composer); Inbox; Dispatch; and their desktop twins.
+ * chips, the chat's chip, the composer); Inbox; Dispatch; pull request review (the list, a set's plan, telling the
+ * agent, a sent and a finished set, a pull request's tabs, its verdict, the transcript's card), every screen of each;
+ * and their desktop twins.
  */
 const CASES: Case[] = [
   { name: "flock", surface: "Flock: two hosts, every section open, every screen", ...FLOCK_OPEN, sizes: PHONES.slice(0, 1), scroll: true },
@@ -113,6 +122,20 @@ const CASES: Case[] = [
   { name: "flock-online", surface: "Flock: one host online", url: "?demo&hosts=one&chat=running#/", ready: FLOCK, large: true },
   { name: "session", surface: "Session: a running chat (header chips, its chip, composer)", url: `?demo&chat=running#/${CHAT}`, ready: SESSION, large: true },
   { name: "session-desktop", surface: "Session: a running chat (header, its chip, composer)", url: `?demo&chat=running#/${CHAT}`, ready: SESSION, desktop: true },
+  { ...scene("pulls-set"), large: true },
+  { ...scene("pulls-pr"), large: true },
+  { ...scene("pulls"), sizes: PHONES.slice(0, 1), large: true },
+  { ...scene("pulls-card"), sizes: PHONES.slice(0, 1), large: true },
+  { ...scene("pulls-set-tell"), sizes: PHONES.slice(0, 1), large: true },
+  { ...scene("pulls-set-sent"), sizes: PHONES.slice(0, 1), large: true },
+  { ...scene("pulls-pr-verdict"), sizes: PHONES.slice(0, 1), large: true },
+  { ...scene("pulls-pr-changes"), sizes: PHONES.slice(0, 1) },
+  { ...scene("pulls-pr-checks"), sizes: PHONES.slice(0, 1), large: true },
+  { ...scene("pulls-pr-merge-menu"), sizes: PHONES.slice(0, 1) },
+  { ...scene("pulls-set-merged"), sizes: PHONES.slice(0, 1) },
+  { ...scene("pulls"), name: "pulls-desktop", desktop: true, scroll: false },
+  { ...scene("pulls-pr"), name: "pulls-pr-desktop", surface: "Pull request set: the plan beside a description with pictures", desktop: true, scroll: false },
+  { ...scene("pulls-set-sent"), name: "pulls-set-sent-desktop", desktop: true, scroll: false },
   { name: "dispatch", surface: "Dispatch", url: "?demo#/dispatch", ready: 'textarea[aria-label="Task"]' },
   { name: "dispatch-desktop", surface: "Dispatch", url: "?demo#/dispatch", ready: 'textarea[aria-label="Task"]', desktop: true },
 ];

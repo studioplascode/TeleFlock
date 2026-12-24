@@ -7,6 +7,7 @@
 #     …/merge_requests/<iid>/diffs?per_page=100&page=<p>                               <lab>/glab/diffs-<iid>.json (page 1)
 #     projects/<id>/pipelines/<pipeline>/jobs?per_page=100                             <lab>/glab/jobs-<pipeline>.json
 #     projects/lab%2Frepo                                                              <lab>/glab/project.json
+#     projects/lab%2Frepo/uploads/<secret>/<file>                                      <lab>/glab/uploads/<secret>/<file>
 #     -X POST …/merge_requests/<iid>/cancel_merge_when_pipeline_succeeds              the merge request
 #     anything else: "404 Not Found", exit 1
 #   glab mr merge <iid> -R https://gitlab.example.com/lab/repo --yes …   "✓ Merged!" and the merge request is
@@ -70,6 +71,13 @@ FLAGS
     p="${path%%\?*}"
     case "$method $p" in
       "GET projects/lab%2Frepo") out="$(cat "$data/project.json")" ;;
+      GET\ projects/lab%2Frepo/uploads/*)
+        f="$data/uploads/${p#projects/lab%2Frepo/uploads/}"
+        if [ -f "$f" ]; then
+          printf '%s exit=0 args=%s\n' "$(date -u +%FT%T.%3NZ)" "${args[*]}" >>"$log"
+          exec cat "$f"
+        fi
+        missing ;;
       GET\ projects/lab%2Frepo/merge_requests/*/approvals)
         n="${p#projects/lab%2Frepo/merge_requests/}"; n="${n%/approvals}"
         if [ -f "$data/approvals-$n.json" ]; then out="$(cat "$data/approvals-$n.json")"; else missing; fi ;;

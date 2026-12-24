@@ -6,6 +6,11 @@
 // what a session and the Flock show once ready (layout.test.ts waits for them too)
 export const SESSION = '[role="log"][aria-label="Transcript"] [data-row-id]';
 export const FLOCK = '[data-morph="surface"]';
+/** Pull request review: the list's rows, forge's set of five, its merge order, a pull request's open tab. */
+export const PULLS_LIST = 'section[aria-label="Dealt with"]';
+export const PULLS_SET = "?demo#/pulls/forge/ps-reliable";
+export const PULLS_ORDER = 'ol[aria-label="Merge order"] li';
+export const PULLS_TAB = '[role="tabpanel"][data-state="active"]';
 /** Rambler on (Settings → Dictation): the composer's dictation shows its card. */
 const RAMBLER = { "tf.prefs": JSON.stringify({ state: { hints: true, aiNaming: true, rambler: true, ramblerRole: "tiny" }, version: 0 }) };
 
@@ -72,6 +77,43 @@ export const scenes = [
     },
   },
   { name: "session-mcp-fix", surface: "Transcript: MCP fix strip", url: "?demo#/agent/forge/pricing", ready: SESSION },
+  { name: "session-stalled", surface: "Session, its provider silent (stall strip, request line)", url: "?demo#/agent/forge/coldstart", ready: '[data-testid="stall-strip"]' },
+  {
+    name: "session-request",
+    surface: "Transcript: a refused request's line, its details open",
+    url: "?demo#/agent/forge/postmortem",
+    ready: '[data-testid="request-line"]',
+    prepare: async (h) => {
+      await h.click('[data-testid="request-line"] button');
+    },
+  },
+  {
+    name: "session-undo",
+    surface: "Transcript: Undo on a message just sent",
+    url: "?demo#/agent/forge/lisbon",
+    ready: SESSION,
+    prepare: async (h) => {
+      await h.type('textarea[aria-label="Message"]', "Delete the staging namespace and rebuild it from scratch.");
+      await h.click('button[aria-label="Send"]');
+      await h.waitFor("button", /^Undo$/);
+      await h.sleep(600);
+    },
+  },
+  {
+    name: "session-undo-ask",
+    surface: "Undo: asks first when the agent ran something since",
+    url: "?demo#/agent/forge/bench",
+    ready: SESSION,
+    prepare: async (h) => {
+      await h.type('textarea[aria-label="Message"]', "Wrong agent, sorry: delete the staging namespace and rebuild it from scratch.");
+      await h.click('button[aria-label="Send"]');
+      await h.waitFor("button", /^Undo$/);
+      await h.sleep(5000);
+      await h.click("button", /^Undo$/);
+      await h.waitFor('[role="dialog"]', "What that changed stays");
+      await h.sleep(600);
+    },
+  },
   {
     name: "session-form",
     surface: "Ask form (questions, Skip, Send answers so far)",
@@ -373,16 +415,118 @@ export const scenes = [
       await h.sleep(1200);
     },
   },
-  { name: "pulls", surface: "Pull requests", url: "?demo#/pulls", ready: "main", scroll: true },
   {
-    name: "pulls-set",
-    surface: "Pull request set",
+    name: "pulls",
+    surface: "Pull requests: waiting, and what is dealt with",
     url: "?demo#/pulls",
-    ready: "main",
+    ready: PULLS_LIST,
     scroll: true,
     prepare: async (h) => {
-      await h.click("button, a", "Reliable reconnects");
+      await h.click('section[aria-label="Dealt with"] button[aria-expanded]');
+      await h.waitFor("button", "Go 1.25");
+    },
+  },
+  { name: "pulls-set", surface: "Pull request set: the plan", url: PULLS_SET, ready: PULLS_ORDER, scroll: true },
+  { name: "pulls-set-gitlab", surface: "Merge request set (GitLab)", url: "?demo#/pulls/forge/ps-limiter", ready: PULLS_ORDER, scroll: true },
+  {
+    name: "pulls-set-tell",
+    surface: "Pull request set: Tell the agent",
+    url: PULLS_SET,
+    ready: PULLS_ORDER,
+    scroll: true,
+    prepare: async (h) => {
+      await h.click("button", "Tell reconnect…");
+      await h.waitFor('[role="dialog"]', "Merge the approved ones");
+      await h.sleep(600);
+    },
+  },
+  {
+    name: "pulls-set-preview",
+    surface: "Pull request set: the message's preview",
+    url: PULLS_SET,
+    ready: PULLS_ORDER,
+    prepare: async (h) => {
+      await h.click("button", "Tell reconnect…");
+      await h.click('[role="dialog"] button', "Preview");
+      await h.waitFor('[role="dialog"]', "The message to reconnect");
+      await h.sleep(600);
+    },
+  },
+  { name: "pulls-set-sent", surface: "Pull request set: sent, partly merged", url: "?demo#/pulls/forge/ps-pool", ready: '[aria-label="Sent to pool"]', scroll: true },
+  { name: "pulls-set-merged", surface: "Pull request set: finished", url: "?demo#/pulls/forge/ps-go", ready: '[aria-label="This set is finished"]', scroll: true },
+  { name: "pulls-pr", surface: "Pull request: description with pictures", url: `${PULLS_SET}?pr=160`, ready: `${PULLS_TAB} button img`, scroll: true },
+  { name: "pulls-pr-gitlab", surface: "Merge request: description with a picture (GitLab)", url: "?demo#/pulls/forge/ps-limiter?pr=12", ready: `${PULLS_TAB} button img`, scroll: true },
+  {
+    name: "pulls-pr-changes",
+    surface: "Pull request: changes",
+    url: `${PULLS_SET}?pr=158`,
+    ready: PULLS_TAB,
+    scroll: true,
+    prepare: async (h) => {
+      await h.click('[role="tab"]', /^Changes/);
+      await h.waitFor('[role="tabpanel"]', "backoff.rs");
+    },
+  },
+  {
+    name: "pulls-pr-diff",
+    surface: "Pull request: one file's changes",
+    url: `${PULLS_SET}?pr=158`,
+    ready: PULLS_TAB,
+    prepare: async (h) => {
+      await h.click('[role="tab"]', /^Changes/);
+      await h.click('[role="tabpanel"] button, [role="treeitem"]', "backoff.rs");
       await h.sleep(1500);
+    },
+  },
+  {
+    name: "pulls-pr-checks",
+    surface: "Pull request: checks",
+    url: `${PULLS_SET}?pr=160`,
+    ready: PULLS_TAB,
+    prepare: async (h) => {
+      await h.click('[role="tab"]', /^Checks/);
+      await h.waitFor('[role="tabpanel"]', "deploy preview");
+    },
+  },
+  {
+    name: "pulls-pr-verdict",
+    surface: "Pull request: changes requested, with a note; it can't merge",
+    url: `${PULLS_SET}?pr=161`,
+    ready: PULLS_TAB,
+    prepare: async (h) => {
+      await h.click("button", "Request changes");
+      await h.type('textarea[aria-label="Note on #161"]', "Rebase it onto main and move the flowchart above the table: it is the first thing a reader looks for.");
+      await h.sleep(600);
+    },
+  },
+  {
+    name: "pulls-pr-merge-menu",
+    surface: "Pull request: merge options",
+    url: `${PULLS_SET}?pr=158`,
+    ready: PULLS_TAB,
+    prepare: async (h) => {
+      await h.click('button[aria-label="Merge options"]');
+      await h.waitFor('[role="menu"]', "Merge method");
+    },
+  },
+  {
+    name: "pulls-pr-merge",
+    surface: "Pull request: merging it yourself",
+    url: `${PULLS_SET}?pr=158`,
+    ready: PULLS_TAB,
+    prepare: async (h) => {
+      await h.click("button", "Squash and merge");
+      await h.waitFor('[role="dialog"]', "refuses the merge");
+      await h.sleep(600);
+    },
+  },
+  {
+    name: "pulls-card",
+    surface: "Transcript: the card of a presented set",
+    url: "?demo#/agent/forge/reconnect",
+    ready: SESSION,
+    prepare: async (h) => {
+      await h.scrollTo("button[aria-label]", /Reliable reconnects/);
     },
   },
 

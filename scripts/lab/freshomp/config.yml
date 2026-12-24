@@ -1,5 +1,5 @@
 # Fresh-omp lab omp settings (isolated agent dir; setup.sh copies this in; drive.ts rewrites it to
-# change the reviewer's model while the agent idles). Every role on a model of its own, so the mock's
+# change the reviewer's model, or omp's default one, while agents idle). Every role on a model of its own, so the mock's
 # log says which role a request resolved through; the agent under test starts on lab-main explicitly.
 modelRoles:
   default: fresh-lab/lab-role-default

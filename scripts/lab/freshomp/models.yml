@@ -73,7 +73,7 @@ providers:
         cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 }
       - id: lab-review-c
         name: Fresh lab-review-c
-        reasoning: false
+        reasoning: true # takes the `:high` of the default model's role (drive.ts `default`)
         input: [text]
         contextWindow: 200000
         maxTokens: 32000

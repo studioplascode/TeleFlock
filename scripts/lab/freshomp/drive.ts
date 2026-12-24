@@ -14,9 +14,16 @@
  *                 reviewer resolves through, and an agent definition `agents/reviewer.md` with
  *                 `model:`; after each the next prompt spawns a reviewer, and the mock says which
  *                 model its request named (what omp's live settings reload applies without a restart).
+ *   default       two agents launched without a model run omp's default (§3.25 "The default model");
+ *                 one of them gets another model picked (`agent.setModel`). Then `modelRoles.default`
+ *                 changes: while they idle (the next message moves the follower's session onto it, in
+ *                 the same omp process), with a newer bridge due (the restart starts it on it, `--model`
+ *                 / `--thinking`), while they are parked (so does the resume), and before the follower's
+ *                 omp is killed (so does what brings it back). The mock names the model each message
+ *                 ran on; the picked one stays throughout.
  *
  * Usage (inside the lab): scripts/lab/run <lab> -- bun scripts/lab/freshomp/drive.ts \
- *   --lab-env /tmp/tf-lab-<lab>/lab.env [--only stale-bridge|reviewer]
+ *   --lab-env /tmp/tf-lab-<lab>/lab.env [--only stale-bridge|reviewer|default]
  * Writes <logs>/drive-<time>.log. Exit 0: every check held; 2: a check failed; 1: error.
  */
 import { appendFileSync, copyFileSync, existsSync, mkdirSync, readFileSync, renameSync, rmSync, writeFileSync } from "node:fs";
@@ -206,9 +213,15 @@ const idle = (a: Json | undefined): boolean =>
 	!!a && (a.state === "idle" || a.state === "done") && !a.needs && a.omp?.link === "live" && !a.live?.streaming && !a.live?.tool && !a.omp?.turnStartedAt;
 
 // ── scenarios ──────────────────────────────────────────────────────────────────────────────────
-async function startAgent(name: string): Promise<string> {
-	note("setup", `agent.start ${name} on ${MAIN}`);
-	const started = await call("agent.start", { target: { kind: "cwd", cwd: WORK, label: name }, spec: { kind: "omp", name, model: MAIN, plan: false } }, 180_000);
+/** `model` null: omp's default (the launch names none). */
+async function startAgent(name: string, model: string | null = MAIN): Promise<string> {
+	note("setup", `agent.start ${name} on ${model ?? "omp's default"}`);
+	const spec = { kind: "omp", name, plan: false, ...(model ? { model } : {}) };
+	return liveAgent(name, await call("agent.start", { target: { kind: "cwd", cwd: WORK, label: name }, spec }, 180_000));
+}
+
+/** Waits until the agent a start or a resume (`started`) made is live and idle, and opens its session. */
+async function liveAgent(name: string, started: Json): Promise<string> {
 	const id: string = await until("herdr to report the agent", 120_000, () => started.agentId || (host.agents ?? []).find((a: Json) => a.paneId === started.paneId)?.id);
 	await until(`${name}'s link to go live and idle`, 180_000, () => idle(agentOf(id)) && agentOf(id)?.omp?.sessionFile);
 	const snap = await call("session.open", { agentId: id, limit: 300 }, 60_000);
@@ -367,6 +380,92 @@ async function reviewer(id: string): Promise<void> {
 	);
 }
 
+// The default model: who follows a changed `modelRoles.default`, and who stays on the model picked for it.
+async function followDefault(): Promise<void> {
+	const setDefault = (model: string): void => {
+		writeConfig(t => t.replace(/\n {2}default: \S+\n/, `\n  default: ${model}\n`));
+		note("config", `modelRoles.default: ${model}`);
+	};
+	/** Sends `text` and says which model its turn asked. */
+	const say = async (id: string, text: string): Promise<string> => {
+		const before = mockRequests().length;
+		await turn(id, `FRESH-LAB plain: ${text}`, rows => rows.some(r => r.kind === "assistant" && String(r.text ?? "").includes(text)));
+		return mockRequests()
+			.slice(before)
+			.filter(r => r.who === "main" && r.lastUser.includes(text))
+			.map(r => r.model)
+			.join(",");
+	};
+	const omp = (id: string): Json => agentOf(id)?.omp ?? {};
+	const launched = (id: string): string => cmdline(omp(id).pid ?? 0).join(" ");
+	const PICKED = "fresh-lab/lab-side";
+
+	const follower = await startAgent("follower", null);
+	const picked = await startAgent("picked", null);
+	const first = [await say(follower, "one, follower"), await say(picked, "one, picked")];
+	check(first.every(m => m === "lab-role-default") && !launched(follower).includes("--model"), "launched without a model, both run omp's default (lab-role-default)", first);
+	await call("agent.setModel", { agentId: picked, model: PICKED });
+	await until("the picked model on the card", 15_000, () => omp(picked).model?.id === "lab-side");
+
+	// 1. The default changes while they idle.
+	const pids = [omp(follower).pid, omp(picked).pid];
+	setDefault("fresh-lab/lab-review-b");
+	const next = await until("the card to name the new default", 30_000, () => omp(follower).newDefault as Json | undefined);
+	check(next.from.id === "lab-role-default" && next.to.id === "lab-review-b" && !omp(follower).fresh, "the follower's card: omp.newDefault lab-role-default → lab-review-b, no restart", next);
+	check(!omp(picked).newDefault, "the picked agent's card says nothing", omp(picked).newDefault);
+	const at = Date.now();
+	const second = [await say(follower, "two, follower"), await say(picked, "two, picked")];
+	check(second[0] === "lab-review-b", "the message ran on the new default", second[0]);
+	check(second[1] === "lab-side", "the picked model stayed", second[1]);
+	check(omp(follower).pid === pids[0] && omp(picked).pid === pids[1], "in the omp processes that ran before", pids);
+	check(!omp(follower).newDefault, "omp.newDefault is gone", omp(follower).newDefault);
+	const acts = await activity(follower, at);
+	for (const e of acts) note("activity", `${e.kind.padEnd(12)} ${e.title}${e.detail ? ` — ${e.detail}` : ""}`);
+	check(acts.some(e => e.kind === "modelChanged" && e.title === "Moved to omp's new default model"), 'Activity: "Moved to omp\'s new default model"');
+
+	// 2. It changes again, thinking level and all, and a newer bridge makes a restart due.
+	setDefault("fresh-lab/lab-review-c:high");
+	const bridge = readFileSync(NEW_BRIDGE, "utf8").replace(/const BRIDGE_VERSION = "[^"]+"/, 'const BRIDGE_VERSION = "99.0.0"');
+	const tmp = `${HOSTD_HOME}/ext/.teleflock-bridge.ts.lab`;
+	writeFileSync(tmp, bridge);
+	renameSync(tmp, `${HOSTD_HOME}/ext/teleflock-bridge.ts`);
+	const fresh = await until("the card to say that sending restarts it on the new default", 30_000, () => (omp(follower).fresh?.newDefault ? (omp(follower).fresh as Json) : undefined));
+	check(fresh.bridgeTo === "99.0.0" && fresh.newDefault.to.id === "lab-review-c" && fresh.newDefault.thinkingTo === "high" && !omp(follower).newDefault, "omp.fresh names the bridge and the new default", fresh);
+	check(!!omp(picked).fresh && !omp(picked).fresh.newDefault, "the picked agent restarts too, on its model", omp(picked).fresh);
+	const third = [await say(follower, "three, follower"), await say(picked, "three, picked")];
+	note("launch", `follower: ${launched(follower)}`);
+	note("launch", `picked:   ${launched(picked)}`);
+	check(omp(follower).pid !== pids[0] && launched(follower).includes("--model fresh-lab/lab-review-c --thinking high --resume="), "the follower restarted on the new default (--model, --thinking)", launched(follower));
+	check(third[0] === "lab-review-c" && omp(follower).thinking === "high", "and its message ran on it", { model: third[0], thinking: omp(follower).thinking });
+	check(omp(picked).pid !== pids[1] && launched(picked).includes(`--model ${PICKED}`) && third[1] === "lab-side", "the picked agent restarted on its own model", launched(picked));
+
+	// 3. Marked done, their panes close; the default changes while they are parked, then both are resumed.
+	for (const id of [follower, picked]) await call("agent.archive", { agentId: id, archived: true, close: true });
+	await until("both to be parked", 90_000, () => agentOf(follower)?.parked && agentOf(picked)?.parked);
+	setDefault("fresh-lab/lab-review-d");
+	const back = [await liveAgent("follower", await call("agent.resume", { agentId: follower }, 180_000)), await liveAgent("picked", await call("agent.resume", { agentId: picked }, 180_000))] as const;
+	note("launch", `follower: ${launched(back[0])}`);
+	note("launch", `picked:   ${launched(back[1])}`);
+	const fourth = [await say(back[0], "four, follower"), await say(back[1], "four, picked")];
+	check(launched(back[0]).includes("--model fresh-lab/lab-review-d") && fourth[0] === "lab-review-d", "resumed, the follower runs the default of now", { model: fourth[0], launch: launched(back[0]) });
+	check(launched(back[1]).includes(`--model ${PICKED}`) && fourth[1] === "lab-side", "resumed, the picked agent runs its own model", { model: fourth[1], launch: launched(back[1]) });
+
+	// 4. And it follows on from there.
+	setDefault("fresh-lab/lab-role-default");
+	await until("the resumed follower's card to name the new default", 30_000, () => omp(back[0]).newDefault);
+	check((await say(back[0], "five, follower")) === "lab-role-default", "the resumed follower still follows");
+
+	// 5. Its omp dies after one more change: TeleFlock brings it back on the default of then.
+	setDefault("fresh-lab/lab-review-b");
+	await until("the follower's card to name the new default", 30_000, () => omp(back[0]).newDefault);
+	const dead: number = omp(back[0]).pid;
+	process.kill(dead, "SIGKILL");
+	note("kill", `SIGKILL to the follower's omp (pid ${dead})`);
+	const again: Json = await until("the follower to be brought back", 120_000, () => (host.agents ?? []).find((a: Json) => a.name === "follower" && idle(a) && a.omp.pid !== dead));
+	note("launch", `follower: ${launched(again.id)}`);
+	check(launched(again.id).includes("--model fresh-lab/lab-review-b") && again.omp.model?.id === "lab-review-b", "brought back after its omp was killed, it runs the default of then", launched(again.id));
+}
+
 // ── run ────────────────────────────────────────────────────────────────────────────────────────
 async function main(): Promise<number> {
 	note("setup", `fresh-omp lab: hostd ${HOSTD}, session ${SESSION}, relay ${RELAY_PORT}`);
@@ -385,6 +484,7 @@ async function main(): Promise<number> {
 		}
 		await reviewer(id);
 	}
+	if (!ONLY || ONLY.includes("default")) await followDefault();
 	clearInterval(pinger);
 	note("RESULT", `${checks - failures.length}/${checks} checks held${failures.length ? `; failed: ${failures.join(" | ")}` : ""}`);
 	send({ t: "bye" });

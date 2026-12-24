@@ -2,10 +2,11 @@
 # Pull request review lab (architecture §3.40): the agent tools lab's stack (scripts/lab/agenttools/setup.sh:
 # herdr, the mock provider, omp, tf-devserver, tf-hostd, inside scripts/lab/run <lab>) with the fake gh
 # (./gh) and the fake glab (./glab) in the lab's bin, first on tf-hostd's PATH, and their data: lab/repo's
-# settings and two pull requests, #8 stacked on #7 (from tf-hostd's fixtures,
-# crates/tf-hostd/src/ops/pulls/testdata); GitLab merge request !7 of gitlab.example.com/lab/repo (from
-# crates/tf-hostd/src/forge/testdata and ops/pulls/testdata), a checkout of it whose origin is that project
-# (<lab home>/src/gitlab-lab, the merge request's commits in it), and glab's config naming the host.
+# settings and three pull requests, #8 stacked on #7, a picture in #7's description (from tf-hostd's
+# fixtures, crates/tf-hostd/src/ops/pulls/testdata); GitLab merge request !7 of gitlab.example.com/lab/repo
+# (from crates/tf-hostd/src/forge/testdata and ops/pulls/testdata), an uploaded picture in its description, a
+# checkout of it whose origin is that project (<lab home>/src/gitlab-lab, the merge request's commits in it),
+# and glab's config naming the host.
 #
 # Usage: scripts/lab/pulls/setup.sh [--hostd BIN] [--devserver BIN] <lab>    (lab: atl-<name>, ≤ 18 characters)
 # Then: bun scripts/lab/pulls/drive.ts <lab>; gh's calls: /tmp/tf-lab-<lab>/logs/gh.log, glab's: glab.log.
@@ -20,7 +21,13 @@ while [ $# -gt 1 ]; do pass+=("$1"); shift; done
 lab="${1:?usage: setup.sh [--hostd BIN] [--devserver BIN] <lab>}"
 command -v jq >/dev/null || { echo "setup: needs jq" >&2; exit 69; }
 root="/tmp/tf-lab-$lab"
-mkdir -p "$root/bin" "$root/gh" "$root/glab" "$root/logs"
+asset=0f9b2c34-5d6e-4f70-8192-a3b4c5d6e7f8
+secret=66dbcd21ec5d24ed6ea225176098d52b
+mkdir -p "$root/bin" "$root/gh/assets" "$root/glab/uploads/$secret" "$root/logs"
+# One pixel each, as the forge would send a screenshot.
+png=iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNk+M9QDwADhgGAWjR9awAAAABJRU5ErkJggg==
+printf '%s' "$png" | base64 -d >"$root/gh/assets/$asset"
+printf '%s' "$png" | base64 -d >"$root/glab/uploads/$secret/shot.png"
 cp "$here/gh" "$root/bin/gh"
 cp "$here/glab" "$root/bin/glab"
 : >"$root/logs/gh.log"
@@ -33,6 +40,9 @@ pr() { # <number> <title> <head branch> <base branch> <head commit>
 }
 pr 7 "Lab: first change" lab/first main 7777777aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa
 pr 8 "Lab: second change" lab/second lab/first 8888888bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb
+pr 9 "Lab: third change" lab/third main 9999999cccccccccccccccccccccccccccccccccc
+jq -c --arg src "https://github.com/user-attachments/assets/$asset" \
+  '.body = "The first change.\n\n<img width=\"1080\" height=\"2400\" alt=\"The lab\" src=\"\($src)\" />"' "$root/gh/pr-7.json" >"$root/gh/pr-7.json.tmp" && mv "$root/gh/pr-7.json.tmp" "$root/gh/pr-7.json"
 printf 'diff --git a/src/lab.txt b/src/lab.txt\nnew file mode 100644\n--- /dev/null\n+++ b/src/lab.txt\n@@ -0,0 +1 @@\n+lab\n' >"$root/gh/pr-7.diff"
 
 # GitLab: a checkout of gitlab.example.com/lab/repo on branch lab/gitlab, one commit ahead of main (the
@@ -58,9 +68,10 @@ mkdir -p "$root/home/.config/glab-cli"
 printf 'hosts:\n  gitlab.example.com:\n    token: glpat-lab-0123456789\n    api_protocol: https\n    git_protocol: https\n' >"$root/home/.config/glab-cli/config.yml"
 chmod 600 "$root/home/.config/glab-cli/config.yml"
 rm -f "$root/glab/MERGE_FAIL"
-jq -c --arg base "$base" --arg head "$head" '
+jq -c --arg base "$base" --arg head "$head" --arg shot "/uploads/$secret/shot.png" '
   .iid = 7 | .project_id = 42 | .source_project_id = 42 | .target_project_id = 42
   | .title = "Lab: GitLab change" | .draft = false | .work_in_progress = false
+  | .description = "One file.\n\n![shot](\($shot)){width=600 height=400}"
   | .source_branch = "lab/gitlab" | .target_branch = "main" | .sha = $head
   | .diff_refs = {base_sha: $base, head_sha: $head, start_sha: $base}
   | .detailed_merge_status = "mergeable" | .has_conflicts = false | .changes_count = "1"

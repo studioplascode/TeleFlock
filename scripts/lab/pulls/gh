@@ -4,8 +4,12 @@
 #   gh pr view <n> --repo lab/repo --json …     <lab>/gh/pr-<n>.json (missing: "no pull requests found", exit 1)
 #   gh repo view lab/repo --json …              <lab>/gh/repo.json
 #   gh pr diff <n> --repo lab/repo              <lab>/gh/pr-<n>.diff (empty when missing)
-#   gh pr merge <n> --repo lab/repo …           "✓ Squashed and merged pull request lab/repo#<n>"; a file
-#                                               <lab>/gh/MERGE_FAIL fails it with its text instead
+#   gh pr merge <n> --repo lab/repo …           "✓ Squashed and merged pull request lab/repo#<n>", merged from then
+#                                               on (not with --auto); a file <lab>/gh/MERGE_FAIL fails it with its
+#                                               text instead
+#   gh api --hostname github.com --include … repos/lab/repo/pulls?state=open…
+#                                               the open ones of <lab>/gh/pr-*.json, as GitHub's REST lists them
+#   gh api https://github.com/user-attachments/assets/<id>   <lab>/gh/assets/<id> (missing: 404)
 #   gh --version, gh auth status                signed in as labuser
 # Every call is logged to <lab>/logs/gh.log with its arguments and exit code (merges are what drive.ts checks).
 set -uo pipefail
@@ -32,7 +36,25 @@ case "${1:-} ${2:-}" in
   "pr merge")
     if [ -f "$data/MERGE_FAIL" ]; then cat "$data/MERGE_FAIL" >&2; code=1
     elif printf '%s\n' "$@" | grep -qx -- --auto; then out="✓ Pull request lab/repo#$3 will be automatically merged via squash when all requirements are met"
-    else out="✓ Squashed and merged pull request lab/repo#$3"; fi ;;
+    else
+      f="$data/pr-$3.json"
+      jq -c --arg at "$(date -u +%FT%TZ)" '.state = "MERGED" | .mergedAt = $at | .closedAt = $at | .mergedBy = {login: "labuser"}' "$f" >"$f.tmp" && mv "$f.tmp" "$f"
+      out="✓ Squashed and merged pull request lab/repo#$3"
+    fi ;;
+  "api --hostname")
+    case "${!#}" in
+      repos/lab/repo/pulls\?state=open*)
+        out="$(printf 'HTTP/2.0 200 OK\r\nDate: %s\r\n\r\n' "$(date -u '+%a, %d %b %Y %T GMT')"
+          jq -cs '[.[] | select(.state == "OPEN") | {number, title, html_url: .url, head: {ref: .headRefName, repo: {full_name: "lab/repo", default_branch: "main"}}}]' "$data"/pr-*.json)" ;;
+      *) printf 'gh: Not Found (HTTP 404)\n' >&2; code=1 ;;
+    esac ;;
+  "api https://github.com/user-attachments/assets/"*)
+    f="$data/assets/${2##*/}"
+    if [ -f "$f" ]; then
+      printf '%s exit=0 args=%s\n' "$(date -u +%FT%T.%3NZ)" "$*" >>"$log"
+      exec cat "$f"
+    fi
+    printf 'gh: Not Found (HTTP 404)\n' >&2; code=1 ;;
   *) printf 'lab gh: unsupported: %s\n' "$*" >&2; code=1 ;;
 esac
 finish "${args[@]}"

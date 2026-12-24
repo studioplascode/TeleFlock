@@ -11,8 +11,13 @@
  * the same prompt, with the same number of user messages: no new prompt. Side calls (no tools, omp's
  * `<title-request>`) get a short text.
  *
+ * A prompt starting "F5-LAB unseen" goes another way: attempt 1 is refused (429, retry after 3 s),
+ * attempt 2 streams thinking nobody can see (its signature only) for 10 s and then sends nothing but
+ * a ping every 2 s, attempt 3 answers. omp retries the 429 inside the request, so its trace has both.
+ *
  * Log (`MOCK_LOG`, else `$HOME/f5-mock.log`): `#<n> attempt=<k> users=<u> msgs=<m> last-user="…"` per
- * turn request, `#<n> STALLS` / `#<n> ANSWERS` / `#<n> closed by client`. 127.0.0.1:18791 (`MOCK_PORT`).
+ * turn request, `#<n> STALLS` / `REFUSES` / `THINKS` (then `SILENT`) / `ANSWERS`, `#<n> closed by
+ * client`. 127.0.0.1:18791 (`MOCK_PORT`).
  */
 import { appendFileSync } from "node:fs";
 import { join } from "node:path";
@@ -40,7 +45,8 @@ function users(body: Json): string[] {
 	return (Array.isArray(body.messages) ? body.messages : []).filter((m: Json) => m.role === "user").map((m: Json) => textOf(m.content)).filter((t: string) => t.trim());
 }
 
-function sse(n: number, model: string, text: string | null, inputTokens: number): Response {
+/** `reply`: the text to stream; null: nothing after `message_start`; `unseen`: thinking without a word of it, then only pings. */
+function sse(n: number, model: string, reply: string | null | { unseen: true }, inputTokens: number): Response {
 	let closed = false;
 	const out = new ReadableStream<Uint8Array>({
 		async start(controller) {
@@ -50,14 +56,27 @@ function sse(n: number, model: string, text: string | null, inputTokens: number)
 			await Bun.sleep(100);
 			send("message_start", { message: { id: `msg_f5_${n}`, type: "message", role: "assistant", model, content: [], stop_reason: null, stop_sequence: null, usage: { input_tokens: inputTokens, output_tokens: 1 } } });
 			send("ping", {});
-			if (text === null) return; // stalled: nothing more, the stream stays open
+			if (reply === null) return; // stalled: nothing more, the stream stays open
+			if (typeof reply !== "string") {
+				send("content_block_start", { index: 0, content_block: { type: "thinking", thinking: "", signature: "" } });
+				for (let i = 0; i < 40 && !closed; i++) {
+					await Bun.sleep(250);
+					send("content_block_delta", { index: 0, delta: { type: "signature_delta", signature: "ZjUtbGFi" } });
+				}
+				log(`#${n} SILENT`);
+				while (!closed) {
+					await Bun.sleep(2000);
+					send("ping", {});
+				}
+				return;
+			}
 			send("content_block_start", { index: 0, content_block: { type: "text", text: "" } });
-			for (const part of text.match(/.{1,16}/gs) ?? []) {
+			for (const part of reply.match(/.{1,16}/gs) ?? []) {
 				await Bun.sleep(30);
 				send("content_block_delta", { index: 0, delta: { type: "text_delta", text: part } });
 			}
 			send("content_block_stop", { index: 0 });
-			send("message_delta", { delta: { stop_reason: "end_turn", stop_sequence: null }, usage: { output_tokens: Math.ceil(text.length / 4) } });
+			send("message_delta", { delta: { stop_reason: "end_turn", stop_sequence: null }, usage: { output_tokens: Math.ceil(reply.length / 4) } });
 			send("message_stop", {});
 			closed = true;
 			controller.close();
@@ -93,6 +112,11 @@ const server = Bun.serve({
 		const attempt = (attempts.get(last) ?? 0) + 1;
 		attempts.set(last, attempt);
 		log(`#${n} attempt=${attempt} users=${u.length} msgs=${body.messages?.length ?? 0} last-user=${JSON.stringify(shown.slice(0, 60))}`);
+		if (shown.startsWith("F5-LAB unseen") && attempt < 3) {
+			log(`#${n} ${attempt === 1 ? "REFUSES" : "THINKS"}`);
+			if (attempt === 2) return sse(n, model, { unseen: true }, tokens);
+			return Response.json({ type: "error", error: { type: "rate_limit_error", message: "Slow down, lab" } }, { status: 429, headers: { "retry-after": "3" } });
+		}
 		log(`#${n} ${attempt === 1 ? "STALLS" : "ANSWERS"}`);
 		return sse(n, model, attempt === 1 ? null : `Answered on attempt ${attempt}.`, tokens);
 	},

@@ -26,7 +26,11 @@
  *               pricing, twice each), and by a click on the card (pool and ci), then again once the
  *               app closed them, the rows it held showing first and the host's replacing them; in
  *               Chromium on the desktop and again on a phone (390×844 at 3×, touch, Android's user
- *               agent: a tap on the Flock row).
+ *               agent: a tap on the Flock row);
+ *   output      following the bottom while calls end that printed 300 lines, shown cut to the last few
+ *               (`?demo&busy=N&output=300`): never more room in view below the last row than a quarter
+ *               of it, not for one frame, and none of 40 px or more for a second. (A card that was its
+ *               whole output tall for one layout left the view on an empty screen.)
  * One PASS/FAIL line per engine and mode, exit status 1 on any FAIL.
  * `--churn ms`: besides, every `ms` a row above the view, across its top edge, on screen (follow) or
  * below it changes size by a fractional amount (a spacer in or out): the scroll logic alone must
@@ -38,7 +42,7 @@
  * default) the two. Every line names the motion level the app ran at (html[data-motion]); a run
  * whose level is not the one asked for fails.
  *
- * Usage: bun scripts/lab/scroll/jiggle.ts [--engines chromium,webkit] [--modes follow,below-card,in-card,older,open]
+ * Usage: bun scripts/lab/scroll/jiggle.ts [--engines chromium,webkit] [--modes follow,below-card,in-card,older,open,output]
  *          [--seconds 60] [--busy 24] [--churn 0] [--width 1400] [--height 900] [--url http://127.0.0.1:1461/]
  *          [--out results.json] [--trace] [--dpr 1] [--route agent/forge/pool] [--layouts] [--reduced-motion both]
  * Every line counts the "ResizeObserver loop completed with undelivered notifications" errors of the
@@ -70,7 +74,7 @@ const arg = (name: string, def: string) => {
   return i > 0 && process.argv[i + 1] ? (process.argv[i + 1] as string) : def;
 };
 const engines = arg("engines", "chromium,webkit").split(",");
-const modes = arg("modes", "follow,below-card,in-card,older,open").split(",");
+const modes = arg("modes", "follow,below-card,in-card,older,open,output").split(",");
 const seconds = Number(arg("seconds", "60"));
 const busy = Number(arg("busy", "24"));
 const churn = Number(arg("churn", "0"));
@@ -105,7 +109,7 @@ const APP_REDUCED = `try {
 const OPEN_QUERY = "long=400&lag=900";
 /** The busy session; `older` pages older rows in, so the session needs more of them than its first page holds. */
 const sessionUrl = (base: string, mode: string) =>
-  `${base}?demo&${mode === "open" ? OPEN_QUERY : `busy=${busy}${mode === "older" ? "&long=400" : ""}`}${reducedApp ? "&power=battery" : ""}#/${route}`;
+  `${base}?demo&${mode === "open" ? OPEN_QUERY : `busy=${busy}${mode === "older" ? "&long=400" : mode === "output" ? "&output=300" : ""}`}${reducedApp ? "&power=battery" : ""}#/${route}`;
 /** `open` in Chromium runs again on a phone (Android's WebView is Chromium): its screen, touch and user agent. */
 const PHONE = { width: 390, height: 844, dpr: 3, ua: "Mozilla/5.0 (Linux; Android 15; Pixel 8) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/143.0.0.0 Mobile Safari/537.36" };
 /** What the probe runs. */
@@ -455,6 +459,11 @@ function verdict(r: Json): { ok: boolean; why: string } {
         .join("; ")}`,
     };
   if (!r.kept) return { ok: false, why: "the list did not stay in the mode it was put in" };
+  if (r.mode === "output")
+    return {
+      ok: r.ended >= 2 && r.maxBlank <= r.most && r.heldMs < 1000,
+      why: `${r.ended} calls ended with their output cut (2 wanted); room in view below the last rows at most ${r.maxBlank} px (limit ${r.most} px, a quarter of the view), 40 px or more for ${r.heldMs} ms at a stretch (limit 1000)`,
+    };
   if (r.mode === "follow")
     return {
       ok: r.downMoves === 0 && r.stalls === 0,
