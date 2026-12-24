@@ -38,6 +38,8 @@ pub const WELCOME_TIMEOUT: Duration = Duration::from_secs(60);
 /// transfer: over a slow connection a large one takes longer, and giving up on it only starts the
 /// same download again.
 pub const SNAPSHOT_SILENCE: Duration = Duration::from_secs(30);
+/// How long past its timeout a request waits at the most while messages keep arriving.
+const SLOW_ANSWER: Duration = Duration::from_secs(300);
 /// `accounts.unlink` runs omp's RPC logout on the host (up to 90 s), then reads the accounts again
 /// with a fresh quota report (`omp usage`, up to 45 s) and omp's config (`omp config list`, up to
 /// 20 s); `accounts.prefer` reads and writes omp's config around the accounts (a quota report
@@ -171,6 +173,8 @@ struct WireStats {
     /// When the last bytes arrived, in ms since `born`. tokio's clock: monotonic (unlike the wall
     /// clock, it never jumps), paused in tests.
     last_rx: AtomicU64,
+    /// `rx` as the last message was complete: bytes since belong to one on its way.
+    whole: AtomicU64,
     born: Instant,
 }
 
@@ -191,6 +195,7 @@ impl WireStats {
             rx_plain: AtomicU64::new(0),
             tx_plain: AtomicU64::new(0),
             last_rx: AtomicU64::new(0),
+            whole: AtomicU64::new(0),
             born: Instant::now(),
         }
     }
@@ -205,6 +210,12 @@ impl WireStats {
     /// How long ago the last bytes arrived.
     fn silent_for(&self) -> Duration {
         self.born.elapsed().saturating_sub(Duration::from_millis(self.last_rx.load(Ordering::Relaxed)))
+    }
+
+    /// Part of a message is here. The rest comes, after whatever pause (a lost packet holds up all
+    /// that follow it for seconds), or the ping rule closes the link.
+    fn arriving(&self) -> bool {
+        self.rx.load(Ordering::Relaxed) > self.whole.load(Ordering::Relaxed)
     }
 
     fn totals(&self) -> WireTotals {
@@ -276,6 +287,7 @@ fn not_connected(reason: &str) -> ApiError {
 async fn next_msg(lines: &mut Reader, stats: &WireStats) -> std::io::Result<Option<ServerMsg>> {
     loop {
         let Some(l) = lines.next_line().await? else { return Ok(None) };
+        stats.whole.store(stats.rx.load(Ordering::Relaxed), Ordering::Relaxed);
         stats.rx_plain.fetch_add(l.len() as u64 + 1, Ordering::Relaxed);
         let l = l.trim();
         if l.is_empty() {
@@ -593,14 +605,35 @@ impl Link {
             self.pending.lock().unwrap().remove(&id);
             return Err(e);
         }
-        match tokio::time::timeout(timeout, rx).await {
-            Ok(Ok(r)) => r,
-            Ok(Err(_)) => Err(not_connected("closed")),
-            Err(_) => {
+        match self.answer(rx, timeout).await {
+            Some(Ok(r)) => r,
+            Some(Err(_)) => Err(not_connected("closed")),
+            None => {
                 self.pending.lock().unwrap().remove(&id);
                 Err(ApiError::new("timeout", format!("{method}: no response from tf-hostd within {}s", timeout.as_secs()))
                     .retryable())
             }
+        }
+    }
+
+    /// What `rx` gets; `None` once `timeout` passed without it. While a message is on its way then,
+    /// it may be the answer or one ahead of it: over a slow connection a large one (a transcript)
+    /// takes longer than any timeout, and giving up only starts the same download again. So the
+    /// request waits on, [`SLOW_ANSWER`] at the most, until nothing has been arriving for a second
+    /// (between two messages it looks that way for a moment).
+    async fn answer<T>(&self, mut rx: oneshot::Receiver<T>, timeout: Duration) -> Option<Result<T, oneshot::error::RecvError>> {
+        let start = Instant::now();
+        let mut until = start + timeout;
+        let mut quiet = 0;
+        loop {
+            if let Ok(r) = tokio::time::timeout_at(until, &mut rx).await {
+                return Some(r);
+            }
+            quiet = if self.stats.arriving() { 0 } else { quiet + 1 };
+            if quiet == 3 || start.elapsed() >= timeout + SLOW_ANSWER {
+                return None;
+            }
+            until = Instant::now() + Duration::from_millis(500);
         }
     }
 
@@ -1033,6 +1066,59 @@ mod tests {
 
         assert_eq!(link.closed().await, "no answer from tf-hostd for 30s");
         drop(stop_tx);
+    }
+
+    /// A large answer over a slow connection arrives for minutes, with pauses, and is worth waiting
+    /// for, behind another message too. A request whose answer never comes times out as before on a
+    /// link that is busy with other messages; one whose answer stops half-way ends with the link.
+    #[tokio::test(start_paused = true)]
+    async fn a_request_waits_while_its_answer_arrives() {
+        let (client_w, server_r) = tokio::io::duplex(1 << 16);
+        let (mut server_w, client_r) = tokio::io::duplex(1 << 16);
+        let big = |id: u64| format!("{}\n", serde_json::to_string(&ServerMsg::Res { id, result: Some("x".repeat(4000).into()), error: None }).unwrap());
+        tokio::spawn(async move {
+            let mut lines = BufReader::new(server_r).lines();
+            lines.next_line().await.unwrap();
+            send(&mut server_w, &ServerMsg::Welcome { protocol: PROTOCOL_VERSION, hostd_version: "0.1.0".into(), client_id: "c1".into(), features: None }).await;
+            send(&mut server_w, &ServerMsg::Snapshot { rev: 1, state: host_state() }).await;
+            let mut asked = 0;
+            while let Ok(Some(l)) = lines.next_line().await {
+                let Ok(ClientMsg::Req { id, .. }) = serde_json::from_str(&l) else { continue };
+                asked += 1;
+                // 41 bytes a second, 20 s of nothing once a minute.
+                let (bytes, secs) = match asked {
+                    1 => (format!("{}{}", big(900), big(id)), usize::MAX),
+                    // Never answered, on a link that hears whole messages all the time.
+                    2 => {
+                        for _ in 0..60 {
+                            tokio::time::sleep(Duration::from_millis(700)).await;
+                            send(&mut server_w, &ServerMsg::Pong { ts: 0 }).await;
+                        }
+                        continue;
+                    }
+                    _ => (big(id), 20),
+                };
+                for (i, part) in bytes.as_bytes().chunks(41).take(secs).enumerate() {
+                    tokio::time::sleep(Duration::from_secs(if i % 40 == 39 { 20 } else { 1 })).await;
+                    server_w.write_all(part).await.unwrap();
+                }
+            }
+        });
+        let link = Link::establish(Box::new(client_w), Box::new(client_r), None, hello(), Arc::new(Rec::default())).await.unwrap();
+        let t0 = Instant::now();
+        let ask = || link.request("session.open", serde_json::json!({}), DEFAULT_TIMEOUT);
+        assert_eq!(ask().await.unwrap().as_str().map(str::len), Some(4000));
+        assert!(t0.elapsed() > Duration::from_secs(250), "{:?}", t0.elapsed());
+
+        let t0 = Instant::now();
+        assert_eq!(ask().await.unwrap_err().code, "timeout");
+        let took = t0.elapsed();
+        assert!(took >= DEFAULT_TIMEOUT && took < Duration::from_secs(33), "{took:?}");
+
+        let t0 = Instant::now();
+        assert_eq!(ask().await.unwrap_err().code, "not_connected");
+        assert!(t0.elapsed() < Duration::from_secs(90), "{:?}", t0.elapsed());
+        assert_eq!(link.closed().await, "no answer from tf-hostd for 30s");
     }
 
     /// A host that stops in the middle of its snapshot is given up on.
