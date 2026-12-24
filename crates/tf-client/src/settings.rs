@@ -2,7 +2,7 @@
 
 use std::collections::{BTreeMap, HashSet};
 
-use tf_proto::{ApiError, HostKind, HostProfile, ModelPreset, MotionPref, NotifyKind, Settings};
+use tf_proto::{ApiError, ModelPreset, MotionPref, NotifyKind, Settings};
 
 /// Most model presets one device keeps (the app's Save as preset stops there too).
 pub const MAX_MODEL_PRESETS: usize = 32;
@@ -45,13 +45,6 @@ pub fn default_settings(device_name: String) -> Settings {
         capture_shortcut: None,
         model_presets: Vec::new(),
     }
-}
-
-/// Android settings when none were ever saved. Apps before 0.10.0 stayed connected in the
-/// background by default and saved settings only once the user changed one, so an install that has
-/// hosts already is such an app, updated: it stays connected ([`migrate`] carries a saved choice).
-pub fn first_settings(hosts: &[HostProfile]) -> Settings {
-    Settings { keep_posted: hosts.iter().any(|p| p.kind != HostKind::Demo), ..default_settings(String::new()) }
 }
 
 /// Settings saved by apps before 0.10.0 named Keep me posted `keepAlive` (the always-on

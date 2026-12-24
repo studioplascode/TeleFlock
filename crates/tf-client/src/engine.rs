@@ -946,29 +946,13 @@ impl Engine {
         if let Err(e) = tokio::fs::create_dir_all(cfg.data_dir.join("cache")).await {
             log::error!("data dir {}: {e}", cfg.data_dir.display());
         }
-        let profiles = match read_json::<HostsFile>(&cfg.data_dir.join("hosts.json")).await {
-            Ok(f) => f.unwrap_or_default().profiles,
-            Err(e) => {
-                log::error!("{e}; starting with no hosts");
-                Vec::new()
-            }
-        };
-        let settings_path = cfg.data_dir.join("settings.json");
-        let mut settings = match read_json::<Value>(&settings_path).await {
+        let mut settings = match read_json::<Value>(&cfg.data_dir.join("settings.json")).await {
             Ok(Some(mut v)) => {
                 crate::settings::migrate(&mut v);
                 serde_json::from_value(v).unwrap_or_else(|e| {
                     log::error!("settings.json: {e}; using default settings");
                     default_settings(String::new())
                 })
-            }
-            Ok(None) if cfg.platform_name == "android" => {
-                let s = crate::settings::first_settings(&profiles);
-                // Decided once: hosts added later don't make this an older install.
-                if let Err(e) = write_json(&settings_path, &s).await {
-                    log::warn!("{e}");
-                }
-                s
             }
             Ok(None) => default_settings(String::new()),
             Err(e) => {
@@ -979,6 +963,13 @@ impl Engine {
         if settings.device_name.trim().is_empty() {
             settings.device_name = platform.device_name();
         }
+        let profiles = match read_json::<HostsFile>(&cfg.data_dir.join("hosts.json")).await {
+            Ok(f) => f.unwrap_or_default().profiles,
+            Err(e) => {
+                log::error!("{e}; starting with no hosts");
+                Vec::new()
+            }
+        };
         let artifacts = Artifacts { hostd_override: cfg.hostd_bins_override.clone() };
         let secrets = SecretStore::new(&cfg.data_dir);
         let session_cache = SessionCache::new(&cfg.data_dir, &cfg.platform_name);
@@ -2052,33 +2043,6 @@ mod tests {
             assert_eq!(resume_check(why, s(44)), Some(s(15)));
             assert_eq!(resume_check(why, s(45)), Some(s(5)));
         }
-    }
-
-    /// Android, updated from an app before 0.10.0 whose settings were never saved: it stays
-    /// connected in the background as before. A new install starts without that, also once it has
-    /// hosts, and a saved choice stands.
-    #[tokio::test]
-    async fn an_update_keeps_the_background_connection() {
-        async fn starts_posted(dir: &Path) -> bool {
-            let c = EngineConfig { platform_name: "android".into(), ..cfg(dir) };
-            let (engine, _rx) = Engine::start(c, Arc::new(TestPlatform::default())).await;
-            let on = engine.keep_posted();
-            engine.shutdown().await;
-            on
-        }
-        let hosts = |dir: &Path| {
-            let file = HostsFile { profiles: vec![HostProfile { auto_connect: false, ..profile(HostKind::TailscaleSsh) }] };
-            std::fs::write(dir.join("hosts.json"), serde_json::to_vec(&file).unwrap()).unwrap();
-        };
-        let updated = tempfile::tempdir().unwrap();
-        hosts(updated.path());
-        assert!(starts_posted(updated.path()).await);
-        assert!(starts_posted(updated.path()).await, "saved");
-
-        let new = tempfile::tempdir().unwrap();
-        assert!(!starts_posted(new.path()).await);
-        hosts(new.path());
-        assert!(!starts_posted(new.path()).await, "a new install with its first host");
     }
 
     /// The state cache is compact JSON, written when the state changed; health samples alone
