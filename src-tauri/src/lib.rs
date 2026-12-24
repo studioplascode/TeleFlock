@@ -10,6 +10,7 @@ mod csp;
 mod deeplink;
 mod docs;
 mod drafts;
+mod front;
 #[cfg(desktop)]
 mod frames;
 mod platform;

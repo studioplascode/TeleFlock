@@ -42,12 +42,19 @@ pub(crate) fn at(item: &TranscriptItem) -> Millis {
 
 /// Puts `rows` (oldest first) into a transcript rebuilt from the session file: each right after the
 /// row it followed (behind the live rows put back there before it); when that row is gone (one the
-/// file never got) before the first newer row. A row the file has (same id) stays as the file has it.
-pub(crate) fn restore(order: &mut Vec<String>, items: &mut HashMap<String, TranscriptItem>, rows: &[LiveRow]) {
+/// file never got) before the first newer row. A row the file has (same id) stays as the file has
+/// it; one that followed a row of a branch the session left (`left`: their ids) stays away with it.
+pub(crate) fn restore(order: &mut Vec<String>, items: &mut HashMap<String, TranscriptItem>, rows: &[LiveRow], left: &HashSet<String>) {
     let mut restored: HashSet<&str> = HashSet::new();
+    let mut away: HashSet<&str> = HashSet::new();
     for row in rows {
         let id = row.item.id();
         if items.contains_key(id) {
+            continue;
+        }
+        // A row can be on both sides: a call omp ran again after a retry keeps its id.
+        if left.contains(id) || row.after.as_deref().is_some_and(|a| !items.contains_key(a) && (left.contains(a) || away.contains(a))) {
+            away.insert(id);
             continue;
         }
         let behind = |mut i: usize| {
@@ -106,9 +113,24 @@ mod tests {
             // The file has it: the file's copy stays.
             row(Some("f1"), notice("f2", 21)),
         ];
-        restore(&mut order, &mut items, &rows);
+        restore(&mut order, &mut items, &rows, &HashSet::new());
         assert_eq!(order, ["n0", "f1", "n1", "n2", "n3", "f2", "n4", "f3", "n5"]);
         assert_eq!(items["f2"], mode("f2", 20));
+    }
+
+    #[test]
+    fn rows_of_a_left_branch_stay_away() {
+        let mut order: Vec<String> = ["f1", "f2"].map(String::from).to_vec();
+        let mut items: HashMap<String, TranscriptItem> = [mode("f1", 10), mode("f2", 40)].into_iter().map(|i| (i.id().to_owned(), i)).collect();
+        let left: HashSet<String> = ["l1", "f1"].map(String::from).into();
+        let rows = [
+            row(Some("l1"), notice("n1", 21)),
+            row(Some("n1"), notice("n2", 22)),
+            // `f1` is on the shown branch too (a call run again after a retry).
+            row(Some("f1"), notice("n3", 11)),
+        ];
+        restore(&mut order, &mut items, &rows, &left);
+        assert_eq!(order, ["f1", "n3", "f2"]);
     }
 
     #[test]

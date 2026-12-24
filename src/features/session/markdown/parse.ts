@@ -1167,8 +1167,11 @@ export type Inline =
   | { t: "mark"; c: Inline[] }
   | { t: "link"; href: string; c: Inline[] }
   | { t: "br" }
-  /** `![alt](src)`: the renderer decides which sources it will show. */
-  | { t: "image"; alt: string; src: string }
+  /**
+   * `![alt](src)` or an HTML `<img>` (`raw`: the tag as written): the renderer decides which sources it will
+   * show. The size is the one the text asks for: a tag's `width` and `height`, GitLab's `{width=600 height=400}`.
+   */
+  | { t: "image"; alt: string; src: string; width?: number | `${number}%`; height?: number; raw?: string }
   /** `$x$`, `\(x\)` (inline) or `$$x$$` mid-paragraph (display). */
   | { t: "math"; tex: string; display: boolean }
   /** `$$IMG1$$`, `$$VID1$$`, `$$ATT1$$`, `$$MDL1$$`, `$$SEC1$$`: omp's typed reference to an image, video, attachment, model or secret of the session (omp's `WireReference`). */
@@ -1180,6 +1183,37 @@ export type Inline =
   | { t: "tag"; name: InlineTag; raw: string }
   /** Streaming only: a just-arrived chunk of text that fades in (never produced by the parser). */
   | { t: "fresh"; key: number; v: string };
+
+/** A picture of the text, as `parseInline` reads it. */
+export type ImageNode = Extract<Inline, { t: "image" }>;
+
+/** An `<img`, and nothing longer (`<imgs`). */
+const IMG_OPEN = /<img(?=[\s/>])/iy;
+/** One attribute of a tag. No value holds a `<`: a tag never closed is read up to the next one, not to the text's end. */
+const TAG_ATTR = /\s*([^\s"'<>/=]+)(?:\s*=\s*(?:"([^"<]*)"|'([^'<]*)'|([^\s"'=<>`]+)))?/y;
+const TAG_END = /\s*\/?>/y;
+/** GitLab's size right after a picture. */
+const IMAGE_SIZE = /\{\s*((?:(?:width|height)=[\w%"]{1,8}\s*){1,2})\}/y;
+
+const ENTITIES: Readonly<Record<string, string>> = { amp: "&", lt: "<", gt: ">", quot: '"', apos: "'", "#39": "'", "#x27": "'", nbsp: " " };
+
+/** An HTML attribute's text: its common entities resolved (`&amp;` in an address). */
+export const unescapeHtml = (s: string): string => s.replace(/&(amp|lt|gt|quot|apos|#39|#x27|nbsp);/gi, (_, name: string) => ENTITIES[name.toLowerCase()]!);
+
+/** `600`, `600px` or `50%` (a width) as a picture's size; anything else is none. */
+function sizeOf(value: string | undefined): number | `${number}%` | undefined {
+  const m = /^\s*"?(\d{1,5})(px|%)?"?\s*$/.exec(value ?? "");
+  const n = Number(m?.[1]);
+  if (!(n > 0)) return undefined;
+  return m?.[2] === "%" ? `${Math.min(n, 100)}%` : n;
+}
+
+/** What a picture's attributes say of its size. */
+function sizes(at: Readonly<Record<string, string | undefined>>): Pick<ImageNode, "width" | "height"> {
+  const width = sizeOf(at.width);
+  const height = sizeOf(at.height);
+  return { ...(width !== undefined && { width }), ...(typeof height === "number" && { height }) };
+}
 
 /** omp's inline tags (`INLINE_TAGS`), lowercase. */
 export type InlineTag = "inference";
@@ -1379,10 +1413,16 @@ class Scan {
 
   /** `[text](url)` or `[text](url "title")` whose `[` is at `open`: the text, the url and where it all ends. */
   bracket(open: number): { text: string; href: string; end: number } | null {
-    const { src } = this;
     const close = this.find("closeBracket", open + 1);
-    if (close < 0 || src.charCodeAt(close + 1) !== 40) return null;
-    const url = close + 2;
+    const to = close < 0 ? null : this.target(close + 1);
+    return to && { text: this.src.slice(open + 1, close), ...to };
+  }
+
+  /** `(url)` or `(url "title")` at `open`: the url and where it ends. */
+  private target(open: number): { href: string; end: number } | null {
+    const { src } = this;
+    if (src.charCodeAt(open) !== 40) return null;
+    const url = open + 1;
     const stop = this.find("urlEnd", url);
     if (stop <= url) return null; // no end to the url, or an empty one
     let end = stop + 1;
@@ -1393,7 +1433,51 @@ class Scan {
       if (last < 0 || src.charCodeAt(last + 1) !== 41) return null;
       end = last + 2;
     }
-    return { text: src.slice(open + 1, close), href: src.slice(url, stop), end };
+    return { href: src.slice(url, stop), end };
+  }
+
+  /**
+   * `[![alt](src)](url)` whose first `[` is at `open`: the picture, what it links to and where it all ends;
+   * `"image"` when the picture is there and its link isn't (that `[` is text), null for no picture.
+   */
+  linkedImage(open: number): { image: ImageNode; href: string; end: number } | "image" | null {
+    const { src } = this;
+    // Asked from the outer `[` first: the inner one asks from further along, and neither search repeats the other's.
+    if (src.charCodeAt(open + 1) !== 33 || src.charCodeAt(open + 2) !== 91 || this.find("closeBracket", open + 1) < 0) return null;
+    const image = this.bracket(open + 2);
+    if (!image) return null;
+    const to = src.charCodeAt(image.end) === 93 ? this.target(image.end + 1) : null;
+    return to ? { image: { t: "image", alt: image.text, src: image.href }, ...to } : "image";
+  }
+
+  /** The `<img …>` at `open` and where it ends; null for a tag that never closes or names no source. */
+  img(open: number): { image: ImageNode; end: number } | null {
+    const { src } = this;
+    IMG_OPEN.lastIndex = open;
+    if (!IMG_OPEN.test(src)) return null;
+    const at: Record<string, string | undefined> = {};
+    let i = open + 4;
+    for (;;) {
+      TAG_ATTR.lastIndex = i;
+      const m = TAG_ATTR.exec(src);
+      if (!m) break;
+      i = TAG_ATTR.lastIndex;
+      at[m[1]!.toLowerCase()] ??= m[2] ?? m[3] ?? m[4] ?? "";
+    }
+    TAG_END.lastIndex = i;
+    if (!TAG_END.test(src)) return null;
+    const url = unescapeHtml(at.src ?? "").trim();
+    const end = TAG_END.lastIndex;
+    return url ? { image: { t: "image", alt: unescapeHtml(at.alt ?? "").trim(), src: url, ...sizes(at), raw: src.slice(open, end) }, end } : null;
+  }
+
+  /** GitLab's `{width=600 height=400}` right after a picture, at `at`. */
+  size(at: number): { size: Pick<ImageNode, "width" | "height">; end: number } {
+    IMAGE_SIZE.lastIndex = at;
+    const m = this.src.charCodeAt(at) === 123 ? IMAGE_SIZE.exec(this.src) : null;
+    if (!m) return { size: {}, end: at };
+    const { width, height } = Object.fromEntries(m[1]!.trim().split(/\s+/).map((s) => s.split("=", 2) as [string, string]));
+    return { size: sizes({ width, height }), end: IMAGE_SIZE.lastIndex };
   }
 
   /** Where the `<https://…>` at `open` ends, or -1. */
@@ -1595,15 +1679,22 @@ function inline(src: string, depth: number): Inline[] {
       case 33: {
         // !
         const m = src.charCodeAt(i + 1) === 91 ? (scan ??= new Scan(src)).bracket(i + 1) : null;
-        if (m) {
-          emit({ t: "image", alt: m.text, src: m.href }, m.end);
+        if (m && scan) {
+          const { size, end } = scan.size(m.end);
+          emit({ t: "image", alt: m.text, src: m.href, ...size }, end);
           continue;
         }
         break;
       }
       case 91: {
         // [
-        const m = (scan ??= new Scan(src)).bracket(i);
+        const picture = (scan ??= new Scan(src)).linkedImage(i);
+        if (picture === "image") break;
+        if (picture) {
+          emit({ t: "link", href: picture.href, c: [picture.image] }, picture.end);
+          continue;
+        }
+        const m = scan.bracket(i);
         if (m) {
           emit({ t: "link", href: m.href, c: nested(m.text) }, m.end);
           continue;
@@ -1621,6 +1712,11 @@ function inline(src: string, depth: number): Inline[] {
         if (end >= 0) {
           const href = src.slice(i + 1, end - 1);
           emit({ t: "link", href, c: [{ t: "text", v: href }] }, end);
+          continue;
+        }
+        const tag = (src.charCodeAt(i + 1) | 32) === 105 ? (scan ??= new Scan(src)).img(i) : null;
+        if (tag) {
+          emit(tag.image, tag.end);
           continue;
         }
         break;

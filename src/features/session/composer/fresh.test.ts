@@ -1,5 +1,5 @@
 import { describe, expect, test } from "bun:test";
-import type { Agent, FreshOmp } from "@/core/gen";
+import type { Agent, FreshOmp, NewDefault } from "@/core/gen";
 import { freshNote, idleForRestart } from "./fresh";
 
 const agent = (over: Partial<Agent> = {}, omp: Partial<NonNullable<Agent["omp"]>> = {}): Agent => ({
@@ -21,6 +21,7 @@ const agent = (over: Partial<Agent> = {}, omp: Partial<NonNullable<Agent["omp"]>
 });
 
 const omp: FreshOmp = { ompFrom: "19.5.1", ompTo: "19.7.0" };
+const opus: NewDefault = { from: { provider: "anthropic", id: "claude-opus-5-5", label: "Claude Opus 5.5" }, to: { provider: "anthropic", id: "claude-opus-5-6" } };
 
 describe("restart onto a newer omp, in the composer", () => {
   test("an idle agent says that sending restarts it, with what changes", () => {
@@ -32,6 +33,16 @@ describe("restart onto a newer omp, in the composer", () => {
 
   test("while it restarts, every device sees it", () => {
     expect(freshNote(agent({}, { fresh: { ...omp, restartingSince: 5 }, link: "connecting" }))).toEqual({ restarting: true, text: "Restarting onto omp 19.7.0…" });
+    expect(freshNote(agent({}, { fresh: { ...omp, newDefault: opus, restartingSince: 5 }, link: "connecting" }))?.text).toBe("Restarting onto omp 19.7.0 on Opus 5.6…");
+  });
+
+  test("an agent on omp's default model names the new one the restart, or the message alone, puts it on", () => {
+    expect(freshNote(agent({}, { fresh: { ...omp, newDefault: opus } }))).toEqual({ restarting: false, text: "omp 19.5.1 → 19.7.0, Opus 5.5 → 5.6 (new default): sending restarts it first" });
+    expect(freshNote(agent({}, { newDefault: opus }))).toEqual({ restarting: false, text: "Opus 5.5 → 5.6 (new default): sending switches it first" });
+    const other: NewDefault = { from: opus.from, to: { provider: "openai", id: "gpt-6-astra" }, thinkingFrom: "max", thinkingTo: "high" };
+    expect(freshNote(agent({}, { newDefault: other }))?.text).toBe("Opus 5.5 → gpt-6-astra, thinking max → high (new default): sending switches it first");
+    expect(freshNote(agent({}, { newDefault: { ...opus, to: opus.from, thinkingFrom: "high", thinkingTo: "max" } }))?.text).toBe("thinking high → max (new default): sending switches it first");
+    expect(freshNote(agent({ state: "working", column: "running" }, { newDefault: opus }))).toBeNull();
   });
 
   test("a busy agent takes the message the normal way: no note", () => {

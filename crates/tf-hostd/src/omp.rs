@@ -134,6 +134,8 @@ pub struct OmpView {
     pub tail_error: Option<String>,
     /// omp's F5 has a turn to run again (`Replica::tail_retryable`, `OmpInfo.retryable`).
     pub retryable: bool,
+    /// The newest message sent, unless a newer one is on its way (`OmpInfo.undo`).
+    pub undo: Option<tf_proto::UndoPoint>,
     /// A `write` of a `cfg://` URL running in the session: omp's settings approval, unless a
     /// session grant answers it at once (`state::build::legacy_cfg_wait`).
     pub cfg_write: Option<crate::state::build::CfgWrite>,
@@ -158,6 +160,10 @@ pub struct BoardMeta {
     pub subagents: Option<SubagentSummary>,
     pub diff: Option<DiffStat>,
 }
+
+/// A message sent this long ago without its row landing is not waited for any more
+/// ([`OmpView::undo`]): omp dropped it, or it became no message (a command).
+const SENT_LANDS: Millis = 30_000;
 
 /// What a session tree was fetched for ([`OmpSession::claim_tree_refresh`]).
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -215,6 +221,9 @@ pub(crate) struct SessionState {
     /// latest state, with the first flush [`META_EVERY`] allows.
     meta_due: bool,
     meta_sent_at: Option<Instant>,
+    /// When TeleFlock last sent the session a message: its row is at least this new once it lands
+    /// ([`SENT_LANDS`]). `None` again once that message was taken back.
+    pub(crate) sent_at: Option<Millis>,
 }
 
 impl SessionState {
@@ -255,7 +264,14 @@ impl SessionState {
             tree_sent: 0,
             meta_due: false,
             meta_sent_at: None,
+            sent_at: None,
         }
+    }
+
+    /// The newest message sent to the session; `None` while a newer one is on its way still.
+    pub(crate) fn undo_point(&self, now: Millis) -> Option<tf_proto::UndoPoint> {
+        let u = self.replica.last_sent().filter(|u| self.sent_at.is_none_or(|sent| u.at >= sent || now - sent > SENT_LANDS))?;
+        Some(tf_proto::UndoPoint { id: u.id.clone(), at: u.at })
     }
 
     /// When pending events or an owed `meta` are next due (`None`: nothing to send).
@@ -347,6 +363,8 @@ pub struct OmpSession {
     journal_kick: Notify,
     /// Wakes the bridge feed driver: subscribe again now (`agent.connect`, a new connection).
     pub(crate) feed_kick: Notify,
+    /// Held while a message is taken back (`crate::ops::undo`): one at a time.
+    pub(crate) undoing: Arc<tokio::sync::Mutex<()>>,
     pub(crate) bridge: BridgeHandle,
 }
 
@@ -370,6 +388,7 @@ impl OmpSession {
             closed: AtomicBool::new(false),
             journal_kick: Notify::new(),
             feed_kick: Notify::new(),
+            undoing: Arc::default(),
             bridge,
         }
     }
@@ -560,14 +579,20 @@ impl OmpSession {
     /// Prompts the session (text and images): through the bridge with `delivery`, else as a collab
     /// guest (which always steers while omp streams; follow-ups go through the caller's v1 path).
     pub async fn prompt(&self, text: &str, images: Vec<ImageContent>, delivery: Delivery) -> Result<(), ApiError> {
-        match self.route()? {
+        let route = self.route()?;
+        self.lock().sent_at = Some(crate::util::now_ms());
+        let sent = match route {
             Route::Bridge(caps) if caps.prompt => {
                 self.bridge.prompt(&self.session_id, text, &images, delivery).await.map(drop).map_err(ApiError::from)
             }
             Route::Bridge(_) => Err(ApiError::new("unsupported", "this omp's TeleFlock bridge cannot send prompts")
                 .with_hint("Restart the agent so it loads the current bridge.")),
             Route::Collab(guest) => guest.prompt(text.to_owned(), images).map_err(guest_err),
+        };
+        if sent.is_err() {
+            self.lock().sent_at = None;
         }
+        sent
     }
 
     /// Whether prompts take a follow-up delivery (and images with it) on the current path.
@@ -748,8 +773,14 @@ impl OmpSession {
             retry: st.replica.retry_wait(now).cloned(),
             tail_error: st.replica.tail_error().map(str::to_owned),
             retryable: st.replica.tail_retryable(),
+            undo: st.undo_point(now),
             cfg_write: crate::state::build::cfg_write(st.replica.running_tools()),
         }
+    }
+
+    /// The message an undo takes back now (`OmpInfo.undo`).
+    pub fn undo_point(&self, now: Millis) -> Option<tf_proto::UndoPoint> {
+        self.lock().undo_point(now)
     }
 
     /// Folds a replica update into the session (under its lock): events for the subscribers,

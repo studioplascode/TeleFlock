@@ -16,6 +16,10 @@
 //!   restart failed after the old omp stopped (an error, so the app keeps the draft; the card ends
 //!   and waits for Continue) or took too long.
 //!
+//! An agent that follows omp's default model ([`follow`]) starts again on the default omp has now.
+//! With no restart due, the message to an idle one whose default changed moves its session onto the
+//! new one first ([`follow::Switch`]), and prompts wait for that the same way.
+//!
 //! The ledger never takes a restart for an end: the session file is marked as being relaunched,
 //! the worker leaves the agent alone while the board shows its card as it was
 //! (`StateHandle::restart_began`), and herdr gives the new omp in the same pane the same agent id.
@@ -36,6 +40,7 @@ use tf_proto::model::{
 };
 use tf_proto::{ApiError, Millis};
 
+use super::follow::{self, Move, Switch};
 use crate::agentcfg::Store;
 use crate::bridge::BridgeSession;
 use crate::clients::ClientHandle;
@@ -98,6 +103,7 @@ pub fn behind(omp: Option<&str>, bridge: Option<&str>, newest: &Newest) -> Optio
         omp_to: omp.and(newest.omp.clone()),
         bridge_from: bridge.map(str::to_owned),
         bridge_to: bridge.and(newest.bridge.clone()),
+        new_default: None,
         restarting_since: None,
     })
 }
@@ -335,41 +341,49 @@ fn judge(
 
 // ───────────────────────────── the card ─────────────────────────────
 
-/// The restart worker's tick: what a restart would bring every live agent the next message would
-/// restart (`OmpInfo.fresh` on its card, `StateHandle::set_fresh`).
+/// The restart worker's tick: what the next message to every live agent does first, for its card
+/// (`StateHandle::set_fresh`): restart it (`OmpInfo.fresh`), or only move it onto omp's new default
+/// model (`OmpInfo.newDefault`).
 pub(crate) fn publish(ctx: &Ctx, snap: &HostState) {
-    let mut cards = HashMap::new();
+    let (mut cards, mut moves) = (HashMap::new(), HashMap::new());
     let newest = Newest::of(ctx, snap.info.omp.as_ref());
-    if ctx.tools.restarts_idle() && (newest.omp.is_some() || newest.bridge.is_some()) {
-        for a in snap
-            .agents
-            .iter()
-            .filter(|a| a.parked.is_none() && a.kind == "omp" && !ctx.state.restarting(&a.id))
-        {
-            let Some(b) = a
-                .omp
-                .as_ref()
-                .and_then(|o| o.session_id.as_deref())
-                .and_then(|sid| ctx.bridge.by_session(sid))
-            else {
-                continue;
-            };
-            // Cheap first: most agents run what the host has.
-            if behind(
+    let restarts = ctx.tools.restarts_idle() && (newest.omp.is_some() || newest.bridge.is_some());
+    for a in snap
+        .agents
+        .iter()
+        .filter(|a| a.parked.is_none() && a.kind == "omp" && !ctx.state.restarting(&a.id))
+    {
+        let Some(b) = a
+            .omp
+            .as_ref()
+            .and_then(|o| o.session_id.as_deref())
+            .and_then(|sid| ctx.bridge.by_session(sid))
+        else {
+            continue;
+        };
+        let mv = follow::pending(ctx, a);
+        let new_default = mv.as_ref().and_then(|mv| follow::shown_on(a, mv));
+        // Cheap first: most agents run what the host has.
+        let older = restarts
+            && behind(
                 b.omp_version.as_deref(),
                 Some(b.bridge_version.as_str()),
                 &newest,
             )
-            .is_none()
-            {
-                continue;
-            }
-            if let Ok(fresh) = judge(ctx, a, Some(&b), &newest, false) {
-                cards.insert(a.id.clone(), fresh);
-            }
+            .is_some();
+        if older && let Ok(fresh) = judge(ctx, a, Some(&b), &newest, false) {
+            let fresh = FreshOmp {
+                new_default,
+                ..fresh
+            };
+            cards.insert(a.id.clone(), fresh);
+        } else if let Some(n) = new_default
+            && mv.is_some_and(|mv| follow::switchable(ctx, a, &mv).is_some())
+        {
+            moves.insert(a.id.clone(), n);
         }
     }
-    ctx.state.set_fresh(cards);
+    ctx.state.set_fresh(cards, moves);
 }
 
 /// The card of an agent whose omp TeleFlock stopped to start it again, while herdr has no agent in
@@ -408,7 +422,7 @@ pub fn onto(f: &FreshOmp) -> String {
     }
 }
 
-/// `omp 19.5.1 → 19.7.0 · TeleFlock bridge 2.9.1 → 2.10.0`.
+/// `omp 19.5.1 → 19.7.0 · TeleFlock bridge 2.9.1 → 2.10.0 · Opus 5.5 → Opus 5.6 (omp's new default)`.
 fn changes(f: &FreshOmp) -> String {
     let mut out = Vec::new();
     if let (Some(a), Some(b)) = (&f.omp_from, &f.omp_to) {
@@ -416,6 +430,9 @@ fn changes(f: &FreshOmp) -> String {
     }
     if let (Some(a), Some(b)) = (&f.bridge_from, &f.bridge_to) {
         out.push(format!("TeleFlock bridge {a} → {b}"));
+    }
+    if let Some(n) = &f.new_default {
+        out.push(format!("{} (omp's new default)", follow::words(n)));
     }
     out.join(" · ")
 }
@@ -438,6 +455,9 @@ pub enum Done {
     Restarted { agent_id: String },
     /// The old omp did not stop and still serves the session: the message goes to it as it is.
     Kept { why: String },
+    /// No restart: its session was to move onto omp's new default model, and it takes the message
+    /// on the model it runs now.
+    Moved,
     /// Nothing can take the message: the old omp stopped and the new one is not live (its card
     /// ended when omp did not start again), or the old one hangs on its way out.
     Failed(ApiError),
@@ -547,7 +567,7 @@ async fn hand_over<D: Deliver>(
             p.agent_id = agent_id;
             d.deliver(p).await
         }
-        Some(Done::Kept { .. }) => d.deliver(p).await,
+        Some(Done::Kept { .. } | Done::Moved) => d.deliver(p).await,
         Some(Done::Failed(e)) => Err(e),
         None => Err(ApiError::new(
             "busy",
@@ -558,13 +578,14 @@ async fn hand_over<D: Deliver>(
     }
 }
 
-/// A restart in flight: its outcome, and the turn its prompts take, first come first served.
+/// A restart (or a move onto omp's new default model) in flight: its outcome, and the turn its
+/// prompts take, first come first served.
 struct Running {
     done: watch::Receiver<Option<Done>>,
     turn: Arc<tokio::sync::Mutex<()>>,
 }
 
-/// Restarts in flight by herdr session and agent.
+/// Restarts and moves in flight by herdr session and agent.
 static RUNNING: LazyLock<Mutex<HashMap<(String, String), Arc<Running>>>> =
     LazyLock::new(Default::default);
 
@@ -580,12 +601,35 @@ struct Plan {
     /// TeleFlock's launch of it again: name, model, thinking level, its own omp settings and
     /// decide-for-me policy.
     spec: AgentSpec,
+    /// `spec` puts it on omp's new default model, which it follows.
+    moves: Option<Move>,
     /// omp's fast mode was on (set again once the new omp is live).
     fast: bool,
 }
 
-/// `agent.prompt` (`ops::agent`): a restart first when the agent qualifies, then the message
-/// ([`hand_over`]; `Ok(None)`: done here). `Ok(Some(p))`: no restart, deliver it as usual.
+/// What an agent goes through before its message.
+enum Work {
+    Restart(Box<Plan>),
+    Move(Box<Switch>),
+}
+
+impl Work {
+    async fn run(self, ctx: Arc<Ctx>, tx: watch::Sender<Option<Done>>, key: (String, String)) {
+        let done = match self {
+            Work::Restart(plan) => restart(&ctx, *plan).await,
+            Work::Move(switch) => {
+                switch.run(&ctx).await;
+                Done::Moved
+            }
+        };
+        let _ = tx.send(Some(done));
+        lock(&RUNNING).remove(&key);
+    }
+}
+
+/// `agent.prompt` (`ops::agent`): a restart first when the agent qualifies, else a move onto omp's
+/// new default model when it follows that, then the message ([`hand_over`]; `Ok(None)`: done here).
+/// `Ok(Some(p))`: neither, deliver it as usual.
 pub async fn restart_first(
     ctx: &Ctx,
     p: PromptParams,
@@ -611,13 +655,33 @@ pub async fn restart_first(
     let Some(a) = ctx.state.agent(&p.agent_id) else {
         return Ok(Some(p));
     };
-    let plan = match plan(ctx, a) {
-        Ok(plan) => plan,
+    // A busy agent takes the message as it is, and now.
+    let moves = if idle(ctx, &a) {
+        follow::next(ctx, &a).await
+    } else {
+        None
+    };
+    // omp may have been asked for its default meanwhile: the agent as it is now.
+    let Some(a) = ctx.state.agent(&p.agent_id) else {
+        return Ok(Some(p));
+    };
+    let work = match plan(ctx, &a, moves.clone()).await {
+        Ok(plan) => {
+            info!(agent = %plan.card.id, name = %plan.card.name, changes = %changes(&plan.fresh), device = %client.info().device, "restarting an idle agent onto a newer omp before its message");
+            Work::Restart(Box::new(plan))
+        }
         Err(skip) => {
             if !matches!(skip, Skip::Current | Skip::NotOmp | Skip::Off) {
                 debug!(agent = %p.agent_id, ?skip, "no restart onto a newer omp before this message");
             }
-            return Ok(Some(p));
+            let switch = match moves {
+                Some(mv) if idle(ctx, &a) => Switch::of(ctx, a, mv),
+                _ => None,
+            };
+            let Some(switch) = switch else {
+                return Ok(Some(p));
+            };
+            Work::Move(Box::new(switch))
         }
     };
     let (tx, rx) = watch::channel(None);
@@ -637,8 +701,7 @@ pub async fn restart_first(
             }),
         );
     }
-    info!(agent = %plan.card.id, name = %plan.card.name, changes = %changes(&plan.fresh), device = %client.info().device, "restarting an idle agent onto a newer omp before its message");
-    tokio::spawn(restart(ctx.arc(), plan, tx, key));
+    tokio::spawn(work.run(ctx.arc(), tx, key));
     let done = outcome(rx, deadline).await;
     let res = hand_over(&Agents { ctx, client }, done, p).await;
     drop(first);
@@ -658,47 +721,61 @@ async fn outcome(mut done: watch::Receiver<Option<Done>>, deadline: Instant) -> 
     }
 }
 
-/// The restart of `a` before the message sent to it now, when it qualifies.
-fn plan(ctx: &Ctx, a: Agent) -> Result<Plan, Skip> {
+/// The agent is idle on its bridge.
+fn idle(ctx: &Ctx, a: &Agent) -> bool {
+    let sid = a.omp.as_ref().and_then(|o| o.session_id.as_deref());
+    sid.and_then(|sid| ctx.bridge.by_session(sid))
+        .is_some_and(|b| busy(a, &b).is_none())
+}
+
+/// The restart of `a` before the message sent to it now, when it qualifies; `moves`: onto omp's
+/// new default model, too.
+async fn plan(ctx: &Ctx, a: &Agent, moves: Option<Move>) -> Result<Plan, Skip> {
     let session_id = crate::ops::agent::bridge_sid(ctx, &a.id).ok_or(Skip::NoBridge)?;
     let bridge = ctx.bridge.by_session(&session_id);
     let newest = Newest::of(ctx, ctx.state.host_omp().as_ref());
-    let fresh = judge(ctx, &a, bridge.as_ref(), &newest, true)?;
+    let mut fresh = judge(ctx, a, bridge.as_ref(), &newest, true)?;
+    let moves = follow::startable(moves).await;
+    fresh.new_default = moves.as_ref().and_then(|mv| follow::shown_on(a, mv));
     let o = a.omp.as_ref().ok_or(Skip::NotOmp)?;
-    let file = session_file(&a).ok_or(Skip::NoSession)?.to_owned();
+    let file = session_file(a).ok_or(Skip::NoSession)?.to_owned();
     let pid = o.pid;
     let argv = pid.and_then(super::herdr::cmdline).unwrap_or_default();
     let fast = o.fast;
-    let spec = relaunch_spec(ctx, &a);
+    let spec = relaunch_spec(ctx, a, moves.as_ref());
     Ok(Plan {
-        card: a,
+        card: a.clone(),
         fresh,
         session_id,
         file,
         pid,
         argv,
         spec,
+        moves,
         fast,
     })
 }
 
-/// TeleFlock's launch of `a` again: its name, the model and thinking level it runs now, its own
-/// omp settings and decide-for-me policy (from their stores, else the ledger's copies).
-fn relaunch_spec(ctx: &Ctx, a: &Agent) -> AgentSpec {
+/// TeleFlock's launch of `a` again: its name, the model and thinking level it runs now (or `moves`
+/// puts it on), its own omp settings and decide-for-me policy (from their stores, else the
+/// ledger's copies).
+pub(super) fn relaunch_spec(ctx: &Ctx, a: &Agent, moves: Option<&Move>) -> AgentSpec {
     let kept = super::settings_of(ctx, &a.id);
     let own = Store::new(&ctx.paths)
         .get(&ctx.herdr_session, &a.id)
         .map(|r| r.omp)
         .or_else(|| kept.as_ref().map(|k| k.0.clone()))
         .unwrap_or_default();
-    let o = a.omp.as_ref();
+    let runs = follow::relaunch(
+        follow::follows_of(ctx, a).as_ref(),
+        follow::Runs::of(a),
+        moves,
+    );
     AgentSpec {
         name: Some(a.name.clone()),
         kind: "omp".into(),
-        model: o
-            .and_then(|o| o.model.as_ref())
-            .map(|m| format!("{}/{}", m.provider, m.id)),
-        thinking: o.and_then(|o| o.thinking),
+        model: runs.model,
+        thinking: runs.thinking,
         plan: false,
         prompt: None,
         command: None,
@@ -710,30 +787,20 @@ fn relaunch_spec(ctx: &Ctx, a: &Agent) -> AgentSpec {
     }
 }
 
-/// The restart's task: it owns the card shown meanwhile and everything it marked, whether or not
-/// a prompt still waits for it.
-async fn restart(
-    ctx: Arc<Ctx>,
-    plan: Plan,
-    tx: watch::Sender<Option<Done>>,
-    key: (String, String),
-) {
+/// The restart, in a task of its own: it owns the card shown meanwhile and everything it marked,
+/// whether or not a prompt still waits for it.
+async fn restart(ctx: &Arc<Ctx>, plan: Plan) -> Done {
     let fresh = FreshOmp {
         restarting_since: Some(now_ms()),
         ..plan.fresh.clone()
     };
     ctx.state.restart_began(plan.card.clone(), fresh);
     super::relaunching(&plan.file);
-    let done = run(&Live {
-        ctx: &ctx,
-        plan: &plan,
-    })
-    .await;
+    let done = run(&Live { ctx, plan: &plan }).await;
     super::relaunched(&plan.file);
-    settle(&ctx, &plan, &done).await;
+    settle(ctx, &plan, &done).await;
     ctx.state.restart_ended(&plan.card.id);
-    let _ = tx.send(Some(done));
-    lock(&RUNNING).remove(&key);
+    done
 }
 
 /// After a restart: the new agent's own settings under its id, fast mode again, what is still
@@ -775,13 +842,18 @@ async fn settle(ctx: &Ctx, plan: &Plan, done: &Done) {
                     &newest,
                 )
             });
+            let model = bridge.as_ref().and_then(|b| b.state.model.as_ref());
+            let brought = FreshOmp {
+                new_default: plan.fresh.new_default.clone().map(|n| follow::named(n, model)),
+                ..plan.fresh.clone()
+            };
             match still {
                 None => ctx.state.record_activity_as(
                     agent_id,
                     name,
                     ActivityKind::Started,
-                    restarted_title(&plan.fresh),
-                    Some(format!("{}, before your message", changes(&plan.fresh))),
+                    restarted_title(&brought),
+                    Some(format!("{}, before your message", changes(&brought))),
                 ),
                 Some(s) => {
                     warn!(agent = %agent_id, still = %changes(&s), "restarted, but it still runs older versions");
@@ -826,6 +898,7 @@ async fn settle(ctx: &Ctx, plan: &Plan, done: &Done) {
                 Some(format!("{why}; your message went to it as it was")),
             );
         }
+        Done::Moved => {}
         Done::Failed(e) => {
             warn!(agent = %id, "restarting onto a newer omp failed: {e}");
             if e.code != "internal" && !ctx.state.parked(id).is_some_and(|p| p.ended.is_some()) {
@@ -953,6 +1026,9 @@ impl Steps for Live<'_> {
             }
             other => other?,
         };
+        if let Some(mv) = &p.moves {
+            follow::restarted(ctx, &p.card, mv);
+        }
         Ok(started.agent_id.unwrap_or_else(|| p.card.id.clone()))
     }
 
@@ -1342,6 +1418,7 @@ mod tests {
             omp_to: Some("19.7.0".into()),
             bridge_from: None,
             bridge_to: None,
+            new_default: None,
             restarting_since: Some(77),
         };
         let p = placeholder(&a, &fresh);

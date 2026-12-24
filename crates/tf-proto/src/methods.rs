@@ -52,6 +52,7 @@ use crate::notify::{NotifyConfig, NotifyPolicy, NotifyTestParams, NotifyTestResu
 use crate::mesh::AgentMeshView;
 use crate::session::{AgentChatLog, ChangedFile, HistoryPage, SessionDigest, SessionSnapshot, SubagentDigest};
 use crate::term::{ScrollDirection, Split, TermMode};
+use crate::undo::{UndoMessageParams, UndoResult};
 use crate::upload::{UploadBeginParams, UploadBegun, UploadChunkParams, UploadFinishParams, UploadFinished, UploadProgress, UploadRef};
 use crate::usage::{UsageParams, UsageReport};
 use crate::wrapped::{WrappedParams, WrappedReport};
@@ -75,8 +76,8 @@ use crate::prfeedback::{
     PrFeedbackSendResult,
 };
 use crate::pulls::{
-    PullDiff, PullDiffParams, PullMergeParams, PullMergeResult, PullSendParams, PullSendResult, PullSet, PullSetGetParams, PullSetList,
-    PullSetUpdateParams, PullSetView,
+    PullDiff, PullDiffParams, PullImageParams, PullMergeParams, PullMergeResult, PullSendParams, PullSendResult, PullSet, PullSetGetParams,
+    PullSetList, PullSetUpdateParams, PullSetView,
 };
 use crate::radar::{RadarIgnoreParams, RadarIndex, RadarSettingsParams};
 use crate::rules::{RuleBuiltinParams, RuleEnableParams, RuleList, RuleRemoveParams, RuleSaveParams, RulesChanged, RulesListParams};
@@ -2071,6 +2072,8 @@ methods!(HostMethod, "HostMethods", {
 
     "agent.prompt" => AgentPrompt(PromptParams) -> Empty;
     "agent.abort" => AgentAbort(AgentRef) -> Empty;
+    // Taking the last message back (undo.rs, §3.5 "Undo"); hosts before 0.10.1 answer `unknown_method`.
+    "agent.undoMessage" => AgentUndoMessage(UndoMessageParams) -> UndoResult;
     "agent.answer" => AgentAnswer(AnswerParams) -> Empty;
     "agent.setModel" => AgentSetModel(SetModelParams) -> Empty;
     "agent.setThinking" => AgentSetThinking(SetThinkingParams) -> Empty;
@@ -2245,6 +2248,8 @@ methods!(HostMethod, "HostMethods", {
     "pulls.list" => PullsList(Empty) -> PullSetList;
     "pulls.get" => PullsGet(PullSetGetParams) -> PullSetView;
     "pulls.diff" => PullsDiff(PullDiffParams) -> PullDiff;
+    // A picture a description names (hosts ≥ 0.10.1; before: `unknown_method`).
+    "pulls.image" => PullsImage(PullImageParams) -> ImageBlob;
     "pulls.update" => PullsUpdate(PullSetUpdateParams) -> PullSet;
     "pulls.send" => PullsSend(PullSendParams) -> PullSendResult;
     "pulls.merge" => PullsMerge(PullMergeParams) -> PullMergeResult;

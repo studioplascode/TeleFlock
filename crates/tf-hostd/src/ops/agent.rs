@@ -28,6 +28,7 @@ use crate::clients::ClientHandle;
 use crate::inject::{self, When};
 use crate::omp::{MetaOverlay, OmpSession};
 use crate::ops::{herdr_err, to_value, Ctx};
+use crate::restart::follow;
 use crate::state::build;
 use crate::state::parked::{self, PARK_GRACE};
 use crate::state::persist::{ParkedRecord, ParkedWorktree};
@@ -83,6 +84,7 @@ pub async fn handle(ctx: &Ctx, req: HostMethod, client: &ClientHandle) -> Result
 
         M::AgentPrompt(p) => unit(prompt_or_restart(ctx, p, client).await),
         M::AgentAbort(p) => unit(abort(ctx, &p.agent_id).await),
+        M::AgentUndoMessage(p) => to_value(super::undo::undo(ctx, p, client).await?),
         M::AgentAnswer(p) if tf_proto::is_reply_request(&p.request_id) => unit(crate::replies::answer(ctx, p, client).await),
         // PR feedback's own requests (`prfb:…`: its notifications, an agent's Needs-you card).
         M::AgentAnswer(p) if crate::prfeedback::owns(&p.request_id) => unit(crate::prfeedback::answer(ctx, p, client).await),
@@ -185,7 +187,7 @@ fn guest(ctx: &Ctx, agent_id: &str) -> Result<Arc<OmpSession>, ApiError> {
     }
 }
 
-fn not_shared() -> ApiError {
+pub(super) fn not_shared() -> ApiError {
     ApiError::new("not_connected", "this omp session is not shared with TeleFlock")
         .with_hint("Use Connect to start sharing it on the host relay")
 }
@@ -207,7 +209,7 @@ pub(crate) fn bridge_session(state: &crate::state::StateHandle, bridge: &crate::
     bridge.by_pid(pid).map(|s| s.session_id)
 }
 
-fn bridge_err(e: BridgeError) -> ApiError {
+pub(super) fn bridge_err(e: BridgeError) -> ApiError {
     ApiError::from(e)
 }
 
@@ -615,7 +617,7 @@ async fn subagent(ctx: &Ctx, p: SubagentCmdParams) -> Result<(), ApiError> {
 
 // ───────────────────────────── bridge-first ─────────────────────────────
 
-fn level_str(l: ThinkingLevel) -> &'static str {
+pub(crate) fn level_str(l: ThinkingLevel) -> &'static str {
     match l {
         ThinkingLevel::Off => "off",
         ThinkingLevel::Minimal => "minimal",
@@ -651,6 +653,7 @@ async fn set_model(ctx: &Ctx, p: SetModelParams) -> Result<(), ApiError> {
     if let Some(sid) = bridge_sid(ctx, &p.agent_id) {
         ctx.bridge.set_model(&sid, &p.model, p.thinking).await.map_err(bridge_err)?;
         push_meta_overlay(ctx, &sid);
+        follow::picked(ctx, &p.agent_id, Some(&p.model), p.thinking);
         return Ok(());
     }
     omp_agent(ctx, &p.agent_id)?;
@@ -665,6 +668,7 @@ async fn set_thinking(ctx: &Ctx, p: SetThinkingParams) -> Result<(), ApiError> {
     if let Some(sid) = bridge_sid(ctx, &p.agent_id) {
         ctx.bridge.set_thinking(&sid, p.level).await.map_err(bridge_err)?;
         push_meta_overlay(ctx, &sid);
+        follow::picked(ctx, &p.agent_id, None, Some(p.level));
         return Ok(());
     }
     omp_agent(ctx, &p.agent_id)?;
@@ -783,7 +787,7 @@ async fn fork(ctx: &Ctx, p: ForkParams) -> Result<(), ApiError> {
     Ok(())
 }
 
-fn needs_bridge(what: &str) -> ApiError {
+pub(super) fn needs_bridge(what: &str) -> ApiError {
     ApiError::new("unsupported", format!("{what} needs the TeleFlock bridge extension in this omp session"))
         .with_hint("Start the agent from TeleFlock, or enable the global bridge in host setup")
 }
@@ -1006,7 +1010,7 @@ async fn keys(ctx: &Ctx, p: KeysParams) -> Result<(), ApiError> {
 
 /// `agent.archive`. With `close`, a pending close parks the agent after the undo window
 /// ([`PARK_GRACE`]); un-archiving cancels it, and un-archiving a parked agent resumes it.
-async fn archive(ctx: &Ctx, p: ArchiveParams) -> Result<(), ApiError> {
+pub(super) async fn archive(ctx: &Ctx, p: ArchiveParams) -> Result<(), ApiError> {
     if let Some(rec) = parked_record(ctx, &p.agent_id) {
         if !p.archived {
             resume_parked(ctx, &p.agent_id, None, None, Vec::new()).await?;
@@ -1083,7 +1087,8 @@ async fn park(ctx: &Ctx, agent_id: &str, undo: &CancellationToken) -> Result<(),
         Some(ParkedWorktree { path: wt.path.clone(), repo_root: w.repo.as_ref().map(|r| r.root.clone()).unwrap_or_default() })
     });
     let Some(archived_at) = ctx.state.archived_at(agent_id) else { return Ok(()) };
-    let Some(rec) = parked::record_from_agent(&a, archived_at, now_ms(), worktree, ws.map(|w| w.cwd.clone())) else { return Ok(()) };
+    let Some(mut rec) = parked::record_from_agent(&a, archived_at, now_ms(), worktree, ws.map(|w| w.cwd.clone())) else { return Ok(()) };
+    rec.follows = follow::follows_of(ctx, &a);
     if undo.is_cancelled() {
         return Ok(());
     }
@@ -1182,11 +1187,13 @@ pub(crate) async fn resume_parked(
     // ledger keeps copies for an agent whose own stores lost them (`crate::restart`).
     let kept = crate::restart::settings_of(ctx, agent_id);
     let own = Store::new(&ctx.paths).get(&ctx.herdr_session, agent_id).map(|r| r.omp).or_else(|| kept.as_ref().map(|k| k.0.clone())).unwrap_or_default();
+    // The model it ran, or omp's default now when it follows that (`crate::restart::follow`).
+    let again = follow::again(ctx, &rec, &own).await;
     let spec = AgentSpec {
         name: Some(name.clone()),
         kind: "omp".into(),
-        model: rec.model.as_ref().map(|m| format!("{}/{}", m.provider, m.id)),
-        thinking: rec.thinking,
+        model: again.runs.model.clone(),
+        thinking: again.runs.thinking,
         plan: false,
         prompt,
         command: None,
@@ -1202,13 +1209,22 @@ pub(crate) async fn resume_parked(
     let session = SessionArg::Resume(&file);
     let started = start_agent(ctx, target, &spec, Some(session)).await?;
     let new_id = started.agent_id.clone().unwrap_or_default();
-    if let Err(e) = Store::new(&ctx.paths).forget(&ctx.herdr_session, agent_id) {
-        warn!(agent = %agent_id, "dropping the parked agent's omp settings: {e}");
+    // Taken back, the message leaves it in Done again (`ops::undo`).
+    if rec.ended.is_none() && (spec.prompt.is_some() || !spec.images.is_empty()) {
+        ctx.state.resumed_from_done(&new_id, rec.archived_at);
     }
-    crate::autoanswer::forget(ctx, agent_id);
+    // herdr gives a new agent in the same pane the same id, and the launch bound the agent's own
+    // settings to it: only what is left under another id goes.
+    if new_id != agent_id {
+        if let Err(e) = Store::new(&ctx.paths).forget(&ctx.herdr_session, agent_id) {
+            warn!(agent = %agent_id, "dropping the parked agent's omp settings: {e}");
+        }
+        crate::autoanswer::forget(ctx, agent_id);
+    }
     ctx.state.resumed(claim, &new_id);
     let title = format!("Resumed {name}");
     ctx.state.record_activity_as(&new_id, &name, ActivityKind::Unarchived, title, Some(file));
+    follow::launched(ctx, &new_id, &name, &rec, again).await;
     Ok(started)
 }
 
@@ -1939,11 +1955,18 @@ async fn open_chat_tab(ctx: &Ctx, cwd: &Path, name: &str) -> Result<(String, Str
     let at = Some(cwd.display().to_string());
     let _one = CHAT_TABS.lock().await;
     let (workspaces, panes) = tokio::try_join!(ctx.herdr.workspace_list(), ctx.herdr.pane_list(None)).map_err(herdr_err)?;
-    let opened = match crate::chats::chats_workspace(&ctx.chats, &workspaces, &panes) {
-        Some(workspace_id) => {
-            let tab = TabCreate { workspace_id: Some(workspace_id.clone()), cwd: at, label: Some(name.to_string()), env, focus: false };
-            (ctx.herdr.tab_create(&tab).await.map_err(herdr_err)?.root_pane.pane_id, workspace_id)
+    let mut tab = None;
+    if let Some(workspace_id) = crate::chats::chats_workspace(&ctx.chats, &workspaces, &panes) {
+        let new = TabCreate { workspace_id: Some(workspace_id.clone()), cwd: at.clone(), label: Some(name.to_string()), env: env.clone(), focus: false };
+        match ctx.herdr.tab_create(&new).await {
+            Ok(t) => tab = Some((t.root_pane.pane_id, workspace_id)),
+            // Its last idle shell closed since herdr listed it, and the workspace with that.
+            Err(e) if e.is_not_found() => {}
+            Err(e) => return Err(herdr_err(e)),
         }
+    }
+    let opened = match tab {
+        Some(tab) => tab,
         None => {
             let ws = WorkspaceCreate { cwd: at, label: Some(crate::chats::WORKSPACE_LABEL.to_string()), env, focus: false };
             let created = ctx.herdr.workspace_create(&ws).await.map_err(herdr_err)?;
@@ -1954,6 +1977,7 @@ async fn open_chat_tab(ctx: &Ctx, cwd: &Path, name: &str) -> Result<(String, Str
             (created.root_pane.pane_id, created.workspace.workspace_id)
         }
     };
+    crate::ops::cleanup::shells::chat_opened(ctx, &opened.0, cwd, name);
     ctx.state.refresh();
     Ok(opened)
 }

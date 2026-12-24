@@ -27,6 +27,7 @@ use std::time::Duration;
 
 use serde_json::Value;
 use tf_collab::frame::{SessionHeader, SessionState as HostState, Welcome};
+use tf_collab::replica::branch::{self, Leaf};
 use tf_collab::{GuestEvent, HostFrame, Replica, Snapshot, Update, COLLAB_PROTO};
 use tf_proto::model::{LinkReason, LinkVia};
 use tf_proto::session::HistoryPage;
@@ -155,9 +156,10 @@ pub(crate) struct Feeder {
 }
 
 impl Feeder {
-    /// Applies a resync: the session file through `lastEntryId` (`read`), the journal first and
-    /// then the transcript as a snapshot (the welcome built from the file header and the resync's
-    /// `state` and `agents`), then the resync's in-flight frames. Later frames continue from it.
+    /// Applies a resync: the session file through `lastEntryId` (`read`; the branch that ends at
+    /// omp's leaf), the journal first and then the transcript as a snapshot (the welcome built from
+    /// the file header and the resync's `state` and `agents`), then the resync's in-flight frames.
+    /// Later frames continue from it.
     pub(crate) fn resync(&mut self, replica: &mut Replica, resync: Resync, read: FullRead, origin: &Origin, now: Millis) -> Update {
         let (mut unwritten, mut frames) = (Vec::new(), Vec::with_capacity(resync.frames.len()));
         for f in resync.frames {
@@ -166,7 +168,7 @@ impl Feeder {
                 other => frames.push(other),
             }
         }
-        let (out, tail) = load(replica, read, unwritten, frames, resync.streaming, origin, now);
+        let (out, tail) = load(replica, read, Leaf::At(resync.leaf_id.as_deref()), unwritten, frames, resync.streaming, origin, now);
         self.tail = Some(tail);
         self.last_seq = Some(resync.seq);
         out
@@ -181,18 +183,31 @@ impl Feeder {
 pub(crate) fn rebuild(replica: &mut Replica, read: FullRead, origin: &Origin, streaming: bool, now: Millis) -> (Update, JournalTail) {
     let state = HostState { is_streaming: streaming, ..replica.state().clone() };
     let frames = vec![HostFrame::State { state }, HostFrame::Agents { agents: replica.agents() }];
-    load(replica, read, Vec::new(), frames, streaming, origin, now)
+    load(replica, read, Leaf::File, Vec::new(), frames, streaming, origin, now)
 }
 
-/// The session file (`read`; the `unwritten` entries while omp has not written it) applied to
-/// `replica` as a snapshot: the journal first, then the transcript (the welcome built from the file
-/// header and the `state` and `agents` among `frames`, `streaming` saying whether a turn runs), then
-/// `frames`. Returns the update and the tail that continues after what was read.
-fn load(replica: &mut Replica, read: FullRead, unwritten: Vec<Value>, frames: Vec<HostFrame>, streaming: bool, origin: &Origin, now: Millis) -> (Update, JournalTail) {
+/// The session file (`read`, the branch that ends at `leaf`; the `unwritten` entries while omp has
+/// not written it) applied to `replica` as a snapshot: the journal first, then the transcript (the
+/// welcome built from the file header and the `state` and `agents` among `frames`, `streaming`
+/// saying whether a turn runs), then `frames`. Returns the update and the tail that continues after
+/// what was read.
+#[allow(clippy::too_many_arguments)]
+fn load(
+    replica: &mut Replica,
+    read: FullRead,
+    leaf: Leaf<'_>,
+    unwritten: Vec<Value>,
+    frames: Vec<HostFrame>,
+    streaming: bool,
+    origin: &Origin,
+    now: Millis,
+) -> (Update, JournalTail) {
     let FullRead { header, title, entries, tail, .. } = read;
-    // Entries ride along only while omp has not written the file yet.
-    let entries = if header.is_none() && entries.is_empty() { unwritten } else { entries };
+    // Entries ride along only while omp has not written the file yet: the ones omp shows, without
+    // those between them that make the tree.
+    let (entries, left) = if header.is_none() && entries.is_empty() { (unwritten, Vec::new()) } else { branch::split(entries, leaf) };
     replica.reset_journal();
+    replica.leave_entries(&left);
     let mut out = replica.apply_journal_entries(&entries, tail.offset());
     let mut state = frames
         .iter()
@@ -299,7 +314,10 @@ impl Feeder {
 /// them: the journal (goal, plan mode, side spend) and the transcript entries, as a collab room
 /// replicates them. Entries the copy has already are settled again, never duplicated (rows are
 /// keyed by what omp keys them by). Also the settle watchdog's file follow ([`crate::settle`]).
+/// A step back in the tree arrives as a resync, not here.
 pub(crate) fn apply_appended(replica: &mut Replica, entries: Vec<Value>, offset: u64, now: Millis) -> Update {
+    let (left, entries): (Vec<Value>, Vec<Value>) = entries.into_iter().partition(branch::elsewhere);
+    replica.leave_entries(&left);
     let mut out = replica.apply_journal_entries(&entries, offset);
     for entry in entries.into_iter().filter(is_wire_entry) {
         merge(&mut out, replica.apply(&GuestEvent::Frame(HostFrame::Entry { entry }), now));
@@ -1527,7 +1545,7 @@ mod tests {
                 fresh.keep_notes(crate::notes::load(dir, &sid));
             }
             let mut resync = resync_of(lines.iter().find(|l| l["t"] == "resync").unwrap());
-            resync.last_entry_id = Some(last.clone());
+            (resync.last_entry_id, resync.leaf_id) = (Some(last.clone()), Some(last.clone()));
             resync.streaming = false;
             Feeder::default().resync(&mut fresh, resync, journal::read_full(file.path(), Some(&last)).unwrap(), &origin, t + 60_000);
             fresh
@@ -1643,6 +1661,90 @@ mod tests {
     }
 
     #[test]
+    fn a_message_taken_back_leaves_the_transcript_and_stays_on_the_bill() {
+        // A steer lands after a tool result and gets a reply; TeleFlock takes it back: omp's leaf goes
+        // back to that result, the bridge writes a mark there, and the turn goes on without it. The
+        // file keeps everything.
+        let (sid, t0) = ("01a2c001-0000-7000-8000-000000000001", 1_797_500_000_000_i64);
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("session.jsonl");
+        let entry = |id: &str, parent: Option<&str>, body: Value| {
+            let mut e = serde_json::json!({ "id": id, "parentId": parent, "timestamp": "2026-12-17T10:00:00.000Z" });
+            e.as_object_mut().unwrap().extend(body.as_object().unwrap().clone());
+            e
+        };
+        let message = |msg: Value| serde_json::json!({ "type": "message", "message": msg });
+        let said = |t: i64, text: &str| {
+            message(serde_json::json!({ "role": "assistant", "content": [{ "type": "text", "text": text }], "stopReason": "stop", "timestamp": t,
+                "provider": "p", "model": "m", "usage": { "input": 10, "output": 1, "cost": { "total": 0.25 } } }))
+        };
+        let user = |t: i64, text: &str| message(serde_json::json!({ "role": "user", "content": text, "timestamp": t }));
+        let calls = |t: i64, id: &str, command: &str| {
+            message(serde_json::json!({ "role": "assistant", "content": [{ "type": "toolCall", "id": id, "name": "bash", "arguments": { "command": command } }],
+                "stopReason": "toolUse", "timestamp": t, "usage": { "input": 10, "output": 1, "cost": { "total": 0.25 } } }))
+        };
+        let result = serde_json::json!({ "role": "toolResult", "toolCallId": "c1", "toolName": "bash", "content": [{ "type": "text", "text": "built" }], "timestamp": t0 + 3 });
+        let mut file = vec![
+            serde_json::json!({ "type": "session", "version": 3, "id": sid, "timestamp": "2026-12-17T10:00:00.000Z", "cwd": "/w" }),
+            entry("e1", None, user(t0 + 1, "build it")),
+            entry("e2", Some("e1"), calls(t0 + 2, "c1", "make")),
+            entry("e3", Some("e2"), message(result)),
+            entry("e4", Some("e3"), user(t0 + 4, "wrong agent")),
+            entry("e5", Some("e4"), calls(t0 + 6, "c2", "make clean")),
+        ];
+        let write = |file: &[Value]| std::fs::write(&path, file.iter().map(|l| format!("{l}\n")).collect::<String>()).unwrap();
+        let resync = |leaf: &str, last: &str| Resync {
+            seq: 1,
+            session_id: sid.into(),
+            session_file: Some(path.display().to_string()),
+            leaf_id: Some(leaf.into()),
+            last_entry_id: Some(last.into()),
+            streaming: false,
+            frames: vec![HostFrame::State { state: HostState { cwd: "/w".into(), ..HostState::default() } }],
+        };
+        let origin = Origin { session_id: sid.into(), cwd: "/w".into() };
+        let ids = |r: &Replica| rows(r).iter().map(|i| i.id().to_owned()).collect::<Vec<_>>();
+        let read = |last: &str| journal::read_full(&path, Some(last)).unwrap();
+        write(&file);
+        let mut replica = Replica::new(sid);
+        let mut feeder = Feeder::default();
+        feeder.resync(&mut replica, resync("e5", "e5"), read("e5"), &origin, t0 + 7);
+        step(&mut feeder, &mut replica, 2, HostFrame::Event { event: serde_json::json!({ "type": "notice", "level": "warning", "message": "slow" }) }, t0 + 8).unwrap();
+        assert!(ids(&replica).starts_with(&[format!("u{}", t0 + 1), "t:c1".into(), format!("u{}", t0 + 4), "t:c2".into()]), "{:?}", ids(&replica));
+        assert_eq!(rows(&replica).len(), 5, "the notice after the reply's call");
+        let bill = replica.usage().unwrap();
+        assert_eq!(bill.usd, 0.5);
+
+        file.push(entry("e6", Some("e3"), serde_json::json!({ "type": "custom", "customType": "teleflock-undo", "data": { "entryId": "e4" } })));
+        write(&file);
+        feeder.resync(&mut replica, resync("e6", "e6"), read("e6"), &origin, t0 + 9);
+        let before = [format!("u{}", t0 + 1), "t:c1".into()];
+        assert_eq!(ids(&replica), before, "the steer, its reply and the notice there are gone");
+        assert_eq!(replica.usage().unwrap(), bill, "the reply was billed");
+        // The command it ran was stopped; what it still says brings nothing back.
+        let late = serde_json::json!({ "type": "tool_execution_update", "toolCallId": "c2", "toolName": "bash", "args": {}, "partialResult": { "content": [{ "type": "text", "text": "[cancelled]\n" }] } });
+        step(&mut feeder, &mut replica, 2, HostFrame::Event { event: late }, t0 + 9).unwrap();
+        assert_eq!(ids(&replica), before);
+        // The settle watchdog compares the file's newest transcript entry with the copy.
+        assert!(replica.knows_entry("e5"));
+
+        // The turn goes on, and a reader of the file alone (a restart, a parked agent) finds the same.
+        file.push(entry("e7", Some("e6"), said(t0 + 10, "Built.")));
+        write(&file);
+        let read_tail = read_now(&mut feeder);
+        feeder.apply_read(&mut replica, read_tail, t0 + 11).unwrap();
+        let after = [&before[..], &[format!("a{}.0", t0 + 10)]].concat();
+        assert_eq!(ids(&replica), after);
+        assert_eq!(replica.usage().unwrap().usd, 0.75);
+        let mut fresh = Replica::new(sid);
+        rebuild(&mut fresh, journal::read_full(&path, None).unwrap(), &origin, false, t0 + 12);
+        assert_eq!(ids(&fresh), after);
+        assert_eq!(fresh.usage(), replica.usage());
+        let text = std::fs::read_to_string(&path).unwrap();
+        assert_eq!(tf_collab::transcript_page(&text).items.iter().map(|i| i.id().to_owned()).collect::<Vec<_>>(), after);
+    }
+
+    #[test]
     fn meta_built_live_equals_meta_rebuilt_after_a_restart() {
         // The recorded run with omp's session file named as omp names it (written from the first
         // assistant message on) and the subagents' transcripts read the way tf-hostd's artifact
@@ -1722,7 +1824,7 @@ mod tests {
         // tf-hostd restarted.
         let mut fresh = Replica::new(origin.session_id.clone());
         let mut resync = resync_of(first);
-        resync.last_entry_id = Some(last.clone());
+        (resync.last_entry_id, resync.leaf_id) = (Some(last.clone()), Some(last.clone()));
         resync.streaming = false;
         resync.frames = [state, roster]
             .into_iter()

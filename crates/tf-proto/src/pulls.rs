@@ -12,6 +12,11 @@
 //! `forge` is `gitlab`, a merge request's number is its iid (`!7`), its checks are its head
 //! pipeline's jobs and GitLab's approvals stand in for reviews. Fields that only GitLab fills are
 //! absent for GitHub, so older apps and hosts read each other unchanged.
+//!
+//! Hosts ≥ 0.10.1 say when a set is finished (every pull request merged or closed) in fields of
+//! their own (`finished`, a [`PullEntry`]'s `state`), never in a new [`PullSetStatus`]: an app of
+//! 0.10.0 reads every message whole and would drop one with a status it doesn't know. `status` is
+//! then never `review`, so that app takes a finished set as put aside.
 
 use crate::Millis;
 use crate::forge::{Forge, ForgeCli};
@@ -51,6 +56,20 @@ wire_struct! {
         /// since then shows "changed since you reviewed it".
         pub reviewed_head: Option<String>,
         pub reviewed_at: Option<Millis>,
+        /// Its state when tf-hostd last read it, as [`PullRequest`]'s (hosts ≥ 0.10.1): a `MERGED`
+        /// or `CLOSED` one leaves the merge order and the review counts.
+        pub state: Option<String>,
+    }
+}
+
+wire_struct! {
+    /// A set whose pull requests are all merged or closed: nothing waits for the user any more.
+    pub struct PullSetFinished {
+        /// When the last of them was merged or closed (when tf-hostd saw it, where the forge
+        /// doesn't say).
+        pub at: Millis,
+        /// How many were merged (0: all of them were closed).
+        pub merged: u32,
     }
 }
 
@@ -88,7 +107,9 @@ wire_struct! {
     /// A set of pull requests an agent presented for review.
     pub struct PullSet {
         pub id: String,
-        /// The presenting agent's card, its name then and its omp session.
+        /// The presenting agent's omp session (`session_id`), and the card and name of the agent
+        /// that runs it: hosts ≥ 0.10.1 keep both current when the session goes on under another
+        /// card (herdr restored its pane, a done agent resumed).
         pub agent_id: String,
         pub agent_name: String,
         pub session_id: Option<String>,
@@ -116,8 +137,12 @@ wire_struct! {
         pub updated_at: Millis,
         /// The notification of the newest version (`HostPage::Pulls` opens the set by it).
         pub notification_id: Option<String>,
-        /// What went to the agent, once the user told it.
+        /// What went to the agent, once the user told it. Hosts leave `updated_at` at the send's
+        /// `at` until the user changes something of the set again.
         pub sent: Option<PullSend>,
+        /// Every pull request is merged or closed (hosts ≥ 0.10.1); presenting the set again with
+        /// an open one ends it.
+        pub finished: Option<PullSetFinished>,
     }
 }
 
@@ -135,20 +160,26 @@ wire_struct! {
         pub version: u32,
         /// The pull requests in the set's order.
         pub numbers: Vec<u32>,
-        /// How many have a verdict for their current head.
+        /// How many of the open ones have a verdict for their current head.
         pub reviewed: u32,
+        /// How many of `numbers` are merged or closed (hosts ≥ 0.10.1; absent: none known).
+        pub ended: Option<u32>,
         pub created_at: Millis,
         pub updated_at: Millis,
         pub notification_id: Option<String>,
         pub sent_at: Option<Millis>,
         pub call_id: Option<String>,
+        /// As [`PullSet`]'s (hosts ≥ 0.10.1).
+        pub session_id: Option<String>,
+        /// As [`PullSet`]'s (hosts ≥ 0.10.1).
+        pub finished: Option<PullSetFinished>,
     }
 }
 
 wire_struct! {
     /// `HostInfo.pulls` (hosts ≥ 0.10.0; its presence says the host reviews pull requests): the
-    /// sets waiting on the user, oldest first, then those sent or dismissed in the last day,
-    /// newest first; at most 30.
+    /// sets waiting on the user, oldest first, then those sent, dismissed or finished in the last
+    /// day, newest first; at most 30.
     pub struct PullsInfo {
         /// Moves with every change of the session's sets (an open set view reads again).
         pub rev: u64,
@@ -406,6 +437,17 @@ wire_struct! {
         pub base: Option<String>,
         pub head: Option<String>,
         pub root: Option<String>,
+    }
+}
+
+wire_struct! {
+    /// `pulls.image` (hosts ≥ 0.10.1): a picture a pull request's description names, as the forge
+    /// serves it to the host's `gh` (`glab`) sign-in.
+    pub struct PullImageParams {
+        pub id: String,
+        pub number: u32,
+        /// The picture's address as the description has it (HTML entities resolved).
+        pub src: String,
     }
 }
 

@@ -24,7 +24,7 @@ describe("what a page's forms were sent (sentForms)", () => {
   test("this device's send counts before its row lands, then once, at the time the user sent it", () => {
     const mine = send("A", 100);
     expect(sentForms([], [mine]).get("ideas")).toEqual({ at: 100, count: 1 });
-    // a follow-up lands after the turn: the mark keeps the time the user sent it
+    // one sent into a turn lands later: the mark keeps the time the user sent it
     expect(sentForms([row("u1", 5000, "A")], [mine]).get("ideas")).toEqual({ at: 100, count: 1 });
   });
 

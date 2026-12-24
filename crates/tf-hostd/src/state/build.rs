@@ -152,6 +152,9 @@ pub fn build_agent(i: &AgentInputs<'_>) -> Agent {
     if live.last_event_at.is_none() || i.omp.is_none() {
         live.last_event_at = max_opt(live.last_event_at, i.pane_activity);
     }
+    // omp tells its listeners nothing of a reply without anything to show yet (hidden thinking): what
+    // the provider sends meanwhile keeps the agent from reading as quiet.
+    live.last_event_at = max_opt(live.last_event_at, ctl.and_then(|c| c.request.as_ref()).and_then(|r| r.last_frame_at));
     let diff = meta.and_then(|m| m.diff.clone());
     Agent {
         id: agent_id(a),
@@ -274,6 +277,13 @@ pub fn link_of(i: &AgentInputs<'_>) -> LinkStatus {
 fn omp_info(i: &AgentInputs<'_>, meta: Option<&BoardMeta>) -> OmpInfo {
     let ctl = i.bridge.map(|b| &b.state);
     let link = link_of(i);
+    // The session meta carries the bridge's queue merged with the prompts we queued.
+    let queue = match (ctl, meta) {
+        (Some(c), Some(m)) => tf_collab::replica::merge_queue(&c.queue, &m.queue),
+        (Some(c), None) => c.queue.clone(),
+        (None, Some(m)) => m.queue.clone(),
+        (None, None) => tf_proto::model::QueueInfo { steering: vec![], follow_up: vec![], after_reload: None },
+    };
     OmpInfo {
         session_id: i.omp_session_id.clone().or_else(|| meta.and_then(|m| m.session_id.clone())),
         session_file: i
@@ -306,16 +316,13 @@ fn omp_info(i: &AgentInputs<'_>, meta: Option<&BoardMeta>) -> OmpInfo {
         subagents: meta.and_then(|m| m.subagents.clone()),
         jobs: i.bridge.and_then(|b| b.jobs.clone()),
         retry: i.omp.and_then(|v| v.retry.clone()),
-        // omp's F5 (§3.22): a turn to run again, and a request in flight it can restart.
+        // omp's F5 (§3.22): a turn to run again, and a request in flight it can restart. A bridge that
+        // reports the request in flight says when there is none.
         retryable: i.omp.map(|v| v.retryable),
-        request_restart: i.bridge.is_some_and(|b| b.caps.restart_request).then_some(true),
-        // The session meta carries the bridge's queue merged with the prompts we queued.
-        queue: match (ctl, meta) {
-            (Some(c), Some(m)) => tf_collab::replica::merge_queue(&c.queue, &m.queue),
-            (Some(c), None) => c.queue.clone(),
-            (None, Some(m)) => m.queue.clone(),
-            (None, None) => tf_proto::model::QueueInfo { steering: vec![], follow_up: vec![], after_reload: None },
-        },
+        request_restart: i.bridge.is_some_and(|b| b.caps.restart_request && (!b.caps.request_trace || b.state.request.is_some())).then_some(true),
+        request: ctl.and_then(|c| c.request.clone()),
+        undo: i.omp.and_then(|v| v.undo.clone()).filter(|_| i.bridge.is_some_and(|b| b.caps.undo_message) && queue.steering.is_empty() && queue.follow_up.is_empty()),
+        queue,
         turn_started_at: i.turn_started_at,
         last_turn_ended_at: i.last_turn_ended_at,
         // Filled by the state store from omp's recap journal (`crate::recaps`).
@@ -324,8 +331,9 @@ fn omp_info(i: &AgentInputs<'_>, meta: Option<&BoardMeta>) -> OmpInfo {
         // bridge failed to clear, nor one of a turn the board already ended (a background wait
         // nothing woke from, `JobsWait`).
         progress: ctl.and_then(|c| c.progress.clone()).filter(|_| i.turn_started_at.is_some() || i.omp.is_some_and(|v| v.turn_active)),
-        // Filled by the state store from the restart worker (`crate::restart::fresh`).
+        // Filled by the state store from the restart worker (`crate::restart::fresh`, `follow`).
         fresh: None,
+        new_default: None,
         // Filled by the state store from the dev servers worker (`crate::devservers`).
         dev_servers: None,
     }
@@ -761,7 +769,8 @@ pub fn workspace_cwd(w: &WorkspaceInfo, ws_tabs: &[&TabInfo], panes: &[PaneInfo]
 // ───────────────────────────── notifications ─────────────────────────────
 
 pub fn needs_notification(agent: &Agent, at: Millis) -> Option<Notification> {
-    let n = agent.needs.as_ref()?;
+    // A suggested reply (§3.42) waits in Needs you quietly: its turn finished, and said so.
+    let n = agent.needs.as_ref().filter(|n| !n.request_id.as_deref().is_some_and(tf_proto::is_reply_request))?;
     // Notifications are plain text: omp's `inline code` marks (the cfg approval's setting path) go.
     let mut body = if n.question.is_empty() { n.title.clone() } else { clip(&n.question.replace('`', ""), 200) };
     if let Some(note) = crate::autoanswer::needs_note(agent, at) {
@@ -1084,6 +1093,72 @@ mod tests {
         assert_eq!(build_agent(&i).omp.unwrap().progress, Some(progress));
     }
 
+    fn request_trace(last_frame_at: Option<Millis>) -> tf_proto::RequestTrace {
+        tf_proto::RequestTrace {
+            provider: "anthropic".into(),
+            model: "claude-opus-5".into(),
+            host: Some("api.anthropic.com".into()),
+            started_at: 10_000,
+            retries: vec![],
+            response: last_frame_at.map(|_| tf_proto::RequestResponse { at: 11_000, status: 200, transport: tf_proto::RequestTransport::Http, request_id: None }),
+            first_frame_at: last_frame_at.map(|_| 11_100),
+            last_frame_at,
+            last_ping_at: None,
+            last_event: None,
+            frames: if last_frame_at.is_some() { 67 } else { 0 },
+            pings: 0,
+            chars: 0,
+            events_per_sec: None,
+            restarting: false,
+            line_after_ms: None,
+        }
+    }
+
+    /// The request in flight a bridge ≥ 2.11.0 reports reaches the board as it is, goes with it, and
+    /// says whether F5 has one to restart; an older bridge says F5 works and nothing of a request.
+    #[test]
+    fn the_request_in_flight_reaches_the_board() {
+        let mut a = herdr_agent(AgentStatus::Working);
+        a.agent = Some("omp".into());
+        let omp = |b: Option<&BridgeSession>| {
+            let mut i = inputs(&a);
+            i.bridge = b;
+            build_agent(&i).omp.unwrap()
+        };
+        let mut b = bridged(None);
+        b.caps.restart_request = true;
+        assert_eq!((omp(Some(&b)).request_restart, omp(Some(&b)).request), (Some(true), None), "bridge 2.10.0");
+        b.caps.request_trace = true;
+        assert_eq!((omp(Some(&b)).request_restart, omp(Some(&b)).request), (None, None), "bridge 2.11.0, none in flight");
+        let trace = request_trace(Some(90_000));
+        b.state.request = Some(trace.clone());
+        assert_eq!((omp(Some(&b)).request_restart, omp(Some(&b)).request), (Some(true), Some(trace)), "one in flight");
+        assert_eq!((omp(None).request_restart, omp(None).request), (None, None), "no bridge");
+    }
+
+    /// omp emits nothing while a provider streams thinking it does not show: the agent's last event is
+    /// the newer of what the replica heard and what the provider sent, so it never reads as quiet then.
+    #[test]
+    fn what_the_provider_sends_counts_as_the_agents_last_event() {
+        let mut a = herdr_agent(AgentStatus::Working);
+        a.agent = Some("omp".into());
+        let view = omp_view(tf_proto::model::LinkState::Live, false, false, false);
+        let mut b = bridged(None);
+        let last = |b: &BridgeSession| {
+            let mut i = inputs(&a);
+            i.omp = Some(&view);
+            i.bridge = Some(b);
+            build_agent(&i).live.last_event_at
+        };
+        assert_eq!(last(&b), Some(2_000), "the replica's alone");
+        b.state.request = Some(request_trace(None));
+        assert_eq!(last(&b), Some(2_000), "sent, nothing came yet");
+        b.state.request = Some(request_trace(Some(90_000)));
+        assert_eq!(last(&b), Some(90_000), "the provider streams");
+        b.state.request = Some(request_trace(Some(1_500)));
+        assert_eq!(last(&b), Some(2_000), "omp's own event is newer");
+    }
+
     #[test]
     fn needs_notification_has_three_actions() {
         let a = herdr_agent(AgentStatus::Blocked);
@@ -1139,6 +1214,7 @@ mod tests {
             secret: None,
         };
         OmpView {
+            undo: None,
             session_id: "s1".into(),
             pid: 7,
             link,

@@ -438,6 +438,11 @@ pub enum AppEvent {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         #[ts(optional)]
         alert: Option<bool>,
+        /// `true`: TeleFlock is in front of the user, so the OS got no notification and plays no
+        /// sound; the toast in the window is the alert.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        #[ts(optional)]
+        in_app: Option<bool>,
     },
     /// Notifications that no longer need attention, on every surface (in-app toast and list,
     /// OS notification). `resolved`: the needs-you request they asked about was handled

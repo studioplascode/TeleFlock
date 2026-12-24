@@ -425,7 +425,51 @@ describe("ScrollKeeper following the bottom", () => {
     expect(m.floorPx).toBe(m.rowsEnd());
   });
 
-  test("rows replaced under the view (the host's rows after the device's cached ones) leave room only until the list goes to the bottom", () => {
+  test("a row tall for one layout only, then cut to its last lines, leaves the view on the rows' end", () => {
+    for (const following of [true, false]) {
+      const m = new Model(rows(30), 600, Math.floor);
+      bottom(m);
+      const k = new ScrollKeeper(m, () => following);
+      k.keep();
+      // a call finished with 300 lines: its card lays out whole, then clipped, before anything is painted
+      m.resize("r28", 5500);
+      k.keep();
+      m.resize("r28", 230);
+      k.keep();
+      expect({ following, end: m.scrollTop + m.height <= m.rowsEnd() }).toEqual({ following, end: true });
+      if (following) expect(m.scrollTop + m.height).toBe(m.rowsEnd());
+      expect(m.floorPx).toBeLessThanOrEqual(m.rowsEnd());
+    }
+  });
+
+  test("room below the rows is never more than a quarter of the view: a tall card folding up takes the view along at once", () => {
+    const m = new Model([...rows(28), 640, 100], 600, Math.floor);
+    bottom(m);
+    const k = new ScrollKeeper(m, () => true);
+    k.keep();
+    // up to a quarter stays, nothing on screen moving
+    const top = m.scrollTop;
+    m.resize("r28", 490);
+    k.keep();
+    expect({ top: m.scrollTop, room: k.room() }).toEqual({ top, room: 150 });
+    m.resize("r28", 38);
+    k.keep();
+    expect(k.room()).toBe(0);
+    expect(m.scrollTop + m.height).toBe(m.rowsEnd());
+  });
+
+  test("a reader whose row folded up away from under them is not left with an empty view", () => {
+    const m = new Model([...rows(20), 3000], 600, Math.floor);
+    m.scrollTop = 4000;
+    const k = new ScrollKeeper(m, () => false);
+    k.keep();
+    m.resize("r20", 38);
+    k.keep();
+    expect(m.probes().length).toBeGreaterThan(0);
+    expect(m.scrollTop + m.height).toBe(m.rowsEnd());
+  });
+
+  test("rows replaced by much shorter ones under the view (the host's rows after the device's cached ones): it goes onto their end at once", () => {
     const m = new Model(rows(30), 600, Math.floor);
     bottom(m);
     const k = new ScrollKeeper(m, () => true);
@@ -433,10 +477,7 @@ describe("ScrollKeeper following the bottom", () => {
     // the last screenful comes back as other, shorter rows: none of the rows the keeper looked at is there
     m.rows.splice(24, 6, ...rows(6, 40).map((h, i) => ({ id: `new${i}`, h })));
     k.keep();
-    expect(k.room()).toBe(360);
-    k.scroll(() => {
-      m.scrollTop = m.max();
-    }, true);
+    expect(k.room()).toBe(0);
     expect(m.scrollTop + m.height).toBe(m.rowsEnd());
   });
 

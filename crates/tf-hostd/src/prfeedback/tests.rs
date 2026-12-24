@@ -800,12 +800,31 @@ pub(super) async fn delivery_lab() -> (
     tempfile::TempDir,
     std::path::PathBuf,
 ) {
+    let stopped = CancellationToken::new();
+    stopped.cancel();
+    delivery_lab_until(stopped).await
+}
+
+/// [`delivery_lab`] with hostd's copies of omp's sessions kept up until `stop`.
+#[cfg(unix)]
+async fn delivery_lab_until(
+    stop: CancellationToken,
+) -> (
+    Arc<Ctx>,
+    FakeExt,
+    Arc<Service>,
+    ClientHandle,
+    tempfile::TempDir,
+    std::path::PathBuf,
+) {
     let (bridge, bridge_dir) = handle();
     let td = tempfile::tempdir().unwrap();
     let persist = crate::state::persist::Persist::load(td.path().join("state.json"));
-    let stopped = CancellationToken::new();
-    stopped.cancel();
-    let omp = crate::omp::OmpHandle::start(0, persist.clone(), stopped, bridge.clone()).await;
+    let registry_dir = td.path().join("collab-hosts");
+    std::fs::create_dir_all(&registry_dir).unwrap();
+    let registry = tf_collab::Registry::with_dir(registry_dir).omp_bin("/nonexistent/omp");
+    let omp =
+        crate::omp::OmpHandle::start_with(0, persist.clone(), stop, bridge.clone(), registry).await;
     let state = StateHandle::new("lab", persist, omp.clone(), bridge.clone());
     let mut ext = FakeExt::connect(&bridge).await;
     ext.hello_caps(4001, ANA_SID, "2.9.0", Some(json!({ "live": 1 })))
@@ -1236,6 +1255,43 @@ fn auto_on(svc: &Service) {
             i.auto = true;
         }
     });
+}
+
+/// A Send joins the turn that runs: as a follow-up it would wait for the end of a turn whose agent
+/// may sit in a `wait` for exactly these comments. What auto-send hands over by itself waits.
+#[cfg(unix)]
+#[tokio::test(flavor = "multi_thread")]
+async fn a_send_joins_the_running_turn_and_auto_send_waits_for_its_end() {
+    let running = CancellationToken::new();
+    let _stop = running.clone().drop_guard();
+    let (ctx, mut ext, svc, app, _td, _dir) = delivery_lab_until(running).await;
+    ext.turn_runs(&ctx.omp, ANA_SID).await;
+    for (auto, delivery) in [(false, "auto"), (true, "followUp")] {
+        if auto {
+            auto_on(&svc);
+            svc.with(|d| {
+                d.admit(
+                    &key(42),
+                    vec![found("rc:2", "alice", true, NOW + 1)],
+                    me(),
+                    true,
+                    NOW + 1,
+                )
+            });
+        }
+        let sent = tokio::spawn({
+            let (ctx, svc, app) = (ctx.clone(), svc.clone(), app.clone());
+            async move { svc.deliver(&ctx, ANA, &[], auto, &app).await }
+        });
+        let req = ext.recv_req().await;
+        assert_eq!(
+            (req["op"].as_str(), req["params"]["delivery"].as_str()),
+            (Some("prompt"), Some(delivery)),
+            "{req}"
+        );
+        ext.ok(&req, json!({ "queued": true })).await;
+        sent.await.unwrap().unwrap();
+    }
 }
 
 #[cfg(unix)]

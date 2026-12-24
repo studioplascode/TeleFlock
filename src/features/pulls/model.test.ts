@@ -1,6 +1,36 @@
 import { describe, expect, test } from "bun:test";
-import type { PullRequest, PullSetSummary } from "@/core/gen";
-import { approvalWords, bodyText, checksByStage, ciOf, collectSets, conflictsInOrder, countWords, defaultInstructions, defaultMethod, forgeWords, mergeKind, mergeOffer, mergeWords, methodWords, moveInOrder, orderProblems, reviewMoved, setOfCall, sortChecks, verdictCounts } from "./model";
+import type { Agent, PullEntry, PullRequest, PullSet, PullSetSummary } from "@/core/gen";
+import {
+  approvalWords,
+  bodyText,
+  checksByStage,
+  ciOf,
+  collectSets,
+  conflictsInOrder,
+  countWords,
+  defaultInstructions,
+  defaultMethod,
+  endOf,
+  finishOf,
+  forgeWords,
+  landingWords,
+  mergeKind,
+  mergeOffer,
+  mergeWords,
+  methodWords,
+  moveInOrder,
+  nextWaiting,
+  openWords,
+  orderProblems,
+  reviewMoved,
+  setOfCall,
+  setState,
+  showsSent,
+  sortChecks,
+  verdictCounts,
+  waits,
+  withOpen,
+} from "./model";
 
 const pr = (over: Partial<PullRequest> = {}): PullRequest => ({
   number: 1,
@@ -40,6 +70,21 @@ const summary = (id: string, status: PullSetSummary["status"], updatedAt: number
   callId: `call-${id}`,
 });
 
+const set = (pulls: PullEntry[], over: Partial<PullSet> = {}): PullSet => ({
+  id: "ps1",
+  agentId: "ana",
+  agentName: "ana",
+  title: "t",
+  repo: "o/r",
+  pulls,
+  suggested: pulls.map((e) => e.number),
+  status: "review",
+  version: 1,
+  createdAt: 0,
+  updatedAt: 0,
+  ...over,
+});
+
 describe("sets across hosts", () => {
   test("the user's turn first, longest waiting first, then the rest newest first; hosts without the feature add nothing", () => {
     const host = (sets: PullSetSummary[] | undefined) => ({ state: { info: { pulls: sets ? { rev: 1, sets } : undefined } } }) as never;
@@ -47,11 +92,83 @@ describe("sets across hosts", () => {
     expect(collectSets(hosts, ["a", "b", "c"]).map((s) => `${s.hostId}:${s.id}`)).toEqual(["b:b-old", "a:a-new", "a:a-sent"]);
   });
 
+  test("a finished set waits for nobody, whatever status its host leaves it", () => {
+    const merged = { ...summary("merged", "dismissed", 90), finished: { at: 90, merged: 2 } };
+    const closed = { ...summary("closed", "sent", 95), finished: { at: 95, merged: 0 } };
+    const hosts = { h: { state: { info: { pulls: { rev: 1, sets: [merged, closed, summary("sent", "sent", 5), summary("mine", "review", 1), summary("next", "review", 2)] } } } } as never };
+    const sets = collectSets(hosts, ["h"]);
+    expect(sets.map((s) => s.id)).toEqual(["mine", "next", "closed", "merged", "sent"]);
+    expect(sets.map(setState)).toEqual(["review", "review", "closed", "merged", "sent"]);
+    expect(sets.filter(waits)).toHaveLength(2);
+    expect(nextWaiting(sets, "h", "mine")?.id).toBe("next");
+    expect(nextWaiting(sets.slice(2), "h", "sent")).toBeUndefined();
+  });
+
   test("a transcript row finds its set by call id, else the agent's newest set naming its pull requests", () => {
     const sets = [{ ...summary("x", "review", 1), hostId: "h" }, { ...summary("y", "sent", 5), hostId: "h", callId: undefined }];
-    expect(setOfCall(sets, "h", "ana", "call-x", [9])?.id).toBe("x");
-    expect(setOfCall(sets, "h", "ana", "other", [1, 2])?.id).toBe("y");
-    expect(setOfCall(sets, "h", "bob", "call-x", [1])).toBeUndefined();
+    const call = { hostId: "h", agentId: "ana", callId: "call-x", pulls: [9] };
+    expect(setOfCall(sets, call)?.id).toBe("x");
+    expect(setOfCall(sets, { ...call, callId: "other", pulls: [1, 2] })?.id).toBe("y");
+    expect(setOfCall(sets, { ...call, agentId: "bob" })).toBeUndefined();
+    expect(setOfCall(sets, { ...call, hostId: "g" })).toBeUndefined();
+  });
+
+  test("a transcript row's set follows its session to another card; under an older host the call and its pull requests name it", () => {
+    const sets = [{ ...summary("x", "review", 1), hostId: "h", agentId: "term_old", sessionId: "s1" }];
+    const call = { hostId: "h", agentId: "term_new", callId: "a later call", pulls: [1, 2] };
+    expect(setOfCall(sets, { ...call, sessionId: "s1" })?.id).toBe("x");
+    expect(setOfCall(sets, { ...call, sessionId: "s2" })).toBeUndefined();
+    const older = [{ ...sets[0]!, sessionId: undefined }];
+    expect(setOfCall(older, { ...call, sessionId: "s1", callId: "call-x" })?.id).toBe("x");
+    expect(setOfCall(older, { ...call, sessionId: "s1", callId: "call-x", pulls: [7] })).toBeUndefined();
+  });
+});
+
+describe("a set that is partly or all merged", () => {
+  const entries: PullEntry[] = [
+    { number: 1, dependsOn: [], verdict: "approved" },
+    { number: 2, dependsOn: [], verdict: "changes", state: "MERGED" },
+    { number: 3, dependsOn: [] },
+  ];
+  const at = (number: number, state: string, when = 0) => pr({ number, state, ...(state === "MERGED" ? { mergedAt: when } : state === "CLOSED" ? { closedAt: when } : {}) });
+
+  test("merged and closed ones leave the counts: as read now, else as the host last knew them", () => {
+    const view = { set: set(entries), pulls: [at(1, "OPEN"), at(3, "CLOSED")] };
+    expect(entries.map((e) => endOf(view, e))).toEqual([undefined, "merged", "closed"]);
+    expect(verdictCounts(view)).toEqual({ approved: 1, changes: 0, open: 0 });
+    expect(finishOf(view)).toBeUndefined();
+    expect(openWords(forgeWords(undefined), 3, 2)).toBe("1 of 3 pull requests open");
+    expect(openWords(forgeWords("gitlab"), 3, 0)).toBe("3 merge requests");
+  });
+
+  test("finished once all are, also from a host that doesn't say so; one that couldn't be read leaves it open", () => {
+    const pulls = [at(1, "MERGED", 50), at(2, "MERGED", 70), at(3, "CLOSED", 60)];
+    expect(finishOf({ set: set(entries), pulls })).toEqual({ at: 70, merged: 2 });
+    expect(finishOf({ set: set(entries), pulls: pulls.slice(0, 2) })).toBeUndefined();
+    expect(finishOf({ set: set(entries, { finished: { at: 5, merged: 0 } }), pulls: [] })).toEqual({ at: 5, merged: 0 });
+  });
+
+  test("ordering the open ones leaves the merged ones where they are", () => {
+    expect(withOpen([1, 2, 3, 4], [4, 1, 3])).toEqual([4, 2, 1, 3]);
+    expect(withOpen([1, 2], [])).toEqual([1, 2]);
+  });
+});
+
+describe("telling the agent", () => {
+  test("what was sent stands in for the form until the set changes", () => {
+    const sent = { at: 100, device: "Pixel", instructions: defaultInstructions(undefined), order: [1], text: "…" };
+    expect(showsSent(set([], { status: "sent", sent, updatedAt: 100 }))).toBe(true);
+    expect(showsSent(set([], { status: "sent", sent, updatedAt: 101 }))).toBe(false);
+    expect(showsSent(set([], { status: "review", sent, updatedAt: 90, version: 2 }))).toBe(false);
+  });
+
+  test("says what becomes of the message: the running turn, a new one, a resume; an older host's waits for the turn's end", () => {
+    const agent = (over: object) => ({ column: "ready", live: { streaming: false }, ...over }) as unknown as Agent;
+    expect(landingWords(agent({}), "0.10.1")).toBe("It starts a turn with it.");
+    expect(landingWords(agent({ column: "running" }), "0.10.1")).toBe("It lands in the current turn.");
+    expect(landingWords(agent({ live: { streaming: false, tool: { name: "wait" } } }), "0.10.1")).toBe("It lands in the current turn.");
+    expect(landingWords(agent({ column: "running" }), "0.10.0")).toBe("Queued: it reads it when this turn ends.");
+    expect(landingWords(agent({ parked: { at: 1 } }), "0.10.1")).toBe("It resumes with it.");
   });
 });
 
@@ -85,6 +202,15 @@ describe("one pull request", () => {
     expect(bodyText("<!-- Describe your change -->\r\n## Summary\r\nRetries.<!--\nmore\n-->\n")).toBe("## Summary\nRetries.");
   });
 
+  test("a description's HTML around pictures and paragraphs leaves what it holds", () => {
+    expect(bodyText('<p align="center">\n<img src="a.png">\n</p>\n\nAfter')).toBe('<img src="a.png">\n\n\n\n\nAfter');
+    expect(bodyText('<picture>\n<source media="(prefers-color-scheme: dark)" srcset="dark.png">\n<img alt="x" src="light.png">\n</picture>')).toBe('<img alt="x" src="light.png">');
+    expect(bodyText('<a target="_blank" href="https://x.dev/v"><picture><img src="a.png" width="200"></picture></a>')).toBe('[<img src="a.png" width="200">](https://x.dev/v)');
+    expect(bodyText("one<br>two\n| a<br/>b | c |")).toBe("one\\\ntwo\n| a b | c |");
+    // code is quoted, not layout; a tag of another name stays
+    for (const kept of ["`<p>` and `<br>`", "```html\n<p align=\"center\"><!-- x --></p>\n```", "<path> <pre>x</pre> a < b"]) expect(bodyText(kept)).toBe(kept);
+  });
+
   test("a review given at an older head moved", () => {
     expect(reviewMoved({ reviewedHead: "old" }, pr({ headOid: "new" }))).toBe(true);
     expect(reviewMoved({ reviewedHead: "a".repeat(40) }, pr())).toBe(false);
@@ -114,7 +240,7 @@ describe("the merge plan", () => {
   });
 
   test("verdicts counted; instructions start from the repository's settings", () => {
-    expect(verdictCounts({ pulls: [{ number: 1, dependsOn: [], verdict: "approved" }, { number: 2, dependsOn: [], verdict: "changes" }, { number: 3, dependsOn: [] }] })).toEqual({ approved: 1, changes: 1, open: 1 });
+    expect(verdictCounts({ set: set([{ number: 1, dependsOn: [], verdict: "approved" }, { number: 2, dependsOn: [], verdict: "changes" }, { number: 3, dependsOn: [] }]), pulls: [] })).toEqual({ approved: 1, changes: 1, open: 1 });
     const repo = { nameWithOwner: "o/r", methods: ["merge", "rebase"] as const, defaultMethod: "squash" as const, deleteBranchOnMerge: true };
     expect(defaultMethod({ ...repo, methods: [...repo.methods] })).toBe("merge");
     expect(defaultInstructions({ ...repo, methods: [...repo.methods] })).toEqual({ merge: true, fixConflicts: true, waitCi: true, deleteBranch: false, method: "merge" });

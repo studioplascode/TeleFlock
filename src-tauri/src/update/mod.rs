@@ -514,7 +514,7 @@ impl Updater {
             apply::in_front(
                 w.is_visible().unwrap_or(true),
                 w.is_minimized().unwrap_or(false),
-                w.is_focused().unwrap_or(true),
+                crate::front::focused(&w).unwrap_or(true),
             )
         });
         let c = crate::capture::usage(&self.app);

@@ -53,6 +53,7 @@ pub mod scope;
 pub mod suggest;
 pub mod term;
 pub mod tools;
+pub mod undo;
 pub mod upload;
 pub mod usage;
 pub mod vocabulary;

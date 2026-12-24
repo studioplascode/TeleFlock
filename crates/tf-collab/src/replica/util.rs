@@ -214,7 +214,7 @@ pub(crate) fn lang_of(path: &str) -> Option<String> {
 /// (`local://PLAN.md`, `artifact://3`, `agent://…`, `skill://…`) or what one resolves to, a file
 /// inside omp's session storage (`~/.omp/agent/sessions/<cwd>/<session>/local/…`, Windows:
 /// `%TEMP%/omp-local/…`). The Artifacts panel lists those; the changed-files list does not.
-pub(crate) fn is_session_internal(path: &str) -> bool {
+pub fn is_session_internal(path: &str) -> bool {
     let scheme = path.split_once("://").is_some_and(|(s, _)| !s.is_empty() && s.starts_with(|c: char| c.is_ascii_alphabetic()) && s.chars().all(|c| c.is_ascii_alphanumeric() || matches!(c, '+' | '-' | '.')));
     let slashed = path.replace('\\', "/");
     scheme || slashed.contains("/.omp/agent/sessions/") || slashed.contains("/omp-local/")

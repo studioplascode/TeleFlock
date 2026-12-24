@@ -265,6 +265,81 @@ fn parse_ps(text: &str) -> Vec<PsRow> {
         .collect()
 }
 
+/// A real shell on a terminal of its own, for the tests here and the janitor's.
+#[cfg(all(test, target_os = "linux"))]
+pub(super) mod fake {
+    use std::io::Read;
+    use std::os::fd::FromRawFd;
+
+    const PROMPT: &[u8] = b"ready> ";
+
+    /// `sh -i` as a session leader on a new pseudo-terminal, like a herdr pane's shell; killed on
+    /// drop.
+    pub struct Shell {
+        pub master: std::fs::File,
+        pub pid: u32,
+    }
+
+    impl Shell {
+        pub fn spawn() -> Shell {
+            // SAFETY: the child only makes async-signal-safe calls before it runs the shell.
+            unsafe {
+                let mut m = 0;
+                let mut s = 0;
+                assert_eq!(libc::openpty(&mut m, &mut s, std::ptr::null_mut(), std::ptr::null(), std::ptr::null()), 0);
+                let pid = libc::fork();
+                assert!(pid >= 0);
+                if pid == 0 {
+                    libc::setsid();
+                    libc::ioctl(s, libc::TIOCSCTTY, 0);
+                    for fd in 0..=2 {
+                        libc::dup2(s, fd);
+                    }
+                    libc::close(m);
+                    libc::close(s);
+                    let sh = c"/bin/sh";
+                    let args = [sh.as_ptr(), c"-i".as_ptr(), std::ptr::null()];
+                    let env = [c"PS1=ready> ".as_ptr(), c"PATH=/usr/bin:/bin".as_ptr(), std::ptr::null()];
+                    libc::execve(sh.as_ptr(), args.as_ptr(), env.as_ptr());
+                    libc::_exit(127);
+                }
+                libc::close(s);
+                Shell { master: std::fs::File::from_raw_fd(m), pid: pid as u32 }
+            }
+        }
+
+        /// One at its prompt whose terminal had its last input and output `secs` ago.
+        pub fn idle_for(secs: i64) -> Shell {
+            let mut shell = Shell::spawn();
+            let (mut out, mut buf) = (Vec::new(), [0; 256]);
+            while !out.ends_with(PROMPT) {
+                let n = shell.master.read(&mut buf).expect("the shell's prompt");
+                out.extend_from_slice(&buf[..n]);
+            }
+            shell.last_used(secs);
+            shell
+        }
+
+        /// Sets its terminal's times to `secs` ago.
+        pub fn last_used(&self, secs: i64) {
+            let at = libc::timespec { tv_sec: crate::util::now_ms() / 1000 - secs, tv_nsec: 0 };
+            let tty = std::ffi::CString::new(format!("/proc/{}/fd/0", self.pid)).unwrap();
+            // SAFETY: a NUL-terminated path and two times, as utimensat(2) reads them.
+            assert_eq!(unsafe { libc::utimensat(libc::AT_FDCWD, tty.as_ptr(), [at, at].as_ptr(), 0) }, 0);
+        }
+    }
+
+    impl Drop for Shell {
+        fn drop(&mut self) {
+            // SAFETY: a child of this process, not reaped before.
+            unsafe {
+                libc::kill(self.pid as i32, libc::SIGKILL);
+                libc::waitpid(self.pid as i32, std::ptr::null_mut(), 0);
+            }
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -326,10 +401,11 @@ mod tests {
     #[test]
     fn a_real_shell_on_a_terminal() {
         use std::io::Write;
-        use std::os::fd::FromRawFd;
         use std::time::{Duration, Instant};
 
-        let (mut master, child) = spawn_shell();
+        let mut shell = fake::Shell::spawn();
+        let child = shell.pid;
+        let master = &mut shell.master;
         let wait_for = |what: &dyn Fn(&Probe) -> bool| {
             let deadline = Instant::now() + Duration::from_secs(10);
             loop {
@@ -357,35 +433,5 @@ mod tests {
         assert_eq!(bg.at_prompt, Some(true));
         master.write_all(b"kill $!\n").unwrap();
         wait_for(&|p| p.at_prompt == Some(true) && p.jobs == Some(false));
-        unsafe {
-            libc::kill(child as i32, libc::SIGKILL);
-            libc::waitpid(child as i32, std::ptr::null_mut(), 0);
-        }
-
-        /// `sh -i` as a session leader on a new pseudo-terminal, like a herdr pane's shell.
-        fn spawn_shell() -> (std::fs::File, u32) {
-            unsafe {
-                let mut m = 0;
-                let mut s = 0;
-                assert_eq!(libc::openpty(&mut m, &mut s, std::ptr::null_mut(), std::ptr::null(), std::ptr::null()), 0);
-                let pid = libc::fork();
-                assert!(pid >= 0);
-                if pid == 0 {
-                    libc::setsid();
-                    libc::ioctl(s, libc::TIOCSCTTY, 0);
-                    for fd in 0..=2 {
-                        libc::dup2(s, fd);
-                    }
-                    libc::close(m);
-                    libc::close(s);
-                    let sh = c"/bin/sh";
-                    let args = [sh.as_ptr(), c"-i".as_ptr(), std::ptr::null()];
-                    libc::execv(sh.as_ptr(), args.as_ptr());
-                    libc::_exit(127);
-                }
-                libc::close(s);
-                (std::fs::File::from_raw_fd(m), pid as u32)
-            }
-        }
     }
 }

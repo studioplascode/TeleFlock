@@ -5,6 +5,7 @@ import type { CompactionItem, ImageRef, ModeItem, NoticeItem, ThinkingItem, Tool
 import { cn, Elapsed, formatCompact, formatElapsed, formatUsd, Lightbox, LightboxTrigger, LogoMark, Shimmer, Tooltip, useNow } from "@/design";
 import { useHerdrFreeze } from "@/features/hosts/HerdrControls";
 import { SessionCtx } from "../context";
+import { UndoMessage } from "../takeback/UndoMessage";
 import { IrcBubble, IrcSelfCtx } from "../irc/IrcBubble";
 import { Markdown } from "../markdown/Markdown";
 import { useCopy } from "../markdown/CodeBlock";
@@ -158,7 +159,9 @@ function UserRow({ item, own }: { item: UserItem; own: boolean }) {
   const answer = inSubagent ? undefined : answerOf(item);
   if (item.synthetic) {
     return (
-      <div className="flex justify-end">
+      <div className="group/msg flex items-center justify-end gap-2">
+        {/* a skill the user ran is their message too */}
+        {own && <UndoMessage id={item.id} at={item.at} />}
         <SyntheticTurn item={item} />
       </div>
     );
@@ -167,6 +170,7 @@ function UserRow({ item, own }: { item: UserItem; own: boolean }) {
     <div className="group/msg flex flex-col items-end gap-1 pt-2 max-md:gap-0.5 max-md:pt-0.5">
       <div data-find-skip className="flex items-center gap-2 pr-1 text-[11px] font-bold text-mute-2">
         {own && !answer && <MakeRuleButton text={item.text} />}
+        {own && <UndoMessage id={item.id} at={item.at} />}
         {item.steering && (
           <span className="flex items-center gap-1 rounded-full bg-accent/14 px-2 py-0.5 text-[10px] tracking-wider text-accent-hi uppercase" title="Sent while the agent was working">
             <CornerDownRight className="size-3" />

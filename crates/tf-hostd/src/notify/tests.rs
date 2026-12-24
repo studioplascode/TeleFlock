@@ -289,6 +289,24 @@ async fn a_pushed_question_is_taken_back_once_answered_even_after_a_newer_note()
     assert!(taken(&lab).is_empty(), "once; the finished note never escalates");
 }
 
+/// A message was taken back: what its turn reported is read on every device, older news and other
+/// agents' stay.
+#[tokio::test(start_paused = true)]
+async fn news_of_work_taken_back_is_read_everywhere() {
+    let lab = lab(policy(0, EscalateTo::Phones)).await;
+    let phone = client("c1", "Pixel", true);
+    lab.n.client_attached("lab", &phone);
+    let news = |id: &str, agent: &str, at| Notification { agent_id: agent.into(), at, ..note(id, NotifyKind::Finished) };
+    for n in [news("before", "ana", 1_000), news("since", "ana", 2_000), news("other", "ben", 2_000)] {
+        lab.n.post(&lab.state, "lab", &[phone.clone()], n, None);
+    }
+    settle().await;
+    drain(&phone);
+    lab.n.read_since("lab", "ana", 1_500, "Desk");
+    let read: Vec<_> = drain(&phone).into_iter().filter_map(|m| if let ServerMsg::NotifyDone { ids, by } = m { Some((ids, by)) } else { None }).collect();
+    assert_eq!(read, [(vec!["since".to_string()], Some("Desk".to_string()))]);
+}
+
 #[tokio::test(start_paused = true)]
 async fn bursts_then_one_summary_per_twenty_seconds() {
     let lab = lab(policy(0, EscalateTo::Phones)).await;

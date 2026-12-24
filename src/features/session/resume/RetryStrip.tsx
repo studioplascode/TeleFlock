@@ -1,11 +1,12 @@
 import { Activity, Hourglass, RotateCw } from "lucide-react";
 import { useEffect, useState } from "react";
-import { useAgent } from "@/core";
-import type { RetryWait } from "@/core/gen";
+import { useAgent, useCore } from "@/core";
+import type { RequestTrace, RetryWait } from "@/core/gen";
 import { Button, cn, Kbd, Tooltip, useNow } from "@/design";
 import { retryOf } from "@/features/board/retry";
 import { ACTIONS } from "@/features/shell/vocab";
 import { retryTurn, useResumePending } from "./actions";
+import { Hint, HintLines } from "./Hint";
 import { retryDetail, retryText, STALL_AFTER_MS, stallDetail, stalledSince, stallText } from "./words";
 
 const STRIP = "flex min-w-0 items-center gap-x-2 rounded-md bg-warn/10 px-2.5 py-1.5 text-xs text-warn shadow-[inset_0_0_0_1px_color-mix(in_srgb,var(--color-warn)_25%,transparent)]";
@@ -13,15 +14,18 @@ const STRIP = "flex min-w-0 items-center gap-x-2 rounded-md bg-warn/10 px-2.5 py
 /**
  * Under the session header, desktop and phone: omp's wait to retry a provider error (`OmpInfo.retry`), "Rate limit ·
  * retrying in 4:54 (1/10)" with a live countdown, nothing to do (the auto-resume strip takes over once omp gave up);
- * else a provider request that sent nothing for `STALL_AFTER_MS`, "No data from the provider for 0:45", with Restart
- * request: omp's F5 mid-request, as its connection line offers it (`OmpInfo.requestRestart`).
+ * else a provider request that sent nothing for `STALL_AFTER_MS`, "No data from Claude for 45s · last ping 3s ago"
+ * (omp's trace of it, `OmpInfo.request`; an older bridge: "No data from the provider for 45s"), with Restart request:
+ * omp's F5 mid-request, as its connection line offers it (`OmpInfo.requestRestart`). Not while the host is out of reach:
+ * nothing it says since would arrive.
  */
 export function RetryStrip({ agentKey, mobile = false }: { agentKey: string; mobile?: boolean }) {
   const agent = useAgent(agentKey);
+  const online = useCore((s) => s.status[agent?.hostId ?? ""]?.phase === "online");
   const wait = retryOf(agent);
-  const since = useStalled(stalledSince(agent));
+  const since = useStalled(online ? stalledSince(agent) : undefined);
   if (wait) return <Strip wait={wait} mobile={mobile} />;
-  return since !== undefined ? <StallStrip agentKey={agentKey} since={since} mobile={mobile} /> : null;
+  return since !== undefined ? <StallStrip agentKey={agentKey} since={since} request={agent?.omp?.request} mobile={mobile} /> : null;
 }
 
 /** `since` once `STALL_AFTER_MS` passed it: one timer at the threshold, so the pane re-renders when it flips, not every second. */
@@ -36,25 +40,21 @@ function useStalled(since: number | undefined): number | undefined {
   return due !== null && passed === due ? since : undefined;
 }
 
-function StallStrip({ agentKey, since, mobile }: { agentKey: string; since: number; mobile: boolean }) {
-  const silent = useNow(1000) - since;
+function StallStrip({ agentKey, since, request, mobile }: { agentKey: string; since: number; request?: RequestTrace; mobile: boolean }) {
+  const now = useNow(1000);
+  const silent = now - since;
   const pending = useResumePending(agentKey);
+  const { text, ping } = stallText(silent, request, now);
   return (
     <div role="status" data-testid="stall-strip" className={cn(STRIP, mobile && "mx-2 mb-1.5 shrink-0")}>
-      <Tooltip
-        content={
-          <span className="flex flex-col gap-0.5">
-            {stallDetail(silent).map((line, i) => (
-              <span key={i}>{line}</span>
-            ))}
-          </span>
-        }
-      >
-        <span tabIndex={0} className="focus-ring flex min-w-0 flex-1 items-center gap-1.5 rounded-xs font-bold">
-          <Activity className="size-3.5 shrink-0" aria-hidden />
-          <span className="min-w-0 truncate tabular">{stallText(silent)}</span>
+      <Hint content={<HintLines lines={stallDetail(silent, request, now)} />} className="flex flex-1 items-center gap-1.5 font-bold">
+        <Activity className="size-3.5 shrink-0" aria-hidden />
+        {/* Beside its button a phone has room for the silence alone: the ping goes under it. */}
+        <span className={cn("flex min-w-0 tabular", mobile ? "flex-col leading-4" : "gap-1.5")}>
+          <span className={mobile ? "line-clamp-2" : "truncate"}>{text}</span>
+          {ping && <span className="shrink-0 font-semibold opacity-80">{mobile ? ping : `· ${ping}`}</span>}
         </span>
-      </Tooltip>
+      </Hint>
       <Button
         size="sm"
         variant="secondary"

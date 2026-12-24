@@ -164,7 +164,7 @@ export function SettingsView() {
           description={
             info?.capabilities.notifications === false
               ? "No system notifications on this platform yet: what needs you shows in the inbox and the tray badge."
-              : "When TeleFlock should tap you on the shoulder."
+              : "When TeleFlock should tap you on the shoulder. While you're working in it, alerts show inside TeleFlock and the system stays quiet."
           }
         >
           <Row label="Needs you" description="Questions, approvals and plan reviews.">

@@ -25,6 +25,7 @@ import {
   Sparkles,
   Square,
   SquareTerminal,
+  Undo2,
   Zap,
 } from "lucide-react";
 import { motion } from "motion/react";
@@ -71,6 +72,7 @@ import { paneDetail, paneName } from "@/features/terminal/panes";
 import { openWhatsNew } from "@/features/updates/releaseNotes";
 import { retryTurn } from "@/features/session/resume/actions";
 import { f5Offer } from "@/features/session/resume/words";
+import { lastMessageOffer, undoLastMessage } from "@/features/session/takeback/actions";
 import { rankItem } from "./fuzzy";
 import { type PaletteCommand, useContributed, useRecents } from "./registry";
 import { hostCall, type PalettePage, sessionCommands } from "./sessionCommands";
@@ -130,6 +132,9 @@ function useEntries(): Entry[] {
     if (f5) {
       const def = f5 === "resume" ? ACTIONS.resumeTurn : ACTIONS.restartRequest;
       entries.push({ id: "session:resume", title: `${def.label} ${name}`, group: "This session", keywords: ["resume", "retry", "f5", "restart", "stalled", name], icon: <RotateCw />, shortcut: def.shortcut, hint: def.description, run: () => retryTurn(ctxAgent.key) });
+    }
+    if (lastMessageOffer(ctxAgent)) {
+      entries.push({ id: "session:undo-message", title: ACTIONS.undoMessage.label, group: "This session", keywords: ["undo", "message", "take back", "remove", "delete", "unsend", name], icon: <Undo2 />, hint: ACTIONS.undoMessage.description, run: () => undoLastMessage(ctxAgent.key) });
     }
     const muted = (settings.mutedAgents ?? []).includes(ctxAgent.key);
     const muteDef = muted ? ACTIONS.unmute : ACTIONS.mute;

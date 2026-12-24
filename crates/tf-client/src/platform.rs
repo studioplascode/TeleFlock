@@ -83,6 +83,14 @@ pub trait Platform: Send + Sync + 'static {
     fn system_presence(&self) -> SystemPresence {
         SystemPresence::default()
     }
+    /// Whether the app is what the user works in right now, answered at once, without waiting for
+    /// the UI thread (Windows: the foreground window is one of ours; Android: the app is on
+    /// screen). `None`: this system can't be asked that way, and what the page reports
+    /// (`app.presence`) stands alone (the default). The engine asks before it posts a
+    /// notification: in front, the toast in the window tells the user instead.
+    fn in_front(&self) -> Option<bool> {
+        None
+    }
     /// This device's power source for the animation level that follows it (architecture §6.3):
     /// battery present, on battery, battery saver (Windows `GetSystemPowerStatus`, macOS IOKit
     /// power sources and Low Power Mode, Linux UPower or `/sys/class/power_supply`). `None`: this

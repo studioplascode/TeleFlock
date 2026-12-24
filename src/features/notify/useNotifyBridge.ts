@@ -1,11 +1,11 @@
 import { createElement, Fragment, type ReactNode, useEffect, useRef } from "react";
-import { dismissToast, toast, useIsMobile } from "@/design";
+import { dismissToast, isAndroid, toast, useIsMobile } from "@/design";
 import { agentKey, core, getRoute, isMuted, markAgentNotificationsRead, navigate, onAgentMoved, onAgentsPruned, onAppEvent, parseAgentKey, type PrunedGone, useHosts, useRoute, useSettings, useUi } from "@/core";
 import { pruneAgents } from "@/features/dispatch/store";
 import { HostName } from "@/features/hosts/HostBadge";
 import { haptic } from "@/features/shell/haptics";
 import { useLastTerminal } from "@/features/terminal/lastTerminal";
-import { inQuietHours, playChime } from "./chime";
+import { chimes, playChime } from "./chime";
 import { KIND_STATUS, runAnswer } from "./NotificationCenter";
 import { openHostPage, openNotification, openPresented } from "./openNotification";
 
@@ -60,7 +60,8 @@ function followMoved(from: string, to: string): void {
 /**
  * Bridges core events into the UI (mount once):
  * - `notify` → an in-app toast (needs-you toasts offer the first answer inline), a haptic and,
- *   where the OS doesn't play one, a chime; muted agents get none of these (the bell still lists
+ *   where the OS doesn't play one, a chime (while TeleFlock is in front of you the OS gets no
+ *   notification at all, `inApp`); muted agents get none of these (the bell still lists
  *   them). A newer notification of the same agent replaces its toast. On phones, needs-you toasts
  *   stay quiet while a session is open (its "Next waiting" chip shows them).
  *   A notification the host routed to another device in use (`alert: false`) is only listed: no
@@ -150,9 +151,7 @@ export function useNotifyBridge(): void {
         if (isMuted(key)) return;
         if (n.kind === "needs") haptic("warning");
         else if (n.kind === "finished" || n.kind === "presented") haptic("success");
-        const s = useSettings.getState();
-        // Inside Tauri the OS notification plays the system sound; elsewhere TeleFlock chimes itself.
-        if (core.backend !== "tauri" && s.notifySound && !inQuietHours(s)) playChime(n.kind);
+        if (chimes({ native: core.backend === "tauri", phone: isAndroid, inApp: e.inApp }, useSettings.getState())) playChime(n.kind);
         // Already looking at this agent: its session shows the ask or result in place, and a banner
         // would only cover the header. A document it presented stays unread until it is opened.
         const route = getRoute();

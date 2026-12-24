@@ -2,10 +2,9 @@ import { useVirtualizer } from "@tanstack/react-virtual";
 import { ArrowDown, ArrowUp, ChevronDown, ChevronUp } from "lucide-react";
 import { AnimatePresence, motion } from "motion/react";
 import { type KeyboardEvent, type ReactNode, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, type WheelEvent } from "react";
-import { getSessionItem, getTranscript, loadOlder, useAgent, useCore, useSession, useSessionItem } from "@/core";
+import { getSessionItem, getTranscript, loadOlder, useAgent, useCore, useSession } from "@/core";
 import type { TranscriptItem } from "@/core/gen";
-import { cn, Elapsed, IconButton, Shimmer, Skeleton, Spinner, spring, StatusOrb, Tooltip, useIdleReady } from "@/design";
-import { useHerdrDown } from "@/features/hosts/HerdrControls";
+import { cn, IconButton, Shimmer, Skeleton, Spinner, spring, StatusOrb, Tooltip, useIdleReady } from "@/design";
 import { quietCards } from "@/features/mcp/fix";
 import { ACTIONS } from "@/features/shell/vocab";
 import { inSessionScope } from "../context";
@@ -21,6 +20,7 @@ import { lastMessage, type MessageKind, messageKind, nearestMessage, type Readin
 import { LimitRunRow } from "./LimitRunRow";
 import { foldLimitRuns, limitSignature } from "./limitRuns";
 import { Row } from "./rows";
+import { WorkingFooter } from "./WorkingFooter";
 
 const STICK_PX = 56;
 const LOAD_OLDER_PX = 480;
@@ -38,6 +38,13 @@ const GLIDE_MAX_PX = 900;
  * glide takes the view up onto the rows' end.
  */
 const SETTLE_MS = 300;
+/**
+ * Room from `ROOM_HELD_PX` on (a thought that folded up, a card that lost its body) goes this long after
+ * it came at the latest, however busy the list is: nothing filled it. Less comes and goes with the lines
+ * of live cards. (More than the keeper's `ROOM_MAX` never stays at all.)
+ */
+const ROOM_HOLD_MS = 800;
+const ROOM_HELD_PX = 40;
 /** Room below the rows from this on is a row's shrink, not the floor's rounding to whole pixels. */
 const ROOM_PX = 2;
 /** Where a jump to a row's start lands its top: under the faded top edge. */
@@ -306,6 +313,8 @@ export function TranscriptLog({
   // When the list last changed (rows in, out or resized, the footer or the view resized), the timer that
   // glides out of room below the rows once it has held still since, and whether the glide is doing that.
   const changedAt = useRef(0);
+  // Since when there has been room of `ROOM_HELD_PX` or more below the rows (0: none).
+  const roomAt = useRef(0);
   const settleTimer = useRef(0);
   const settling = useRef(false);
   const settled = useIdleReady(400);
@@ -464,10 +473,14 @@ export function TranscriptLog({
       const el = scrollRef.current;
       if (!el || !stick.current) return;
       // Opening (rows still measuring in), at once: the view lands on the rows' end, as the glide snaps then.
-      const room = settledRef.current && performance.now() - changedAt.current < SETTLE_MS ? 0 : (keeper.current?.room() ?? 0);
+      const due = !settledRef.current || settling.current || performance.now() >= dueAt();
+      const room = due ? (keeper.current?.room() ?? 0) : 0;
       settling.current = room >= (settling.current ? 1 : ROOM_PX);
       const gap = settling.current ? -room : el.scrollHeight - el.clientHeight - el.scrollTop;
-      if (Math.abs(gap) <= 0.5) return;
+      if (Math.abs(gap) <= 0.5) {
+        if (due) roomAt.current = 0;
+        return;
+      }
       if (Math.abs(gap) > GLIDE_MAX_PX || !settledRef.current || document.documentElement.dataset.motion === "reduced") {
         settling.current = false;
         toBottom();
@@ -481,14 +494,18 @@ export function TranscriptLog({
     glideRaf.current = requestAnimationFrame(step);
   };
 
-  // The list changed: room below the rows waits until it has held still for SETTLE_MS, then the glide
-  // takes the view out of it (`glide`).
+  // The list changed: room below the rows waits until it has held still for SETTLE_MS, or for
+  // ROOM_HOLD_MS while it doesn't, then the glide takes the view out of it (`glide`).
   const changed = () => {
-    changedAt.current = performance.now();
+    const now = performance.now();
+    changedAt.current = now;
+    const room = stick.current ? (keeper.current?.room() ?? 0) : 0;
+    roomAt.current = room < ROOM_HELD_PX ? 0 : roomAt.current || now;
     if (!settleTimer.current) settleTimer.current = window.setTimeout(heldStill, SETTLE_MS);
   };
+  const dueAt = () => Math.min(changedAt.current + SETTLE_MS, roomAt.current ? roomAt.current + ROOM_HOLD_MS : Number.POSITIVE_INFINITY);
   const heldStill = () => {
-    const left = changedAt.current + SETTLE_MS - performance.now();
+    const left = dueAt() - performance.now();
     settleTimer.current = left > 0 ? window.setTimeout(heldStill, left) : 0;
     if (left <= 0 && stick.current) glide();
   };
@@ -1003,44 +1020,6 @@ function JumpLabel({ agentKey, unseen }: { agentKey: string; unseen: number }) {
       {live && <StatusOrb status="running" activity="busy" size={7} label={null} />}
       {unseen > 0 ? `${unseen} new` : live ? "Streaming" : "Jump to latest"}
     </>
-  );
-}
-
-/** "Waiting on the model" heartbeat under the last row while a turn runs without visible output. */
-function WorkingFooter({ agentKey, lastId }: { agentKey: string; lastId: string | undefined }) {
-  const agent = useAgent(agentKey);
-  const last = useSessionItem(agentKey, lastId ?? "");
-  // herdr is down: nothing runs, whatever the cached column says
-  const herdrDown = useHerdrDown(agent?.hostId ?? "") !== undefined;
-  const running = agent?.column === "running" && !herdrDown;
-  const lastLive =
-    last != null &&
-    ((last.kind === "assistant" && last.streaming) || (last.kind === "thinking" && last.streaming) || (last.kind === "tool" && (last.status === "running" || last.status === "pending")));
-  const show = running && !lastLive;
-  const since = agent?.omp?.turnStartedAt ?? agent?.stateSince ?? Date.now();
-  // Its room stays while the agent runs, the heartbeat fading in and out of it: a footer that came and
-  // went with every streamed reply and tool call moved the whole transcript under the reader.
-  if (!running) return null;
-  return (
-    <div className="h-8 pt-3 pl-[var(--tf-gutter,38px)]" aria-live="polite">
-      <AnimatePresence>
-        {show && (
-          <motion.div
-            initial={{ opacity: 0, y: 6 }}
-            animate={{ opacity: 1, y: 0 }}
-            exit={{ opacity: 0 }}
-            className="flex h-5 min-w-0 items-center gap-2.5 overflow-hidden text-xs leading-5 font-semibold whitespace-nowrap text-mute"
-          >
-            <span data-status="running" className="relative grid size-5 shrink-0 place-items-center">
-              <span className="tf-loop absolute inset-0 animate-breathe rounded-full bg-accent/25 [--tf-breath:2.8s]" />
-              <StatusOrb status="running" activity="calm" size={8} label={null} />
-            </span>
-            <Shimmer className="min-w-0 truncate">{agent?.live.thinking ? "Thinking" : agent?.live.line ? agent.live.line : "Working"}…</Shimmer>
-            <Elapsed since={since} className="shrink-0 text-mute-2 tabular" />
-          </motion.div>
-        )}
-      </AnimatePresence>
-    </div>
   );
 }
 

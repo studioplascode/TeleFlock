@@ -1,13 +1,15 @@
-import { Check, ExternalLink, FileDiff, GitBranch, ListChecks, MessageSquareWarning, ScrollText, Undo2 } from "lucide-react";
-import type { ReactNode } from "react";
+import { Check, ExternalLink, FileDiff, GitBranch, GitMerge, ListChecks, MessageSquarePlus, MessageSquareWarning, ScrollText, Undo2 } from "lucide-react";
+import { type ReactNode, useCallback, useMemo, useState } from "react";
 import { openLink } from "@/core";
 import type { Forge, PullRepo, PullRequest } from "@/core/gen";
-import { Badge, Button, Chip, CountBadge, StatusOrb, Tabs, TabsContent, TabsList, TabsTrigger, Textarea, cn, formatAge, useNow } from "@/design";
+import { Badge, Button, Chip, CountBadge, IconButton, StatusOrb, Tabs, TabsContent, TabsList, TabsTrigger, Textarea, cn, formatAge, useNow } from "@/design";
 import { Markdown } from "@/features/session/markdown/Markdown";
+import type { ImageNode } from "@/features/session/markdown/parse";
 import { MergeMenu } from "./MergeMenu";
 import { approvalWords, bodyText, CI_STATUS, ciOf, ciWords, forgeWords, mergeKind, MERGE_STATUS, mergeWords, reviewMoved } from "./model";
 import { PullChanges } from "./PullChanges";
 import { PullChecks } from "./PullChecks";
+import { PullPicture } from "./PullPicture";
 import type { SetReview } from "./useSetReview";
 
 export type PullTab = "description" | "changes" | "checks";
@@ -56,12 +58,19 @@ export function ForgeLimits({ repo }: { repo?: PullRepo }) {
   );
 }
 
-/** The user's verdict on one pull request, and the note that goes to the agent with it. */
+/**
+ * The user's verdict on one open pull request, and the note that goes to the agent with it.
+ * `compact` (phones, where it stands over the page): the note opens with "Request changes", or with
+ * its button.
+ */
 export function VerdictBar({ pr, review, compact, forge }: { pr: PullRequest; review: SetReview; compact?: boolean; forge?: Forge }) {
   const entry = review.entry(pr.number);
   const verdict = entry?.verdict;
   const moved = !!entry && reviewMoved(entry, pr);
-  const done = pr.state !== "OPEN";
+  const note = review.note(pr.number);
+  const [noting, setNoting] = useState(false);
+  const noteOpen = !compact || noting || verdict === "changes" || note !== "";
+  const wide = compact ? "flex-auto" : undefined;
   return (
     <div className="flex flex-col gap-2">
       <div className="flex flex-wrap items-center gap-2">
@@ -70,8 +79,8 @@ export function VerdictBar({ pr, review, compact, forge }: { pr: PullRequest; re
           variant={verdict === "approved" ? "primary" : "secondary"}
           icon={<Check />}
           aria-pressed={verdict === "approved"}
-          disabled={done}
           onClick={() => review.setVerdict(pr.number, verdict === "approved" ? undefined : "approved", pr.headOid)}
+          className={wide}
         >
           {verdict === "approved" ? "Approved" : "Approve"}
         </Button>
@@ -80,8 +89,8 @@ export function VerdictBar({ pr, review, compact, forge }: { pr: PullRequest; re
           variant={verdict === "changes" ? "sunset" : "secondary"}
           icon={<MessageSquareWarning />}
           aria-pressed={verdict === "changes"}
-          disabled={done}
           onClick={() => review.setVerdict(pr.number, verdict === "changes" ? undefined : "changes", pr.headOid)}
+          className={wide}
         >
           {verdict === "changes" ? "Changes requested" : "Request changes"}
         </Button>
@@ -90,15 +99,27 @@ export function VerdictBar({ pr, review, compact, forge }: { pr: PullRequest; re
             Clear
           </Button>
         )}
+        {!noteOpen && (
+          <IconButton label="Add a note for the agent" size="sm" onClick={() => setNoting(true)}>
+            <MessageSquarePlus />
+          </IconButton>
+        )}
         {moved && <span className="text-2xs font-semibold text-sun-1">It changed since you reviewed it ({entry?.reviewedHead?.slice(0, 7)} → {pr.headOid.slice(0, 7)})</span>}
       </div>
-      <Textarea
-        value={review.note(pr.number)}
-        onChange={(e) => review.setNote(pr.number, e.target.value)}
-        placeholder={verdict === "changes" ? "What should change? The agent gets this with your review." : "A note for the agent (optional)"}
-        maxHeight={compact ? 120 : 180}
-        aria-label={`Note on ${forgeWords(forge).sigil}${pr.number}`}
-      />
+      {noteOpen && (
+        <Textarea
+          value={note}
+          onChange={(e) => {
+            // Emptied, it stays open while it is being written.
+            setNoting(true);
+            review.setNote(pr.number, e.target.value);
+          }}
+          placeholder={verdict === "changes" ? "What should change? The agent gets this with your review." : "A note for the agent (optional)"}
+          maxHeight={compact ? 120 : 180}
+          autoFocus={noting}
+          aria-label={`Note on ${forgeWords(forge).sigil}${pr.number}`}
+        />
+      )}
     </div>
   );
 }
@@ -112,9 +133,10 @@ function Meta({ icon, children, title }: { icon: ReactNode; children: ReactNode;
   );
 }
 
-/** Base ← head, author, size, age. */
+/** Base ← head, author, size, age (once merged or closed: when, and by whom). */
 export function PullMeta({ pr }: { pr: PullRequest }) {
   const now = useNow(60_000);
+  const by = pr.mergedBy ? ` by ${pr.mergedBy}` : "";
   return (
     <span className="flex min-w-0 flex-wrap items-center gap-x-3 gap-y-1">
       <Meta icon={<GitBranch />} title={`${pr.headRef} into ${pr.baseRef}`}>
@@ -128,7 +150,13 @@ export function PullMeta({ pr }: { pr: PullRequest }) {
         </span>
       </Meta>
       {pr.author && <Meta icon={<span className="font-bold">@</span>}>{pr.author}</Meta>}
-      {pr.updatedAt && <Meta icon={<ScrollText />}>updated {formatAge(now - pr.updatedAt)}</Meta>}
+      {pr.mergedAt ? (
+        <Meta icon={<GitMerge />}>{`merged ${formatAge(now - pr.mergedAt)}${by}`}</Meta>
+      ) : pr.closedAt ? (
+        <Meta icon={<ScrollText />}>closed {formatAge(now - pr.closedAt)}</Meta>
+      ) : (
+        pr.updatedAt && <Meta icon={<ScrollText />}>updated {formatAge(now - pr.updatedAt)}</Meta>
+      )}
       <span className="font-mono text-2xs text-mute-2" title={pr.headOid}>
         {pr.headOid.slice(0, 7)}
       </span>
@@ -137,9 +165,9 @@ export function PullMeta({ pr }: { pr: PullRequest }) {
 }
 
 /**
- * One pull request of a set: what it is (facts, base ← head, size), the user's verdict and note,
- * merging it yourself, then its description (TeleFlock's Markdown), its changes (Review's diff
- * viewer) and its checks with links to their logs.
+ * One pull request of a set: what it is (facts, base ← head, size), the user's verdict and note and
+ * merging it yourself (while it is open), then its description (TeleFlock's Markdown, with its
+ * pictures), its changes (Review's diff viewer) and its checks with links to their logs.
  */
 export function PullDetail({
   hostId,
@@ -164,7 +192,10 @@ export function PullDetail({
   mobile: boolean;
   onChanged: () => void;
 }) {
-  const body = bodyText(pr.body);
+  const body = useMemo(() => bodyText(pr.body), [pr.body]);
+  const { number, url } = pr;
+  const picture = useCallback((image: ImageNode) => <PullPicture hostId={hostId} setId={setId} pr={{ number, url }} image={image} />, [hostId, setId, number, url]);
+  const open = pr.state === "OPEN";
   const failing = pr.checks.filter((c) => c.bucket === "fail" || c.bucket === "cancel").length;
   const w = forgeWords(forge);
   const approvedBy = forge === "gitlab" ? (pr.approvals?.by ?? []) : [];
@@ -183,14 +214,14 @@ export function PullDetail({
             <Button size="sm" variant="ghost" icon={<ExternalLink />} onClick={() => openLink(pr.url)}>
               {w.site}
             </Button>
-            <MergeMenu hostId={hostId} setId={setId} pr={pr} repo={repo} forge={forge} onDone={onChanged} />
+            {open && <MergeMenu hostId={hostId} setId={setId} pr={pr} repo={repo} forge={forge} onDone={onChanged} />}
           </div>
           <PullFacts pr={pr} forge={forge} />
           <PullMeta pr={pr} />
           <ForgeLimits repo={repo} />
         </header>
       )}
-      {!mobile && <VerdictBar pr={pr} review={review} forge={forge} />}
+      {!mobile && open && <VerdictBar pr={pr} review={review} forge={forge} />}
       <Tabs value={tab} defaultValue="description" onValueChange={(v) => onTab(v as PullTab)} className="flex min-h-0 flex-1 flex-col">
         <TabsList aria-label={`${w.sigil}${pr.number}`}>
           <TabsTrigger value="description">Description</TabsTrigger>
@@ -204,12 +235,14 @@ export function PullDetail({
         <TabsContent value="description" className="min-h-0 flex-1 overflow-y-auto overscroll-contain pt-3">
           {mobile && (
             <div className="mb-3 flex flex-col gap-2">
+              {/* The header has room for its start. */}
+              <h2 className="font-display text-lg leading-tight font-bold text-ink [overflow-wrap:anywhere]">{pr.title}</h2>
               <PullFacts pr={pr} forge={forge} />
               <PullMeta pr={pr} />
               <ForgeLimits repo={repo} />
             </div>
           )}
-          {body ? <Markdown text={body} /> : <p className="text-sm text-mute italic">No description.</p>}
+          {body ? <Markdown text={body} image={picture} /> : <p className="text-sm text-mute italic">No description.</p>}
           {pr.reviews.length > 0 && (
             <section className="mt-4 flex flex-col gap-1">
               <span className="kicker">Reviews on GitHub</span>

@@ -1,4 +1,4 @@
-import { ArchiveRestore, ArrowRightLeft, Bell, BellOff, CheckCheck, CheckSquare, ExternalLink, GitCompare, MessageSquare, MessageSquareReply, MoreHorizontal, Play, RotateCw, Sparkles, Square, SquareTerminal, Timer, TimerOff, Trash2, X } from "lucide-react";
+import { ArchiveRestore, ArrowRightLeft, Bell, BellOff, CheckCheck, CheckSquare, ExternalLink, GitCompare, MessageSquare, MessageSquareReply, MoreHorizontal, Play, RotateCw, Sparkles, Square, SquareTerminal, Timer, TimerOff, Trash2, Undo2, X } from "lucide-react";
 import type { ReactNode } from "react";
 import { navigate, useAgent, useCore } from "@/core";
 import { isChat } from "@/core/chats";
@@ -23,6 +23,7 @@ import { archiveWithUndo, canReview, deleteWorktree, markDoneAndRemove, openAgen
 import { useRenameAgain } from "./renameAgain";
 import { cancelAutoResume, resumeNow, retryTurn } from "@/features/session/resume/actions";
 import { f5Offer, ticketActions } from "@/features/session/resume/words";
+import { lastMessageOffer, undoLastMessage } from "@/features/session/takeback/actions";
 import { useBoard } from "./boardStore";
 import { useCanMove } from "@/features/move/hosts";
 import { openMoveDialog } from "@/features/move/store";
@@ -81,6 +82,8 @@ function useItems(agentKey: string, lane: Column, mobile: boolean): Item[] {
     const def = f5 === "resume" ? ACTIONS.resumeTurn : ACTIONS.restartRequest;
     items.push({ id: "resumeTurn", label: def.label, description: def.description, shortcut: mobile ? undefined : def.shortcut, icon: <RotateCw />, run: () => void retryTurn(agentKey) });
   }
+  // the newest message sent to it, out of its conversation again (or off its queue)
+  if (lastMessageOffer(agent)) items.push({ id: "undoMessage", ...ACTIONS.undoMessage, icon: <Undo2 />, run: () => void undoLastMessage(agentKey) });
   items.push({
     id: "term",
     ...terminal,

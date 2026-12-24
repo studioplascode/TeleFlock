@@ -17,8 +17,9 @@ others leave on the pull requests agents opened reach the agent that made them. 
    began is never routed; comments written by the account the agents post with are left out (their own replies),
    and while gh (glab) can't say which account that is, nothing is admitted until it can.
 3. **A live agent** shows what arrived as chips above its composer, `💬 @alice · src/url.ts:42`: Send hands it
-   over as one follow-up, Edit takes that message into the composer, Dismiss puts it aside; Send all when several
-   wait. A tap on a chip opens its details with **Full text**: exactly the message Send hands over, as plain text,
+   over as one message, into the turn that runs like a message of yours (it ends a `wait` the agent sits in; hosts
+   before 0.10.1 kept it for after the turn), Edit takes that message into the composer, Dismiss puts it aside; Send
+   all when several wait. A tap on a chip opens its details with **Full text**: exactly the message Send hands over, as plain text,
    so what GitHub's page hides (image alt text, `$\color{white}…$`, a link's address) is read before it goes. The
    board card shows `💬 2`, and a notification offers Send · Dismiss.
 4. **A parked or Done agent** gets an item in the Inbox's "PR feedback" and a notification with **Revive &

@@ -34,7 +34,7 @@ function CheckRow({ c, stage = true }: { c: PullCheck; stage?: boolean }) {
       </span>
       {took && <span className="shrink-0 text-2xs text-mute tabular">{took}</span>}
       {c.url && (
-        <button type="button" onClick={() => openLink(c.url as string)} className="focus-ring flex shrink-0 items-center gap-1 rounded-xs px-1.5 py-0.5 text-2xs font-semibold text-accent-ink hover:bg-accent/10" title={c.url}>
+        <button type="button" onClick={() => openLink(c.url as string)} className="focus-ring relative flex shrink-0 touch-hit-tight items-center gap-1 rounded-xs px-1.5 py-0.5 text-2xs font-semibold text-accent-ink hover:bg-accent/10" title={c.url}>
           Log <ExternalLink className="size-3" />
         </button>
       )}

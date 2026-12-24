@@ -16,7 +16,7 @@ export function IdleShellsSettings({ index }: { index: number }) {
       index={index}
       icon={<Terminal />}
       title="Idle shells"
-      description="Shells nobody uses: no agent in their workspace, nothing running, no input or output for a while, shown in no terminal. Each host lists them on its Cleanup page and can close them by itself."
+      description="Shells nobody uses: no agent in their workspace, nothing running, no input or output for a while, shown in no terminal. Each host lists them on its Cleanup page and can close them by itself; the shell an ended chat leaves goes after 2 minutes."
     >
       {ids.length === 0 ? <p className="py-2 text-sm text-mute-2">No hosts yet.</p> : ids.map((id) => <HostRows key={id} hostId={id} />)}
     </Section>

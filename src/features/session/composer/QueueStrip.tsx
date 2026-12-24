@@ -1,9 +1,9 @@
 import { CornerDownRight, ListPlus, Pencil, RefreshCw, X } from "lucide-react";
 import { AnimatePresence, motion } from "motion/react";
 import type { QueueInfo } from "@/core/gen";
-import { cn, IconButton, spring, toast } from "@/design";
-import { hostCall } from "../api";
-import { useQueueChips, usePendingQueue } from "./queue";
+import { cn, IconButton, spring } from "@/design";
+import { pullQueued, unqueue } from "../takeback/actions";
+import { useQueueChips } from "./queue";
 
 /**
  * The "Queued" strip above the composer: the host's queue plus this client's just-sent messages
@@ -14,8 +14,6 @@ import { useQueueChips, usePendingQueue } from "./queue";
  * from the composer, it would reach the agent before the reload).
  */
 export function QueueStrip({
-  hostId,
-  agentId,
   agentKey,
   queue,
   working,
@@ -25,8 +23,6 @@ export function QueueStrip({
   onCopy,
   onPulled,
 }: {
-  hostId: string;
-  agentId: string;
   agentKey: string;
   queue: QueueInfo | undefined;
   working: boolean;
@@ -45,24 +41,9 @@ export function QueueStrip({
   const lastSteer = queued.findLastIndex((q) => q.kind === "steer");
   const lastHeld = queued.findLastIndex((q) => q.kind === "afterReload");
   const popIdx = lastHeld >= 0 ? lastHeld : !canPull ? -1 : lastSteer >= 0 ? lastSteer : queued.length - 1;
-  const pull = async (edit: boolean) => {
-    const held = lastHeld >= 0;
-    const r = await run(hostCall(hostId, "agent.dequeue", held ? { agentId, afterReload: true } : { agentId }, { failure: "Couldn't pull the message back" }));
-    if (!r.ok) return;
-    const t = r.value.text;
-    if (!t && held) {
-      toast({ title: "Not waiting any more", description: "It went to the agent after the reload, or it was dropped, before it could be cancelled.", status: "idle" });
-      return;
-    }
-    if (!t) {
-      // omp had nothing left to pull back: what showed as queued reached the agent already.
-      usePendingQueue.getState().settle(agentKey);
-      toast({ title: "Already delivered", description: "It reached the agent before it could be pulled back.", status: "idle" });
-      return;
-    }
-    usePendingQueue.getState().forget(agentKey, t);
-    if (edit) onPulled(t);
-    else toast({ title: held ? "Won't be sent after the reload" : "Removed from the queue", description: t.length > 80 ? `${t.slice(0, 80)}…` : t, status: "done", duration: 2600 });
+  const edit = async () => {
+    const text = await run(pullQueued(agentKey, false));
+    if (text !== null) onPulled(text);
   };
   return (
     <AnimatePresence initial={false}>
@@ -117,15 +98,15 @@ export function QueueStrip({
                   </button>
                   {i === popIdx &&
                     (held ? (
-                      <IconButton label={`Cancel “${excerpt}”: it won't be sent after the MCP reload`} size="sm" disabled={busy} onClick={() => void pull(false)} className="touch-hit-tight">
+                      <IconButton label={`Cancel “${excerpt}”: it won't be sent after the MCP reload`} size="sm" disabled={busy} onClick={() => void run(unqueue(agentKey, true))} className="touch-hit-tight">
                         <X />
                       </IconButton>
                     ) : (
                       <>
-                        <IconButton label={`Pull “${excerpt}” back into the composer to edit it`} size="sm" disabled={busy} onClick={() => void pull(true)} className="touch-hit-tight">
+                        <IconButton label={`Pull “${excerpt}” back into the composer to edit it`} size="sm" disabled={busy} onClick={() => void edit()} className="touch-hit-tight">
                           <Pencil />
                         </IconButton>
-                        <IconButton label={`Remove “${excerpt}” from the queue`} size="sm" disabled={busy} onClick={() => void pull(false)} className="touch-hit-tight">
+                        <IconButton label={`Remove “${excerpt}” from the queue`} size="sm" disabled={busy} onClick={() => void run(unqueue(agentKey, false))} className="touch-hit-tight">
                           <X />
                         </IconButton>
                       </>

@@ -1,9 +1,10 @@
 import { Check, Copy, Download, Maximize2 } from "lucide-react";
-import { type ReactNode, useEffect, useMemo, useState } from "react";
+import { createContext, type CSSProperties, type ReactNode, useContext, useEffect, useMemo, useState } from "react";
 import { toApiError } from "@/core";
 import { cn, Lightbox, LightboxTrigger, saveBlob, savesThroughDialog, Shimmer, toast, useThemeVersion } from "@/design";
 import { CodeBlock, HEADER_BUTTON, HEADER_ROW_TOUCH, useCopy } from "./CodeBlock";
 import { type Diagram, figureBackground, type Katex, loadedKatex, loadKatex, peekDiagram, renderDiagram, typesetTex } from "./diagrams";
+import type { ImageNode } from "./parse";
 import { type PreparedSvg, prepareSvg, svgDataUrl } from "./svg";
 
 interface FigureProps {
@@ -165,13 +166,43 @@ export function DisplayMath({ tex }: { tex: string }) {
   );
 }
 
-/** `![alt](data:image/…)`: a picture in the text, opening the lightbox on click. */
-export function InlineImage({ src, alt }: { src: string; alt: string }) {
+/** The picture is a link's text: a tap follows the link, as on the page it comes from. */
+export const LinkedImageCtx = createContext(false);
+
+/** The tallest a picture stands in the text; the lightbox shows all of it. */
+const IMAGE_MAX_PX = 360;
+
+/** The box a picture of a known size will take once it is there: at most {@link IMAGE_MAX_PX} tall, no wider than the column. */
+export function imageBox({ width, height }: Pick<ImageNode, "width" | "height">): CSSProperties | undefined {
+  if (typeof width !== "number" || !height) return undefined;
+  return { width: Math.round(width * Math.min(1, IMAGE_MAX_PX / height)), aspectRatio: `${width} / ${height}` };
+}
+
+/**
+ * `![alt](data:image/…)`, `<img>`: a picture in the text, at most as large as the text asks for,
+ * opening the lightbox on click (a linked one follows its link).
+ */
+export function InlineImage({ src, alt, width }: { src: string; alt: string; width?: ImageNode["width"] }) {
+  const linked = useContext(LinkedImageCtx);
   const [index, setIndex] = useState<number | null>(null);
+  const share = typeof width === "string";
+  const image = (
+    <img
+      src={src}
+      alt={alt}
+      loading="lazy"
+      draggable={false}
+      style={{ maxHeight: IMAGE_MAX_PX, ...(share ? { width: "100%" } : width && { maxWidth: `min(100%, ${width}px)` }) }}
+      className="max-w-full rounded-md object-contain"
+    />
+  );
+  const box = "my-1 inline-block max-w-full align-middle";
+  const style = share ? { width } : undefined;
+  if (linked) return <span className={box} style={style}>{image}</span>;
   return (
     <>
-      <LightboxTrigger label={alt ? `Open image: ${alt}` : "Open image"} onClick={() => setIndex(0)} className="my-1 inline-block max-w-full align-middle">
-        <img src={src} alt={alt} loading="lazy" draggable={false} className="max-h-[360px] max-w-full rounded-md object-contain" />
+      <LightboxTrigger label={alt ? `Open image: ${alt}` : "Open image"} onClick={() => setIndex(0)} className={box} style={style}>
+        {image}
       </LightboxTrigger>
       <Lightbox images={[{ src, alt }]} index={index} onIndexChange={setIndex} />
     </>

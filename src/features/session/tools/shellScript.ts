@@ -131,6 +131,13 @@ export function tailMarker(total: number, shown: number): string {
   return `… (${total - shown} earlier lines, showing ${shown} of ${total})`;
 }
 
+/** Lines `text` takes in a text box at the least, its long ones not wrapped (a line end at its very end adds none). */
+export function hardRows(text: string): number {
+  let rows = 1;
+  for (let i = text.indexOf("\n"); i >= 0 && i < text.length - 1; i = text.indexOf("\n", i + 1)) rows++;
+  return rows;
+}
+
 /** Lines of `lineHeight` px a text box `scrollHeight` px tall holds, `padding` px of it not text (its wrapped lines). */
 export function wrappedRows(scrollHeight: number, padding: number, lineHeight: number): number {
   return lineHeight > 0 ? Math.max(0, Math.round((scrollHeight - padding) / lineHeight)) : 0;

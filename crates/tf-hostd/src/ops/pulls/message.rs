@@ -71,8 +71,9 @@ fn method_words(words: Words, m: Option<MergeMethod>) -> (&'static str, &'static
 }
 
 /// The message and the order of the pull requests it asks to merge. `pulls`: what GitHub says of
-/// them now, where it was read; `edges`: the plan's ([`super::plan`]); `default_method`: the
-/// repository's, for instructions without one.
+/// them now, where it was read (else what the set last knew: a merged one is named as merged, never
+/// asked for again); `edges`: the plan's ([`super::plan`]); `default_method`: the repository's, for
+/// instructions without one.
 pub fn compose(
     set: &PullSet,
     pulls: &HashMap<u32, PullRequest>,
@@ -84,7 +85,14 @@ pub fn compose(
     let words = Words::of(set.forge);
     let noun = words.noun();
     let label = |e: &PullEntry, pr: Option<&PullRequest>| label(words, e, pr);
-    let state = |n: u32| pulls.get(&n).map(|p| p.state.as_str()).unwrap_or("OPEN");
+    let state = |n: u32| {
+        let known = || set.pulls.iter().find(|e| e.number == n)?.state.as_deref();
+        pulls
+            .get(&n)
+            .map(|p| p.state.as_str())
+            .or_else(known)
+            .unwrap_or("OPEN")
+    };
     let open = |e: &&PullEntry| state(e.number) == "OPEN";
     // Approved pull requests that wait for one that is neither approved nor merged (transitively).
     let mut blocked: HashSet<u32> = set
@@ -311,6 +319,7 @@ mod tests {
             note: note.map(str::to_string),
             reviewed_head: reviewed.map(str::to_string),
             reviewed_at: None,
+            state: None,
         }
     }
 
@@ -334,6 +343,7 @@ mod tests {
             updated_at: 0,
             notification_id: None,
             sent: None,
+            finished: None,
         }
     }
 

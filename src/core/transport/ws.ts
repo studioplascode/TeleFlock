@@ -45,6 +45,8 @@ const LONG_METHODS: Record<string, true> = {
   "rules.remove": true,
   "rules.setEnabled": true,
   "rules.setBuiltin": true,
+  // 90 s too: the agent stops what it runs before the message goes.
+  "agent.undoMessage": true,
 };
 const LONG_TIMEOUT = 185_000;
 /**

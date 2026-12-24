@@ -1,18 +1,24 @@
 import { describe, expect, test } from "bun:test";
-import type { PullSetView } from "../gen";
+import type { ImageBlob, PullSet, PullSetView } from "../gen";
 import { DemoPulls } from "./pulls";
 
 function demo() {
-  let now = 1_000_000;
+  let now = 1_000_000_000;
   const timers: { at: number; fn: () => void }[] = [];
   const delivered: { agentId: string; text: string; steps: number }[] = [];
   const published: number[] = [];
+  const read: string[] = [];
+  /** The card each omp session runs under. */
+  const cards = new Map(["reconnect", "limits", "pool", "gobump"].map((name) => [`s-${name}`, { id: name, name }]));
   const pulls = new DemoPulls({
     now: () => now,
     after: (ms, fn) => timers.push({ at: now + ms, fn }),
     publish: (info) => published.push(info.rev),
     deliver: (agentId, text, steps) => delivered.push({ agentId, text, steps: steps.length }),
     device: () => "Pixel 9",
+    sessionOf: (agentId) => `s-${agentId}`,
+    agentOf: (sessionId) => cards.get(sessionId),
+    read: (ids) => read.push(...ids),
   });
   const advance = (ms: number) => {
     now += ms;
@@ -22,8 +28,11 @@ function demo() {
     }
   };
   const get = (id = "ps-reliable") => pulls.call("pulls.get", { id }) as PullSetView;
-  return { pulls, delivered, published, advance, get };
+  const summary = (id: string) => pulls.info().sets.find((s) => s.id === id);
+  return { pulls, delivered, published, read, cards, advance, get, summary };
 }
+
+const INSTRUCTIONS = { merge: true, fixConflicts: true, waitCi: true, deleteBranch: false, method: "squash" };
 
 describe("the demo's pull request review", () => {
   test("the presented set: a stack, the agent's dependency, overlaps, CI that finishes", () => {
@@ -40,11 +49,50 @@ describe("the demo's pull request review", () => {
     expect(v.pulls.find((p) => p.number === 159)?.checksSummary).toEqual({ passed: 2, failed: 0, pending: 2 });
     d.advance(60_000);
     expect(d.get().pulls.find((p) => p.number === 159)?.checksSummary).toEqual({ passed: 4, failed: 0, pending: 0 });
-    expect(d.pulls.info().sets.map((s) => [s.id, s.status])).toEqual([
-      ["ps-reliable", "review"],
-      ["ps-limiter", "review"],
-      ["ps-pool", "sent"],
+    expect(d.pulls.info().sets.map((s) => [s.id, s.status, s.finished?.merged])).toEqual([
+      ["ps-reliable", "review", undefined],
+      ["ps-limiter", "review", undefined],
+      ["ps-pool", "sent", undefined],
+      ["ps-go", "dismissed", 2],
     ]);
+  });
+
+  test("a set goes with its agent's omp session: presented from another card, resumed under a new one", () => {
+    const d = demo();
+    expect(d.summary("ps-pool")).toMatchObject({ agentId: "pool", sessionId: "s-pool" });
+    d.cards.set("s-reconnect", { id: "reconnect-r1", name: "reconnect" });
+    expect(d.get().set.agentId).toBe("reconnect-r1");
+    d.pulls.call("pulls.update", { id: "ps-reliable", reviews: [{ number: 158, verdict: "approved" }] });
+    d.pulls.call("pulls.send", { id: "ps-reliable", instructions: INSTRUCTIONS });
+    expect(d.delivered).toMatchObject([{ agentId: "reconnect-r1" }]);
+  });
+
+  test("the host hands out the pictures a description names, and no others", () => {
+    const d = demo();
+    const picture = (id: string, number: number, src: string) => d.pulls.call("pulls.image", { id, number, src }) as ImageBlob;
+    const named = (body: string) => [...body.matchAll(/(?:src="|!\[[^\]]*\]\()((?:https:\/\/github\.com)?\/[^")\s]+)/g)].map((m) => m[1] ?? "");
+    const shots = named(d.get().pulls.find((p) => p.number === 160)?.body ?? "");
+    const uploads = named(d.get("ps-limiter").pulls.find((p) => p.number === 12)?.body ?? "");
+    expect([shots.length, uploads.length]).toEqual([3, 1]);
+    for (const src of shots) expect(atob(picture("ps-reliable", 160, src).data)).toMatch(/^<svg /);
+    expect(picture("ps-limiter", 12, uploads[0] ?? "").mime).toBe("image/svg+xml");
+    expect(() => picture("ps-reliable", 158, shots[0] ?? "")).toThrow("only pictures the description has");
+    expect(() => picture("ps-reliable", 157, "https://dependabot-badges.githubapp.com/badges/compatibility_score?dependency-name=russh")).toThrow("on GitHub itself");
+  });
+
+  test("the last pull request merged finishes the set: out of the user's turn, its notification read, nothing left to send", () => {
+    const d = demo();
+    d.pulls.call("pulls.update", { id: "ps-limiter", reviews: [{ number: 12, verdict: "approved" }, { number: 13, verdict: "approved" }] });
+    expect(d.pulls.call("pulls.merge", { id: "ps-limiter", number: 12, method: "squash" })).toMatchObject({ merged: true });
+    expect(d.summary("ps-limiter")).toMatchObject({ status: "review", ended: 1, reviewed: 1 });
+    expect(d.pulls.call("pulls.send", { id: "ps-limiter", instructions: INSTRUCTIONS, dryRun: true })).toMatchObject({ text: expect.stringContaining("Already merged: !12") });
+    expect(d.read).toEqual([]);
+    d.pulls.call("pulls.merge", { id: "ps-limiter", number: 13, method: "squash" });
+    d.advance(60_000);
+    expect(d.summary("ps-limiter")).toMatchObject({ ended: 2, finished: { merged: 2 } });
+    expect(d.summary("ps-limiter")?.status).not.toBe("review");
+    expect(d.read).toEqual(["n-pulls-limiter"]);
+    expect(() => d.pulls.call("pulls.send", { id: "ps-limiter", instructions: INSTRUCTIONS })).toThrow("merged or closed already");
   });
 
   test("a GitLab set: merge requests by iid, the stack by target branch, approvals, and glab's words", () => {
@@ -77,15 +125,17 @@ describe("the demo's pull request review", () => {
   test("review, then tell the agent: the approved ones in the order, the merge train merges them", () => {
     const d = demo();
     d.pulls.call("pulls.update", { id: "ps-reliable", order: [158, 157, 159, 160, 161], reviews: [{ number: 158, verdict: "approved" }, { number: 157, verdict: "approved" }, { number: 160, verdict: "changes", note: "Fix the Android test" }] });
-    const ins = { merge: true, fixConflicts: true, waitCi: true, deleteBranch: false, method: "squash" };
-    const preview = d.pulls.call("pulls.send", { id: "ps-reliable", instructions: ins, dryRun: true }) as { text: string };
+    const preview = d.pulls.call("pulls.send", { id: "ps-reliable", instructions: INSTRUCTIONS, dryRun: true }) as { text: string };
     expect(preview.text).toContain("Merge these, one at a time, in this order:\n1. #158");
     expect(preview.text).toContain("2. #157");
     expect(preview.text).toContain("   My note: Fix the Android test");
     expect(d.delivered).toEqual([]);
-    d.pulls.call("pulls.send", { id: "ps-reliable", instructions: ins });
+    const { set } = d.pulls.call("pulls.send", { id: "ps-reliable", instructions: INSTRUCTIONS }) as { set: PullSet };
     expect(d.delivered).toMatchObject([{ agentId: "reconnect" }]);
-    expect(d.pulls.info().sets.find((s) => s.id === "ps-reliable")?.status).toBe("sent");
+    expect(set).toMatchObject({ status: "sent", sent: { device: "Pixel 9", order: [158, 157] } });
+    expect(set.updatedAt).toBe(set.sent?.at ?? 0);
+    expect(d.summary("ps-reliable")?.status).toBe("sent");
+    expect(d.read).toEqual(["n-pulls-reliable"]);
     d.advance(60_000);
     const v = d.get();
     expect(v.pulls.filter((p) => p.state === "MERGED").map((p) => p.number)).toEqual([158, 157]);

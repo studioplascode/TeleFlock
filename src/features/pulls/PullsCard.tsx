@@ -1,11 +1,11 @@
 import { ChevronRight, GitPullRequest } from "lucide-react";
 import { type ReactNode, useContext } from "react";
-import { navigate } from "@/core";
+import { navigate, useCore } from "@/core";
 import type { ToolItem } from "@/core/gen";
 import { cn } from "@/design";
 import { SessionCtx } from "@/features/session/context";
-import { forgeWords, setOfCall } from "./model";
-import { STATUS_WORDS, useAllSets } from "./SetRow";
+import { forgeWords, SET_WORDS, setOfCall, setState } from "./model";
+import { useAllSets } from "./SetRow";
 
 /** The pull request numbers a `present_pull_requests` call named (numbers, `#12`, `!12`, or URLs). */
 function namedPulls(args: unknown): number[] {
@@ -16,16 +16,17 @@ function namedPulls(args: unknown): number[] {
 
 /**
  * A finished `present_pull_requests` call (bridge 2.10.0) in the transcript: the set it presented,
- * whose turn it is now, and Review, which opens it. A call whose set this app doesn't know (a host
- * before 0.10.0, the set gone) shows as the call it is (`fallback`).
+ * whose turn it is now (or that it is merged), and Review, which opens it. A call whose set this
+ * app doesn't know (a host before 0.10.0, the set gone) shows as the call it is (`fallback`).
  */
 export function PullsCard({ item, fallback }: { item: ToolItem; fallback: ReactNode }) {
   const session = useContext(SessionCtx);
+  const sessionId = useCore((s) => (session ? s.agents[session.key]?.omp?.sessionId : undefined));
   const sets = useAllSets();
-  const numbers = namedPulls(item.args);
-  const set = session ? setOfCall(sets, session.hostId, session.agentId, item.callId, numbers) : undefined;
+  const set = session ? setOfCall(sets, { hostId: session.hostId, agentId: session.agentId, sessionId, callId: item.callId, pulls: namedPulls(item.args) }) : undefined;
   if (!set) return <>{fallback}</>;
-  const waiting = set.status === "review";
+  const state = setState(set);
+  const waiting = state === "review";
   const w = forgeWords(set.forge);
   return (
     <button
@@ -47,7 +48,7 @@ export function PullsCard({ item, fallback }: { item: ToolItem; fallback: ReactN
         </span>
       </span>
       <span className={cn("flex shrink-0 items-center gap-1 rounded-full px-2.5 py-1 text-[11.5px] font-bold", waiting ? "bg-sun/14 text-sun-1" : "bg-ink/[0.06] text-ink-2 group-hover:bg-accent/15 group-hover:text-accent-hi")}>
-        {waiting ? "Review" : STATUS_WORDS[set.status]}
+        {waiting ? "Review" : SET_WORDS[state]}
         <ChevronRight className="size-3.5" />
       </span>
     </button>

@@ -29,6 +29,8 @@ import type {
   GoalInfo,
   ModelRef,
   ModelShare,
+  UndoPoint,
+  UndoResult,
 } from "@/core/gen";
 import { apiError } from "../errors";
 import { lastRefusalRowId } from "../refusal";
@@ -39,8 +41,10 @@ import { MODELS, type AgentDef } from "./data";
 import { parseFormAnswer } from "../formAnswer";
 import { boardReportSteps, formAnswerSteps, PRESENT_KIND_WORD } from "./presented";
 import { estimatePct, lastAsk, nextAsk, stageOf, stepMs } from "./progress";
+import { DemoRequest } from "./requestTrace";
 import { hash, type Rng } from "./rng";
 import { replyTurn, type Step, subagentRow, type TaskSub, taskSubs, think, type ToolSpec, type UiSpec } from "./scripts";
+import { type Before, lastSent, ranIn } from "./undo";
 
 /** What an agent simulation needs from its host. */
 export interface SimHost {
@@ -81,6 +85,8 @@ interface PendingUi {
 const CHARS_PER_SEC = 160; // ≈ 40 tok/s
 /** A queued steer waits at least this long for a step boundary (omp delivers between steps). */
 const STEER_LAND_MS = 2500;
+/** omp's F5 mid-request: the old request ends, and the next one is answered, after this long. */
+const RESTART_MS = 1500;
 /** The advisor reviews each finished reply/tool with a reviewer model (omp `modelRoles.advisor`). */
 const ADVISOR_MODEL = MODELS.find((m) => m.id === "gpt-5.5");
 /** omp's `smol` role, which serves the main agent's side calls (session titles, judges). */
@@ -155,6 +161,10 @@ export class AgentSim {
   private lastPulseTool = 0;
   /** Simulates a quiet stretch (no events) while still working. */
   private silentSince: number | null = null;
+  /** The provider request in flight: from a reply's first thought to the tool call, dialog or end that closes it. */
+  private request: DemoRequest | null = null;
+  /** Where each message sent here found the agent, by its row (`undoMessage`). */
+  private readonly before = new Map<string, Before>();
   /** Main-agent output this turn, and the last finished turn's average (`SessionMeta.tps`). */
   private turnOut = 0;
   private lastTurnTps: number | undefined;
@@ -256,10 +266,26 @@ export class AgentSim {
         : undefined,
       subagents: this.subagents.length ? { live, total: this.subagents.length, completionPct: meanCompletion(this.subagents) } : undefined,
       queue: this.queueInfo(),
-      // omp's F5 (tf-hostd ≥ 0.10.0): a stopped or failed turn to run again (not a refusal), a request in flight to restart
+      // omp's F5 (tf-hostd ≥ 0.10.0): a stopped or failed turn to run again (not a refusal); a request to restart: `tellRequest`
       retryable: this.retryable,
-      requestRestart: this.caps.retry || undefined,
+      undo: this.undoPoint,
     };
+  }
+
+  /** The message Undo takes back (`OmpInfo.undo`): the newest in the conversation, while none is queued after it. */
+  private get undoPoint(): UndoPoint | undefined {
+    if (!this.caps.bridge || this.queueSteer.length || this.queueFollow.length) return undefined;
+    const sent = lastSent(this.items);
+    return sent && { id: sent.id, at: sent.at };
+  }
+
+  /** `OmpInfo.request`, and with one in flight omp's F5 mid-request (`requestRestart`), where the session's bridge has them. */
+  private tellRequest(): void {
+    const { omp, id } = this.agent;
+    const request = this.request?.at(this.host.now());
+    if (!omp || !this.caps.retry || request === omp.request) return;
+    this.agent.omp = { ...omp, request, requestRestart: request ? true : undefined };
+    this.host.agentChanged(id);
   }
 
   /** omp's subagent spend: every subagent row's own bill. */
@@ -411,6 +437,7 @@ export class AgentSim {
   private tokens(n: number, src: Exclude<Spender, "subagents"> = "main"): void {
     const now = this.host.now();
     const m = src === "advisor" ? ADVISOR_MODEL : MODELS.find((x) => x.id === this.model?.id);
+    if (src === "main") this.request?.received(now, n * 4);
     this.tokenLog.push({ at: now, n, src, model: modelKey(m) });
     this.tokensOut += n;
     if (src === "main") this.ctxTokens = Math.min(this.window * 0.97, this.ctxTokens + n);
@@ -484,8 +511,8 @@ export class AgentSim {
       }
       this.instant(step, at);
     }
-    // the seeded history decides whether F5 has a turn to run again; nothing else of the derived state changes here
-    if (this.agent.omp) this.agent.omp = { ...this.agent.omp, retryable: this.retryable };
+    // the seeded history decides whether F5 has a turn to run again and what Undo takes back; nothing else of the derived state changes here
+    if (this.agent.omp) this.agent.omp = { ...this.agent.omp, retryable: this.retryable, undo: this.undoPoint };
   }
 
   /** omp's F5 has a turn to run again (`OmpInfo.retryable`, tf-hostd ≥ 0.10.0): stopped or failed, not refused, nothing runs. */
@@ -555,6 +582,11 @@ export class AgentSim {
     return this.state === "working" || this.state === "blocked";
   }
 
+  /** Working, with nothing to see: its provider request shows nothing (`wait`). */
+  get waiting(): boolean {
+    return this.busy && this.cur?.k === "wait";
+  }
+
   /** Whether the director may inject a question into the current turn. */
   get acceptsInjection(): boolean {
     return !this.noInject && !this.pending && !this.queue.some((s) => s.t === "ui");
@@ -570,7 +602,9 @@ export class AgentSim {
     const now = this.host.now();
     const images = opts.images ?? this.queuedImages.get(text) ?? [];
     this.queuedImages.delete(text);
-    this.put({ kind: "user", id: this.id(), at: now, text, images, author: opts.author, steering: false, synthetic: false });
+    const id = this.id();
+    this.before.set(id, this.whereabouts());
+    this.put({ kind: "user", id, at: now, text, images, author: opts.author, steering: false, synthetic: false });
     this.termLine(`\r\n\x1b[1;35m❯\x1b[0m ${text}\r\n`);
     if (this.agent.archived) {
       this.agent.archived = false;
@@ -633,8 +667,13 @@ export class AgentSim {
   restartRequest(): { inFlight: boolean; started: boolean } {
     const c = this.cur;
     if (!this.busy || !c || (c.k !== "wait" && c.k !== "think" && c.k !== "say")) return { inFlight: false, started: false };
-    // a silent request answers at once when sent again
-    if (c.k === "wait") this.cur = null;
+    if (this.request?.restarting) return { inFlight: true, started: false };
+    const now = this.host.now();
+    if (c.k === "wait") {
+      this.request?.restart(now);
+      c.until = now + RESTART_MS;
+    } else this.request = new DemoRequest(this.model, now);
+    this.tellRequest();
     this.termLine("\r\n\x1b[33m↻ request restarted\x1b[0m\r\n");
     this.touch("event", 1);
     return { inFlight: true, started: true };
@@ -705,10 +744,13 @@ export class AgentSim {
     const steers = this.queueSteer.map((text, i) => ({ text, author: this.steerAuthors[i] }));
     this.queueSteer = [];
     this.steerAuthors = [];
+    const before: Before = { ...this.whereabouts(), steps: [...this.queue] };
     for (const s of steers) {
       const images = this.queuedImages.get(s.text) ?? [];
       this.queuedImages.delete(s.text);
-      this.put({ kind: "user", id: this.id(), at: now, text: s.text, images, author: s.author, steering: true, synthetic: false });
+      const id = this.id();
+      this.before.set(id, before);
+      this.put({ kind: "user", id, at: now, text: s.text, images, author: s.author, steering: true, synthetic: false });
     }
     const text = steers.map((s) => s.text).join(" / ");
     this.queue.unshift(
@@ -775,6 +817,8 @@ export class AgentSim {
     if (state === "working") this.stopped = false;
     if (state !== "working") {
       a.live = { ...a.live, streaming: false, thinking: false, tool: undefined, tps: undefined, tpsSplit: undefined };
+      this.request = null;
+      this.tellRequest();
     }
     // The turn is over: hostd drops its estimate, and the bridge stops asking.
     if (state === "done" || state === "idle") {
@@ -1047,6 +1091,8 @@ export class AgentSim {
     const toolItemId = this.id();
     this.put({ kind: "tool", id: toolItemId, at, callId: `call_${toolItemId}`, tool: "use_user_browser", title: "Use my browser", intent: needs.question, args: { reason: needs.question }, status: "running", truncated: false }, live);
     this.browserAsk = { id: needs.requestId, toolItemId, then };
+    this.request = null;
+    this.tellRequest();
     const a = this.agent;
     a.state = "blocked";
     a.stateSince = at;
@@ -1153,6 +1199,57 @@ export class AgentSim {
     }
   }
 
+  private whereabouts(): Before {
+    const { archived, state, stateSince, title, turns, live, omp } = this.agent;
+    return { agent: { archived, state, stateSince, title, turns }, line: live.line, turnStartedAt: omp?.turnStartedAt, lastTurnEndedAt: omp?.lastTurnEndedAt, stopped: this.stopped };
+  }
+
+  /**
+   * `agent.undoMessage`: the newest message sent leaves the conversation with everything after it. A turn it steered goes
+   * on with what it had left; an agent it woke rests where it was. Asks first when what the agent did since stays.
+   */
+  undoMessage(id: string, confirmed: boolean): UndoResult {
+    const from = this.items.findIndex((x) => x.id === id);
+    const msg = this.items[from];
+    if (msg?.kind !== "user") return { outcome: "gone" };
+    if (lastSent(this.items)?.id !== id) throw apiError("conflict", `a newer message was sent to ${this.agent.name} since; take that one back first`);
+    const ran = ranIn(this.items.slice(from + 1));
+    if (!confirmed && ran.commands + ran.files + ran.subagents + ran.tools > 0) return { outcome: "confirm", ran };
+
+    const a = this.agent;
+    const seeded = { archived: a.archived, state: this.items.slice(0, from).some((x) => x.kind === "assistant") ? ("done" as const) : ("idle" as const), stateSince: this.items[from - 1]?.at ?? a.stateSince, title: a.title, turns: a.turns };
+    const before = this.before.get(id) ?? { agent: seeded, stopped: false };
+    for (const gone of this.items.splice(from)) {
+      this.byId.delete(gone.id);
+      this.before.delete(gone.id);
+    }
+    this.cur = null;
+    this.pending = null;
+    this.browserAsk = null;
+    this.request = null;
+    this.silentSince = null;
+    this.bg = this.bg.filter((c) => c.start < msg.at);
+    this.subagents = this.subagents.filter((s) => (s.startedAt ?? 0) < msg.at);
+    this.queue = before.steps ? [...before.steps] : [];
+    Object.assign(a, before.agent);
+    a.live = { ...a.live, line: before.line };
+    if (a.omp) a.omp = { ...a.omp, turnStartedAt: before.steps && before.turnStartedAt, lastTurnEndedAt: before.lastTurnEndedAt };
+    this.setState(before.steps ? "working" : before.agent.state);
+    a.stateSince = before.agent.stateSince;
+    this.stopped = before.stopped;
+    this.refreshDerived();
+    this.host.session(a.id, { k: "reset", snapshot: this.snapshot(200) });
+    // What was queued behind it has its turn now.
+    const next = before.steps ? undefined : this.queueFollow.shift();
+    if (next !== undefined) this.startTurn(next);
+    const resumed = before.steps !== undefined || next !== undefined;
+    this.host.activity(a.id, "stopped", `Message removed, ${resumed ? "it goes on without it" : "it is back where it was"}`, msg.text);
+    this.termLine("\r\n\x1b[2m↶ the last message was taken back\x1b[0m\r\n");
+    this.host.metaChanged(a.id);
+    this.host.agentChanged(a.id);
+    return { outcome: "removed", text: msg.text, images: msg.images, resumed: resumed || undefined };
+  }
+
   /** Advance the simulation; `dt` is the tick length (ms). */
   tick(dt: number): void {
     if (!this.omp) return;
@@ -1175,11 +1272,15 @@ export class AgentSim {
         const startAt = now - this.backdate;
         this.backdate = 0;
         if (!this.begin(step, startAt)) continue; // instant step done
-        if (this.pending) return; // blocked on a dialog
+        if (this.pending) {
+          this.tellRequest();
+          return; // blocked on a dialog
+        }
       }
       if (!this.advance(now, dt)) break; // still running
       this.cur = null;
     }
+    this.tellRequest();
     this.askProgress(now);
     const subAfter = this.subagentUsd();
     if (subAfter > subBefore) this.host.usage(0, 0, subAfter - subBefore);
@@ -1191,6 +1292,8 @@ export class AgentSim {
     const live = this.agent.live;
     const { tps, split } = this.tps(now);
     const c = this.cur as Active | null;
+    // as tf-hostd: what the provider sends is an event of the agent's, shown or not
+    const heardAt = this.agent.omp?.request?.lastFrameAt ?? 0;
     const nextLive = {
       ...live,
       streaming: c?.k === "say",
@@ -1198,7 +1301,7 @@ export class AgentSim {
       tool: c?.k === "tool" ? { name: c.spec.tool, label: c.spec.title, startedAt: c.start } : undefined,
       tps,
       tpsSplit: split,
-      lastEventAt: this.silentSince !== null ? this.silentSince : live.lastEventAt,
+      lastEventAt: this.silentSince ?? (heardAt > (live.lastEventAt ?? 0) ? heardAt : live.lastEventAt),
     };
     if (
       nextLive.streaming !== live.streaming ||
@@ -1216,6 +1319,9 @@ export class AgentSim {
 
   /** Starts a step. Returns false for instant steps (already done). */
   private begin(step: Step, now: number): boolean {
+    if (step.t === "think" || step.t === "say") this.request ??= new DemoRequest(this.model, now);
+    else if (step.t === "wait") this.request = new DemoRequest(this.model, now, step.request);
+    else if (step.t !== "todo" && step.t !== "notice") this.request = null;
     switch (step.t) {
       case "ui":
         this.openUi(step.ui, step.then, now, true);
@@ -1334,7 +1440,9 @@ export class AgentSim {
         this.host.agentChanged(this.agent.id);
         return true;
       case "wait":
-        return now >= c.until;
+        if (now < c.until) return false;
+        this.request = null;
+        return true;
       case "think": {
         const target = Math.min(c.text.length, Math.ceil((c.text.length * (now - c.start)) / c.ms));
         if (target > c.shown) {

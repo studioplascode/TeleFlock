@@ -2,6 +2,7 @@ import type {
   ChangedFile,
   Forge,
   ForgeCli,
+  ImageBlob,
   MergeMethod,
   PullCheck,
   PullDiff,
@@ -25,12 +26,14 @@ import { bash, say, type Step, think } from "./scripts";
  * Pull request review on the demo host (`pulls.*`, `HostInfo.pulls`; tf-hostd `ops/pulls`, §3.40).
  * forge's reconnect agent presented "Reliable reconnects": five pull requests of demo/teleflock: a
  * green one, one stacked on it whose CI is still running, one behind main that changes the same file
- * as the first, one with a failing check and one that conflicts with main (and touches README.md
- * like the failing one). pool's "Connection pool" set was sent back yesterday. limits presented
- * "Rate limiter": two GitLab merge requests of gitlab.com/demo/gateway (hosts ≥ 0.10.0), !13
- * stacked on !12, its pipeline still running and one of its two approvals in. Telling the agent
- * runs a scripted merge train: it merges the approved ones in order, rebasing the one that
- * conflicts once the others are in; merging one yourself retargets what is stacked on it.
+ * as the first, one with a failing check (its description has pictures) and one that conflicts with
+ * main (and touches README.md like the failing one). limits presented "Rate limiter": two GitLab
+ * merge requests of gitlab.com/demo/gateway (hosts ≥ 0.10.0), !13 stacked on !12, its pipeline still
+ * running and one of its two approvals in. Two sets are dealt with: pool's "Connection pool", sent
+ * back to it and merged but for the last one (pool presented it from another card: the set goes with
+ * its omp session), and gobump's "Go 1.25", finished. Telling the agent runs a scripted merge train:
+ * it merges the approved ones in order, rebasing the one that conflicts once the others are in;
+ * merging one yourself retargets what is stacked on it. The last one merged finishes its set.
  */
 
 const REPO = "demo/teleflock";
@@ -114,6 +117,34 @@ function pull(n: number, title: string, head: string, base: string, body: string
 
 const passing = (extra: PullCheck[] = []) => [check("lint", "pass"), check("test (ubuntu)", "pass", "CI", 4), check("test (macos)", "pass", "CI", 6), check("test (windows)", "pass", "CI", 7), ...extra];
 
+const upload = (id: string) => `https://github.com/user-attachments/assets/${id}`;
+const BEFORE = upload("5b1f0c62-7d3e-4a88-9c51-2f6e0a7b9d11");
+const AFTER = upload("c94e2a07-18bd-4f3c-b6a5-90d1e7f3428c");
+const PHONE = upload("2e7d9f10-6c4b-4d2a-8f3e-b7a1c5d0e964");
+const BENCH = "/uploads/8f3b1c0d9e7a4b52a6c1d8e0f4937b26/cost-per-hit.png";
+
+/** The title bar of #160, as large as a screenshot of it. */
+const titleBar = (dot: string, text: string, hint = "") =>
+  `<svg xmlns="http://www.w3.org/2000/svg" width="780" height="180" viewBox="0 0 390 90"><rect width="390" height="90" fill="#14141c"/><g font-family="system-ui, sans-serif"><rect x="16" y="24" width="358" height="42" rx="21" fill="#242431"/><circle cx="40" cy="45" r="6" fill="${dot}"/><text x="58" y="51" font-size="17" font-weight="700" fill="#f5f5f7">${text}</text><text x="358" y="51" text-anchor="end" font-size="14" fill="#9a9aae">${hint}</text></g></svg>`;
+
+/** The pictures the demo's descriptions name, drawn here: what its host hands out for them (`pulls.image`). */
+const PICTURES: Readonly<Record<string, string>> = {
+  [BEFORE]: titleBar("#6b6b80", "forge"),
+  [AFTER]: titleBar("#ffb454", "Reconnecting", "try 3 in 4 s"),
+  [PHONE]: `<svg xmlns="http://www.w3.org/2000/svg" width="1080" height="2280" viewBox="0 0 360 760"><rect width="360" height="760" fill="#0c0c12"/><g font-family="system-ui, sans-serif"><rect x="14" y="40" width="332" height="44" rx="22" fill="#242431"/><circle cx="38" cy="62" r="6" fill="#ffb454"/><text x="54" y="68" font-size="16" font-weight="700" fill="#f5f5f7">Reconnecting</text><text x="330" y="67" text-anchor="end" font-size="13" fill="#9a9aae">try 3 in 4 s</text>${[0, 1, 2, 3, 4]
+    .map((i) => `<rect x="14" y="${108 + i * 112}" width="332" height="98" rx="18" fill="#17171f"/><rect x="32" y="${128 + i * 112}" width="${150 + ((i * 47) % 90)}" height="12" rx="6" fill="#3a3a4c"/><rect x="32" y="${152 + i * 112}" width="${220 + ((i * 31) % 70)}" height="9" rx="4.5" fill="#262633"/><rect x="32" y="${172 + i * 112}" width="${120 + ((i * 59) % 110)}" height="9" rx="4.5" fill="#262633"/>`)
+    .join("")}</g></svg>`,
+  [BENCH]: `<svg xmlns="http://www.w3.org/2000/svg" width="600" height="280" viewBox="0 0 600 280"><rect width="600" height="280" fill="#14141c"/><g font-family="system-ui, sans-serif" font-size="14" fill="#9a9aae">${(
+    [
+      ["Token bucket", 71],
+      ["Fixed window", 44],
+      ["Sliding window", 38],
+    ] as const
+  )
+    .map(([name, ns], i) => `<text x="24" y="${66 + i * 74}">${name}</text><rect x="150" y="${44 + i * 74}" width="${ns * 5}" height="34" rx="8" fill="${i === 2 ? "#8b7bff" : "#3a3a4c"}"/><text x="${164 + ns * 5}" y="${66 + i * 74}" fill="#f5f5f7">${ns} ns</text>`)
+    .join("")}</g></svg>`,
+};
+
 /** A GitLab pipeline job as tf-hostd reads it: its stage as the workflow, GitLab's status in capitals. */
 const job = (name: string, stage: string, bucket: PullCheck["bucket"], id: number, min = 2): PullCheck => ({
   name,
@@ -133,7 +164,7 @@ function rateLimiterPulls(): DemoPull[] {
       "Rate limits: sliding window counter",
       "feat/rate-window",
       "main",
-      "Adds a per-tenant sliding window counter (1 s buckets over 60 s) behind the `ratelimit` package.\n\n- [x] unit tests for the window\n- [x] benchmark: 38 ns per hit",
+      `Adds a per-tenant sliding window counter (1 s buckets over 60 s) behind the \`ratelimit\` package.\n\n- [x] unit tests for the window\n- [x] benchmark: 38 ns per hit\n\n![Cost of one hit](${BENCH}){width=600 height=280}`,
       [job("build", "build", "pass", 7101, 1), job("unit", "test", "pass", 7102, 3), job("lint", "test", "pass", 7103, 1), job("deploy-review", "deploy", "skipping", 7104)],
       [file("internal/ratelimit/window.go", ["// Window counts hits per tenant in 1 s buckets over the last 60 s.", "type Window struct {", "\tbuckets [60]uint32", "\tat      int64", "}"])],
       { ...gitlab(12), approvals: { approved: true, required: 2, left: 0, by: ["ana", "bo"] }, reviewDecision: "APPROVED" },
@@ -195,7 +226,7 @@ function reconnectPulls(): DemoPull[] {
       "Deps: bump russh to 0.55",
       "chore/russh-0.55",
       "main",
-      "Bumps russh to 0.55 (keepalive fixes). One call site changes its name.",
+      "Bumps russh to 0.55 (keepalive fixes). One call site changes its name.\n\n[![Compatibility 97 %](https://dependabot-badges.githubapp.com/badges/compatibility_score?dependency-name=russh)](https://docs.github.com/en/code-security/dependabot)",
       passing(),
       [file("Cargo.toml", ['russh = "0.55"'], ["[workspace.dependencies]", 'russh = "0.54"', 'tokio = "1"'], 1, 1), file("crates/tf-transport/src/ssh.rs", ["        let session = client::connect_with(config(), host, Handler).await?;"], SSH_RS, 8, 1)],
       { mergeState: "BEHIND" },
@@ -205,7 +236,7 @@ function reconnectPulls(): DemoPull[] {
       "App: show reconnect progress in the title bar",
       "feat/reconnect-progress",
       "main",
-      "While a host reconnects, the title bar shows *Reconnecting · try 3 in 4 s* instead of a frozen pill.\n\n| State | Title bar |\n|---|---|\n| retrying | Reconnecting · try N in Ts |\n| back | the host's name again |",
+      `While a host reconnects, the title bar shows *Reconnecting · try 3 in 4 s* instead of a frozen pill.\n\n| Before | After |\n|---|---|\n| <img width="780" height="180" alt="A frozen pill" src="${BEFORE}" /> | <img width="780" height="180" alt="Reconnecting, try 3 in 4 s" src="${AFTER}" /> |\n\nOn a phone:\n\n![The board while forge reconnects](${PHONE})\n\n| State | Title bar |\n|---|---|\n| retrying | Reconnecting · try N in Ts |\n| back | the host's name again |`,
       [check("lint", "pass"), check("test (ubuntu)", "pass", "CI", 4), check("test (android)", "fail", "CI", 9), check("deploy preview", "skipping", "Preview", 1)],
       [
         file("src/features/shell/ReconnectChip.tsx", ['import { useHostStatus } from "@/core";', "", "export function ReconnectChip({ hostId }: { hostId: string }) {", "  const s = useHostStatus(hostId);", '  if (s.phase !== "reconnecting") return null;', "  return <span>Reconnecting · try {s.attempt} in {s.retryIn}s</span>;", "}"]),
@@ -229,11 +260,29 @@ function reconnectPulls(): DemoPull[] {
   ];
 }
 
-function poolPulls(): DemoPull[] {
-  const merged = { state: "MERGED", mergeable: undefined, mergeState: "UNKNOWN", mergedBy: "flock-dev" } as const;
+const GATEWAY = "demo/api-gateway";
+
+/** One of the gateway's pull requests, merged at `mergedAt` or still open. */
+function gatewayPull(n: number, title: string, head: string, body: string, changes: DemoFile, mergedAt?: number): DemoPull {
+  const url = `https://github.com/${GATEWAY}/pull/${n}`;
+  const merged = { state: "MERGED", mergeable: undefined, mergeState: "UNKNOWN", mergedBy: "flock-dev", mergedAt } as const;
+  return pull(n, title, head, "main", body, passing(), [changes], mergedAt === undefined ? { url } : { ...merged, url });
+}
+
+function poolPulls(now: number): DemoPull[] {
+  const at = "internal/db/pool.go";
   return [
-    pull(88, "Pool: reuse idle connections", "perf/pool-reuse", "main", "Reuses idle connections instead of opening one per request.", passing(), [file("internal/db/pool.go", ["// reuse idle connections"])], { ...merged, url: "https://github.com/demo/api-gateway/pull/88" }),
-    pull(89, "Pool: cap connections per host", "perf/pool-cap", "main", "Caps the pool at 32 connections per host.", passing(), [file("internal/db/pool.go", ["const maxPerHost = 32"])], { ...merged, url: "https://github.com/demo/api-gateway/pull/89" }),
+    gatewayPull(88, "Pool: reuse idle connections", "perf/pool-reuse", "Reuses idle connections instead of opening one per request.", file(at, ["// reuse idle connections"]), now - 14 * 60_000),
+    gatewayPull(89, "Pool: cap connections per host", "perf/pool-cap", "Caps the pool at 32 connections per host.", file(at, ["const maxPerHost = 32"]), now - 9 * 60_000),
+    gatewayPull(90, "Pool: drop connections idle for 5 minutes", "perf/pool-idle", "Closes connections nobody used for 5 minutes, so a quiet night doesn't hold 32 of them.", file(at, ["const maxIdle = 5 * time.Minute"])),
+  ];
+}
+
+/** gobump's: the first is the pull request of its worktree (`./host`). */
+function goPulls(now: number): DemoPull[] {
+  return [
+    gatewayPull(91, "Bump Go to 1.25 and drop deprecated helpers", "chore/go-1.25", "Moves the module to Go 1.25; `ioutil` and the loop variable copies go.", file("go.mod", ["go 1.25"], ["module github.com/demo/api-gateway", "", "go 1.24"], 2, 1), now - 46 * 60_000),
+    gatewayPull(92, "CI: cache the Go 1.25 toolchain", "chore/ci-go-cache", "Caches the toolchain between runs: 40 s less per job.", file(".github/workflows/ci.yml", ["          cache: true"], ["      - uses: actions/setup-go@v5", "        with:", "          go-version-file: go.mod"], 3), now - 41 * 60_000),
   ];
 }
 
@@ -307,14 +356,22 @@ export interface DemoPullsOptions {
   now(): number;
   after(ms: number, fn: () => void): void;
   publish(info: PullsInfo): void;
-  /** A message to the agent, with the turn it then runs (the demo's merge train). */
+  /** A message to the agent: into the turn it runs, else with the turn it then starts (the demo's merge train). */
   deliver(agentId: string, text: string, steps: Step[]): void;
   device(): string;
+  /** The omp session agent `agentId` runs. */
+  sessionOf(agentId: string): string | undefined;
+  /** The agent that runs omp session `sessionId` now, a parked one too. */
+  agentOf(sessionId: string): { id: string; name: string } | undefined;
+  /** These notifications were read on every device. */
+  read(notificationIds: string[]): void;
 }
 
 interface Entry {
   set: PullSet;
   pulls: Map<number, DemoPull>;
+  /** While the set is finished: the status it goes back to when a pull request opens again. */
+  turn?: PullSetStatus;
 }
 
 const REPO_SETTINGS: PullRepo = { nameWithOwner: REPO, defaultBranch: "main", methods: ["squash", "rebase"], defaultMethod: "squash", deleteBranchOnMerge: true, viewerPermission: "ADMIN" };
@@ -334,7 +391,7 @@ export class DemoPulls {
         id: "ps-reliable",
         agentId: "reconnect",
         agentName: "reconnect",
-        sessionId: "s-reconnect",
+        sessionId: o.sessionOf("reconnect"),
         title: "Reliable reconnects",
         note: "Split the reconnect work so each piece reviews on its own:\n\n1. **#158** the backoff itself, the base of the stack\n2. **#159** resumes herdr's attach once the transport is back (*stacked on #158*)\n3. **#157** bumps russh; it touches `ssh.rs` like #158\n4. **#160** shows the progress in the title bar\n5. **#161** documents it, after #160\n\n#160 and #161 both change `README.md`. CI on #160 fails on Android: a flaky emulator boot, I think, worth a look.",
         repo: REPO,
@@ -348,23 +405,47 @@ export class DemoPulls {
         notificationId: "n-pulls-reliable",
       },
     });
-    const pool = poolPulls();
+    const instructions: PullInstructions = { merge: true, fixConflicts: true, waitCi: true, deleteBranch: false, method: "squash" };
+    const approved = (pulls: DemoPull[], at: number): PullEntry[] => pulls.map((p) => ({ number: p.pr.number, dependsOn: [], title: p.pr.title, head: p.pr.headOid, verdict: "approved", reviewedHead: p.pr.headOid, reviewedAt: at }));
+    const pool = poolPulls(now);
+    const poolSent = now - 21 * 60_000;
     this.sets.push({
       pulls: new Map(pool.map((p) => [p.pr.number, p])),
       set: {
         id: "ps-pool",
-        agentId: "pool",
+        // The card pool had when it presented the set: herdr has restored its pane since.
+        agentId: "term-before-the-restore",
         agentName: "pool",
+        sessionId: o.sessionOf("pool"),
         title: "Connection pool",
-        repo: "demo/api-gateway",
+        repo: GATEWAY,
         cwd: `${HOME}/code/api-gateway`,
-        pulls: pool.map((p) => ({ number: p.pr.number, dependsOn: [], title: p.pr.title, head: p.pr.headOid, verdict: "approved", reviewedHead: p.pr.headOid, reviewedAt: now - 20 * 3600_000 })),
-        suggested: [88, 89],
+        pulls: approved(pool, poolSent - 60_000),
+        suggested: [88, 89, 90],
         status: "sent",
         version: 1,
-        createdAt: now - 22 * 3600_000,
-        updatedAt: now - 20 * 3600_000,
-        sent: { at: now - 20 * 3600_000, device: "Pixel 9", instructions: { merge: true, fixConflicts: true, waitCi: true, deleteBranch: false, method: "squash" }, order: [88, 89], text: "…" },
+        createdAt: now - 2 * 3600_000,
+        updatedAt: poolSent,
+        sent: { at: poolSent, device: "Pixel 9", instructions, order: [88, 89, 90], text: "…" },
+      },
+    });
+    const go = goPulls(now);
+    this.sets.push({
+      pulls: new Map(go.map((p) => [p.pr.number, p])),
+      set: {
+        id: "ps-go",
+        agentId: "gobump",
+        agentName: "gobump",
+        sessionId: o.sessionOf("gobump"),
+        title: "Go 1.25",
+        repo: GATEWAY,
+        cwd: `${HOME}/code/api-gateway`,
+        pulls: approved(go, now - 47 * 60_000),
+        suggested: [91, 92],
+        status: "review",
+        version: 1,
+        createdAt: now - 50 * 60_000,
+        updatedAt: now - 41 * 60_000,
       },
     });
     const limiter = rateLimiterPulls();
@@ -374,6 +455,7 @@ export class DemoPulls {
         id: "ps-limiter",
         agentId: "limits",
         agentName: "limits",
+        sessionId: o.sessionOf("limits"),
         title: "Rate limiter",
         note: "The rate limits in two merge requests:\n\n1. **!12** the sliding window itself\n2. **!13** reads each tenant's limit (*stacked on !12*); its pipeline is still running and it needs one more approval.",
         repo: GITLAB_REPO,
@@ -388,10 +470,38 @@ export class DemoPulls {
         notificationId: "n-pulls-limiter",
       },
     });
+    for (const e of this.sets) this.settle(e, e.set.updatedAt);
+  }
+
+  /** Every pull request's state noted in its set, which is finished once none is open (tf-hostd's `Stored::settle`). */
+  private settle(e: Entry, now = this.o.now()): void {
+    const { set } = e;
+    for (const x of set.pulls) x.state = e.pulls.get(x.number)?.pr.state ?? "OPEN";
+    const done = set.pulls.every((x) => x.state !== "OPEN");
+    if (done === !!set.finished) return;
+    if (done) {
+      e.turn = set.status;
+      if (set.status === "review") set.status = "dismissed";
+      const ends = [...e.pulls.values()].map((p) => p.pr.mergedAt ?? p.pr.closedAt ?? 0);
+      set.finished = { at: Math.max(...ends) || now, merged: set.pulls.filter((x) => x.state === "MERGED").length };
+      if (set.notificationId) this.o.read([set.notificationId]);
+    } else {
+      set.finished = undefined;
+      set.status = e.turn ?? "review";
+    }
+    set.updatedAt = now;
+  }
+
+  /** The set under the card its omp session has now, as tf-hostd keeps it. */
+  private current(e: Entry): PullSet {
+    const a = e.set.sessionId ? this.o.agentOf(e.set.sessionId) : undefined;
+    if (a) Object.assign(e.set, { agentId: a.id, agentName: a.name });
+    return e.set;
   }
 
   info(): PullsInfo {
     const now = this.o.now();
+    for (const e of this.sets) this.current(e);
     const waiting = this.sets.filter((e) => e.set.status === "review").sort((a, b) => a.set.updatedAt - b.set.updatedAt);
     const rest = this.sets.filter((e) => e.set.status !== "review" && now - e.set.updatedAt < 24 * 3600_000).sort((a, b) => b.set.updatedAt - a.set.updatedAt);
     const summary = ({ set: s }: Entry): PullSetSummary => ({
@@ -404,12 +514,15 @@ export class DemoPulls {
       status: s.status,
       version: s.version,
       numbers: s.pulls.map((e) => e.number),
-      reviewed: s.pulls.filter((e) => e.verdict && (!e.reviewedHead || e.reviewedHead === e.head)).length,
+      reviewed: s.pulls.filter((e) => e.state === "OPEN" && e.verdict && (!e.reviewedHead || e.reviewedHead === e.head)).length,
+      ended: s.pulls.filter((e) => e.state !== "OPEN").length || undefined,
       createdAt: s.createdAt,
       updatedAt: s.updatedAt,
       notificationId: s.notificationId,
       sentAt: s.sent?.at,
       callId: s.callId,
+      sessionId: s.sessionId,
+      finished: s.finished,
     });
     return { rev: this.rev, sets: [...waiting, ...rest].map(summary), forges: FORGES };
   }
@@ -456,7 +569,7 @@ export class DemoPulls {
   call(method: string, p: Record<string, unknown>): unknown {
     switch (method) {
       case "pulls.list":
-        return { sets: [...this.sets].sort((a, b) => b.set.updatedAt - a.set.updatedAt).map((e) => e.set) };
+        return { sets: [...this.sets].sort((a, b) => b.set.updatedAt - a.set.updatedAt).map((e) => this.current(e)) };
       case "pulls.get": {
         const e = this.entry(p.id);
         const pulls = e.set.pulls.flatMap((x) => {
@@ -464,7 +577,8 @@ export class DemoPulls {
           return d ? [this.view(d)] : [];
         });
         const repo = e.set.forge === "gitlab" ? GITLAB_SETTINGS : e.set.repo === REPO ? REPO_SETTINGS : { ...REPO_SETTINGS, nameWithOwner: e.set.repo };
-        return { set: e.set, pulls, repo, plan: demoPlan(e.set.pulls, pulls), errors: [], fetchedAt: this.o.now() - 2_000, stale: false };
+        // A copy, as a host answers: a later change is another answer's.
+        return { set: structuredClone(this.current(e)), pulls, repo, plan: demoPlan(e.set.pulls, pulls), errors: [], fetchedAt: this.o.now() - 2_000, stale: false };
       }
       case "pulls.diff": {
         const e = this.entry(p.id);
@@ -473,6 +587,13 @@ export class DemoPulls {
         const files: ChangedFile[] = d.files.map((f) => ({ path: f.path, added: f.lines.length, removed: f.removed ?? 0, status: f.before ? "modified" : "added" }));
         const out: PullDiff = { patch: patchOf(d.files), files, truncated: false, base: BASE_SHA, head: d.pr.headOid, root: e.set.cwd };
         return out;
+      }
+      case "pulls.image": {
+        const e = this.entry(p.id);
+        const src = String(p.src);
+        const picture = e.pulls.get(Number(p.number))?.pr.body.includes(src) ? PICTURES[src] : undefined;
+        if (!picture) throw apiError("unsupported", `only pictures the description has on ${e.set.forge === "gitlab" ? "GitLab" : "GitHub"} itself are shown here`);
+        return { data: btoa(picture), mime: "image/svg+xml" } satisfies ImageBlob;
       }
       case "pulls.update":
         return this.update(p);
@@ -498,10 +619,14 @@ export class DemoPulls {
       const reviewed = !!r.verdict || !!note;
       Object.assign(x, { verdict: r.verdict, note, reviewedHead: reviewed ? (r.head ?? x.head) : undefined, reviewedAt: reviewed ? this.o.now() : undefined });
     }
-    if (typeof p.status === "string") e.set.status = p.status as PullSetStatus;
+    if (typeof p.status === "string") {
+      if (e.set.finished) e.turn = p.status as PullSetStatus;
+      else e.set.status = p.status as PullSetStatus;
+      if (p.status === "dismissed" && e.set.notificationId) this.o.read([e.set.notificationId]);
+    }
     e.set.updatedAt = this.o.now();
     this.changed();
-    return e.set;
+    return structuredClone(e.set);
   }
 
   /** The message as tf-hostd's `message.rs` words it (shortened). */
@@ -511,6 +636,7 @@ export class DemoPulls {
     const approved = e.set.pulls.filter((x) => x.verdict === "approved" && state(x.number) === "OPEN");
     const changes = e.set.pulls.filter((x) => x.verdict === "changes" && state(x.number) === "OPEN");
     const open = e.set.pulls.filter((x) => !x.verdict && state(x.number) === "OPEN");
+    const merged = e.set.pulls.filter((x) => state(x.number) === "MERGED");
     const label = (x: PullEntry) => `${num(e.set.forge, x.number)} ${e.pulls.get(x.number)?.pr.title ?? x.title ?? ""}`.trim();
     const lines = [`I reviewed the ${gitlab ? "merge" : "pull"} requests you presented in TeleFlock: “${e.set.title}” in ${e.set.repo}.`, ""];
     if (approved.length) {
@@ -527,6 +653,7 @@ export class DemoPulls {
       lines.push("");
     }
     if (open.length) lines.push(`Not reviewed yet, leave them open: ${open.map(label).join("; ")}.`, "");
+    if (merged.length) lines.push(`Already merged: ${merged.map(label).join("; ")}.`, "");
     lines.push("How to go about it:");
     if (ins.merge && approved.length && gitlab) {
       lines.push(`- Merge with ${ins.method === "squash" ? "squash merges" : "the project's merge method"} (\`glab mr merge <iid>${ins.method === "squash" ? " --squash" : ""}${ins.deleteBranch ? " --remove-source-branch" : ""} --sha <its head commit> --yes\`), one at a time in the order above.`);
@@ -548,12 +675,14 @@ export class DemoPulls {
     const ins = p.instructions as PullInstructions;
     const { text, order } = this.compose(e, ins, typeof p.message === "string" ? p.message : undefined);
     if (p.dryRun) return { text };
-    this.o.deliver(e.set.agentId, text, this.trainTurn(e, order, ins));
+    if (e.set.finished) throw apiError("invalid_params", "every pull request of this set is merged or closed already");
+    this.o.deliver(this.current(e).agentId, text, this.trainTurn(e, order, ins));
     e.set.sent = { at: this.o.now(), device: this.o.device(), instructions: ins, order, text };
     e.set.status = "sent";
     e.set.updatedAt = this.o.now();
+    if (e.set.notificationId) this.o.read([e.set.notificationId]);
     this.changed();
-    return { text, set: e.set };
+    return { text, set: structuredClone(e.set) };
   }
 
   /** The agent's merge train: each approved pull request (merge request) in order, rebasing one that conflicts. */
@@ -593,6 +722,7 @@ export class DemoPulls {
       if (o.pr.baseRef === d.pr.headRef) o.pr = { ...o.pr, baseRef: "main" };
       else if (o.files.some((f) => paths.has(f.path)) && o.pr.mergeState !== "DIRTY") o.pr = { ...o.pr, mergeable: false, mergeState: "DIRTY" };
     }
+    this.settle(e);
     this.changed();
   }
 

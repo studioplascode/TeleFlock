@@ -26,4 +26,9 @@ note?: string,
  * The head commit the verdict and note were given at: a pull request whose head moved
  * since then shows "changed since you reviewed it".
  */
-reviewedHead?: string, reviewedAt?: number, };
+reviewedHead?: string, reviewedAt?: number, 
+/**
+ * Its state when tf-hostd last read it, as [`PullRequest`]'s (hosts ≥ 0.10.1): a `MERGED`
+ * or `CLOSED` one leaves the merge order and the review counts.
+ */
+state?: string, };

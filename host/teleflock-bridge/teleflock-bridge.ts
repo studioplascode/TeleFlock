@@ -212,8 +212,20 @@ import type {
  *          - (no flag) `slash {idleOnly: true}` fails `busy`, before anything is typed, unless no
  *            turn runs and no message is queued: hostd's `/exit` before it restarts an idle agent
  *            onto a newer omp never cuts off a turn that began meanwhile.
+ *  2.11.0: TeleFlock 0.10.1 (docs/bridge-protocol.md "Bridge 2.11.0").
+ *          - `requestTrace` (`caps.requestTrace`, omp ≥ 19.5 `AgentSession.requests`): the main
+ *            session's provider request in flight as omp traces it for its own request line goes out
+ *            as `state.request`, for a hostd whose `welcome` says `caps.requestTrace`: at once when it
+ *            is sent, answered, retried, restarted or over, at most once a second while the provider
+ *            streams. A reply without anything to show yet (hidden thinking) has no other sign of life.
+ *          - `undoMessage` (`caps.undoMessage`): `undoMessage {at}` takes back the newest message the
+ *            user sent: what the agent does stops, the session steps back to right before the message
+ *            (as omp's `/tree` does, no summary), and a turn it steered goes on without it.
+ *          - (no flag) a step back in the session tree (`/tree`, Esc Esc, `undoMessage`) starts the
+ *            live feed over: the `resync` names the leaf omp shows now, so what it left leaves
+ *            TeleFlock's transcript too.
  */
-const BRIDGE_VERSION = "2.10.0";
+const BRIDGE_VERSION = "2.11.0";
 const PROTOCOL = 1;
 const RETRY_MS = 5_000;
 const TICK_MS = 1_000;
@@ -646,6 +658,8 @@ export interface ComposerPort {
 	enter(text: string): unknown;
 	/** Holds the draft's attachments back from a submission and gives back what the command took. */
 	hold(): DraftHold;
+	/** Remembers the draft (text and attachments); the result puts it back, whatever is there then. */
+	keep(): () => void;
 	/** Alt+Up's dequeue with the draft kept: the text omp took off its queue (`undefined`: none). */
 	dequeue?: () => string | undefined;
 }
@@ -654,6 +668,11 @@ export interface ComposerPort {
 export function legacyComposer(ed: MainEditor): ComposerPort {
 	return {
 		enter: text => ed.onSubmit(text),
+		keep() {
+			const draft = ed.getText();
+			const images = [...ed.pendingImages];
+			return () => (ed.setDraft ? ed.setDraft(draft, images) : ed.setText(draft));
+		},
 		hold() {
 			const draft = ed.getText();
 			const images = ed.pendingImages;
@@ -768,6 +787,10 @@ export function modeComposer(mode: Json): ComposerPort {
 			const submit = composer.onSubmit;
 			if (typeof submit !== "function") return fail("unsupported", "omp's composer takes no input yet");
 			return (submit as AnyFn).call(composer, text);
+		},
+		keep() {
+			const draft = save();
+			return () => put(draft, true, true);
 		},
 		hold() {
 			const draft = save();
@@ -1065,6 +1088,9 @@ interface CtlState {
 	/** 2.10.0: omp's precise mode is on (`/precise`, omp ≥ 19.6; it excludes plan, vibe and goal
 	 *  modes): the branch's latest mode change entered it. Absent while off. */
 	precise?: true;
+	/** 2.11.0 (`caps.requestTrace`, hostd's `welcome.caps.requestTrace`): the main session's provider
+	 *  request in flight (RequestWatch); absent while none is. */
+	request?: RequestInfo;
 }
 
 interface ReviewInfo {
@@ -5285,6 +5311,8 @@ interface Internals {
 	shellViz?: ShellVizKit;
 	/** 2.8.0: omp's `display.shellVisualization` handle (off: a call that has not run gets no script). */
 	shellVizSetting?: ShellVizSetting;
+	/** 2.11.0: omp's `display.requestStatusDelaySeconds` handle: how long a request runs before omp shows its line. */
+	requestDelay?: RequestDelaySetting;
 }
 
 const isSession = (s: unknown): s is AgentSessionLike => !!s && typeof s === "object" && "subscribe" in s && typeof s.subscribe === "function";
@@ -6425,6 +6453,166 @@ export function liveRequest(session: unknown): LiveRequest | undefined {
 	return isObj(live) && typeof live.restart === "function" ? (live as unknown as LiveRequest) : undefined;
 }
 
+// ─── 2.11.0: the provider request in flight (`state.request`, `caps.requestTrace`) ─────────────
+// omp's TUI says under a slow reply what its provider request does (waiting for a response,
+// receiving, no data, retrying), read from the request's `RequestTrace`. hostd gets the same facts,
+// so apps can say it too, and can tell a provider that streams thinking omp does not show (omp emits
+// no message event until there is something to show) from one that went silent.
+
+/** `state.request` (tf-proto `RequestTrace`): omp's trace of one provider request, its times and
+ *  durations whole milliseconds (epoch ms of this host). Response headers stay behind. */
+export interface RequestInfo {
+	provider: string;
+	model: string;
+	host?: string;
+	startedAt: number;
+	/** Automatic retries within the request; the current attempt began at the last one's `at + delayMs`. */
+	retries?: Array<{ at: number; delayMs: number; attempt: number; maxAttempts?: number; status?: number; reason?: string }>;
+	response?: { at: number; status: number; transport: "http" | "websocket"; requestId?: string };
+	firstFrameAt?: number;
+	lastFrameAt?: number;
+	lastPingAt?: number;
+	lastEvent?: string;
+	frames: number;
+	pings: number;
+	chars: number;
+	eventsPerSec?: number;
+	restarting?: true;
+	lineAfterMs?: number;
+}
+
+/** A finite number as the whole one hostd's integers take (omp's retry delays are fractions). */
+const whole = (v: unknown): number | undefined => (typeof v === "number" && Number.isFinite(v) ? Math.round(v) : undefined);
+const count = (v: unknown): number => Math.max(0, whole(v) ?? 0);
+/** An HTTP status as hostd's u16 takes it. */
+const httpStatus = (v: unknown): number | undefined => (typeof v === "number" && Number.isInteger(v) && v >= 0 && v <= 65_535 ? v : undefined);
+/** Seconds `eventsPerSec` averages over. */
+const EVENT_RATE_SECS = 10;
+
+/** Events a second over the last whole seconds the stream had (omp's own per-second counts, `rate(n)`: the newest is the running one). */
+function eventRate(trace: Json, firstFrameAt: number | undefined, now: number): number | undefined {
+	if (firstFrameAt === undefined || typeof trace.rate !== "function") return undefined;
+	const secs = Math.min(EVENT_RATE_SECS, Math.floor(now / 1000) - Math.floor(firstFrameAt / 1000));
+	if (secs < 1) return undefined;
+	const counts: unknown = trace.rate(secs + 1, now);
+	if (!Array.isArray(counts)) return undefined;
+	const sum = counts.slice(0, secs).reduce((n: number, c: unknown) => n + count(c), 0);
+	return Math.round((sum / secs) * 10) / 10;
+}
+
+/** omp's `RequestTrace` `live` as `state.request`; `undefined` once it ended, or for something that is none. */
+export function requestInfo(live: unknown, now: number, lineAfterMs?: number): RequestInfo | undefined {
+	if (!isObj(live) || live.endedAt !== undefined) return undefined;
+	const startedAt = whole(live.startedAt);
+	if (typeof live.provider !== "string" || typeof live.model !== "string" || startedAt === undefined) return undefined;
+	const retries: NonNullable<RequestInfo["retries"]> = [];
+	for (const r of Array.isArray(live.retries) ? live.retries : []) {
+		const at = isObj(r) ? whole(r.at) : undefined;
+		if (!isObj(r) || at === undefined) continue;
+		retries.push({ at, delayMs: count(r.delayMs), attempt: count(r.attempt), maxAttempts: whole(r.maxAttempts), status: httpStatus(r.status), reason: strField(r, "reason") });
+	}
+	const response = isObj(live.response) ? live.response : undefined;
+	const answeredAt = whole(response?.at);
+	const status = httpStatus(response?.status);
+	const firstFrameAt = whole(live.firstFrameAt);
+	return {
+		provider: live.provider,
+		model: live.model,
+		host: strField(live, "host"),
+		startedAt,
+		...(retries.length > 0 ? { retries } : {}),
+		...(answeredAt !== undefined && status !== undefined
+			? { response: { at: answeredAt, status, transport: response?.transport === "websocket" ? "websocket" : "http", requestId: strField(response, "requestId") } }
+			: {}),
+		firstFrameAt,
+		lastFrameAt: whole(live.lastFrameAt),
+		lastPingAt: whole(live.lastPingAt),
+		lastEvent: strField(live, "lastEvent"),
+		frames: count(live.frames),
+		pings: count(live.pings),
+		chars: count(live.chars),
+		eventsPerSec: eventRate(live, firstFrameAt, now),
+		...(live.restarting === true ? { restarting: true as const } : {}),
+		lineAfterMs,
+	};
+}
+
+/** While only a request's events move, one snapshot serves every reading for this long: just under a
+ *  tick ({@link TICK_MS}), so each tick has fresh counts and nothing read in between adds a `state`. */
+export const REQUEST_EVERY_MS = 900;
+
+/**
+ * Follows a session's request monitor (omp ≥ 19.5 `AgentSession.requests`). `changed` is called at
+ * once when a request goes out and when it is answered, sends its first event, is retried,
+ * restarted or ends (what omp's trace tells its listeners), and {@link read} takes a new snapshot
+ * then; events and pings alone call nothing and show in the next reading {@link REQUEST_EVERY_MS} on.
+ */
+export class RequestWatch {
+	readonly #changed: () => void;
+	readonly #lineAfterMs: () => number | undefined;
+	readonly #now: () => number;
+	#session: unknown;
+	#offMonitor: (() => void) | undefined;
+	#trace: LiveRequest | undefined;
+	#offTrace: (() => void) | undefined;
+	#taken: { at: number; info: RequestInfo | undefined } | undefined;
+
+	constructor(changed: () => void, lineAfterMs: () => number | undefined = () => undefined, now: () => number = Date.now) {
+		this.#changed = changed;
+		this.#lineAfterMs = lineAfterMs;
+		this.#now = now;
+	}
+
+	/** The session whose requests count from now on. */
+	follow(session: unknown): void {
+		this.stop();
+		this.#session = session;
+		this.#offMonitor = this.#listen(isObj(session) ? session.requests : undefined);
+	}
+
+	/** The session's request in flight; `undefined` while none is. */
+	read(): RequestInfo | undefined {
+		const live = liveRequest(this.#session);
+		if (live !== this.#trace) {
+			this.#offTrace?.();
+			this.#trace = live;
+			this.#offTrace = this.#listen(live);
+			this.#taken = undefined;
+		}
+		if (!live) return undefined;
+		const now = this.#now();
+		if (!this.#taken || now - this.#taken.at >= REQUEST_EVERY_MS) this.#taken = { at: now, info: requestInfo(live, now, this.#lineAfterMs()) };
+		return this.#taken.info;
+	}
+
+	stop(): void {
+		this.#offMonitor?.();
+		this.#offTrace?.();
+		this.#session = this.#offMonitor = this.#trace = this.#offTrace = this.#taken = undefined;
+	}
+
+	#listen(source: unknown): (() => void) | undefined {
+		if (!isObj(source) || typeof source.subscribe !== "function") return undefined;
+		const off: unknown = source.subscribe(() => {
+			this.#taken = undefined;
+			this.#changed();
+		});
+		return typeof off === "function" ? () => void off() : undefined;
+	}
+}
+
+/** omp's `display.requestStatusDelaySeconds` handle (`modes/settings`), read against the AgentSession. */
+interface RequestDelaySetting {
+	get(scope: object): unknown;
+}
+
+async function probeRequestDelay(ns: Record<string, unknown>, load: (mod: Promise<unknown>) => Promise<Json | undefined>): Promise<RequestDelaySetting | undefined> {
+	const isSetting = (v: unknown): v is RequestDelaySetting => isObj(v) && typeof v.get === "function";
+	if (isSetting(ns.cfgDisplayRequestStatusDelaySeconds)) return ns.cfgDisplayRequestStatusDelaySeconds;
+	const handle: unknown = (await load(import("@oh-my-pi/pi-coding-agent/modes/settings")))?.cfgDisplayRequestStatusDelaySeconds;
+	return isSetting(handle) ? handle : undefined;
+}
+
 /** The parts of omp's AgentSession `/session pin` uses (omp ≥ 18.20). */
 export interface PinSession {
 	readonly isStreaming?: boolean;
@@ -6698,6 +6886,278 @@ async function probeResume(ns: Record<string, unknown>, load: (mod: Promise<unkn
 		};
 	}
 	return out;
+}
+
+// ─── 2.11.0: a message taken back (`undoMessage`, `caps.undoMessage`) ───────────────────────────
+// The newest message the user sent leaves the conversation: what the agent does stops, the session
+// steps back to right before the message, as omp's `/tree` does, and a turn the message steered goes
+// on without it. What the leaf leaves stays in the session file as a branch. omp's own rewind (Esc
+// Esc, `AgentSession.abortForRewind`) also drops every queued message and background job; this one
+// keeps what is none of the message's doing.
+
+/** A custom entry (never in the model's context) at the leaf a message was taken back to. omp finds a
+ *  session's leaf by its last entry when it opens the file: with nothing written at the new leaf, the
+ *  message would be back after a restart. */
+export const UNDO_MARK = "teleflock-undo";
+/** How long the agent may take to stop. */
+const UNDO_STOP_MS = 30_000;
+
+/** The parts of a session entry {@link planUndo} reads. */
+export interface BranchEntry {
+	id: string;
+	type: string;
+	timestamp?: string;
+	message?: unknown;
+	customType?: string;
+	content?: unknown;
+	details?: unknown;
+	display?: boolean;
+	attribution?: unknown;
+}
+
+/** When the user sent the message `e` holds (hostd's row `u<ms>`); `undefined`: it holds none of theirs. */
+export function sentAt(e: BranchEntry): number | undefined {
+	const m = isObj(e.message) ? e.message : undefined;
+	let at: unknown;
+	if (m?.role === "user") at = m.synthetic === true || m.attribution === "agent" ? undefined : m.timestamp;
+	else {
+		const custom = e.type === "custom_message" ? e : m?.role === "custom" ? m : undefined;
+		if (custom?.attribution !== "user" || !USER_PROMPT_TYPES.has(String(custom.customType))) return undefined;
+		at = m ? m.timestamp : Date.parse(e.timestamp ?? "");
+	}
+	return typeof at === "number" && Number.isFinite(at) ? at : undefined;
+}
+
+const roleOf = (e: BranchEntry): unknown => (e.type === "message" && isObj(e.message) ? e.message.role : undefined);
+
+/** The turn that ran when the entry at `i` arrived had more to do: the model had not said its last word. */
+function midTurn(path: readonly BranchEntry[], i: number): boolean {
+	let results = false;
+	for (let j = i - 1; j >= 0; j--) {
+		const e = path[j]!;
+		if (e.type === "custom_message" && !results) {
+			// Hidden ones are the message's own companions (its images' sources, notices).
+			if (e.display === false) continue;
+			return true;
+		}
+		const role = roleOf(e);
+		if (role === "assistant") {
+			// The results of a reply cut off mid-call are omp's placeholders.
+			const stop = isObj(e.message) ? e.message.stopReason : undefined;
+			return results && stop !== "aborted" && stop !== "error";
+		}
+		if (role === "toolResult") results = true;
+		else if (role === "user" || role === "developer") return true;
+		// Anything else says nothing about the turn: bookkeeping, a command the user ran with `!`.
+	}
+	return results;
+}
+
+/** The entry of the reply that called `wait`, when the message at `i` cut that wait short and the
+ *  reply called nothing else: the last thing its turn did. */
+function cutWait(path: readonly BranchEntry[], i: number): string | undefined {
+	let waits = 0;
+	for (let j = i - 1; j >= 0; j--) {
+		const e = path[j]!;
+		if (e.type === "custom_message" && e.display !== false) return undefined;
+		const m = e.type === "message" && isObj(e.message) ? e.message : undefined;
+		if (!m) continue;
+		if (m.role === "toolResult") {
+			if (m.toolName !== "wait" || !isObj(m.details) || m.details.interrupted !== true) return undefined;
+			waits++;
+			continue;
+		}
+		if (m.role !== "assistant" || !Array.isArray(m.content)) return undefined;
+		return waits > 0 && m.content.filter(b => isObj(b) && b.type === "toolCall").length === waits ? e.id : undefined;
+	}
+	return undefined;
+}
+
+/** What taking a message back does ({@link planUndo}). */
+export interface UndoPlan {
+	/** The message's entry. */
+	entryId: string;
+	/** When it reached the session (a steer waits in the queue first): what began since is its doing. */
+	since: number;
+	/** It steered a turn that had more to do: that turn goes on without it. */
+	goesOn: boolean;
+	/** The reply whose `wait` it cut short ({@link cutWait}): omp waits again, instead of the model
+	 *  reading that a message interrupted it. */
+	waitedIn?: string;
+	/** What followed it, oldest first. */
+	after: BranchEntry[];
+}
+
+/** What taking back the message sent at `at` does to the conversation `path` (omp's `getBranch`);
+ *  fails with the reason when it cannot be taken back. */
+export function planUndo(path: readonly BranchEntry[], at: number): UndoPlan {
+	const i = path.findLastIndex(e => sentAt(e) === at);
+	if (i < 0) return fail("not_found", "the message is not in the conversation any more");
+	const entry = path[i]!;
+	const after = path.slice(i + 1);
+	for (const e of after) {
+		if (e.type === "compaction") return fail("conflict", "omp has summed up the conversation since, and the message is part of the summary");
+		if (e.type === "reset_boundary") return fail("conflict", "the conversation was cleared since");
+		if (sentAt(e) !== undefined) return fail("conflict", "a newer message was sent since; take that one back first");
+	}
+	const goesOn = isObj(entry.message) && entry.message.steering === true && midTurn(path, i);
+	const since = Date.parse(entry.timestamp ?? "");
+	return { entryId: entry.id, since: Number.isFinite(since) ? since : at, goesOn, waitedIn: goesOn ? cutWait(path, i) : undefined, after };
+}
+
+/** What reached the agent after a message that is taken back and is not that message's doing: it is
+ *  handed back after the step back. `wakes`: omp starts a turn with it. */
+export interface Arrival {
+	message: Json;
+	wakes: boolean;
+}
+
+/**
+ * The {@link Arrival}s of `plan`: the results of background jobs begun before the message (`startOf`:
+ * when a job omp still lists began), other agents' messages except from agents that did not exist
+ * before it (`born`), and services that ended.
+ */
+export function arrivals(plan: Pick<UndoPlan, "after" | "since">, startOf: (jobId: string) => number | undefined, born: (agentId: string) => number | undefined): Arrival[] {
+	const out: Arrival[] = [];
+	for (const e of plan.after) {
+		if (e.type !== "custom_message") continue;
+		const details = isObj(e.details) ? e.details : {};
+		let wakes = false;
+		if (e.customType === "async-result") {
+			const ended = Date.parse(e.timestamp ?? "");
+			const jobs = Array.isArray(details.jobs) ? details.jobs.filter(isObj) : [];
+			// A job omp forgot: its result says how long it ran.
+			const began = (j: Json): number => startOf(String(j.jobId)) ?? ended - (typeof j.durationMs === "number" ? j.durationMs : Infinity);
+			if (!jobs.some(j => began(j) < plan.since)) continue;
+			wakes = true;
+		} else if (e.customType === "irc:incoming") {
+			if ((born(String(details.from)) ?? 0) >= plan.since) continue;
+		} else if (e.customType !== "launch-completion") continue;
+		out.push({ message: { customType: e.customType, content: e.content, display: e.display === true, details: e.details, attribution: e.attribution }, wakes });
+	}
+	return out;
+}
+
+/** The AgentSession members `undoMessage` uses beyond {@link RefusalSession}. */
+export interface UndoSession extends RefusalSession {
+	abort(options?: Json): Promise<void>;
+	waitForIdle(): Promise<void>;
+	resumeAfterAskReanswer(): void;
+	/** Holds queued messages and other agents' wakes back while `work` runs. */
+	withQueueDrainPaused(work: () => Promise<void>): Promise<void>;
+	/** With no options: into the context and the session file, no turn. */
+	sendCustomMessage(message: Json, options?: Json): Promise<unknown>;
+	navigateTree(entryId: string, options?: Json): Promise<{ cancelled?: boolean }>;
+	waitForAdmittedSubmissions?(): Promise<void>;
+	cancelAsyncJob?(id: string): boolean;
+	readonly sessionManager?: RefusalSession["sessionManager"] & { branch?(entryId: string): void };
+	readonly agent?: { state?: { streamMessage?: unknown; messages?: unknown[]; isStreaming?: boolean }; replaceMessages?(messages: unknown[]): void };
+}
+const UNDO_NEEDS = ["abort", "waitForIdle", "resumeAfterAskReanswer", "withQueueDrainPaused", "sendCustomMessage", "navigateTree"] as const;
+/** omp can take a message back (`caps.undoMessage`). */
+export const isUndoSession = (s: unknown): s is UndoSession => isRetrySession(s) && UNDO_NEEDS.every(name => typeof Reflect.get(s, name) === "function");
+
+/** What {@link undoMessage} asks of the extension. */
+export interface UndoKit {
+	/** The conversation as omp shows it now (`getBranch`). */
+	branch(): readonly BranchEntry[];
+	/** omp's step back to right before the user message `entryId`; fails when an extension refuses it. */
+	stepBack(entryId: string): Promise<void>;
+	/** Writes {@link UNDO_MARK} at the leaf. */
+	mark(data: Json): void;
+	/** When agent `id` of this process started. */
+	born(id: string): number | undefined;
+	/** The main agent's id: whose background jobs count. */
+	main?: string;
+}
+
+/** The `undoMessage` result. */
+export interface UndoDone {
+	/** The agent goes on: with the turn the message steered, a result handed back, or a message queued behind it. */
+	resumed: boolean;
+	/** Background jobs begun since the message, stopped with it. */
+	stoppedJobs: number;
+}
+
+const agentBusy = (s: UndoSession): boolean => s.isStreaming === true || s.isCompacting === true || s.isRetrying === true;
+
+/** Stops what the agent does and waits until omp has settled it. Not as the user's Stop: an active goal
+ *  stays active, and results of jobs that run on still wake the agent. */
+async function standStill(s: UndoSession): Promise<void> {
+	const late = Promise.withResolvers<never>();
+	const timer = setTimeout(() => late.reject(new BridgeError("busy", "the agent did not stop in time; try again")), UNDO_STOP_MS);
+	timer.unref?.();
+	try {
+		for (let tries = 0; agentBusy(s); tries++) {
+			if (tries === 3) fail("busy", "the agent keeps starting turns; try again in a moment");
+			await Promise.race([s.abort({ goalReason: "internal" }).then(() => s.waitForIdle()).then(() => s.waitForAdmittedSubmissions?.()), late.promise]);
+		}
+	} finally {
+		clearTimeout(timer);
+	}
+}
+
+/** The leaf and the context back at the reply `entryId`, without the results of its cut-short `wait`:
+ *  going on from there runs the call again, as omp's F5 runs a cut-off tool batch again. */
+function waitAgain(s: UndoSession, entryId: string): void {
+	const { agent, sessionManager } = s;
+	const messages = agent?.state?.messages ?? [];
+	const reply = messages.findLastIndex(m => isObj(m) && m.role === "assistant");
+	if (reply < 0 || typeof agent?.replaceMessages !== "function" || typeof sessionManager?.branch !== "function") return;
+	sessionManager.branch(entryId);
+	agent.replaceMessages(messages.slice(0, reply + 1));
+}
+
+/** Goes on with the turn {@link standStill} cut off. A call it was in does not run again: the model
+ *  reads that it was stopped. */
+function goOnAgain(s: UndoSession): void {
+	const messages = s.agent?.state?.messages ?? [];
+	const tail = messages.at(-1);
+	if (isObj(tail) && tail.role === "assistant") {
+		// The turn ended by itself before the stop.
+		if (tail.stopReason !== "aborted") return;
+		s.agent?.replaceMessages?.(messages.slice(0, -1));
+	}
+	s.resumeAfterAskReanswer();
+}
+
+/**
+ * Takes back the message the user sent at `at`, the newest one ({@link planUndo}): stops what runs,
+ * stops the background jobs begun since, steps back to right before it, hands back what reached the
+ * agent meanwhile and is none of its doing ({@link arrivals}), and goes on with the turn it steered.
+ * A message that cannot be taken back changes nothing: a turn stopped to find out goes on.
+ */
+export async function undoMessage(s: UndoSession, at: number, kit: UndoKit): Promise<UndoDone> {
+	planUndo(kit.branch(), at);
+	const done: UndoDone = { resumed: false, stoppedJobs: 0 };
+	await s.withQueueDrainPaused(async () => {
+		const ran = agentBusy(s);
+		await standStill(s);
+		const jobs = s.asyncJobManager;
+		let plan: UndoPlan;
+		let handBack: Arrival[];
+		try {
+			// Read again: the turn went on until it stopped.
+			plan = planUndo(kit.branch(), at);
+			const own = (jobs?.getAllJobs?.() ?? []).filter(j => j.ownerId === undefined || j.ownerId === kit.main);
+			handBack = arrivals(plan, id => own.find(j => j.id === id)?.startTime, kit.born);
+			const begun = own.filter(j => (j.startTime ?? 0) >= plan.since);
+			// Their results would answer nothing the agent remembers.
+			jobs?.acknowledgeDeliveries?.(begun.map(j => j.id));
+			done.stoppedJobs = begun.filter(j => j.status === "running" && s.cancelAsyncJob?.(j.id) === true).length;
+			await kit.stepBack(plan.entryId);
+		} catch (err) {
+			if (ran) goOnAgain(s);
+			throw err;
+		}
+		if (plan.waitedIn && handBack.length === 0 && !s.isStreaming) waitAgain(s, plan.waitedIn);
+		kit.mark({ entryId: plan.entryId });
+		for (const { message } of handBack) await s.sendCustomMessage(message);
+		done.resumed = plan.goesOn || handBack.some(a => a.wakes);
+		if (done.resumed && !s.isStreaming) s.resumeAfterAskReanswer();
+	});
+	done.resumed ||= (s.queuedMessageCount ?? 0) > 0;
+	return done;
 }
 
 // ─── 2.1.0: background jobs (`caps.jobs`) ──────────────────────────────────────────────────────
@@ -9086,7 +9546,7 @@ function bridge(pi: ExtensionAPI) {
 		internals.steering = await probeSteeringSetting(ns, load);
 		internals.form = await probeFormKit(load);
 		internals.completionProbe = await probeCompletionSetting(ns, load);
-		[internals.shellViz, internals.shellVizSetting] = await Promise.all([probeShellViz(ns, load), probeShellVizSetting(ns, load)]);
+		[internals.shellViz, internals.shellVizSetting, internals.requestDelay] = await Promise.all([probeShellViz(ns, load), probeShellVizSetting(ns, load), probeRequestDelay(ns, load)]);
 		await uiControllerReady;
 	})().catch((err: unknown) => bridgeLog(`omp internals: ${String(err)}`));
 
@@ -9297,6 +9757,7 @@ function bridge(pi: ExtensionAPI) {
 			progress: progressProbe.progress,
 			secretMasking: secretMaskingOf(agentSession ?? findSession(ctx)),
 			...(precise ? { precise: true as const } : {}),
+			request: hostdReadsRequest ? requestWatch.read() : undefined,
 		};
 	};
 
@@ -9341,6 +9802,8 @@ function bridge(pi: ExtensionAPI) {
 			// 2.9.0: `mesh` `mesh` events say where this omp stands in omp's agent mesh, with the other instances.
 			// 2.9.0: `secrets` `secretRegister`, the `request_secret` tool, `state.secretMasking`.
 			// 2.10.0: `unreachable` `uiResponse.unreachable`, `browserAnswer.unreachable`, `note`.
+			// 2.11.0: `requestTrace` (resumeCaps) `state.request`, the provider request in flight;
+			// `undoMessage` (resumeCaps) the newest message the user sent can be taken back.
 			caps: { live: 1, dialogs: dialogsReady, subagentCtl: internals.lifecycle !== undefined, prompt: true, roleModels: internals.roles !== undefined, ...resumeCaps(ctx), notices: true, context: true, jobs: jobsReady(ctx), restore: restoreReady(ctx), restoreSelect: restoreSelectReady(ctx), ompDialogs: ompUiProto !== undefined && bridgeSlot().ompController !== undefined, userWaits: userWaitsReady, browser: internals.browser !== undefined, agentChat: internals.ircTap === true, shell: ctx.mode === "tui", shellViz: internals.shellViz !== undefined, mesh: true, agentTools: agentToolsReady, secrets: true, unreachable: true },
 			state: readState(ctx),
 		};
@@ -9613,6 +10076,7 @@ function bridge(pi: ExtensionAPI) {
 				}
 			});
 			agentSession = s;
+			requestWatch.follow(s);
 			for (const notice of configNotices(s)) sendNotice(notice);
 			if (connected && helloSessionId) steerTogether(s);
 		} catch (err) {
@@ -9650,6 +10114,7 @@ function bridge(pi: ExtensionAPI) {
 		throttle.clear();
 		hub.close();
 		progressProbe.stop();
+		requestWatch.stop();
 	};
 
 	/** Ends the live feed (queued live frames dropped; the connection stays). */
@@ -9773,8 +10238,8 @@ function bridge(pi: ExtensionAPI) {
 					break;
 				}
 			} else {
-				// Never written (omp writes the file with the first assistant message): the entries come along.
-				for (const entry of entries) if (WIRE_ENTRIES[entry.type]) frames.push({ t: "entry", entry: wireEntry(entry, shell) });
+				// Never written (omp writes the file with the first assistant message): the entries omp shows come along.
+				for (const entry of sm.getBranch()) if (WIRE_ENTRIES[entry.type]) frames.push({ t: "entry", entry: wireEntry(entry, shell) });
 			}
 		} catch (err) {
 			bridgeLog(`resync entries: ${String(err)}`);
@@ -10056,8 +10521,9 @@ function bridge(pi: ExtensionAPI) {
 		for (const th of sideThreads.values()) th.ac?.abort(new Error("bridge disconnected"));
 		// hostd ended the agent's browser attachment with the connection (a pending request waits).
 		browserLink.unlinked();
-		// The next hostd says in its own `welcome` whether it reads the agent's progress.
+		// The next hostd says in its own `welcome` whether it reads the agent's progress and request.
 		hostdReadsProgress = false;
+		hostdReadsRequest = false;
 		// 2.9.0: the agent tools' calls went out on this connection: none of them gets its `ret`
 		// now, and the next hostd says in its `welcome` whether it serves them.
 		hostdAgentTools = 0;
@@ -10543,6 +11009,24 @@ function bridge(pi: ExtensionAPI) {
 		progressDelays(),
 	);
 
+	// ─── the provider request in flight (2.11.0, `caps.requestTrace`) ──────────────────────────
+	/** hostd reads `state.request` (its `welcome` says `caps.requestTrace`): only then does a streaming
+	 *  request send a state a second. */
+	let hostdReadsRequest = false;
+	const requestWatch = new RequestWatch(
+		() => {
+			if (hostdReadsRequest) syncSoon();
+		},
+		() => {
+			try {
+				const secs = agentSession ? whole(internals.requestDelay?.get(agentSession)) : undefined;
+				return secs === undefined || secs < 0 ? undefined : secs * 1000;
+			} catch {
+				return undefined;
+			}
+		},
+	);
+
 	// ─── requests ─────────────────────────────────────────────────────────────────────────────
 	const onLine = (line: string): void => {
 		let raw: unknown;
@@ -10555,6 +11039,9 @@ function bridge(pi: ExtensionAPI) {
 		// 2.6.0: `welcome` says what hostd reads (`caps.progress`: `state.progress`, worth asking the agent).
 		if (isObj(raw) && raw.t === "welcome") {
 			hostdReadsProgress = isObj(raw.caps) && raw.caps.progress === true;
+			// 2.11.0: this hostd reads `state.request`; the hello before this left it out.
+			hostdReadsRequest = isObj(raw.caps) && raw.caps.requestTrace === true;
+			if (hostdReadsRequest) syncSoon();
 			// 2.9.0: this hostd masks secret dialogs and never keeps their answers.
 			secretDialogsOk = isObj(raw.caps) && raw.caps.secretDialogs === true;
 			// 2.9.0: the agent-tool methods this hostd serves (`call`s go only to one that says so).
@@ -11535,11 +12022,14 @@ function bridge(pi: ExtensionAPI) {
 	};
 
 	/** `hello.caps` of the resume features (2.3.0: `refusals`). */
-	const resumeCaps = (ctx: ExtensionContext): { retry: boolean; resumeTree: boolean; turnError: boolean; limitGuard: boolean; refusals: boolean; pinAccount: boolean; restartRequest: boolean } => {
+	const resumeCaps = (ctx: ExtensionContext): { retry: boolean; resumeTree: boolean; turnError: boolean; limitGuard: boolean; refusals: boolean; pinAccount: boolean; restartRequest: boolean; requestTrace: boolean; undoMessage: boolean } => {
 		const main = mainRetry(ctx);
 		return {
 			// 2.10.0
 			restartRequest: tracesRequests(main),
+			// 2.11.0
+			requestTrace: tracesRequests(main),
+			undoMessage: ctx.mode === "tui" && isUndoSession(main),
 			// 2.7.0
 			pinAccount: isPinSession(main),
 			retry: main !== undefined,
@@ -11579,7 +12069,7 @@ function bridge(pi: ExtensionAPI) {
 			reason: ("reason" in verdict ? verdict.reason : undefined) ?? null,
 			provider: provider ?? null,
 			model: typeof tail.model === "string" ? tail.model : null,
-			errorStatus: typeof tail.errorStatus === "number" && Number.isInteger(tail.errorStatus) && tail.errorStatus >= 0 && tail.errorStatus <= 65_535 ? tail.errorStatus : null,
+			errorStatus: httpStatus(tail.errorStatus) ?? null,
 			message: text.slice(0, 500),
 			retryAt: hint === undefined ? null : at + hint,
 			at,
@@ -11764,6 +12254,53 @@ function bridge(pi: ExtensionAPI) {
 		}
 		const live = liveRequest(session);
 		return live ? { inFlight: true, started: live.restart() } : { inFlight: false, started: false };
+	};
+
+	/** A message is being taken back. `goesOn`: the turn that stops for it goes on right after, so its
+	 *  end is none (what lasts the turn stays). */
+	let undoing: { goesOn: boolean } | undefined;
+	/** `undoMessage {at}` (2.11.0, `caps.undoMessage`): {@link undoMessage} for the main session, through
+	 *  omp's own `/tree` step, which also draws its transcript anew. The operator's draft stays: omp would
+	 *  put the message there. */
+	const undoMessageOp = async (ctx: ExtensionContext, p: Params): Promise<UndoDone> => {
+		const at = num(p, "at") ?? fail("invalid_params", 'missing "at"');
+		const main = mainRetry(ctx);
+		if (ctx.mode !== "tui" || !isUndoSession(main)) return fail("unsupported", "this omp cannot take a message back");
+		const branch = (): readonly BranchEntry[] => ctx.sessionManager.getBranch() as unknown as readonly BranchEntry[];
+		if (undoing) return fail("busy", "a message is being taken back already");
+		if (ctx.getPendingPlanReview()) return fail("conflict", "the agent waits for your decision on its plan; answer that first");
+		const now = { goesOn: false };
+		undoing = now;
+		try {
+			// omp still prepares the turn of a message it has not put into the conversation: stopping now would drop that one.
+			const preparing = (): boolean => main.isStreaming === true && main.agent?.state?.isStreaming === false;
+			if (!(await waitFor(() => !preparing(), 5_000))) return fail("busy", "omp is taking in another message; try again in a moment");
+			now.goesOn = planUndo(branch(), at).goesOn;
+			// What the step needs, before anything stops.
+			const command = await ensureCmdCtx(ctx);
+			const composer = await findComposer(ctx);
+			const done = await undoMessage(main, at, {
+				branch,
+				stepBack: async entryId => {
+					const restore = composer.keep();
+					try {
+						const r = await command.navigateTree(entryId, { summarize: false });
+						if (r.cancelled) fail("cancelled", "an extension in omp refused the step back");
+					} finally {
+						restore();
+					}
+				},
+				mark: data => pi.appendEntry(UNDO_MARK, data),
+				born: id => internals.registry?.get(id)?.createdAt,
+				main: ctx.agent?.id,
+			});
+			if (now.goesOn && !done.resumed) browserLink.turnEnded();
+			bridgeLog(`took a message back (${done.resumed ? "the agent goes on" : "the agent rests"}, ${done.stoppedJobs} jobs stopped)`);
+			return done;
+		} finally {
+			undoing = undefined;
+			safeSync();
+		}
 	};
 
 	/** The model and thinking level a session ran before `retryRefused` switched it. */
@@ -12262,6 +12799,8 @@ function bridge(pi: ExtensionAPI) {
 				return retryOp(ctx, p);
 			case "restartRequest":
 				return restartRequestOp(ctx, p);
+			case "undoMessage":
+				return undoMessageOp(ctx, p);
 			case "pinAccount": {
 				const id = num(p, "credentialId") ?? fail("invalid_params", 'missing "credentialId"');
 				const agentId = str(p, "agentId");
@@ -12460,7 +12999,13 @@ function bridge(pi: ExtensionAPI) {
 	};
 	pi.on("session_switch", (_event, ctx) => onSessionChange(ctx));
 	pi.on("session_branch", (_event, ctx) => onSessionChange(ctx));
-	pi.on("session_tree", (_event, ctx) => onSessionChange(ctx));
+	pi.on("session_tree", (_event, ctx) => {
+		onSessionChange(ctx);
+		// 2.11.0: what the leaf left is out of the conversation: hostd reads the branch shown now.
+		if (!writer?.subscribed || !ownsSlot()) return;
+		throttle.clear();
+		writer.start();
+	});
 	pi.on("session_compact", (_event, ctx) => onSessionChange(ctx));
 
 	for (const ev of ["agent_start", "agent_end", "turn_end", "input"] as const) {
@@ -12488,7 +13033,7 @@ function bridge(pi: ExtensionAPI) {
 		try {
 			if (!adopt(ctx)) return;
 			const end: unknown = event;
-			if (isObj(end) && end.willContinue === true) progressProbe.keep();
+			if (undoing?.goesOn || (isObj(end) && end.willContinue === true)) progressProbe.keep();
 			else progressProbe.stop();
 		} catch (err) {
 			bridgeLog(`progress end: ${String(err)}`);
@@ -12560,7 +13105,7 @@ function bridge(pi: ExtensionAPI) {
 	pi.on("agent_end", (_event, ctx) => {
 		try {
 			const sub = ctx.agent?.kind === "sub" ? ctx.agent.id : undefined;
-			if (sub === undefined && (!adopt(ctx) || !ownsSlot())) return;
+			if (sub === undefined && (!adopt(ctx) || !ownsSlot() || undoing?.goesOn)) return;
 			const session: unknown = sub === undefined ? (agentSession ?? findSession(ctx)) : findSession(ctx);
 			const wait = isObj(session) ? session.waitForIdle : undefined;
 			const idle = typeof wait === "function" ? Promise.resolve(wait.call(session)) : undefined;

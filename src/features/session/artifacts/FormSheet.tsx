@@ -288,7 +288,7 @@ export function FormSheet({ target, submission, onClose }: { target: FormTarget;
 
   const send = async () => {
     if (!sub || !message || !agent || blocked || message.tooLarge || clash.length > 0 || !armed) return;
-    const ok = await run(sendFormAnswer(target, sub, message.text, { agent, working, caps: meta?.caps }));
+    const ok = await run(sendFormAnswer(target, sub, message.text, { agent, working }));
     if (!ok) return;
     haptic("success");
     onClose();
@@ -343,7 +343,7 @@ export function FormSheet({ target, submission, onClose }: { target: FormTarget;
             : agent?.parked
               ? { icon: <Clock />, text: `${name} is done: this brings it back with your answers.` }
               : working
-                ? { icon: <Clock />, text: `${name} is working: it gets this after the turn.` }
+                ? { icon: <Clock />, text: `${name} is working: this lands in its current turn.` }
                 : undefined;
 
   const footer = (

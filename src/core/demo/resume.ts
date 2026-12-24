@@ -3,13 +3,15 @@ import { apiError } from "../errors";
 import { lastTurnRetryable } from "../retryable";
 import type { AgentSim } from "./agent";
 import type { AgentDef } from "./data";
+import type { RequestPlan } from "./requestTrace";
 import { bash, read, say, type Step, think } from "./scripts";
 
 /*
  * omp's retry (F5, `agent.retry`) and tf-hostd's auto-resume after provider limits on the demo
  * host: seeded agents whose last turn failed (with a failed subagent), one waiting for its usage
  * window (a subagent stopped on the same limit), one that won't resume by itself, and a live agent
- * cut off mid-turn (`restart`). Ended cards and their `restart` tickets live in `./parking`.
+ * cut off mid-turn (`restart`). Ended cards and their `restart` tickets live in `./parking`. And
+ * working agents that show nothing for long, each with its provider request in another state.
  */
 
 const MIN = 60_000;
@@ -166,16 +168,64 @@ const SEEDS: Seed[] = [
   },
 ];
 
-/** Its request went quiet mid-turn: the strip offers Restart request (omp's F5 mid-request) until it is sent again. */
-const STALLED: AgentDef = { id: "coldstart", kind: "omp", workspace: "w2", column: "running", model: "opus-5", thinking: "high", since: 180, age: 900, ctxPct: 31, cost: 0.58, title: "Profile the cold start of the desktop app", files: [] };
-const STALLED_HISTORY: Step[] = [
-  { t: "user", text: "Profile the desktop app's cold start and tell me what takes the longest." },
-  think("Read the Tauri setup first, then time each plugin's init.", 2200),
-  read("src-tauri/src/lib.rs", 140),
-];
-const STALLED_REPLY: Step[] = [
-  think("The request went out again. Timing each plugin's setup from the log.", 1800),
-  say("The **updater check** blocks the first frame for ~420 ms; moving it after the window shows halves the cold start."),
+/** An agent whose provider request shows nothing (`OmpInfo.request`). */
+interface Waiting {
+  def: AgentDef;
+  history: Step[];
+  line: string;
+  /** What its request does; it went out this long ago and ends so long after that (`ms`), with `reply`. */
+  request: RequestPlan;
+  ranMs: number;
+  ms: number;
+  reply: Step[];
+}
+
+const WAITING: Waiting[] = [
+  {
+    // Nothing but pings for 44 s: the strip offers Restart request (omp's F5 mid-request) at once, until it is sent again.
+    def: { id: "coldstart", kind: "omp", workspace: "w2", column: "running", model: "opus-5", thinking: "high", since: 180, age: 900, ctxPct: 31, cost: 0.58, title: "Profile the cold start of the desktop app", files: [] },
+    history: [
+      { t: "user", text: "Profile the desktop app's cold start and tell me what takes the longest." },
+      think("Read the Tauri setup first, then time each plugin's init.", 2200),
+      read("src-tauri/src/lib.rs", 140),
+    ],
+    line: "Reading src-tauri/src/lib.rs",
+    request: "stalls",
+    ranMs: 98_000,
+    ms: 60 * MIN,
+    reply: [
+      think("The request went out again. Timing each plugin's setup from the log.", 1800),
+      say("The **updater check** blocks the first frame for ~420 ms; moving it after the window shows halves the cold start."),
+    ],
+  },
+  {
+    // The model thinks unseen: nothing to show, and nothing wrong.
+    def: { id: "interleave", kind: "omp", workspace: "w8", column: "running", model: "opus-5", thinking: "max", since: 104, age: 640, ctxPct: 17, cost: 0.72, title: "Prove the rate limiter can't let a burst through twice", files: [] },
+    history: [
+      { t: "user", text: "Two gateways share one Redis bucket. Prove the same burst can't get through twice, or show me the interleaving where it does." },
+      think("Start from the Lua script: whatever it does atomically can't interleave.", 2600),
+      read("internal/limits/bucket.lua", 74),
+    ],
+    line: "Reading internal/limits/bucket.lua",
+    request: "hidden",
+    ranMs: 79_000,
+    ms: 14 * MIN,
+    reply: [say("It can't. The script reads, refills and takes in **one atomic call**, so two gateways only ever see the bucket before or after each other's burst. The one gap is a failover to a replica that lags: up to its lag, a burst can count twice.")],
+  },
+  {
+    // An overloaded provider: refused, tried again, answered, cut off; the tenth try goes through.
+    def: { id: "postmortem", kind: "omp", workspace: "w10", column: "running", model: "sonnet-5", thinking: "medium", since: 131, age: 420, ctxPct: 11, cost: 0.19, title: "Write the postmortem of Tuesday's cache outage", files: [] },
+    history: [
+      { t: "user", text: "Write the postmortem of Tuesday's cache outage from the incident notes." },
+      think("The timeline first, then what made it last 40 minutes.", 1900),
+      read("incidents/cache-outage.md", 118),
+    ],
+    line: "Reading incidents/cache-outage.md",
+    request: "refused",
+    ranMs: 108_000,
+    ms: 9 * MIN + 22_000,
+    reply: [say("Draft written: the outage lasted **41 minutes**, 33 of them because the alert watched the primary only. Two action items: alert on replica lag, and rehearse the failover once a quarter.")],
+  },
 ];
 
 /** The retried turn: no new user row, the agent picks the same request up again. */
@@ -208,13 +258,15 @@ export class DemoResume {
       if (s.stopped) sim.stopped = true;
       sim.refreshDerived();
     }
-    // nothing from the provider for 44 s and counting: the stall strip shows at once
-    const stall = this.host.seedSim(STALLED, STALLED.workspace);
-    stall.seed(STALLED_HISTORY, now - STALLED.age * 1000, now - 60_000);
-    stall.resume([{ t: "wait", ms: 60 * MIN }, ...STALLED_REPLY], 0, true);
-    stall.tick(0);
-    stall.agent.stateSince = now - STALLED.since * 1000;
-    stall.agent.live = { ...stall.agent.live, line: "Reading src-tauri/src/lib.rs", lastEventAt: now - 44_000 };
+    for (const w of WAITING) {
+      const sim = this.host.seedSim(w.def, w.def.workspace);
+      sim.seed(w.history, now - w.def.age * 1000, now - w.ranMs);
+      sim.resume([{ t: "wait", ms: w.ms, request: w.request }, ...w.reply], w.ranMs, true);
+      sim.tick(0);
+      // The last thing it heard: an event of the reply, or the refusal that cut one off.
+      const request = sim.agent.omp?.request;
+      sim.agent.live = { ...sim.agent.live, line: w.line, lastEventAt: request?.lastFrameAt ?? request?.retries?.at(-1)?.at };
+    }
   }
 
   /** The director leaves these alone: a stop or failure waiting for Resume (a refusal waiting for Retry with too), or an auto-resume ticket. */

@@ -493,6 +493,32 @@ impl Cache {
         }
     }
 
+    /// Tests: the forge just answered `pulls` (and which merges `repo` allows).
+    #[cfg(test)]
+    pub(crate) async fn answered(&self, repo: SetRepo<'_>, pulls: &[PullRequest]) {
+        for pr in pulls {
+            *self.slot(repo, pr.number).lock().await = Slot {
+                pr: Some(pr.clone()),
+                at: Some(Instant::now()),
+                at_ms: now_ms(),
+            };
+        }
+        let settings = PullRepo {
+            name_with_owner: repo.name.to_string(),
+            default_branch: Some("main".into()),
+            methods: vec![MergeMethod::Squash],
+            default_method: Some(MergeMethod::Squash),
+            delete_branch_on_merge: false,
+            viewer_permission: None,
+            forge: repo.forge,
+            limits: vec![],
+        };
+        self.repos.lock().unwrap().insert(
+            (repo.kind(), repo.name.to_string()),
+            (Instant::now(), settings),
+        );
+    }
+
     /// The next read of pull request `n` goes to GitHub (GitLab): it was merged, its auto-merge
     /// changed.
     pub(crate) async fn forget(&self, repo: SetRepo<'_>, n: u32) {

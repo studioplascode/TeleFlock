@@ -589,6 +589,83 @@ wire_struct! {
     }
 }
 
+wire_enum! {
+    /// How a provider answers a request ([`RequestResponse::transport`]).
+    pub enum RequestTransport { Http, Websocket }
+}
+
+wire_struct! {
+    /// The provider answered a request ([`RequestTrace::response`]).
+    pub struct RequestResponse {
+        /// When its response headers came.
+        pub at: Millis,
+        /// The HTTP status.
+        pub status: u16,
+        pub transport: RequestTransport,
+        /// The provider's own id for the request, for its support.
+        pub request_id: Option<String>,
+    }
+}
+
+wire_struct! {
+    /// One automatic retry within a provider request ([`RequestTrace::retries`]): the provider
+    /// refused or dropped an attempt, and the next one goes out `delay_ms` after `at`.
+    pub struct RequestRetry {
+        /// When the attempt failed.
+        pub at: Millis,
+        pub delay_ms: Millis,
+        /// The attempt that failed (from 1), so also the number of this retry.
+        pub attempt: u32,
+        /// Attempts in all, the first included: at most `max_attempts - 1` retries.
+        pub max_attempts: Option<u32>,
+        /// The HTTP status it failed with; absent when the connection failed.
+        pub status: Option<u16>,
+        /// What failed: the first line of the provider's or the connection's error, cut.
+        pub reason: Option<String>,
+    }
+}
+
+wire_struct! {
+    /// The provider request an omp session has in flight, as omp traces it for the line its own TUI
+    /// shows under a slow reply (`RequestTrace`, omp ≥ 19.5). Times are the host's. The counts and
+    /// `last_*` move at most once a second; an answer, a retry, a restart and the end come at once.
+    pub struct RequestTrace {
+        /// omp's ids of the provider (`anthropic`) and the model.
+        pub provider: String,
+        pub model: String,
+        /// The host it was sent to (`api.anthropic.com`), where omp knows it.
+        pub host: Option<String>,
+        /// When the request was first sent; its retries keep it.
+        pub started_at: Millis,
+        /// Retries so far, oldest first. The current attempt began at the last one's `at + delay_ms`.
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        #[ts(as = "Option<Vec<RequestRetry>>", optional)]
+        pub retries: Vec<RequestRetry>,
+        /// The current attempt's answer; absent until its headers came.
+        pub response: Option<RequestResponse>,
+        /// The first and the newest event of the current attempt's stream, whether or not it carried
+        /// anything to show (hidden thinking has events too); pings are not among them.
+        pub first_frame_at: Option<Millis>,
+        pub last_frame_at: Option<Millis>,
+        /// The newest ping of the current attempt: the connection is up though the model sends nothing.
+        pub last_ping_at: Option<Millis>,
+        /// The newest event's type (`content_block_delta`).
+        pub last_event: Option<String>,
+        /// Events, pings and characters received so far, over every attempt.
+        pub frames: u32,
+        pub pings: u32,
+        pub chars: u64,
+        /// Events a second over the last ten seconds (fewer while the stream is younger).
+        pub events_per_sec: Option<f32>,
+        /// omp is failing the request to send it again (F5 mid-request).
+        #[serde(default)]
+        pub restarting: bool,
+        /// How long a request runs before omp shows its line, the session's
+        /// `display.requestStatusDelaySeconds`; absent where it can't be read (omp's default: 60 s).
+        pub line_after_ms: Option<Millis>,
+    }
+}
+
 wire_struct! {
     /// omp-specific facts about an agent (present when the agent is omp).
     pub struct OmpInfo {
@@ -629,8 +706,19 @@ wire_struct! {
         pub retryable: Option<bool>,
         /// `true` where omp's F5 mid-request works: `agent.retry` while a provider request is in
         /// flight fails it as a stalled stream, so omp's automatic retry sends it again
-        /// (TeleFlock's bridge ≥ 2.10.0 in omp ≥ 19.5). Absent otherwise, and from older daemons.
+        /// (TeleFlock's bridge ≥ 2.10.0 in omp ≥ 19.5). A session whose bridge also reports the
+        /// request in flight (`request`, bridge ≥ 2.11.0) says it only while there is one. Absent
+        /// otherwise, and from older daemons.
         pub request_restart: Option<bool>,
+        /// The main agent's provider request in flight (TeleFlock's bridge ≥ 2.11.0 in omp ≥ 19.5).
+        /// Absent while none is (idle, a tool runs, omp waits to retry a failed turn), and from
+        /// older bridges, omps and daemons.
+        pub request: Option<RequestTrace>,
+        /// The newest message sent to the agent, while it can be taken back (`agent.undoMessage`;
+        /// hosts ≥ 0.10.1, TeleFlock's bridge ≥ 2.11.0 in the session). Absent without one: none was
+        /// sent, omp summed the conversation up since, or a newer one is on its way (a queued one is
+        /// taken off the queue instead, `agent.dequeue`).
+        pub undo: Option<crate::undo::UndoPoint>,
         pub queue: QueueInfo,
         pub turn_started_at: Option<Millis>,
         pub last_turn_ended_at: Option<Millis>,
@@ -648,6 +736,12 @@ wire_struct! {
         /// host's `ToolUpdates.restartIdle` is on; a message to a busy agent goes the normal way.
         /// Absent otherwise, and from older hosts.
         pub fresh: Option<FreshOmp>,
+        /// The agent follows omp's default model (§3.25 "The default model", hosts ≥ 0.10.1: it was
+        /// launched without a model and none was picked for its session since), and that changed: the
+        /// next message sent to it while it is idle moves its session onto the new one first. Absent
+        /// otherwise, from older hosts, and while a restart comes first (`fresh`), which brings the
+        /// new default along ([`FreshOmp::new_default`]).
+        pub new_default: Option<NewDefault>,
         /// The dev servers its omp session started that listen now (§3.48, hosts ≥ 0.10.0): the
         /// commands omp's daemon runs for it (`bash` with a `name`, processes adopted with `o2ctl
         /// services add`) with a TCP port the host's `127.0.0.1` or `[::1]` reaches as theirs,
@@ -702,9 +796,27 @@ wire_struct! {
         /// bridge is current.
         pub bridge_from: Option<String>,
         pub bridge_to: Option<String>,
+        /// omp's new default model, when the agent follows it (hosts ≥ 0.10.1): it starts again on it.
+        pub new_default: Option<NewDefault>,
         /// TeleFlock is restarting it onto them right now, before the message it was sent (host
         /// time it began).
         pub restarting_since: Option<Millis>,
+    }
+}
+
+wire_struct! {
+    /// omp's default model changed, and an agent that follows it is about to move onto it
+    /// ([`OmpInfo::new_default`], [`FreshOmp::new_default`]).
+    pub struct NewDefault {
+        /// The model its session runs now.
+        pub from: ModelRef,
+        /// omp's default model now; the same as `from` when only the thinking level changed. Its
+        /// `label` is absent: omp's config names models by id.
+        pub to: ModelRef,
+        /// The thinking level it runs now and the one it gets, when the move changes it (a level
+        /// somebody set in the session stays).
+        pub thinking_from: Option<ThinkingLevel>,
+        pub thinking_to: Option<ThinkingLevel>,
     }
 }
 
@@ -744,7 +856,8 @@ wire_struct! {
 wire_struct! {
     /// What the agent is doing right now. Drives every "is it alive?" animation.
     pub struct Liveness {
-        /// Last structured event (collab) or terminal activity (non-omp) for this agent.
+        /// Last structured event (collab), event of the provider request in flight
+        /// ([`RequestTrace::last_frame_at`]) or terminal activity (non-omp) for this agent.
         pub last_event_at: Option<Millis>,
         /// Assistant text tokens are streaming.
         pub streaming: bool,

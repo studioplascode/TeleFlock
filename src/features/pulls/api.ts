@@ -12,7 +12,7 @@ export interface PullSetQuery {
   loading: boolean;
   /** Read again; `refresh` asks GitHub now rather than tf-hostd's cache (the Refresh button). */
   reload: (refresh?: boolean) => void;
-  /** The set as the host answered a change of it (`pulls.update`), before the next read. */
+  /** The set as the host answered a change of it (`pulls.update`, `pulls.send`), before the next read. */
   patch: (set: PullSet) => void;
 }
 
@@ -48,7 +48,14 @@ export function usePullSet(hostId: string, id: string): PullSetQuery {
     const t = setInterval(() => load(), SET_EVERY_MS);
     return () => clearInterval(t);
   }, [load, visible]);
-  const patch = useCallback((set: PullSet) => setState((s) => (s.key === key && s.view && s.view.set.id === set.id ? { ...s, view: { ...s.view, set } } : s)), [key]);
+  const patch = useCallback(
+    (set: PullSet) => {
+      // A read asked for before the change answers with the set as it was: it no longer counts (the change's new `rev` reads again).
+      seq.current++;
+      setState((s) => (s.key === key && s.view && s.view.set.id === set.id ? { ...s, view: { ...s.view, set }, loading: false } : s));
+    },
+    [key],
+  );
   const current = state.key === key;
   return { view: current ? state.view : undefined, error: current ? state.error : undefined, loading: !current || state.loading, reload: load, patch };
 }

@@ -267,6 +267,12 @@ Deterministic seed, time-based progression (`DemoClock`; `ManualClock` in tests)
   sentence, else the todo in progress); agents seeded mid-turn (`resume`) open with the answer to the last ask; gone
   when the turn ends. Subagent rows carry `completionAt` (when their percentage last changed); pool's load test after its
   question runs two subagents for about 2.5 min, long enough for time left. `bun test src/core/demo/progress.test.ts`.
+- Undo last message works on every agent whose session has the bridge (`OmpInfo.undo`, `demo/undo.ts`, `AgentSim.undoMessage`):
+  a steered turn goes on with the steps it had left, an agent the message woke rests where it was; asked first when it ran something.
+- Working agents have their provider request in flight (`OmpInfo.request`, `demo/requestTrace.ts`), and three show
+  nothing else for minutes (`demo/resume.ts` `WAITING`): `interleave` thinks unseen, its events coming in; `coldstart`
+  got its last event 44 s before the demo opened, only pings since (the stall strip; Restart request goes on with the
+  turn); `postmortem` is refused (529), waits, is tried again, answered and cut off, until the tenth try goes through.
 - Each live agent's share of the host (`HostHealth.agents`, `demo/agentLoads.ts`, on a random stream of its own): idle
   agents near zero (a few hundred MB), a working agent's own process a tenth of a core, a bash tool running tests or a
   build (`bun test`, `go test`, …) 5–8 cores and about 2 GB more, gliding there between health ticks (up fast, down

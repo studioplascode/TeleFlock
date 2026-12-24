@@ -229,7 +229,7 @@ fn level_of(s: &str) -> Option<ThinkingLevel> {
 
 /// `spec` without a trailing `:<thinking level>`, and that level. Only a real level counts: model
 /// ids hold colons too (`llama3:8b`).
-fn split_level(spec: &str) -> (&str, Option<ThinkingLevel>) {
+pub(crate) fn split_level(spec: &str) -> (&str, Option<ThinkingLevel>) {
     match spec.rsplit_once(':') {
         Some((head, tail)) if !head.is_empty() => match level_of(tail) {
             Some(level) => (head, Some(level)),
@@ -351,7 +351,7 @@ fn applies(rule: &RefusalRule, e: &TurnError, refusal: &Refusal) -> bool {
 // ───────────────────────────── words ─────────────────────────────
 
 /// A model as the notice names it: omp's name without the vendor word ("Claude Opus 5.5" → "Opus 5.5").
-fn short_name(name: &str) -> String {
+pub(crate) fn short_name(name: &str) -> String {
     let name = name.trim();
     let short = match name.get(..7) {
         Some(head) if head.eq_ignore_ascii_case("claude ") => name[7..].trim_start(),
@@ -518,7 +518,7 @@ pub(crate) async fn open_known(d: &Arc<Daemon>) {
 }
 
 /// omp's model catalog, for the names in the notice (`host.models` caches it; asked for [`CATALOG_WAIT`] at most).
-async fn catalog() -> Option<ModelCatalog> {
+pub(crate) async fn catalog() -> Option<ModelCatalog> {
     tokio::time::timeout(CATALOG_WAIT, crate::ops::host::models()).await.ok()?.ok()
 }
 

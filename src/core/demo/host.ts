@@ -19,6 +19,7 @@ import type {
   HostInfo,
   HostProfile,
   HostState,
+  NewDefault,
   Notification,
   NotifyKind,
   PastSession,
@@ -131,7 +132,7 @@ import { DemoTerm } from "./term";
 import { DemoQuickRuns, type ShellContext } from "./quickRuns";
 import { DemoHerdr } from "./herdrHealth";
 import { DemoTools } from "./tools";
-import { demoFresh, demoIdle, RESTART_MS, restartedOmp, restartingOmp } from "./freshOmp";
+import { demoFresh, demoIdle, demoNewDefault, ON_DEFAULT, RESTART_MS, restartedOmp, restartingOmp } from "./freshOmp";
 import { DemoAgentLoads } from "./agentLoads";
 import { DemoUploads } from "./uploads";
 import { DemoJobs } from "./jobs";
@@ -306,6 +307,8 @@ export class DemoHost implements SimHost {
   private readonly tools: DemoTools;
   /** Restarts onto a newer omp under way, by agent (./freshOmp): messages sent meanwhile follow them. */
   private readonly restarts = new Map<string, Promise<void>>();
+  /** Agents launched without a model: they follow omp's default one until a model is picked for them (./freshOmp). */
+  private readonly onDefault = new Set<string>();
   /** herdr's server health and its methods (`./herdrHealth`). */
   private readonly herdr: DemoHerdr;
   private readonly ompSettings = new DemoOmpSettings();
@@ -680,7 +683,6 @@ export class DemoHost implements SimHost {
       ...(variant === "forge" ? { priority: { raised: ["TeleFlock", "SSH server", "Tailscale"], checkedAt: now - 2 * 60_000 } } : {}),
       // forge plays a current tf-hostd: it runs a fan-out's best of (hosts ≥ 0.10.0).
       ...(variant === "forge" ? { bestOf: true } : {}),
-      ...(variant === "forge" ? { pulls: this.pullsSim().info() } : {}),
       ...(variant === "forge" ? { prFeedback: this.prFeedbackSim().info() } : {}),
     };
     // forge has room (its Cleanup page still shows what its idle worktrees' build output holds); `?demo&disk=low` runs it
@@ -694,9 +696,12 @@ export class DemoHost implements SimHost {
     this.build();
     // forge's collision radar: its worktrees whose changes meet, main moving under the redesign (./radar).
     if (variant === "forge") this.info = { ...this.info, radar: this.radarSim().info() };
-    // forge: `assets` still runs an older omp than the host, so a message restarts it first (./freshOmp).
-    const older = variant === "forge" ? this.sims.get("assets")?.agent.omp : undefined;
+    // The pull request sets name their agents' omp sessions, which are there by now (./pulls).
+    if (variant === "forge") this.info = { ...this.info, pulls: this.pullsSim().info() };
+    // forge: `linear` still runs an older omp than the host, so a message restarts it first (./freshOmp).
+    const older = variant === "forge" ? this.sims.get("linear")?.agent.omp : undefined;
     if (older) older.version = "18.12.1";
+    if (variant === "forge") for (const id of ON_DEFAULT) this.onDefault.add(id);
     this.refreshFresh();
     this.loadRng = new Rng(env.seed ^ hash(`${profile.id}:loads`));
     this.health = { ...this.health, agents: this.loads.next(this.agentsList(), this.health.cores, this.loadRng) };
@@ -967,10 +972,14 @@ export class DemoHost implements SimHost {
       },
       deliver: (agentId, text, steps) => {
         const sim = this.ompSim(agentId);
-        if (sim.agent.state === "working") sim.followUp(text);
+        if (sim.agent.parked) this.dispatch("agent.prompt", { agentId, text, images: [], delivery: "auto" });
+        else if (sim.agent.state === "working") sim.steer(text);
         else sim.startTurn(text, { steps });
       },
-      device: () => "this device",
+      device: () => this.env.device?.() || "this device",
+      sessionOf: (agentId) => this.sims.get(agentId)?.agent.omp?.sessionId,
+      agentOf: (sessionId) => [...this.sims.values()].find((s) => s.agent.omp?.sessionId === sessionId)?.agent,
+      read: (ids) => this.env.notificationsRead?.(this.id, ids),
     }));
   }
 
@@ -1374,7 +1383,8 @@ export class DemoHost implements SimHost {
   private direct(): void {
     const now = this.now();
     const sims = [...this.sims.values()].filter((s) => s.omp && s.agent.omp?.link === "live");
-    const running = sims.filter((s) => s.agent.state === "working");
+    // one that waits on its provider keeps nothing on the board moving
+    const running = sims.filter((s) => s.agent.state === "working" && !s.waiting);
     // a question decide for me picks soon (or that waits for no app) is left to it
     const needs = sims.filter((s) => s.agent.state === "blocked" && !this.decide.holds(s));
     if (needs.length) this.noNeedsSince = now;
@@ -1681,6 +1691,8 @@ export class DemoHost implements SimHost {
         if (typeof p.thinking === "string") sim.thinking = p.thinking as AgentSim["thinking"];
         this.control(sim, `Model: ${m.label}${sim.thinking ? ` · ${sim.thinking}` : ""}`);
         this.activity(sim.agent.id, "modelChanged", `${sim.agent.name} switched to ${m.label}`);
+        this.onDefault.delete(sim.agent.id);
+        this.refreshFresh();
         return {};
       }
       case "agent.setThinking": {
@@ -1758,6 +1770,13 @@ export class DemoHost implements SimHost {
         const sim = this.ompSim(p.agentId);
         if (!sim.caps.bridge) throw apiError("unsupported", "Listing custom commands needs the TeleFlock bridge extension in this omp session");
         return { commands: DEMO_CUSTOM_COMMANDS };
+      }
+      case "agent.undoMessage": {
+        const sim = this.ompSim(p.agentId);
+        if (!sim.caps.bridge) throw apiError("unsupported", "Taking a message back needs the TeleFlock bridge extension in this omp session");
+        const done = sim.undoMessage(this.str(p, "messageId"), p.confirmed === true);
+        if (done.outcome === "removed" && this.resumes.holds(sim)) this.resumes.call("agent.autoResumeCancel", { agentId: sim.agent.id });
+        return done;
       }
       case "agent.dequeue": {
         const sim = this.ompSim(p.agentId);
@@ -1913,8 +1932,12 @@ export class DemoHost implements SimHost {
         return { models: this.accounts.usable() ? MODELS.map(({ inPerM: _i, outPerM: _o, ...m }) => m) : [], roles: this.ompSettings.roles() };
       case "omp.settings":
         return this.ompSettings.get();
-      case "omp.settingsSet":
-        return this.ompRecs.settingsChanged(this.ompSettings.set(p.changes));
+      case "omp.settingsSet": {
+        const settings = this.ompRecs.settingsChanged(this.ompSettings.set(p.changes));
+        // A new default model reaches the agents that follow it with their next message.
+        this.refreshFresh();
+        return settings;
+      }
       case "omp.recommendApply":
         return this.ompRecs.apply(String(p.key));
       case "omp.recommendDecline":
@@ -1963,20 +1986,36 @@ export class DemoHost implements SimHost {
     if (sim.agent.state === "blocked") throw apiError("agent_blocked", `${sim.agent.name} is waiting for an answer`, { hint: "Answer the pending question first" });
     const fresh = sim.agent.omp?.fresh;
     if (fresh && this.tools.status().restartIdle === true && demoIdle(sim.agent)) return this.restartFirst(sim, fresh, p);
+    const moves = sim.agent.omp?.newDefault;
+    if (moves && demoIdle(sim.agent)) {
+      this.toNewDefault(sim, moves);
+      this.activity(sim.agent.id, "modelChanged", "Moved to omp's new default model", `${moves.from.label ?? moves.from.id} → ${sim.model?.label}, before your message`);
+    }
     return this.deliverPrompt(sim, p);
   }
 
-  /** `OmpInfo.fresh` of every omp agent (./freshOmp): what a message would restart it onto. */
+  /** `OmpInfo.fresh` and `newDefault` of every omp agent (./freshOmp): what a message to it does first. */
   private refreshFresh(): void {
     const enabled = this.tools.status().restartIdle === true;
+    const role = this.ompSettings.roles().find((r) => r.role === "default")?.model;
     for (const sim of this.sims.values()) {
       const o = sim.agent.omp;
       if (!o || this.restarts.has(sim.agent.id)) continue;
-      const fresh = demoFresh(sim.agent, this.info.omp?.version, enabled);
-      if (fresh?.ompFrom === o.fresh?.ompFrom && fresh?.ompTo === o.fresh?.ompTo) continue;
-      sim.agent.omp = { ...o, fresh };
+      const moves = this.onDefault.has(sim.agent.id) ? demoNewDefault(o, role) : undefined;
+      const fresh = demoFresh(sim.agent, this.info.omp?.version, enabled, moves);
+      const newDefault = fresh ? undefined : moves;
+      if (JSON.stringify([fresh, newDefault]) === JSON.stringify([o.fresh, o.newDefault])) continue;
+      sim.agent.omp = { ...o, fresh, newDefault };
       this.agentChanged(sim.agent.id);
     }
+  }
+
+  /** The session runs omp's new default model from here on. */
+  private toNewDefault(sim: AgentSim, n: NewDefault): void {
+    sim.model = modelByRef(`${n.to.provider}/${n.to.id}`) ?? n.to;
+    if (n.thinkingTo) sim.thinking = n.thinkingTo;
+    this.control(sim, `Model: ${sim.model.label ?? sim.model.id}${sim.thinking ? ` · ${sim.thinking}` : ""}`);
+    this.refreshFresh();
   }
 
   /** tf-hostd's restart onto the host's newer omp before a message (./freshOmp), then the message. */
@@ -1990,6 +2029,7 @@ export class DemoHost implements SimHost {
         const cur = sim.agent.omp;
         if (cur) sim.agent.omp = restartedOmp(cur, fresh, this.now());
         this.restarts.delete(id);
+        if (fresh.newDefault) this.toNewDefault(sim, fresh.newDefault);
         this.activity(id, "started", `Restarted on omp ${fresh.ompTo}`, `omp ${fresh.ompFrom} → ${fresh.ompTo}, before your message`);
         this.agentChanged(id);
         resolve();
@@ -2397,6 +2437,7 @@ export class DemoHost implements SimHost {
     const sim = this.addAgent(def, wsId, pane);
     this.decide.bind(sim, autoAnswer);
     if (own && (Object.keys(own.roles).length > 0 || Object.keys(own.chains).length > 0)) this.agentOmp.set(sim.agent.id, own);
+    if (spec.model === undefined && !own?.roles.default) this.onDefault.add(sim.agent.id);
     sim.agent.state = "idle";
     sim.agent.stateSince = this.now();
     sim.agent.live = { streaming: false, thinking: false, lastEventAt: this.now() };

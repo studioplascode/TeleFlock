@@ -2,11 +2,12 @@ import { AnimatePresence, motion } from "motion/react";
 import { navigate, useHosts } from "@/core";
 import { Button, cn, fadeRise } from "@/design";
 import { SectionHeader } from "@/features/inbox/SectionHeader";
+import { waits } from "./model";
 import { SetRow, useAllSets } from "./SetRow";
 
 /** How many sets wait for the user's review on every host (`HostInfo.pulls`). */
 export function useWaitingSets(): number {
-  return useAllSets().filter((s) => s.status === "review").length;
+  return useAllSets().filter(waits).length;
 }
 
 /**
@@ -14,7 +15,7 @@ export function useWaitingSets(): number {
  * longest waiting first; nothing while none does.
  */
 export function PullsInboxSection({ mobile }: { mobile: boolean }) {
-  const sets = useAllSets().filter((s) => s.status === "review");
+  const sets = useAllSets().filter(waits);
   const profiles = useHosts((h) => h.profiles);
   if (!sets.length) return null;
   const hostName = (id: string) => (profiles.length > 1 ? profiles.find((p) => p.id === id)?.name : undefined);

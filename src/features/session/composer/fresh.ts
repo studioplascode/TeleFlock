@@ -1,10 +1,13 @@
-import type { Agent, FreshOmp } from "@/core/gen";
+import type { Agent, FreshOmp, NewDefault } from "@/core/gen";
+import { modelName } from "@/core/refusal";
 
 /**
- * A restart onto a newer omp (`OmpInfo.fresh`, hosts ≥ 0.10.0, architecture §3.9): tf-hostd puts on
- * the card of an agent it launched that runs an older omp or TeleFlock bridge than the host has, and
- * the next message sent to it while it is idle restarts it onto them first; a busy agent takes the
- * message the normal way.
+ * What sending to an idle agent does before it takes the message; a busy one takes it the normal way:
+ *  - a restart onto a newer omp (`OmpInfo.fresh`, hosts ≥ 0.10.0, architecture §3.9): tf-hostd puts it
+ *    on the card of an agent it launched that runs an older omp or TeleFlock bridge than the host has;
+ *  - a move onto omp's new default model (`OmpInfo.newDefault`, hosts ≥ 0.10.1, §3.25): the agent was
+ *    launched without a model and none was picked for it since. A restart brings that along
+ *    (`FreshOmp.newDefault`).
  */
 
 /** `omp 19.7.0`, `TeleFlock bridge 2.10.0`, or both: what a restart brings (the host's words). */
@@ -23,6 +26,21 @@ export function freshChanges(f: FreshOmp): string {
   return out.join(", ");
 }
 
+/** `Opus 5.5 → 5.6 (new default)`, with `thinking max → high` when that changes too (or alone). */
+export function defaultChange(n: NewDefault): string {
+  const out: string[] = [];
+  if (n.from.provider !== n.to.provider || n.from.id !== n.to.id) {
+    const from = modelName(n.from).split(" ");
+    const to = modelName(n.to).split(" ");
+    // One family names itself once: "Opus 5.5 → 5.6".
+    let same = 0;
+    while (same < Math.min(from.length, to.length) - 1 && from[same] === to[same]) same++;
+    out.push(`${from.join(" ")} → ${to.slice(same).join(" ")}`);
+  }
+  if (n.thinkingTo) out.push(n.thinkingFrom ? `thinking ${n.thinkingFrom} → ${n.thinkingTo}` : `thinking ${n.thinkingTo}`);
+  return `${out.join(", ")} (new default)`;
+}
+
 /**
  * Idle the way tf-hostd asks before it restarts an agent: no turn, reply, tool, question,
  * subagents or background jobs that run, queued messages or retry wait.
@@ -36,16 +54,22 @@ export function idleForRestart(a: Agent): boolean {
 }
 
 export interface FreshNote {
-  /** The restart runs now (else: sending starts one). */
+  /** The restart runs now (else: sending starts one, or moves it onto the new default). */
   restarting: boolean;
   text: string;
 }
 
-/** What the composer says about a restart onto a newer omp, if anything. */
+/** What the composer says about what sending does first, if anything. */
 export function freshNote(a: Agent | undefined): FreshNote | null {
-  const f = a?.omp?.fresh;
-  if (!a || !f || a.parked) return null;
-  if (f.restartingSince !== undefined) return { restarting: true, text: `Restarting onto ${freshOnto(f)}…` };
+  const o = a?.omp;
+  if (!a || !o || a.parked) return null;
+  const f = o.fresh;
+  if (f?.restartingSince !== undefined) return { restarting: true, text: `Restarting onto ${freshOnto(f)}${f.newDefault ? ` on ${modelName(f.newDefault.to)}` : ""}…` };
   if (!idleForRestart(a)) return null;
-  return { restarting: false, text: `${freshChanges(f) || freshOnto(f)}: sending restarts it first` };
+  if (f) {
+    const brings = [freshChanges(f) || freshOnto(f)];
+    if (f.newDefault) brings.push(defaultChange(f.newDefault));
+    return { restarting: false, text: `${brings.join(", ")}: sending restarts it first` };
+  }
+  return o.newDefault ? { restarting: false, text: `${defaultChange(o.newDefault)}: sending switches it first` } : null;
 }

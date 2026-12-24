@@ -218,7 +218,7 @@ impl<R: Runtime> Tray<R> {
         let _ = w.set_overlay_icon(overlay);
         let (status, progress) = taskbar_progress(s, self.lively.load(Ordering::Acquire));
         let _ = w.set_progress_bar(ProgressBarState { status: Some(status), progress });
-        if s.needs > prev.needs && !w.is_focused().unwrap_or(false) {
+        if s.needs > prev.needs && !crate::front::focused(&w).unwrap_or(false) {
             let _ = w.request_user_attention(Some(UserAttentionType::Informational));
         }
     }

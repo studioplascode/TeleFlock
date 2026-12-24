@@ -11,12 +11,15 @@ import type { LinkReason } from "./LinkReason";
 import type { LinkState } from "./LinkState";
 import type { LinkVia } from "./LinkVia";
 import type { ModelRef } from "./ModelRef";
+import type { NewDefault } from "./NewDefault";
 import type { OmpMode } from "./OmpMode";
 import type { QueueInfo } from "./QueueInfo";
+import type { RequestTrace } from "./RequestTrace";
 import type { RetryWait } from "./RetryWait";
 import type { SubagentSummary } from "./SubagentSummary";
 import type { ThinkingLevel } from "./ThinkingLevel";
 import type { TodoSummary } from "./TodoSummary";
+import type { UndoPoint } from "./UndoPoint";
 
 /**
  * omp-specific facts about an agent (present when the agent is omp).
@@ -59,9 +62,24 @@ retryable?: boolean,
 /**
  * `true` where omp's F5 mid-request works: `agent.retry` while a provider request is in
  * flight fails it as a stalled stream, so omp's automatic retry sends it again
- * (TeleFlock's bridge ≥ 2.10.0 in omp ≥ 19.5). Absent otherwise, and from older daemons.
+ * (TeleFlock's bridge ≥ 2.10.0 in omp ≥ 19.5). A session whose bridge also reports the
+ * request in flight (`request`, bridge ≥ 2.11.0) says it only while there is one. Absent
+ * otherwise, and from older daemons.
  */
-requestRestart?: boolean, queue: QueueInfo, turnStartedAt?: number, lastTurnEndedAt?: number, 
+requestRestart?: boolean, 
+/**
+ * The main agent's provider request in flight (TeleFlock's bridge ≥ 2.11.0 in omp ≥ 19.5).
+ * Absent while none is (idle, a tool runs, omp waits to retry a failed turn), and from
+ * older bridges, omps and daemons.
+ */
+request?: RequestTrace, 
+/**
+ * The newest message sent to the agent, while it can be taken back (`agent.undoMessage`;
+ * hosts ≥ 0.10.1, TeleFlock's bridge ≥ 2.11.0 in the session). Absent without one: none was
+ * sent, omp summed the conversation up since, or a newer one is on its way (a queued one is
+ * taken off the queue instead, `agent.dequeue`).
+ */
+undo?: UndoPoint, queue: QueueInfo, turnStartedAt?: number, lastTurnEndedAt?: number, 
 /**
  * omp's idle recap of where the session stands (history.db `session_recaps`, written
  * after `recap.idleSeconds` idle), while nothing happened in the session since; absent
@@ -82,6 +100,14 @@ progress?: AgentProgress,
  * Absent otherwise, and from older hosts.
  */
 fresh?: FreshOmp, 
+/**
+ * The agent follows omp's default model (§3.25 "The default model", hosts ≥ 0.10.1: it was
+ * launched without a model and none was picked for its session since), and that changed: the
+ * next message sent to it while it is idle moves its session onto the new one first. Absent
+ * otherwise, from older hosts, and while a restart comes first (`fresh`), which brings the
+ * new default along ([`FreshOmp::new_default`]).
+ */
+newDefault?: NewDefault, 
 /**
  * The dev servers its omp session started that listen now (§3.48, hosts ≥ 0.10.0): the
  * commands omp's daemon runs for it (`bash` with a `name`, processes adopted with `o2ctl

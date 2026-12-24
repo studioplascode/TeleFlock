@@ -10,6 +10,11 @@
 //! picked, `cleanup.idleShellsSet` saves the settings. Every close checks its shell again right
 //! before, against herdr's own view of the pane and fresh process facts, and herdr closes a
 //! workspace with its last pane.
+//!
+//! The shell a chat leaves in the workspace for chats (`rules::mark_left`, hosts ≥ 0.10.1) goes
+//! sooner, whatever other chats live there: as the next chat opens its tab ([`chat_opened`]), else
+//! after 2 minutes, by the same janitor and setting. Each is an Activity entry, never a
+//! notification.
 
 pub mod probe;
 pub mod rules;
@@ -18,6 +23,7 @@ pub mod store;
 use std::collections::hash_map::DefaultHasher;
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::hash::{Hash, Hasher};
+use std::path::Path;
 use std::sync::{Arc, LazyLock, Mutex, MutexGuard};
 use std::time::{Duration, Instant};
 
@@ -30,7 +36,7 @@ use tf_proto::{
 use tokio::sync::Notify;
 use tracing::{debug, info};
 
-use self::rules::{Keep, PaneFacts, WorkspaceFacts};
+use self::rules::{ChatNames, Chats, Keep, Limits, PaneFacts, WorkspaceFacts};
 use self::store::Settings;
 use crate::ops::{Ctx, herdr_err};
 use crate::util::{new_id, now_ms};
@@ -45,6 +51,11 @@ const SLEEPS_KEPT: usize = 512;
 /// Lines of a pane's screen and scrollback compared to see it change, where the terminal's
 /// times can't be read.
 const WATCH_LINES: u32 = 200;
+/// How long a chat's new tab may wait for its agent: a slow shell (45 s), then omp's own start.
+const CHAT_STARTS_WITHIN: Duration = Duration::from_secs(180);
+/// What chats left is looked at again this long after a chat started: a shell used right before
+/// that is quiet for [`Limits::CHAT_STARTS`] by then.
+const LEFT_AGAIN: Duration = Duration::from_secs(15);
 
 /// A screen hostd watches for changes: unchanged since `since`.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -66,6 +77,10 @@ struct Janitor {
     /// Check now.
     poke: Notify,
     sleeps: Mutex<Sleeps>,
+    /// What the chats here are or were called since the daemon started.
+    chat_names: Mutex<ChatNames>,
+    /// Panes of chats that are starting.
+    starting: Mutex<HashSet<String>>,
 }
 
 /// When the host slept, as the janitor tells: between two looks the wall clock ran ahead of the
@@ -151,19 +166,71 @@ async fn run(ctx: Arc<Ctx>) {
 
 /// One check: finds the idle shells, closes them while `auto` is on, publishes the rest.
 async fn check(ctx: &Ctx, j: &Janitor, s: &Settings) {
-    let mut shells = find(ctx, j, s.minutes).await;
+    let mut shells = find(ctx, j, Limits::after(s.minutes)).await;
     if s.auto && !shells.is_empty() {
-        let refs: Vec<IdleShellRef> = shells.iter().map(|x| IdleShellRef { pane_id: x.pane_id.clone(), terminal_id: x.terminal_id.clone() }).collect();
+        let refs: Vec<IdleShellRef> = shells.iter().map(|x| shell_ref(&x.pane_id, &x.terminal_id)).collect();
         let (closed, kept) = close(ctx, j, &refs, How::Auto { minutes: s.minutes }).await;
         for k in &kept {
             debug!(session = %ctx.herdr_session, pane = %k.pane_id, "idle shell kept: {}", k.error.message);
         }
-        if !closed.is_empty() {
-            summarize(ctx, j, &closed, s.minutes);
-            shells.retain(|x| !closed.iter().any(|c| c.pane_id == x.pane_id));
+        shells.retain(|x| !closed.iter().any(|c| c.pane_id == x.pane_id));
+        summarize(ctx, j, &closed, s.minutes);
+    }
+    // What a chat left closes sooner, but is listed only once it is idle for the host's time too.
+    let now = now_ms();
+    shells.retain(|x| now - x.idle_since >= Limits::after(s.minutes).idle);
+    publish(ctx, j, s, shells);
+}
+
+/// A chat named `name` opened its tab (`pane`, at `cwd`) in the workspace for chats
+/// (`ops::agent::open_chat_tab`): the shells other chats left there close now, while the host
+/// closes idle shells by itself. In the background, so the chat's start neither waits for it nor
+/// fails with it. Its own shell waits for its agent and would pass for one of them: it is left
+/// alone until that runs.
+pub fn chat_opened(ctx: &Ctx, pane: &str, cwd: &Path, name: &str) {
+    let j = janitor(&ctx.herdr_session);
+    if let Some(folder) = ctx.chats.folder_of(cwd) {
+        lock(&j.chat_names).entry(folder).or_default().insert(name.to_string());
+    }
+    lock(&j.starting).insert(pane.to_string());
+    let (ctx, pane) = (ctx.arc(), pane.to_string());
+    tokio::spawn(async move { tokio::join!(close_left(&ctx, &j, &pane), started(&ctx, &j, &pane)) });
+}
+
+/// Counts the chat in `pane` as starting until its agent is on the board, [`CHAT_STARTS_WITHIN`]
+/// at the most.
+async fn started(ctx: &Ctx, j: &Janitor, pane: &str) {
+    let deadline = Instant::now() + CHAT_STARTS_WITHIN;
+    while ctx.state.agent_by_pane(pane).is_none() && Instant::now() < deadline && !ctx.cancel.is_cancelled() {
+        tokio::time::sleep(Duration::from_secs(1)).await;
+    }
+    lock(&j.starting).remove(pane);
+}
+
+/// Closes the shells other chats left behind, as one starts in `pane`: now, and [`LEFT_AGAIN`] once
+/// more. A chat may have ended right before, or herdr started again: chats come back in new tabs
+/// while their old ones are being restored as shells.
+async fn close_left(ctx: &Ctx, j: &Janitor, pane: &str) {
+    for wait in [Duration::ZERO, LEFT_AGAIN] {
+        tokio::time::sleep(wait).await;
+        if !store::get(&ctx.paths.home).auto || ctx.cancel.is_cancelled() {
+            return;
+        }
+        // Whether one is on screen or attached is for the close to tell.
+        let all = board(ctx, j, false);
+        let left: Vec<IdleShellRef> = all.iter().flat_map(|w| &w.panes).filter(|p| p.left_by.is_some() && p.id != pane).map(|p| shell_ref(&p.id, &p.terminal_id)).collect();
+        if left.is_empty() {
+            continue;
+        }
+        let (_, kept) = close(ctx, j, &left, How::ChatStarts).await;
+        for k in &kept {
+            debug!(session = %ctx.herdr_session, pane = %k.pane_id, "a chat's shell kept: {}", k.error.message);
         }
     }
-    publish(ctx, j, s, shells);
+}
+
+fn shell_ref(pane_id: &str, terminal_id: &str) -> IdleShellRef {
+    IdleShellRef { pane_id: pane_id.to_string(), terminal_id: terminal_id.to_string() }
 }
 
 fn publish(ctx: &Ctx, j: &Janitor, s: &Settings, shells: Vec<IdleShell>) {
@@ -188,20 +255,25 @@ fn herdr_window(ctx: &Ctx) -> bool {
 }
 
 /// The board as the rules see it, now.
-fn board(ctx: &Ctx, window: bool) -> Vec<WorkspaceFacts> {
+fn board(ctx: &Ctx, j: &Janitor, window: bool) -> Vec<WorkspaceFacts> {
     let state = ctx.state.snapshot();
     let parked = ctx.state.parked_all();
     let attached: HashSet<String> = ctx.terms.panes().into_iter().collect();
-    rules::facts(&state.workspaces, &state.agents, &parked, &attached, window)
+    let mut all = rules::facts(&state.workspaces, &state.agents, &parked, &attached, window);
+    let mut names = lock(&j.chat_names);
+    rules::learn_names(&mut names, &ctx.chats, &state.agents);
+    let chats = Chats { root: &ctx.chats, names: &names, starting: &lock(&j.starting) };
+    rules::mark_left(&mut all, chats, &state.workspaces, &state.agents, now_ms());
+    all
 }
 
-async fn find(ctx: &Ctx, j: &Janitor, minutes: u32) -> Vec<IdleShell> {
+async fn find(ctx: &Ctx, j: &Janitor, limits: Limits) -> Vec<IdleShell> {
     if herdr_down(ctx) {
         lock(&j.watched).clear();
         return Vec::new();
     }
     let now = now_ms();
-    let all = board(ctx, herdr_window(ctx));
+    let all = board(ctx, j, herdr_window(ctx));
     let candidates: Vec<&PaneFacts> = all.iter().flat_map(|w| w.panes.iter().filter(move |p| rules::screen(w, p).is_ok())).collect();
     {
         let ids: HashSet<&str> = candidates.iter().map(|p| p.id.as_str()).collect();
@@ -218,7 +290,7 @@ async fn find(ctx: &Ctx, j: &Janitor, minutes: u32) -> Vec<IdleShell> {
         probes.insert(p.id.clone(), pr);
     }
     let jobs = ctx.state.pane_last_jobs();
-    let mut out: Vec<IdleShell> = rules::assess(&all, &probes, now, minutes)
+    let mut out: Vec<IdleShell> = rules::assess(&all, &probes, now, limits)
         .into_iter()
         .filter_map(|(wi, pi, verdict)| {
             let since = verdict.ok()?;
@@ -290,6 +362,8 @@ async fn watch_screen(ctx: &Ctx, j: &Janitor, pane: &PaneFacts, now: Millis) -> 
 enum How {
     /// By itself, after `minutes` idle.
     Auto { minutes: u32 },
+    /// By itself, as a chat starts beside the shells others left.
+    ChatStarts,
     /// Someone picked it in TeleFlock.
     Asked,
 }
@@ -298,18 +372,23 @@ enum How {
 struct Closed {
     pane_id: String,
     workspace: String,
+    /// A chat had left it.
+    left: bool,
 }
 
 /// Closes the shells, each checked again right before (one batch at a time per session).
 async fn close(ctx: &Ctx, j: &Janitor, refs: &[IdleShellRef], how: How) -> (Vec<Closed>, Vec<IdleShellKept>) {
     let _one = j.closing.lock().await;
-    let minutes = store::get(&ctx.paths.home).minutes;
+    let limits = match how {
+        How::ChatStarts => Limits::CHAT_STARTS,
+        How::Auto { .. } | How::Asked => Limits::after(store::get(&ctx.paths.home).minutes),
+    };
     let sys = probe::System::scan().await;
     let window = herdr_window(ctx);
     let mut closed = Vec::new();
     let mut kept = Vec::new();
     for r in refs {
-        match close_one(ctx, j, &sys, window, minutes, r, how).await {
+        match close_one(ctx, j, &sys, window, limits, r, how).await {
             Ok(c) => closed.push(c),
             Err(error) => kept.push(IdleShellKept { pane_id: r.pane_id.clone(), error }),
         }
@@ -324,11 +403,11 @@ fn keep_err(k: Keep) -> ApiError {
     ApiError::new("busy", format!("Kept: {}.", k.reason()))
 }
 
-async fn close_one(ctx: &Ctx, j: &Janitor, sys: &probe::System, window: bool, minutes: u32, r: &IdleShellRef, how: How) -> Result<Closed, ApiError> {
+async fn close_one(ctx: &Ctx, j: &Janitor, sys: &probe::System, window: bool, limits: Limits, r: &IdleShellRef, how: How) -> Result<Closed, ApiError> {
     if herdr_down(ctx) {
         return Err(ApiError::new("unavailable", "herdr is not running").retryable());
     }
-    let all = board(ctx, window);
+    let all = board(ctx, j, window);
     let Some((w, p)) = all.iter().find_map(|w| w.panes.iter().find(|p| p.id == r.pane_id).map(|p| (w, p))) else {
         return Err(ApiError::new("not_found", "It is closed already."));
     };
@@ -337,7 +416,8 @@ async fn close_one(ctx: &Ctx, j: &Janitor, sys: &probe::System, window: bool, mi
         return Err(moved());
     }
     rules::screen(w, p).map_err(keep_err)?;
-    // herdr's own view, now: the pane, and what else its workspace holds.
+    // herdr's own view, now: the pane, and what else its workspace (its tab, when a chat left it)
+    // holds.
     let pane = ctx.herdr.pane_get(&r.pane_id).await.map_err(herdr_err)?;
     if pane.terminal_id != r.terminal_id {
         return Err(moved());
@@ -345,13 +425,20 @@ async fn close_one(ctx: &Ctx, j: &Janitor, sys: &probe::System, window: bool, mi
     if pane.agent.is_some() {
         return Err(keep_err(Keep::Agent));
     }
-    let left = ctx.herdr.pane_list(Some(&w.id)).await.map_err(herdr_err)?;
-    if left.iter().any(|x| x.agent.is_some()) {
-        return Err(keep_err(Keep::WorkspaceAgent));
+    if let Some(label) = &p.left_by {
+        let tab = ctx.herdr.tab_get(&pane.tab_id).await.map_err(herdr_err)?;
+        if tab.label != *label || tab.pane_count != 1 {
+            return Err(keep_err(Keep::Taken));
+        }
+    } else {
+        let others = ctx.herdr.pane_list(Some(&w.id)).await.map_err(herdr_err)?;
+        if others.iter().any(|x| x.agent.is_some()) {
+            return Err(keep_err(Keep::WorkspaceAgent));
+        }
     }
     let now = now_ms();
     let probe = probe_pane(ctx, j, sys, &ctx.state.pane_shells(), p, now).await;
-    let since = rules::verdict(w, p, Some(&probe), now, minutes).map_err(keep_err)?;
+    let since = rules::verdict(w, p, Some(&probe), now, limits).map_err(keep_err)?;
     // A main checkout's last pane: its workspace closes alone, the worktrees grouped under it stay.
     if !crate::ops::workspace::close::close_pane(ctx, &r.pane_id).await.map_err(herdr_err)? {
         return Err(ApiError::new("not_found", "It is closed already."));
@@ -360,19 +447,30 @@ async fn close_one(ctx: &Ctx, j: &Janitor, sys: &probe::System, window: bool, mi
     let shell = shell_name(Some(&probe));
     let folder = p.cwd.as_deref().filter(|c| !c.is_empty()).unwrap_or(&w.cwd);
     info!(session = %ctx.herdr_session, pane = %r.pane_id, workspace = %w.label, cwd = %folder, ?how, "closed idle shell");
-    let how_text = match how {
-        How::Auto { minutes } => format!("closed automatically after {} idle", span(i64::from(minutes) * 60_000)),
-        How::Asked => "closed from TeleFlock".to_string(),
+    let how_text = match (how, &p.left_by) {
+        (How::Asked, _) => "closed from TeleFlock".to_string(),
+        (How::ChatStarts, _) => "closed automatically as a chat started".to_string(),
+        (How::Auto { .. }, Some(_)) => "closed automatically, its chat ended".to_string(),
+        (How::Auto { minutes }, None) => format!("closed automatically after {} idle", span(i64::from(minutes) * 60_000)),
     };
     let detail = format!("{} · no input or output for {} · {how_text}", tilde(folder), span(now - since));
-    ctx.state.record_activity_as("", &w.label, ActivityKind::ShellClosed, format!("Closed idle shell {shell}"), Some(detail));
-    Ok(Closed { pane_id: r.pane_id.clone(), workspace: w.label.clone() })
+    let title = match &p.left_by {
+        Some(chat) => format!("Closed idle shell {shell} left by chat {chat}"),
+        None => format!("Closed idle shell {shell}"),
+    };
+    ctx.state.record_activity_as("", &w.label, ActivityKind::ShellClosed, title, Some(detail));
+    Ok(Closed { pane_id: r.pane_id.clone(), workspace: w.label.clone(), left: p.left_by.is_some() })
 }
 
-/// One notification for the shells a check closed by itself; the page's `lastClosed`.
+/// One notification for the idle shells a check closed by itself; the page's `lastClosed`. Not for
+/// what chats left: nobody was using those.
 fn summarize(ctx: &Ctx, j: &Janitor, closed: &[Closed], minutes: u32) {
+    let closed: Vec<&Closed> = closed.iter().filter(|c| !c.left).collect();
+    if closed.is_empty() {
+        return;
+    }
     let mut workspaces: Vec<String> = Vec::new();
-    for c in closed {
+    for c in &closed {
         if !workspaces.contains(&c.workspace) {
             workspaces.push(c.workspace.clone());
         }
@@ -398,10 +496,12 @@ fn list(names: &[String]) -> String {
     }
 }
 
-/// `45 min`, `26 h`, `3 days`.
+/// `20 s`, `45 min`, `26 h`, `3 days`.
 fn span(ms: Millis) -> String {
     let min = (ms / 60_000).max(0);
-    if min < 120 {
+    if min == 0 {
+        format!("{} s", (ms / 1000).max(0))
+    } else if min < 120 {
         format!("{min} min")
     } else if min < 72 * 60 {
         format!("{} h", (min + 30) / 60)
@@ -452,6 +552,7 @@ mod tests {
         assert_eq!(list(&["a".into()]), "a");
         assert_eq!(list(&["a".into(), "b".into(), "c".into()]), "a, b and c");
         assert_eq!(list(&["a".into(), "b".into(), "c".into(), "d".into(), "e".into()]), "a, b, c and 2 more");
+        assert_eq!(span(20_900), "20 s");
         assert_eq!(span(45 * 60_000), "45 min");
         assert_eq!(span(26 * 3_600_000 + 10 * 60_000), "26 h");
         assert_eq!(span(24 * 3_600_000), "24 h");
@@ -483,5 +584,261 @@ mod tests {
         // Awake again: a minute later is no new sleep, and the old one still counts.
         assert!(!s.look(woke + 60_000, mono + Duration::from_secs(310)));
         assert_eq!(woke + 60_000 - s.awake_since(used, woke + 60_000), 2 * H + 310_000);
+    }
+
+    /// What chats leave in the workspace for chats, closed through a herdr that answers from its
+    /// own state, with a real shell at its prompt in every pane.
+    #[cfg(target_os = "linux")]
+    mod chats {
+        use super::*;
+        use serde_json::{Value, json};
+        use tf_herdr::{AgentInfo, AgentStatus, PaneInfo, Snapshot, TabInfo, WorkspaceInfo};
+        use tf_proto::ServerMsg;
+
+        use crate::clients::ClientHandle;
+        use crate::state::StateHandle;
+        use probe::fake::Shell;
+
+        const MIN: i64 = 60;
+
+        struct Herdr {
+            now: Snapshot,
+            shells: HashMap<String, u32>,
+            closed: Vec<String>,
+            /// The workspace went right after it was listed.
+            workspace_gone: bool,
+            made: Vec<String>,
+        }
+
+        impl Herdr {
+            fn answer(&mut self, method: &str, params: &Value) -> Result<Value, &'static str> {
+                let id = |k: &str| params[k].as_str().unwrap_or_default().to_string();
+                match method {
+                    "ping" => Ok(json!({ "type": "pong", "version": "0.9.5", "protocol": 22 })),
+                    "workspace.list" => Ok(json!({ "workspaces": self.now.workspaces })),
+                    "workspace.get" => self.now.workspaces.iter().find(|w| w.workspace_id == id("workspace_id")).map(|w| json!({ "workspace": w })).ok_or("workspace_not_found"),
+                    "tab.get" => self.now.tabs.iter().find(|t| t.tab_id == id("tab_id")).map(|t| json!({ "tab": t })).ok_or("tab_not_found"),
+                    "pane.list" => Ok(json!({ "panes": self.now.panes })),
+                    "pane.get" => self.now.panes.iter().find(|p| p.pane_id == id("pane_id")).map(|p| json!({ "pane": p })).ok_or("pane_not_found"),
+                    "pane.process_info" => {
+                        let shell = self.shells.get(&id("pane_id")).ok_or("pane_not_found")?;
+                        let front = json!([{ "pid": shell, "name": "sh", "cmdline": "sh" }]);
+                        Ok(json!({ "process_info": { "pane_id": id("pane_id"), "shell_pid": shell, "foreground_process_group_id": shell, "foreground_processes": front } }))
+                    }
+                    "pane.close" => {
+                        self.now.panes.retain(|p| p.pane_id != id("pane_id"));
+                        self.closed.push(id("pane_id"));
+                        Ok(json!({ "type": "ok" }))
+                    }
+                    "tab.create" if self.workspace_gone => Err("workspace_not_found"),
+                    "workspace.create" => {
+                        self.made.push(id("label"));
+                        Ok(json!({ "workspace": { "workspace_id": "w2" }, "tab": { "tab_id": "w2:t1" }, "root_pane": { "pane_id": "w2:p1" } }))
+                    }
+                    "tab.rename" => {
+                        self.made.push(id("label"));
+                        Ok(json!({ "type": "ok" }))
+                    }
+                    _ => Err("unknown_method"),
+                }
+            }
+        }
+
+        struct Rig {
+            ctx: Arc<Ctx>,
+            j: Arc<Janitor>,
+            herdr: Arc<Mutex<Herdr>>,
+            shells: Vec<Shell>,
+            app: ClientHandle,
+            _dirs: (tempfile::TempDir, std::path::PathBuf),
+        }
+
+        impl Rig {
+            /// The workspace for chats, a tab per `(label, chat folder, idle seconds)`: `w1:p1`, …
+            async fn new(tabs: &[(&str, &str, i64)]) -> Rig {
+                use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+
+                static N: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+                let session = format!("left-{}-{}", std::process::id(), N.fetch_add(1, std::sync::atomic::Ordering::Relaxed));
+                let td = tempfile::tempdir().unwrap();
+                let (bridge, bridge_dir) = crate::bridge::fake::handle();
+                let persist = crate::state::persist::Persist::load(td.path().join("state.json"));
+                let stopped = tokio_util::sync::CancellationToken::new();
+                stopped.cancel();
+                let omp = crate::omp::OmpHandle::start(0, persist.clone(), stopped, bridge.clone()).await;
+                let state = StateHandle::new(&session, persist, omp.clone(), bridge.clone());
+                let ctx = Ctx::for_test(&session, td.path(), state, omp, bridge).await;
+                std::fs::create_dir_all(ctx.chats.path()).unwrap();
+                let info = tf_proto::ClientInfo { app: "teleflock-desktop".into(), version: "0.10.1".into(), platform: "linux".into(), device: "Desk".into(), features: None };
+                let app = ClientHandle::new("c1".into(), info);
+                ctx.state.attach_client(&app);
+
+                let mut now = Snapshot::default();
+                let mut shells = Vec::new();
+                for (i, (label, folder, idle)) in tabs.iter().enumerate() {
+                    let (tab_id, pane_id) = (format!("w1:t{}", i + 1), format!("w1:p{}", i + 1));
+                    let cwd = Some(ctx.chats.path().join(folder).display().to_string());
+                    now.tabs.push(TabInfo { tab_id: tab_id.clone(), workspace_id: "w1".into(), number: i as u32 + 1, label: label.to_string(), pane_count: 1, ..Default::default() });
+                    now.panes.push(PaneInfo { terminal_id: format!("term-{pane_id}"), pane_id, workspace_id: "w1".into(), tab_id, cwd, ..Default::default() });
+                    shells.push(Shell::idle_for(*idle));
+                }
+                now.workspaces.push(WorkspaceInfo { workspace_id: "w1".into(), number: 1, label: "Chats".into(), pane_count: tabs.len() as u32, tab_count: tabs.len() as u32, ..Default::default() });
+                let pids = now.panes.iter().zip(&shells).map(|(p, s)| (p.pane_id.clone(), s.pid)).collect();
+                ctx.state.rebuild_with(Some(now.clone()));
+
+                let herdr = Arc::new(Mutex::new(Herdr { now, shells: pids, closed: Vec::new(), workspace_gone: false, made: Vec::new() }));
+                let listener = tokio::net::UnixListener::bind(td.path().join("herdr.sock")).unwrap();
+                let serving = herdr.clone();
+                tokio::spawn(async move {
+                    while let Ok((stream, _)) = listener.accept().await {
+                        let herdr = serving.clone();
+                        tokio::spawn(async move {
+                            let (r, mut w) = stream.into_split();
+                            let mut lines = BufReader::new(r).lines();
+                            while let Ok(Some(line)) = lines.next_line().await {
+                                let req: Value = serde_json::from_str(&line).unwrap();
+                                let reply = match lock(&herdr).answer(req["method"].as_str().unwrap_or_default(), &req["params"]) {
+                                    Ok(result) => json!({ "id": req["id"], "result": result }),
+                                    Err(code) => json!({ "id": req["id"], "error": { "code": code, "message": code } }),
+                                };
+                                w.write_all(format!("{reply}\n").as_bytes()).await.unwrap();
+                            }
+                        });
+                    }
+                });
+                let j = janitor(&session);
+                Rig { ctx, j, herdr, shells, app, _dirs: (td, bridge_dir) }
+            }
+
+            /// The board, now that omp runs in `pane` as `name` (`None`: it exited).
+            fn omp(&self, pane: &str, name: Option<&str>) {
+                let mut h = lock(&self.herdr);
+                h.now.agents.retain(|a| a.pane_id != pane);
+                if let Some(name) = name {
+                    let p = h.now.panes.iter().find(|p| p.pane_id == pane).unwrap().clone();
+                    let agent = AgentInfo { terminal_id: p.terminal_id, name: Some(name.into()), agent: Some("omp".into()), agent_status: AgentStatus::Idle, pane_id: p.pane_id, tab_id: p.tab_id, workspace_id: p.workspace_id, cwd: p.cwd, ..Default::default() };
+                    h.now.agents.push(agent);
+                }
+                self.ctx.state.rebuild_with(Some(h.now.clone()));
+            }
+
+            async fn check(&self) -> Vec<String> {
+                check(&self.ctx, &self.j, &store::get(&self.ctx.paths.home)).await;
+                self.closed()
+            }
+
+            /// What closed since the last look, off the board now.
+            fn closed(&self) -> Vec<String> {
+                let mut h = lock(&self.herdr);
+                self.ctx.state.rebuild_with(Some(h.now.clone()));
+                std::mem::take(&mut h.closed)
+            }
+
+            fn listed(&self) -> Vec<String> {
+                self.ctx.state.snapshot().info.idle_shells.unwrap().shells.into_iter().map(|s| s.pane_id).collect()
+            }
+
+            fn activity(&self) -> Vec<String> {
+                let (events, _) = self.ctx.state.activity_page(None, 10, None);
+                events.into_iter().filter(|e| e.kind == ActivityKind::ShellClosed).map(|e| format!("{}: {}", e.agent_name, e.title)).collect()
+            }
+
+            fn notifications(&self) -> usize {
+                let mut lines = Vec::new();
+                self.app.take_batch(&mut lines);
+                lines.iter().filter(|l| matches!(serde_json::from_str(l), Ok(ServerMsg::Notify { .. }))).count()
+            }
+        }
+
+        async fn until(what: &str, done: impl Fn() -> bool) {
+            for _ in 0..200 {
+                if done() {
+                    return;
+                }
+                tokio::time::sleep(Duration::from_millis(50)).await;
+            }
+            panic!("{what}");
+        }
+
+        /// Chat `next` opens its tab (`w1:p4`, its shell slow to start) beside an ended chat's
+        /// shell, a live chat and a terminal of the user's: only the ended chat's shell goes. Once
+        /// `next` ran, its own shell is one a chat left too.
+        #[tokio::test]
+        async fn a_chats_start_closes_the_shells_other_chats_left() {
+            let rig = Rig::new(&[("trip", "trip-abc123", MIN), ("plan", "plan-def456", MIN), ("3", "trip-abc123", MIN), ("next", "next-ghi789", MIN)]).await;
+            rig.omp("w1:p2", Some("plan"));
+            chat_opened(&rig.ctx, "w1:p4", &rig.ctx.chats.path().join("next-ghi789"), "next");
+            until("trip's shell closes", || !lock(&rig.herdr).closed.is_empty()).await;
+            drop(rig.j.closing.lock().await);
+            assert_eq!(rig.closed(), ["w1:p1"]);
+            assert_eq!(rig.activity(), ["Chats: Closed idle shell sh left by chat trip"]);
+            // The janitor finds nothing more, `next` still starting however long its shell takes.
+            rig.shells[3].last_used(10 * MIN);
+            assert!(rig.check().await.is_empty());
+            rig.omp("w1:p4", Some("next"));
+            until("next runs", || lock(&rig.j.starting).is_empty()).await;
+            assert!(rig.check().await.is_empty());
+            rig.omp("w1:p4", None);
+            assert_eq!(rig.check().await, ["w1:p4"]);
+            assert_eq!(rig.notifications(), 0);
+        }
+
+        /// The janitor alone: 2 minutes, not the host's day, down to the workspace's last pane.
+        #[tokio::test]
+        async fn the_janitor_closes_them_after_two_minutes() {
+            let rig = Rig::new(&[("trip", "trip-abc123", 3 * MIN), ("plan", "plan-def456", MIN)]).await;
+            rig.omp("w1:p2", Some("plan"));
+            assert_eq!(rig.check().await, ["w1:p1"]);
+            rig.omp("w1:p2", None);
+            assert!(rig.check().await.is_empty(), "used a minute ago");
+            rig.shells[1].last_used(3 * MIN);
+            assert_eq!(rig.check().await, ["w1:p2"]);
+            assert_eq!(rig.activity().len(), 2);
+            assert_eq!(rig.notifications(), 0);
+            assert!(rig.ctx.state.snapshot().info.idle_shells.unwrap().last_closed.is_none());
+        }
+
+        /// "Close idle shells" off: nothing closes by itself. One idle for the host's own time is
+        /// listed like any other shell and closes when picked.
+        #[tokio::test]
+        async fn a_host_that_keeps_idle_shells_keeps_these() {
+            let rig = Rig::new(&[("trip", "trip-abc123", 3 * MIN), ("plan", "plan-def456", MIN)]).await;
+            rig.omp("w1:p2", Some("plan"));
+            store::set(&rig.ctx.paths.home, Some(false), None).unwrap();
+            close_left(&rig.ctx, &rig.j, "w1:p9").await;
+            assert!(rig.check().await.is_empty());
+            assert!(rig.listed().is_empty(), "idle for 3 of the host's 1440 minutes");
+            rig.shells[0].last_used(25 * 60 * MIN);
+            assert!(rig.check().await.is_empty());
+            assert_eq!(rig.listed(), ["w1:p1"]);
+            let picked = IdleShellsCloseParams { shells: vec![shell_ref("w1:p1", "term-w1:p1")] };
+            assert_eq!(close_asked(&rig.ctx, &picked).await.unwrap().closed, ["w1:p1"]);
+        }
+
+        /// herdr knows better than the board: the tab was split, or named, since.
+        #[tokio::test]
+        async fn a_tab_someone_took_since_stays() {
+            let rig = Rig::new(&[("trip", "trip-abc123", 3 * MIN), ("plan", "plan-def456", 3 * MIN)]).await;
+            {
+                let mut h = lock(&rig.herdr);
+                h.now.tabs[0].pane_count = 2;
+                h.now.tabs[1].label = "notes".into();
+            }
+            check(&rig.ctx, &rig.j, &store::get(&rig.ctx.paths.home)).await;
+            assert!(lock(&rig.herdr).closed.is_empty());
+        }
+
+        /// The last shell, and `Chats` with it, closes between herdr's list and the new chat's tab:
+        /// the chat gets a new `Chats`.
+        #[tokio::test]
+        async fn a_chat_makes_the_workspace_that_just_went_again() {
+            let rig = Rig::new(&[("trip", "trip-abc123", 3 * MIN)]).await;
+            lock(&rig.herdr).workspace_gone = true;
+            let spec: tf_proto::AgentSpec = serde_json::from_value(json!({ "kind": "omp", "name": "next", "plan": false })).unwrap();
+            // This herdr starts no agents: the launch fails after its tab opened.
+            let err = crate::ops::agent::start_agent(&rig.ctx, tf_proto::StartTarget::Chat {}, &spec, None).await.unwrap_err();
+            assert!(err.message.contains("unknown_method"), "{err:?}");
+            assert_eq!(lock(&rig.herdr).made, ["Chats", "next"]);
+        }
     }
 }

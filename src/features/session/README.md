@@ -16,12 +16,13 @@ export function AskCard(props: { agentKey: string; request: UiRequest; compact?:
 // less when longer; `sunset` re-maps the text tokens to the sunset's own text colour. Helpers (tested): ask/askContext.ts.
 export function AgentSaid(props: { text: string; variant: "ask" | "panel" | "card" | "phone"; sunset?: boolean; lines?: number; className?: string }): JSX.Element;
 // Markdown renderer of the transcript, plan reviews, documents and tool cards. `imageSrc` maps a `![alt](src)` source to what is
-// shown (only `data:image/*` results are; without it only such sources are, everything else shows its alt text). Parsing
+// shown (only `data:image/*` results are; without it only such sources are, everything else shows its alt text); `image` draws
+// a picture itself instead, `<img>` tags included (a pull request's description), which stay text otherwise. Parsing
 // (markdown/parse.ts `parseBlocks` / `parseInline`) takes time linear in the text, however it is written; nesting past 16
 // block / 8 inline levels stays text. omp's rich blocks (`:::note` … `:::` callouts, `details` folds, `tabs`, `columns`,
 // `cards`, `steps`, `stats`, `tree`, `> [!TIP]` alerts, `<details>`, the `[INFERENCE]` tag) render as omp 19.7 reads them
 // (markdown/Rich.tsx; architecture §6.11); while `streaming`, a last line that may still become one waits for its end.
-export function Markdown(props: { text: string; streaming?: boolean; className?: string; imageSrc?(src: string): string | undefined }): JSX.Element;
+export function Markdown(props: { text: string; streaming?: boolean; className?: string; imageSrc?(src: string): string | undefined; image?(node: ImageNode): ReactNode }): JSX.Element;
 // Figures (markdown/Figures.tsx): MermaidFigure({ code }), SvgFigure({ code }), InlineMath / DisplayMath({ tex }) for other surfaces.
 // svg.ts: prepareSvg / svgDataUrl / previewKind(path) (svg | mermaid | markdown); tools/preview.ts: previewOf(FileDiff).
 ```
@@ -64,6 +65,16 @@ last steer, else the last follow-up), so the pencil and × sit on that chip alon
 (`agent.dequeue` → `{}`) says "Already delivered" and clears this client's settled sends (hostd drops its own list).
 Tests: `bun test src/features/session/composer/queue.test.ts`.
 
+Undo last message (`takeback/`, architecture §3.5 and §6.18; hosts ≥ 0.10.1 with bridge ≥ 2.11.0): takes the newest
+message out of the conversation on every device; a turn it steered goes on without it, an agent it woke rests where it
+was. **Undo** stands in the line above that message (`UndoMessage`, in `transcript/rows`), by itself for a minute after
+sending and on touch screens, later on hover and focus; "Undo last message" is in every agent menu. A message still
+queued comes off the queue instead (`words.ts` `undoOffer`, tested). When the agent ran something since, the host says
+what and the app asks once: "ana ran 3 commands since. What that changed stays." The toast ("Message removed · ana goes on
+without it.") offers **Edit**, which puts text and images into the agent's composer, or **Copy text** while a draft is
+there. `actions.ts` allows one undo per agent at a time and also serves the Queued strip's pencil and ×.
+Tests: `bun test src/features/session/takeback`.
+
 Restart onto a newer omp (`composer/fresh.ts`, `composer/FreshStrip.tsx`; architecture §3.9 "Restarts onto a newer
 omp", hosts ≥ 0.10.0): when the card carries `omp.fresh` and the agent is idle, a line above the composer says
 "omp 19.5.1 → 19.7.0: sending restarts it first"; while the restart runs (`fresh.restartingSince`) every device shows
@@ -71,7 +82,10 @@ omp", hosts ≥ 0.10.0): when the card carries `omp.fresh` and the agent is idle
 so the draft clears only once it reached the restarted agent. Only a newer omp or TeleFlock bridge makes an agent
 stale: a changed reviewer model (`task.agentModelOverrides`, the model role it uses, an `agents/*.md` definition)
 reaches a running agent's next subagent by itself (omp 19.7, shown in the `scripts/lab/freshomp` lab), so nothing says
-"sending restarts it" for that. Tests: `bun test src/features/session/composer/fresh.test.ts`.
+"sending restarts it" for that. An agent on omp's default model moves onto a new one (`omp.newDefault`, §3.25 "The
+default model", hosts ≥ 0.10.1): the line says "Opus 5.5 → 5.6 (new default): sending switches it first", and a restart
+that brings it along names it too ("omp 19.8.9 → 19.8.14, Opus 5.5 → 5.6 (new default): sending restarts it first").
+Tests: `bun test src/features/session/composer/fresh.test.ts`.
 
 Quick commands (`@/core/quickCommand`, `composer/quick.ts`, `composer/QuickCue.tsx`, `composer/RunStrip.tsx`;
 architecture §3.4): a draft without attachments that omp's composer would read as `!cmd`, `!!cmd`, `$ code` or
@@ -280,8 +294,12 @@ menus, dialogs and text fields outside a session keep Alt+R; `preventDefault` wh
 reloads; they run even without the button), the board card and sidebar row menus (Resume, and "Resume N" over a sidebar
 selection, from `OmpInfo.retryable`) and `/retry` call `agent.retry` (`resume/actions.ts`). While the agent works,
 the same call restarts its provider request in flight (omp's F5 mid-request, `OmpInfo.requestRestart`, bridge
-2.10.0): once a request sent nothing for 30 s `RetryStrip` shows "No data from the provider for 0:45 · Restart request
-(F5)", and the menus offer Restart request; `via:"request"` toasts "Restarted the request" (or "Already restarting").
+2.10.0): once a request sent nothing for 30 s `RetryStrip` shows "No data from Claude for 45s · last ping 3s ago" with
+Restart request (F5), and the menus offer it; `via:"request"` toasts "Restarted the request" (or "Already restarting").
+What counts is omp's trace of the request (`OmpInfo.request`, bridge ≥ 2.11.0 with hosts ≥ 0.10.1; `stalledSince`): its
+newest event, whether or not it had anything to show, else the provider's answer ("No answer from Claude for 45s" before
+one), else when the attempt went out; never while omp waits to retry or restarts it. Without the trace it is the agent's
+last event, and the strip says "the provider".
 `started:false` toasts "Nothing to resume" and why (a tool runs, omp retries itself, …), `via:"command"` "Sent /retry to omp",
 and a tf-hostd without the method (`unknown_method`) gets `/retry` typed into omp (`agent.slash`). While the agent
 has an auto-resume ticket (`Agent.autoResume`, any kind) the button gives way to `AutoResumeStrip` under the header
@@ -301,6 +319,16 @@ ticket waits ("<account> (your pin) has no access to …") and offers "Use <acco
 gets a status line instead, no buttons: "Ended at 13:58 (herdr stopped) · comes back when herdr runs again" (the
 clause while `useHerdrDown`). Minute clock (seconds only for a restart's countdown), no animation; on the phone the
 line wraps to two lines instead of truncating.
+
+What the provider request is doing (`resume/RequestLine`, in the transcript's working row `transcript/WorkingFooter`,
+desktop and phone): the line omp's TUI shows under a slow reply, from the trace the stall strip reads. "Waiting for a
+response · 12s", "Connected · waiting for the first event · 8s", "Receiving the reply · 67 events", "No data for 45s ·
+last ping 3s ago", "Rate limit (429) · retry 2 of 10 in 12s", "Restarting the request…" (`resume/requestWords.ts`,
+tested): omp's phases and omp's rules for when it shows (once the request ran for `display.requestStatusDelaySeconds`, a
+minute by default; under a reply that shows something, only while nothing arrives), amber where omp warns. It shares the
+row with "Thinking… 1:19", takes its place below 34rem (phones, split panes) and has the row to itself under a reply that
+stopped halfway; the row keeps its one line and height. Hover or tap it for omp's details (model, host, times, counts,
+every retry and its reason, the provider's request id). Neither it nor the strip shows while the host is not connected.
 
 Refusals (`transcript/RefusalActions.tsx`, `features/refusal`, architecture §3.22; sessions with `caps.refusalRetry`, bridge ≥ 2.3.0
 and tf-hostd ≥ 0.9.0): the refusal row that ended the session's last turn (`@/core/refusal` `lastRefusalRowId`; only the store's own
@@ -329,18 +357,22 @@ It holds still while rows change size (`transcript/keeper.ts`, tested; architect
 correction, the keeper, scrolls in the frame a row changed by what the rows on screen moved (scrolled up: the top one
 stays, also when the reader scrolled in the same frame: what they scrolled to; following the bottom: nothing moves
 down), the browser's own scroll anchoring is off and the virtualiser writes rows' places to the DOM itself. Following
-the bottom, room a shrink leaves below the last row (a card folding up, the "Working…" footer going, a reopened
+the bottom, room a shrink leaves below the last row (a card folding up, the working row going, a reopened
 session's cached rows replaced by the host's shorter ones) stays only while rows keep changing: once they have held
-still for 300 ms the list glides up onto the rows' end, and a jump to the bottom (the first rows, Jump to latest, an ask
-card or the composer resizing the view) lands on the rows' end, not in that room. Live rows
-keep their height (subagent cards' live line and meters, the "Working…" footer), and each row keeps its first size
+still for 300 ms, or after 0.8 s when there are 40 px or more of it, the list glides up onto the rows' end, and a jump
+to the bottom (the first rows, Jump to latest, an ask card or the composer resizing the view) lands on the rows' end,
+not in that room. More than a quarter of the view (200 px at most) never shows at all: the view goes up onto the rows'
+end before the browser paints. A finished call's output is cut to its last lines in the first layout already
+(`OutputTail`), so no card is ever its whole output tall. Live rows
+keep their height (subagent cards' live line and meters, the working row), and each row keeps its first size
 estimate (`heldEstimates`: a streaming message's growing estimate moved the rows below it). The list's growth is
 followed from the virtualiser's `onChange`, not a resize observer on the content (the browser held that observer's
 notice to the next frame whenever a row grew: "ResizeObserver loop completed with undelivered notifications"). Both engines keep scroll
 positions in whole CSS pixels: the keeper goes to the nearest one and carries the rest, so a fractional change leaves
 what the reader looks at within half a pixel of where they left it, never drifting. Lab:
 `bun scripts/lab/scroll/jiggle.ts` (`?demo&busy=24`, Chromium and WebKitGTK, what every frame painted for 60 s:
-following, the live card above and inside the view, `older` pages landing while the reader scrolls; `--churn 300`
+following, the live card above and inside the view, `older` pages landing while the reader scrolls, `output`: calls
+ending with 300 lines of output, `?output=300`; `--churn 300`
 resizes a row every 300 ms besides; the limit, half the scroll step the engine keeps plus a layout unit, is measured in
 the page and printed with its reason; `--modes quantum` prints only that).
 
@@ -472,6 +504,6 @@ An agent shown while its host's herdr server is not up (`useHerdrDown`) never sa
 `LinkGate` renders `HerdrGate`: "herdr stopped at 13:58, so this agent's omp ended. TeleFlock brings it back when herdr runs
 again." with the status line ("Starting it again in 12s") and **Restart herdr** / **Terminal**, over the kept transcript (or
 as the whole view without one). The header pill (desktop, focus, phone) reads "herdr stopped" / "herdr restarting" /
-"herdr not answering" instead of the state and the mode controls go; the `turn` timer, the "Working…" footer, tool-call
+"herdr not answering" instead of the state and the mode controls go; the `turn` timer, the working row, tool-call
 timers and a live thought freeze or stop at the outage start (`useHerdrFreeze`, `Elapsed until`); the composer is disabled
 with "herdr isn't running on forge". Per-agent ended cards (`Parked.ended`) are Lifeboat's.

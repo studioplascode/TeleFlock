@@ -1,5 +1,6 @@
 import type { Answer, ChangedFile, ImageRef, McpFailure, NeedsOption, PlanReview, PresentedArtifact, SecretAsk, ShellScript, Subagent, SwipeCard, ToolView, UiKind } from "@/core/gen";
 import { fileBody } from "./codegen";
+import type { RequestPlan } from "./requestTrace";
 import type { Rng } from "./rng";
 import { lvWritesStep } from "./shellTrace";
 
@@ -138,7 +139,8 @@ export type Step =
   | { t: "mode"; text: string }
   /** omp waits `ms` before its next attempt at a provider error (`OmpInfo.retry`). */
   | { t: "retry"; kind: "rateLimit" | "usageLimit" | "overloaded" | "other"; attempt: number; max: number; ms: number; error: string }
-  | { t: "wait"; ms: number };
+  /** Nothing to see for a while; `request`: what its provider request does meanwhile (default: no answer yet). */
+  | { t: "wait"; ms: number; request?: RequestPlan };
 
 // ------------------------------------------------------------------ builders
 

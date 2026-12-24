@@ -122,7 +122,7 @@ hostd attributes events to the connection's current session (from its last `hell
 `{"t":"auth","v":1,"secret":"<64 lowercase hex>"}`: always the first frame on a connection, sent before the extension says anything. The extension must verify `secret` against `<home>/run/bridge.secret` before it serves any request or sends `hello`. It does not check `v`.
 
 ### `welcome`
-`{"t":"welcome","v":2,"hostd":"0.9.5","caps":{"progress":true}}`: sent after every `hello`. Until bridge 2.6.0 the extension ignored it (hostd before 0.9.5 sends `{"t":"welcome","v":1,"hostd":"…"}`). Bridge ≥ 2.6.0 reads `caps`: `progress` means hostd reads `state.progress` ([Main-agent progress](#main-agent-progress-welcomecapsprogress)), and only then does the bridge ask the agent for estimates, so an older hostd costs the session nothing.
+`{"t":"welcome","v":2,"hostd":"0.9.5","caps":{"progress":true}}`: sent after every `hello`. Until bridge 2.6.0 the extension ignored it (hostd before 0.9.5 sends `{"t":"welcome","v":1,"hostd":"…"}`). Bridge ≥ 2.6.0 reads `caps`: `progress` means hostd reads `state.progress` ([Main-agent progress](#main-agent-progress-welcomecapsprogress)), and only then does the bridge ask the agent for estimates, so an older hostd costs the session nothing. Bridge ≥ 2.11.0 reads `requestTrace` the same way: hostd reads `state.request` ([The provider request in flight](#the-provider-request-in-flight-capsrequesttrace-welcomecapsrequesttrace)).
 
 ### `req`
 ```json
@@ -193,6 +193,7 @@ type TreeInfo = {                        // = tf_proto::TreeInfo
 | `getQueue` | – | `{steering, followUp}` | omp's queue (`getQueuedMessages`, 2.4.0); while omp compacts and without the AgentSession, the TUI queue band (empty without the TUI) | | 10 s |
 | `getCommands` | – | `{commands:[{name, description?, source}]}` | `pi.getCommands()`: extension, prompt-template and skill commands (`source` `extension`/`prompt`/`skill`; builtins excluded; the bridge's own `teleflock-control` and older copies' `teleflock-attach` filtered out) | | 10 s |
 | `dequeue` | – | `{text?}` | TUI `editor.onDequeue()` (Alt+Up) pops the last queued message (steer first, then follow-up); the popped text is returned and the operator's draft and images are restored. Tried when omp's queue lists something or `ctx.hasPendingMessages()`; `{}` when nothing was popped (hostd then drops the prompts it listed itself: they reached the turn). Popped images are dropped | ✓ | 10 s |
+| `undoMessage` (2.11.0) | `at` (ms) | `{resumed, stoppedJobs}` | Takes the newest message back ("Take a message back" under [Bridge 2.11.0](#bridge-2110)): stop, `cmdCtx.navigateTree`, go on with the turn it steered | ✓ | 60 s |
 
 `{settled:false}` means that after 15 s the command was still waiting on a TUI dialog (for example "Exit plan mode?"). The operator must answer it in the terminal.
 
@@ -209,6 +210,7 @@ Data-plane ops (`liveSubscribe`, `liveUnsubscribe`, `prompt`, `uiResponse`, `age
 | `auth_required` | model has no credentials | `auth_required` |
 | `nothing_to_compact` | the session is too small or already compacted | `omp_error` (message kept) |
 | `cancelled` | an extension hook cancelled the navigation, branch or new session | `omp_error` |
+| `conflict` | the message can't be taken back (2.11.0 `undoMessage`; the message says why) | `conflict` |
 | `not_ready` | request arrived before `session_start` | `not_connected` (retryable) |
 | `unknown_op` | older extension | `unsupported` + update hint |
 | `omp_error` | anything omp threw | `omp_error` |
@@ -253,6 +255,7 @@ Taken synchronously when it is written (between two omp events). hostd applies t
 - An entry can still be on its way to the file when a resync is taken (omp queues a message's persistence before it emits `message_end` and writes it after the event), while its event is already behind the resync's seq: hostd gets it from its file tail.
 - `frames` order: [`entry`…] → `state` → `agents` → in-flight `event`s (`auto_compaction_start` / `auto_retry_start` while running; the streaming assistant message as one `message_update` with omp's live `streamMessage`, which can be ahead of the last update sent; per running tool its `tool_execution_start`, then its latest `tool_execution_update`) → per subagent (least recently active first) its latest lifecycle, then its latest progress `bus` frame → one `ui-request` per pending dialog, oldest first.
 - `streaming`: the AgentSession's `isStreaming`.
+- `leafId`: where the conversation ends. hostd ≥ 0.10.1 shows the branch that ends there and leaves out what the session file holds of others. The `entry` frames of a session omp never wrote are that branch's alone (bridge ≥ 2.11.0).
 
 #### Flow control
 
@@ -735,6 +738,38 @@ What TeleFlock matched of omp 19.4.9 – 19.7.0 (the review: `docs/research/omp.
 - **Model presets** (omp ≥ 19.6.1: `/modelpreset switch` puts the session on a preset; its roles override the config's `modelRoles` for the roles it sets, `null` unsets one, `--config` overlays and runtime overrides go over it). omp reports a preset's role as `runtime` like a runtime override, so `getRoleModels` takes only the runtime layer's own entries (`Settings.ownOverrideValue`) as the session's; `host` holds the preset's roles where it sets them (the saved preset, then the session's own edits of it) and `preset` its name. `setRoleModels` still writes runtime overrides, which go over the preset; omp's `/modelpreset switch` and `clear` drop them, the agent's overlay keeps them.
 - **Conversation-scoped extension UI** (omp 19.4.10 drops an extension's widgets and `onTerminalInput` listeners on `/new`, `/resume`, `ctx.newSession`, `ctx.switchSession`): the bridge registers neither. Its `⇄ teleflock` status (`setStatus`, which omp keeps) and its keystroke watch (the interactive mode's `interceptInput`, not an extension listener) outlive a switch; the dialog wrappers sit on the shared UI context and are installed again on a fresh one.
 - **Unchanged on omp 19.7.0**: `ensurePersistedRoster` gained an optional third `storage` parameter (the restore passes the first two, as before); the `shellVisualization` name of `tools/shell-viz` (gone since omp 19.4, read only as a fallback) and the context viewer's module (never served to compiled omp; the bridge's own attribution stands in) are loaded through guarded dynamic imports, as on 19.4.8. `out://` replies and the bash / eval `details.replies` (omp ≤ 19.6.0) are still read where they come.
+
+## Bridge 2.11.0
+
+TeleFlock 0.10.1. hostd keeps serving 2.10.0 and older bridges; a session keeps the bridge its omp process loaded, so one started before the update reports no provider request and takes no message back until its agent restarts: apps tell its silence from its last event, as before, and offer no Undo.
+
+### The provider request in flight (`caps.requestTrace`, `welcome.caps.requestTrace`)
+
+omp ≥ 19.5 traces each provider request (`RequestTrace`, `AgentSession.requests.live` until the reply's `message_end`) for the line its TUI shows under a slow reply. The bridge reports the main session's as `CtlState.request?` in `hello.state` and `state` events:
+
+`{provider, model, host?, startedAt, retries?: [{at, delayMs, attempt, maxAttempts?, status?, reason?}], response?: {at, status, transport: "http"|"websocket", requestId?}, firstFrameAt?, lastFrameAt?, lastPingAt?, lastEvent?, frames, pings, chars, eventsPerSec?, restarting?: true, lineAfterMs?}`
+
+- **What it is for.** omp sends no message event until a reply has something to show. A model whose thinking stays hidden (Claude streams only its signature) works for minutes without one, and looks like a provider that went silent. The trace counts every event of the stream.
+- **Times** are epoch ms on the omp host, durations whole ms. `startedAt` is when the request first went out. An error omp retries within the request (429, 529, a dropped connection) adds to `retries`; the current attempt began at the last one's `at + delayMs`. `response`, `firstFrameAt`, `lastFrameAt` and `lastPingAt` belong to the current attempt; `frames`, `pings` and `chars` count over all of them, and a ping is no frame. `eventsPerSec` averages the last ten seconds. `restarting`: F5 mid-request (`restartRequest`) is failing it. `lineAfterMs` is the session's `display.requestStatusDelaySeconds`, how long a request runs before omp shows its line. Of the response headers only the provider's request id leaves the process.
+- **When.** At once when a request goes out, is answered, sends its first event, is retried, restarted or over (what the trace tells its listeners); while only events and pings come in, on the 1 s tick. Absent while no request is in flight: idle, a tool runs, omp waits to retry a failed turn.
+- **Flags.** `hello.caps.requestTrace: true` says the session's omp traces requests. `state.request` goes only to a hostd whose `welcome` says `caps.requestTrace: true`: an older one is not sent a state a second for a field it drops.
+- **hostd** (≥ 0.10.1) shows it as `OmpInfo.request` (architecture §3.5 "Provider request in flight").
+
+Tests: `request.test.ts`; lab `scripts/lab/f5/` (real omp: a request refused, streaming unseen, then silent).
+
+### Take a message back (`caps.undoMessage`)
+
+`undoMessage {at}` → `{resumed, stoppedJobs}`: the newest message the user sent (`at`: its timestamp, hostd's row `u<at>`; a skill they ran counts) leaves the conversation with everything after it.
+
+- **The step.** The agent stops (within 30 s, else `busy`; an active goal stays active, queued messages wait), the leaf steps back to right before the message as omp's `/tree` does (the operator's draft stays in the composer), and a `custom` entry `teleflock-undo {entryId}` is written there. omp finds a session's leaf by the last entry of its file: with nothing written at the new one, a restart would bring the message back. The branch the leaf left stays in the session file.
+- **What goes on (`resumed: true`).** A turn the message steered, unless the model had said its last word when it came: it continues from what the message found. A call the stop cut off does not run again; a `wait` the message cut short does, instead of the model reading that a message interrupted it. A message that started its own turn leaves the agent resting, unless a message queued behind it or a result handed back wakes it.
+- **What is not the message's doing** and came after it is handed back: results of background jobs begun before it (they wake the agent), other agents' messages, ended services. The main agent's background jobs begun since are cancelled (`stoppedJobs`) and their results dropped.
+- **Refused**, with nothing changed (a turn stopped to find out goes on): `not_found` (not in the conversation any more), `conflict` (a newer message was sent, or omp summed the conversation up since; a plan waits for the user's decision), `busy`, `cancelled` (an extension refused the step), `unsupported`.
+- **Not** omp's own rewind (Esc Esc), which also drops every queued message and background job, and not `retry`, which runs the tools of a cut-off reply again.
+- **The live feed starts over** after every step in the tree, omp's own `/tree` included: a `resync` with the new `leafId`.
+- `hello.caps.undoMessage: true`: the session's omp has what this takes. hostd (≥ 0.10.1) offers it as `OmpInfo.undo` (architecture §3.5 "Undo the last message").
+
+Tests: `undo.test.ts`; lab `scripts/lab/undo/` (real omp: what the model reads next after each kind of undo, and after omp starts again).
 
 ## Present mode (`TF_OMP_SHELLVIZ_IN`, bridge ≥ 2.8.0)
 

@@ -2,6 +2,7 @@
 import type { Forge } from "./Forge";
 import type { PullEntry } from "./PullEntry";
 import type { PullSend } from "./PullSend";
+import type { PullSetFinished } from "./PullSetFinished";
 import type { PullSetStatus } from "./PullSetStatus";
 
 /**
@@ -9,7 +10,9 @@ import type { PullSetStatus } from "./PullSetStatus";
  */
 export type PullSet = { id: string, 
 /**
- * The presenting agent's card, its name then and its omp session.
+ * The presenting agent's omp session (`session_id`), and the card and name of the agent
+ * that runs it: hosts ≥ 0.10.1 keep both current when the session goes on under another
+ * card (herdr restored its pane, a done agent resumed).
  */
 agentId: string, agentName: string, sessionId?: string, 
 /**
@@ -51,6 +54,12 @@ version: number, createdAt: number, updatedAt: number,
  */
 notificationId?: string, 
 /**
- * What went to the agent, once the user told it.
+ * What went to the agent, once the user told it. Hosts leave `updated_at` at the send's
+ * `at` until the user changes something of the set again.
  */
-sent?: PullSend, };
+sent?: PullSend, 
+/**
+ * Every pull request is merged or closed (hosts ≥ 0.10.1); presenting the set again with
+ * an open one ends it.
+ */
+finished?: PullSetFinished, };

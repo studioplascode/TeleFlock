@@ -573,8 +573,6 @@ export function Composer({ agentKey, mobile = false, className, autoFocus = fals
       <AnimatePresence>{paste.menu && <PasteMenu key="paste" paste={paste} mobile={mobile} />}</AnimatePresence>
 
       <QueueStrip
-        hostId={hostId}
-        agentId={agentId}
         agentKey={agentKey}
         queue={queue}
         working={working}

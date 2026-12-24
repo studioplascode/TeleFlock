@@ -693,8 +693,8 @@ async fn a_bridge_that_stops_answering_leaves_its_room_unjoined_and_the_file_ser
     let (mut room, ops, file, mut ext, s) = served_with_a_room(&lab, "TfStarvedTestRoom00001").await;
     let app = client("app");
     s.subscribe(&app, "agent-1", 100, None);
-    let user_at = |id: &str, ms: u64, text: &str| {
-        json!({ "type": "message", "id": id, "parentId": null, "timestamp": "2026-10-28T10:00:03.000Z",
+    let user_at = |id: &str, parent: &str, ms: u64, text: &str| {
+        json!({ "type": "message", "id": id, "parentId": parent, "timestamp": "2026-10-28T10:00:03.000Z",
                 "message": { "role": "user", "content": text, "timestamp": ms } })
     };
     // The feed starts over (a settle ask here) and the bridge answers nothing from now on.
@@ -706,7 +706,7 @@ async fn a_bridge_that_stops_answering_leaves_its_room_unjoined_and_the_file_ser
     tokio::time::resume();
     // Its subscription timed out: the file serves the session.
     until("the file serves the session", || s.lock().bridge_lost.is_some() && link_of(&s).0 == LinkState::Connecting).await;
-    append_entries(&file, &[user_at("e2", 1_793_000_004_000, "written while the bridge starved")]);
+    append_entries(&file, &[user_at("e2", "e1", 1_793_000_004_000, "written while the bridge starved")]);
     until("rows come from the file", || has_user_row(&s, "written while the bridge starved")).await;
     // The next one too: hostd closes the connection, and the bridge stays away for a while.
     tokio::time::pause();
@@ -716,7 +716,7 @@ async fn a_bridge_that_stops_answering_leaves_its_room_unjoined_and_the_file_ser
     tokio::time::advance(BRIDGE_RETURN + Duration::from_secs(5)).await;
     poll_now(&lab, &ops).await;
     tokio::time::resume();
-    append_entries(&file, &[user_at("e3", 1_793_000_005_000, "written while the bridge was away")]);
+    append_entries(&file, &[user_at("e3", "e2", 1_793_000_005_000, "written while the bridge was away")]);
     until("rows still come from the file", || has_user_row(&s, "written while the bridge was away")).await;
     poll_now(&lab, &ops).await;
     assert_eq!((count(&ops, "link"), room.joins()), (0, 0), "the room of an omp with a bridge was joined");
@@ -1301,15 +1301,15 @@ async fn an_asks_explanation_through_omps_room_without_back() {
 /// first message (a redacted thought, two `grep` calls), their results, the final answer.
 fn grep_turn() -> Vec<Value> {
     let call = |id: &str, pattern: &str| json!({ "type": "toolCall", "id": id, "name": "grep", "arguments": { "pattern": pattern } });
-    let result = |id: &str, call: &str| json!({ "type": "message", "id": id, "parentId": "m1", "timestamp": "2026-10-28T10:00:04.000Z",
+    let result = |id: &str, parent: &str, call: &str| json!({ "type": "message", "id": id, "parentId": parent, "timestamp": "2026-10-28T10:00:04.000Z",
         "message": { "role": "toolResult", "toolCallId": call, "toolName": "grep", "content": [{ "type": "text", "text": "3 matches" }],
                      "isError": false, "timestamp": 1_793_000_004_000_u64 } });
     vec![
         json!({ "type": "message", "id": "m1", "parentId": "e1", "timestamp": "2026-10-28T10:00:03.000Z",
             "message": { "role": "assistant", "stopReason": "toolUse", "timestamp": 1_793_000_003_000_u64, "content": [
                 { "type": "redactedThinking", "data": "x" }, call("g1", "case \\w+ = "), call("g2", "grep") ] } }),
-        result("r1", "g1"),
-        result("r2", "g2"),
+        result("r1", "m1", "g1"),
+        result("r2", "r1", "g2"),
         json!({ "type": "message", "id": "m2", "parentId": "r2", "timestamp": "2026-10-28T10:00:05.000Z",
             "message": { "role": "assistant", "stopReason": "stop", "timestamp": 1_793_000_005_000_u64,
                          "content": [{ "type": "text", "text": "Fertig: die Übersicht als Tabelle." }] } }),

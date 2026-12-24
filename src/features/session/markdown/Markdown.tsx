@@ -5,8 +5,8 @@ import { PreviewButton } from "@/features/preview";
 import { SessionCtx } from "../context";
 import { lruMemo } from "../lib/lru";
 import { CodeBlock } from "./CodeBlock";
-import { DisplayMath, InlineImage, InlineMath, MermaidFigure, SvgFigure } from "./Figures";
-import { type Block, definedTags, type Inline, localhostPort, type Panel, parseBlocks, parseInline, streamingShown, type TreeNode } from "./parse";
+import { DisplayMath, InlineImage, InlineMath, LinkedImageCtx, MermaidFigure, SvgFigure } from "./Figures";
+import { type Block, definedTags, type ImageNode, type Inline, localhostPort, type Panel, parseBlocks, parseInline, streamingShown, type TreeNode } from "./parse";
 import { RefChip, SecretChip } from "./RefChip";
 import { RefsText } from "@/features/refs/ForgeChip";
 import { Callout, Cards, Columns, FileTree, Fold, Section, Stats, StepMarkText, Steps, TabGroup, TagPill, type TreeItem } from "./Rich";
@@ -21,6 +21,8 @@ const SHOWN_IMAGE = /^data:image\/(?:png|jpe?g|gif|webp|avif|svg\+xml)[;,]/i;
 
 /** How `![alt](src)` sources become shown ones (see `MarkdownProps.imageSrc`). */
 const ImageSrcCtx = createContext<((src: string) => string | undefined) | undefined>(undefined);
+/** Who draws the text's pictures instead (see `MarkdownProps.image`). */
+const ImageCtx = createContext<((image: ImageNode) => ReactNode) | undefined>(undefined);
 
 export interface MarkdownProps {
   text: string;
@@ -28,10 +30,13 @@ export interface MarkdownProps {
   streaming?: boolean;
   className?: string;
   /**
-   * Maps an image's markdown source (a relative path, say) to what is shown, or undefined to show
-   * its alt text. Only `data:image/*` results are shown; without this, only such sources are.
+   * Maps an image's source (a relative path, say) to what is shown, or undefined to show its alt
+   * text (an `<img>`: the tag as written). Only `data:image/*` results are shown; without this,
+   * only such sources are.
    */
   imageSrc?: (src: string) => string | undefined;
+  /** Draws every picture of the text itself (a pull request's description fetches its own); a stable function. */
+  image?: (image: ImageNode) => ReactNode;
 }
 
 /** How long a streamed chunk keeps its own fade-in span before it settles into plain text. */
@@ -113,23 +118,25 @@ function markFresh(nodes: Inline[], chunks: FreshChunk[]): Inline[] {
  * their source, so while streaming only the last (growing) block re-renders; its newest chunks
  * fade in from omp purple behind the caret.
  */
-export function Markdown({ text, streaming = false, className, imageSrc }: MarkdownProps) {
+export function Markdown({ text, streaming = false, className, imageSrc, image }: MarkdownProps) {
   // While the text streams, a last line that may still turn into a rich block's opener or closer waits for its end.
   const shown = streaming ? streamingShown(text) : text;
   const blocks = parseBlocksCached(shown);
   const fresh = useFreshChunks(shown, streaming);
   return (
-    <ImageSrcCtx value={imageSrc}>
-      <DefinedTagsCtx value={definedTags(text)}>
-        <div className={cn("tf-md min-w-0 text-[13.5px] leading-[1.62] text-ink-2 max-md:leading-[1.55]", className)}>
-          {blocks.map((b, i) => {
-            const last = streaming && i === blocks.length - 1;
-            return <BlockView key={i} block={b} src={b.src} tail={last ? <Caret /> : null} fresh={last ? fresh : NO_FRESH} />;
-          })}
-          {streaming && blocks.length === 0 && <Caret />}
-        </div>
-      </DefinedTagsCtx>
-    </ImageSrcCtx>
+    <ImageCtx value={image}>
+      <ImageSrcCtx value={imageSrc}>
+        <DefinedTagsCtx value={definedTags(text)}>
+          <div className={cn("tf-md min-w-0 text-[13.5px] leading-[1.62] text-ink-2 max-md:leading-[1.55]", className)}>
+            {blocks.map((b, i) => {
+              const last = streaming && i === blocks.length - 1;
+              return <BlockView key={i} block={b} src={b.src} tail={last ? <Caret /> : null} fresh={last ? fresh : NO_FRESH} />;
+            })}
+            {streaming && blocks.length === 0 && <Caret />}
+          </div>
+        </DefinedTagsCtx>
+      </ImageSrcCtx>
+    </ImageCtx>
   );
 }
 
@@ -408,10 +415,11 @@ export function Inlines({ nodes }: { nodes: Inline[] }) {
             // Non-http(s) targets (javascript:, file:, custom handlers, relative paths) stay inert text.
             if (!link) return <Inlines key={i} nodes={n.c} />;
             const port = session ? localhostPort(link.href) : undefined;
+            const text = <Inlines nodes={n.c} />;
             return (
               <span key={i}>
                 <a {...link} className="font-semibold text-accent-hi underline decoration-accent/40 underline-offset-2 hover:decoration-accent-hi">
-                  <Inlines nodes={n.c} />
+                  {n.c.some((c) => c.t === "image") ? <LinkedImageCtx value>{text}</LinkedImageCtx> : text}
                 </a>
                 {port != null && session && <PreviewButton hostId={session.hostId} port={port} className="mx-1 align-middle" />}
               </span>
@@ -422,7 +430,7 @@ export function Inlines({ nodes }: { nodes: Inline[] }) {
           case "math":
             return n.display ? <DisplayMath key={i} tex={n.tex} /> : <InlineMath key={i} tex={n.tex} />;
           case "image":
-            return <MarkdownImage key={i} alt={n.alt} src={n.src} />;
+            return <MarkdownImage key={i} image={n} />;
           case "ref":
             return <RefChip key={i} kind={n.kind} n={n.n} />;
           case "secret":
@@ -436,8 +444,11 @@ export function Inlines({ nodes }: { nodes: Inline[] }) {
   );
 }
 
-function MarkdownImage({ alt, src }: { alt: string; src: string }) {
+function MarkdownImage({ image }: { image: ImageNode }) {
+  const draw = useContext(ImageCtx);
   const resolve = useContext(ImageSrcCtx);
+  if (draw) return draw(image);
+  const { alt, src, width, raw } = image;
   const shown = resolve ? resolve(src) : src;
-  return shown && SHOWN_IMAGE.test(shown) ? <InlineImage src={shown} alt={alt} /> : alt;
+  return shown && SHOWN_IMAGE.test(shown) ? <InlineImage src={shown} alt={alt} width={width} /> : (raw ?? alt);
 }

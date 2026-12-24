@@ -10,7 +10,9 @@ import type { IdleShellsClosed } from "./IdleShellsClosed";
  * TeleFlock terminal and no herdr window, with no input or output for `minutes`. tf-hostd
  * checks every minute (the first check 2 minutes after it started, once apps re-attached
  * their terminals) and, while `auto` is on, closes them by itself, whether or not an app is
- * connected; closing a workspace's last pane closes that workspace (herdr's own rule).
+ * connected; closing a workspace's last pane closes that workspace (herdr's own rule). Since
+ * 0.10.1 `auto` also closes the shell an ended chat left in the workspace for chats, whatever
+ * other chats live there: as the next chat starts, else after 2 minutes. Not in `shells`.
  */
 export type IdleShells = { 
 /**

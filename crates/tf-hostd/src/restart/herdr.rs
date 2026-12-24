@@ -9,12 +9,13 @@
 //!
 //! Always `--resume`, never `--restore`: omp's restore runs a cut-off tool call again verbatim,
 //! and only TeleFlock's decision (`crate::restart::decide`) may let it. `--model` / `--thinking`
-//! are left out (omp restores the session's own). herdr types the command into the restored
-//! pane's shell, so it takes it only from the reporter holding the pane (`source: teleflock`, no
-//! other reporter: herdr's omp integration, when installed, holds omp panes and herdr then
-//! answers `resume_not_accepted`; its built-in restore stays, and TeleFlock takes the agent over
-//! afterwards), and only as a plain command name followed by arguments without apostrophes or
-//! control characters. Servers TeleFlock starts restore no agents themselves
+//! are left out (omp restores the session's own), but for an agent that follows omp's default
+//! model while that is another one than it runs ([`super::follow`]). herdr types the command into
+//! the restored pane's shell, so it takes it only from the reporter holding the pane (`source:
+//! teleflock`, no other reporter: herdr's omp integration, when installed, holds omp panes and
+//! herdr then answers `resume_not_accepted`; its built-in restore stays, and TeleFlock takes the
+//! agent over afterwards), and only as a plain command name followed by arguments without
+//! apostrophes or control characters. Servers TeleFlock starts restore no agents themselves
 //! (`crate::herdr_health`): TeleFlock brings them back.
 //!
 //! The same pass rebinds an agent's own omp settings (`crate::agentcfg`) to the new agent id of a
@@ -29,6 +30,7 @@ use tf_herdr::AgentSessionReport;
 use tf_proto::model::Agent;
 use tf_proto::Millis;
 
+use super::follow::{self, Move};
 use crate::agentcfg::Store;
 use crate::ops::agent::{omp_args, SessionArg};
 use crate::ops::Ctx;
@@ -70,8 +72,9 @@ pub fn check_argv(argv: &[String]) -> Result<(), String> {
     Ok(())
 }
 
-/// The command that reopens `file` with TeleFlock's launch flags (the ones that exist).
-pub fn resume_argv(paths: &Paths, agent_overlay: Option<&Path>, file: &str) -> Vec<String> {
+/// The command that reopens `file` with TeleFlock's launch flags (the ones that exist), moved onto
+/// omp's new default model by `onto`.
+pub fn resume_argv(paths: &Paths, agent_overlay: Option<&Path>, file: &str, onto: Option<&Move>) -> Vec<String> {
     let overlay = paths.overlay.is_file().then(|| paths.overlay.display().to_string());
     let ext = paths.ext.is_file().then(|| paths.ext.display().to_string());
     let own = agent_overlay.filter(|p| p.is_file()).map(|p| p.display().to_string());
@@ -79,8 +82,8 @@ pub fn resume_argv(paths: &Paths, agent_overlay: Option<&Path>, file: &str) -> V
     let spec = tf_proto::methods::AgentSpec {
         name: None,
         kind: "omp".into(),
-        model: None,
-        thinking: None,
+        model: onto.and_then(|m| m.model.clone()),
+        thinking: onto.and_then(|m| m.thinking),
         plan: false,
         prompt: None,
         command: None,
@@ -242,7 +245,13 @@ pub async fn report(ctx: &Ctx, agents: &[Agent], reports: &mut Reports, now: Mil
             }
         }
         let overlay = record.as_ref().and_then(|r| store.path_of(r)).filter(|_| own.is_some());
-        let argv = resume_argv(&ctx.paths, overlay.as_deref(), file);
+        let mut argv = resume_argv(&ctx.paths, overlay.as_deref(), file, None);
+        if let Some(mv) = follow::pending(ctx, a) {
+            let moved = resume_argv(&ctx.paths, overlay.as_deref(), file, Some(&mv));
+            if reports.by_agent.get(&a.id).is_some_and(|r| r.argv == moved) || follow::startable(Some(mv)).await.is_some() {
+                argv = moved;
+            }
+        }
         if let Err(why) = check_argv(&argv) {
             if reports.invalid.get(&a.id) != Some(&why) {
                 warn!(agent = %a.id, "herdr cannot restore this agent with TeleFlock's flags: {why}");
@@ -321,7 +330,7 @@ mod tests {
         let paths = Paths::new(dir.path().to_path_buf(), true);
         std::fs::create_dir_all(paths.ext.parent().unwrap()).unwrap();
         // Nothing deployed: only the session flag.
-        assert_eq!(resume_argv(&paths, None, "/s/a.jsonl"), s(&["omp", "--resume=/s/a.jsonl"]));
+        assert_eq!(resume_argv(&paths, None, "/s/a.jsonl", None), s(&["omp", "--resume=/s/a.jsonl"]));
         std::fs::write(&paths.overlay, "collab: {}\n").unwrap();
         std::fs::write(&paths.ext, "// bridge\n").unwrap();
         let own = dir.path().join("agent-config").join("ab12.yml");
@@ -329,10 +338,10 @@ mod tests {
         // An overlay that is gone is left out (omp would refuse to start on a missing --config).
         let overlay = paths.overlay.display().to_string();
         let ext = paths.ext.display().to_string();
-        assert_eq!(resume_argv(&paths, Some(&own), "/s/a.jsonl"), s(&["omp", "--config", &overlay, "-e", &ext, "--resume=/s/a.jsonl"]));
+        assert_eq!(resume_argv(&paths, Some(&own), "/s/a.jsonl", None), s(&["omp", "--config", &overlay, "-e", &ext, "--resume=/s/a.jsonl"]));
         std::fs::write(&own, "modelRoles: {}\n").unwrap();
         let own_s = own.display().to_string();
-        let argv = resume_argv(&paths, Some(&own), "/s/a b.jsonl");
+        let argv = resume_argv(&paths, Some(&own), "/s/a b.jsonl", None);
         assert_eq!(argv, s(&["omp", "--config", &overlay, "--config", &own_s, "-e", &ext, "--resume=/s/a b.jsonl"]));
         assert!(check_argv(&argv).is_ok(), "a space in the session path is fine: herdr quotes it");
     }

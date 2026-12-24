@@ -11,17 +11,17 @@
 //! Every rebuild then gives the agent what its turns left ([`Replies::attach`]): while it waits
 //! after that turn, `Agent.replies` (the replies as an ask, request `reply:<turn>`), and when the
 //! model is sure the message waits for an answer, the same ask as `Agent.needs` with the card in
-//! Needs you: the Inbox, the Answer-next HUD, the Wall and the needs-you notification (its option
-//! buttons and inline reply, also on Android) answer it like any ask, through `agent.answer`,
-//! which sends the reply as a message ([`answer`]). Decide for me never answers one. The turn's
-//! "finished" notification waits for the model up to [`HOLD_MS`], so a turn that moves to Needs you
-//! notifies once. `Agent.followUps` lists the open follow-ups (parked agents too) until
-//! `agent.followUpsDone`. `host.repliesSet` turns it all off for the session.
+//! Needs you: the Inbox, the Answer-next HUD and the Wall answer it like any ask, through
+//! `agent.answer`, which sends the reply as a message ([`answer`]). Decide for me never answers one,
+//! and none notifies: the turn sent its "finished" notification like any other, and the question
+//! waits quietly (`state::build::needs_notification`). `Agent.followUps` lists the open follow-ups
+//! (parked agents too) until `agent.followUpsDone`. `host.repliesSet` turns it all off for the
+//! session.
 
 pub mod scan;
 pub mod store;
 
-use std::collections::{HashMap, HashSet, VecDeque};
+use std::collections::{HashSet, VecDeque};
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::{Duration, Instant};
@@ -30,7 +30,7 @@ use tokio::sync::Notify;
 use tracing::{debug, info, warn};
 
 use tf_proto::methods::Delivery;
-use tf_proto::model::{Agent, Column, Notification};
+use tf_proto::model::{Agent, Column};
 use tf_proto::session::TranscriptItem;
 use tf_proto::{
     AiCompleteParams, AnswerParams, ApiError, FollowUp, FollowUpSource, FollowUpsDoneParams,
@@ -45,8 +45,6 @@ use crate::ops::Ctx;
 use crate::paths::Paths;
 use crate::util::{new_id, now_ms};
 
-/// A turn's "finished" notification waits this long at most for its message to be sorted.
-pub const HOLD_MS: Millis = 20_000;
 /// One sorting call: it ends after this long without a line from omp, or after [`CAP`] in all.
 const SILENCE: Duration = Duration::from_secs(90);
 const CAP: Duration = Duration::from_secs(300);
@@ -75,7 +73,7 @@ struct Shared {
     session: String,
     file: PathBuf,
     data: Mutex<Data>,
-    /// Wakes the worker: a message to sort, a notification to hold.
+    /// Wakes the worker: a message to sort, something to save.
     wake: Notify,
 }
 
@@ -85,8 +83,6 @@ struct Data {
     /// Messages to sort, oldest first; one is sorted at a time.
     queue: VecDeque<Job>,
     running: bool,
-    /// agent id → its turn's "finished" notification, held while the message is sorted.
-    held: HashMap<String, Held>,
 }
 
 #[derive(Debug, Clone)]
@@ -95,12 +91,6 @@ struct Job {
     session_id: String,
     key: String,
     message: String,
-}
-
-struct Held {
-    key: String,
-    note: Notification,
-    until: Millis,
 }
 
 impl Replies {
@@ -117,7 +107,6 @@ impl Replies {
             dirty: false,
             queue: VecDeque::new(),
             running: false,
-            held: HashMap::new(),
         };
         Self {
             inner: Arc::new(Shared {
@@ -146,17 +135,10 @@ impl Replies {
 
     /// The board saw `agent_id`'s turn end in omp session `session_id` (not stopped, its replica in
     /// `session`): keeps the follow-ups of the message it ended with and, when the message may ask
-    /// something, queues it for the model. Returns the turn's key while it is sorted: its
-    /// "finished" notification then waits ([`Replies::hold`]).
-    pub fn turn_ended(
-        &self,
-        agent_id: &str,
-        session_id: &str,
-        session: &OmpSession,
-        now: Millis,
-    ) -> Option<String> {
+    /// something, queues it for the model.
+    pub fn turn_ended(&self, agent_id: &str, session_id: &str, session: &OmpSession, now: Millis) {
         if !self.lock().file.enabled {
-            return None;
+            return;
         }
         let (message, row_at, todos) = {
             let st = session.lock();
@@ -170,18 +152,16 @@ impl Replies {
         let named = message.as_deref().map(scan::follow_ups).unwrap_or_default();
         let mut d = self.lock();
         d.dirty = true;
-        // A newer turn: what was held for the agent's last one is moot.
-        d.held.remove(agent_id);
         let s = d.file.sessions.entry(session_id.to_string()).or_default();
         s.at = now;
         merge_follow_ups(s, named, todos, now);
         let (Some(message), Some(row_at)) = (message, row_at) else {
             s.turn = None;
-            return None;
+            return;
         };
         let key = scan::turn_key(session_id, row_at, &message);
-        if let Some(t) = s.turn.as_ref().filter(|t| t.key == key) {
-            return (t.state == TurnState::Pending).then(|| key.clone());
+        if s.turn.as_ref().is_some_and(|t| t.key == key) {
+            return;
         }
         let asks = scan::asks(&message);
         let question = if asks {
@@ -201,31 +181,44 @@ impl Replies {
             },
         });
         if !asks {
-            return None;
+            return;
         }
         d.queue.push_back(Job {
             agent_id: agent_id.to_string(),
             session_id: session_id.to_string(),
-            key: key.clone(),
+            key,
             message,
         });
         drop(d);
         self.wake();
-        Some(key)
     }
 
-    /// Holds the "finished" notification of `agent_id`'s turn `key` while its message is sorted
-    /// (at most [`HOLD_MS`]): it goes out unless the turn moved to Needs you, which notifies itself.
-    pub fn hold(&self, agent_id: &str, key: &str, note: Notification, now: Millis) {
-        self.lock().held.insert(
-            agent_id.to_string(),
-            Held {
-                key: key.to_string(),
-                note,
-                until: now + HOLD_MS,
-            },
-        );
-        self.wake();
+    /// The message sent to `agent_id` at `since` was taken back (`crate::ops::undo`): what its turn
+    /// left goes, follow-ups and question. Where the agent `rests` again, the message it rests on is
+    /// looked at anew, so its replies are offered as before.
+    pub fn undone(&self, agent_id: &str, session: &OmpSession, since: Millis, rests: bool, now: Millis) {
+        if self.forget_since(&session.session_id, since) && rests {
+            self.turn_ended(agent_id, &session.session_id, session, now);
+        }
+    }
+
+    /// Drops what turns of `session_id` that ended since `since` left. Says whether no turn is kept
+    /// after that (an answered one is not: the message taken back may be that answer).
+    fn forget_since(&self, session_id: &str, since: Millis) -> bool {
+        let mut d = self.lock();
+        let Some(s) = d.file.sessions.get_mut(session_id) else {
+            return false;
+        };
+        s.follow_ups.retain(|f| f.at < since);
+        if s.turn
+            .as_ref()
+            .is_some_and(|t| t.ended_at >= since || t.state == TurnState::Settled)
+        {
+            s.turn = None;
+        }
+        let none_kept = s.turn.is_none();
+        d.dirty = true;
+        none_kept
     }
 
     /// Gives a live omp agent of omp session `session_id`, as the board built it, its open
@@ -305,12 +298,10 @@ impl Replies {
         None
     }
 
-    /// The model sorted `job`'s message (`None`: it failed or answered junk). Returns the turn's held
-    /// "finished" notification when it is to go out now: the turn did not move to Needs you.
-    fn sorted(&self, job: &Job, result: Option<Classified>) -> Option<Notification> {
+    /// The model sorted `job`'s message (`None`: it failed or answered junk).
+    fn sorted(&self, job: &Job, result: Option<Classified>) {
         let mut d = self.lock();
         d.running = false;
-        let sure_ask = result.as_ref().is_some_and(|c| c.kind.is_some() && c.sure);
         let turn = d
             .file
             .sessions
@@ -324,30 +315,6 @@ impl Replies {
             };
             d.dirty = true;
         }
-        if d.held.get(&job.agent_id).is_some_and(|h| h.key == job.key) {
-            let held = d.held.remove(&job.agent_id)?;
-            return (!sure_ask).then_some(held.note);
-        }
-        None
-    }
-
-    /// Held notifications whose wait is over, with their agents.
-    fn due_notes(&self, now: Millis) -> Vec<(String, Notification)> {
-        let mut d = self.lock();
-        let due: Vec<String> = d
-            .held
-            .iter()
-            .filter(|(_, h)| h.until <= now)
-            .map(|(id, _)| id.clone())
-            .collect();
-        due.into_iter()
-            .filter_map(|id| d.held.remove(&id).map(|h| (id, h.note)))
-            .collect()
-    }
-
-    /// When the worker has something to do next: a held notification falling due.
-    fn next_due(&self) -> Option<Millis> {
-        self.lock().held.values().map(|h| h.until).min()
     }
 
     /// Takes the replies of turn `key` of `session_id` for one answer: they leave the agent at once,
@@ -413,21 +380,18 @@ impl Replies {
         done
     }
 
-    /// `host.repliesSet`. Off drops everything kept (no message is sorted, no follow-up shows) and
-    /// returns the held notifications, which go out as they are.
-    fn set_enabled(&self, enabled: bool) -> Vec<Notification> {
+    /// `host.repliesSet`. Off drops everything kept: no message is sorted, no follow-up shows.
+    fn set_enabled(&self, enabled: bool) {
         let mut d = self.lock();
         if d.file.enabled == enabled {
-            return Vec::new();
+            return;
         }
         d.file.enabled = enabled;
         d.dirty = true;
-        if enabled {
-            return Vec::new();
+        if !enabled {
+            d.file.sessions.clear();
+            d.queue.clear();
         }
-        d.file.sessions.clear();
-        d.queue.clear();
-        d.held.drain().map(|(_, h)| h.note).collect()
     }
 
     /// Forgets omp sessions untouched for [`FORGET_AFTER_MS`], and the oldest beyond [`SESSIONS_MAX`],
@@ -621,11 +585,8 @@ pub fn set_enabled(ctx: &Ctx, p: RepliesSetParams) -> Result<RepliesInfo, ApiErr
         )
         .retryable()
     })?;
-    let released = r.set_enabled(p.enabled);
+    r.set_enabled(p.enabled);
     info!(session = %r.inner.session, enabled = p.enabled, "suggested replies set");
-    for note in released {
-        ctx.state.broadcast_notification(note);
-    }
     r.wake();
     ctx.state.mark_dirty();
     Ok(r.info())
@@ -644,17 +605,6 @@ async fn run(ctx: Arc<Ctx>, r: Replies) {
     let mut last_save: Option<Instant> = None;
     let mut last_sweep = Instant::now();
     loop {
-        let now = now_ms();
-        for (agent_id, note) in r.due_notes(now) {
-            // Only while the agent still rests after that turn.
-            if ctx
-                .state
-                .agent(&agent_id)
-                .is_some_and(|a| matches!(a.column, Column::Review | Column::Done))
-            {
-                ctx.state.broadcast_notification(note);
-            }
-        }
         if let Some(job) = r.next_job() {
             tokio::spawn(classify(ctx.clone(), r.clone(), job));
         }
@@ -662,15 +612,13 @@ async fn run(ctx: Arc<Ctx>, r: Replies) {
             last_sweep = Instant::now();
             // Only a board built from a loaded herdr snapshot tells which sessions agents hold.
             if let Some(keep) = ctx.state.omp_sessions_in_use() {
-                let gone = r.sweep(now, &keep);
+                let gone = r.sweep(now_ms(), &keep);
                 if gone > 0 {
                     info!(session = %r.inner.session, gone, "suggested replies: forgot old sessions");
                 }
             }
         }
-        let mut sleep = r.next_due().map_or(IDLE, |at| {
-            Duration::from_millis((at - now).clamp(0, IDLE.as_millis() as i64) as u64)
-        });
+        let mut sleep = IDLE;
         if r.lock().dirty {
             match last_save.map(|t| t.elapsed()) {
                 Some(since) if since < SAVE_EVERY => sleep = sleep.min(SAVE_EVERY - since),
@@ -717,10 +665,7 @@ async fn classify(ctx: Arc<Ctx>, r: Replies, job: Job) {
             None
         }
     };
-    let note = r.sorted(&job, result);
-    if let Some(note) = note {
-        ctx.state.broadcast_notification(note);
-    }
+    r.sorted(&job, result);
     ctx.state.mark_dirty();
     r.wake();
 }
@@ -738,7 +683,7 @@ async fn save(r: &Replies) {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use tf_proto::model::{HerdrState, Liveness, NeedsKind, NotifyKind};
+    use tf_proto::model::{HerdrState, Liveness, NeedsKind};
     use tf_proto::{OmpInfo, ReplyKind};
 
     fn replies() -> Replies {
@@ -916,6 +861,32 @@ mod tests {
     }
 
     #[test]
+    fn a_message_taken_back_takes_the_replies_and_follow_ups_of_its_turn_along() {
+        let r = replies();
+        let leave = |text: &str, at| {
+            let mut d = r.lock();
+            let s = d.file.sessions.entry("s1".into()).or_default();
+            merge_follow_ups(s, vec![(FollowUpSource::Next, text.into())], vec![], at);
+        };
+        leave("Add a demo agent", 40);
+        // Its turn ended at 60. A message sent at 70 and taken back before its turn ended: the
+        // question still stands.
+        sorted_turn(&r, "s1", true);
+        assert!(!r.forget_since("s1", 70));
+        let mut a = resting("s1");
+        r.attach(&mut a, "s1", Some(50));
+        assert!(a.replies.is_some());
+        // The message whose turn asked it, sent at 45: question and follow-ups go with it.
+        leave("Write the docs", 60);
+        assert!(r.forget_since("s1", 45));
+        let mut a = resting("s1");
+        r.attach(&mut a, "s1", Some(50));
+        assert!(a.replies.is_none() && a.needs.is_none());
+        let left = a.follow_ups.unwrap_or_default();
+        assert_eq!(left.iter().map(|f| f.text.as_str()).collect::<Vec<_>>(), ["Add a demo agent"]);
+    }
+
+    #[test]
     fn an_unsure_ask_keeps_the_card_in_review_with_its_replies() {
         let r = replies();
         sorted_turn(&r, "s1", false);
@@ -926,58 +897,16 @@ mod tests {
     }
 
     #[test]
-    fn a_held_finished_notification_goes_out_unless_the_turn_moved_to_needs_you() {
-        let note = |id: &str| Notification {
-            id: id.into(),
-            at: 1,
-            kind: NotifyKind::Finished,
-            agent_id: "a1".into(),
-            title: "fix-auth finished".into(),
-            body: String::new(),
-            request_id: None,
-            actions: vec![],
-        };
-        for (sure, kind, out) in [
-            (true, Some(ReplyKind::Continue), false),
-            (false, Some(ReplyKind::Continue), true),
-            (true, None, true),
-        ] {
-            let r = replies();
-            let key = scan::turn_key("s1", 50, "m");
-            {
-                let mut d = r.lock();
-                d.file.sessions.entry("s1".into()).or_default().turn = Some(Turn {
-                    key: key.clone(),
-                    row_at: 50,
-                    ended_at: 60,
-                    question: String::new(),
-                    state: TurnState::Pending,
-                });
-                d.queue.push_back(Job {
-                    agent_id: "a1".into(),
-                    session_id: "s1".into(),
-                    key: key.clone(),
-                    message: "m".into(),
-                });
-            }
-            r.hold("a1", &key, note("n1"), 100);
-            let job = r.next_job().unwrap();
-            let released = r.sorted(
-                &job,
-                Some(Classified {
-                    kind,
-                    sure,
-                    replies: vec!["Yes".into(), "No".into()],
-                }),
-            );
-            assert_eq!(released.is_some(), out, "sure {sure}, kind {kind:?}");
-            assert!(r.due_notes(i64::MAX).is_empty());
-        }
-        // A model that never answers lets the notification go out after the hold.
+    fn a_question_in_needs_you_never_notifies() {
         let r = replies();
-        r.hold("a1", "k", note("n2"), 100);
-        assert!(r.due_notes(100 + HOLD_MS - 1).is_empty());
-        assert_eq!(r.due_notes(100 + HOLD_MS).len(), 1);
+        sorted_turn(&r, "s1", true);
+        let mut a = resting("s1");
+        r.attach(&mut a, "s1", Some(50));
+        assert_eq!(a.column, Column::Needs);
+        assert!(crate::state::build::needs_notification(&a, 1).is_none());
+        // The same card asking through omp's ask tool does.
+        a.needs.as_mut().unwrap().request_id = Some("r1".into());
+        assert!(crate::state::build::needs_notification(&a, 1).is_some());
     }
 
     #[test]
@@ -1034,25 +963,10 @@ mod tests {
     }
 
     #[test]
-    fn turning_it_off_drops_what_was_kept_and_releases_held_notifications() {
+    fn turning_it_off_drops_what_was_kept() {
         let r = replies();
         sorted_turn(&r, "s1", true);
-        r.hold(
-            "a1",
-            "k",
-            Notification {
-                id: "n".into(),
-                at: 1,
-                kind: NotifyKind::Finished,
-                agent_id: "a1".into(),
-                title: String::new(),
-                body: String::new(),
-                request_id: None,
-                actions: vec![],
-            },
-            1,
-        );
-        assert_eq!(r.set_enabled(false).len(), 1);
+        r.set_enabled(false);
         let mut a = resting("s1");
         r.attach(&mut a, "s1", Some(50));
         assert!(a.replies.is_none() && a.needs.is_none() && a.follow_ups.is_none());

@@ -18,12 +18,20 @@
 //! The last pane of a repository's main checkout closes like any other: its workspace closes
 //! alone, never with the linked worktree workspaces herdr groups under it
 //! (`ops::workspace::close::close_pane`).
+//!
+//! All chats share one workspace (§3.31), so rule 2 would keep the shell every chat leaves in its
+//! tab once its omp ended for as long as any other chat lives or waits in Done. Such a shell
+//! ([`mark_left`]) is idle whatever agents and cards its workspace has, and after [`Limits::left`]:
+//! nothing is lost with it, as a chat that goes on opens a new tab. A terminal someone opened in
+//! that workspace (its tab has another label, or holds another pane) follows the rules above.
 
 use std::collections::{HashMap, HashSet};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
+use tf_proto::autoresume::{AutoResumeKind, AutoResumeStatus};
 use tf_proto::{Agent, Millis, Workspace};
 
+use crate::chats::{self, ChatRoot};
 use crate::herdr_health::idle::{is_shell, runs_jobs_inside};
 use crate::state::persist::ParkedRecord;
 
@@ -34,6 +42,8 @@ pub enum Keep {
     WorkspaceAgent,
     Attached,
     OnScreen,
+    /// A chat's tab got another label or pane since the board last showed it.
+    Taken,
     Unknown,
     NotShell,
     Busy,
@@ -49,6 +59,7 @@ impl Keep {
             Keep::WorkspaceAgent => "its workspace has an agent (running, done or ended)",
             Keep::Attached => "a TeleFlock terminal shows it",
             Keep::OnScreen => "it is in herdr's focused workspace while a herdr window is open",
+            Keep::Taken => "someone renamed or split its tab",
             Keep::Unknown => "what runs in it can't be told",
             Keep::NotShell => "it runs a program, not a shell",
             Keep::Busy => "a command runs in it",
@@ -68,6 +79,8 @@ pub struct PaneFacts {
     pub agent: bool,
     /// A TeleFlock terminal shows it.
     pub attached: bool,
+    /// A chat left it behind ([`mark_left`]): the label hostd gave that chat's tab.
+    pub left_by: Option<String>,
 }
 
 /// One herdr workspace as the rules see it.
@@ -128,6 +141,7 @@ pub fn facts(workspaces: &[Workspace], agents: &[Agent], parked: &[ParkedRecord]
                     cwd: p.cwd.clone(),
                     agent: p.agent_id.is_some() || live.iter().any(|a| a.pane_id == p.id),
                     attached: attached.contains(&p.id),
+                    left_by: None,
                 })
                 .collect();
             let focused = ws.tabs.iter().flat_map(|t| t.panes.iter()).any(|p| p.focused);
@@ -143,12 +157,101 @@ pub fn facts(workspaces: &[Workspace], agents: &[Agent], parked: &[ParkedRecord]
         .collect()
 }
 
+/// Chat folder → the names its agents have or had.
+pub type ChatNames = HashMap<PathBuf, HashSet<String>>;
+
+/// What tells the shells chats left from the terminals people opened beside them ([`mark_left`]).
+#[derive(Debug, Clone, Copy)]
+pub struct Chats<'a> {
+    pub root: &'a ChatRoot,
+    /// hostd labels a chat's tab with its agent's name, which the folder doesn't tell for a chat
+    /// that started again under another one (from its session's title, renamed since).
+    pub names: &'a ChatNames,
+    /// Panes of chats that are starting: their shells wait for their agents.
+    pub starting: &'a HashSet<String>,
+}
+
+fn chat_folder(root: &ChatRoot, a: &Agent) -> Option<PathBuf> {
+    chats::shell_folder(root, a.cwd.as_deref()?)
+}
+
+/// Adds the names of the chats on the board (live, Done and ended). An agent without a name of its
+/// own goes by its kind (`omp`), which hostd gives no tab.
+pub fn learn_names(names: &mut ChatNames, root: &ChatRoot, agents: &[Agent]) {
+    for a in agents.iter().filter(|a| a.name != a.kind) {
+        if let Some(folder) = chat_folder(root, a) {
+            let of = names.entry(folder).or_default();
+            if !of.contains(&a.name) {
+                of.insert(a.name.clone());
+            }
+        }
+    }
+}
+
+/// An ended chat that comes back by itself does so in its old pane while that is a shell
+/// (`crate::restart::continue_session`): running, or due within this long.
+const BACK_SOON_MS: Millis = 2 * 60_000;
+
+fn coming_back(a: &Agent, now: Millis) -> bool {
+    a.parked.is_some()
+        && a.auto_resume.as_ref().is_some_and(|r| {
+            r.kind == AutoResumeKind::Restart
+                && match r.status {
+                    AutoResumeStatus::Checking | AutoResumeStatus::Resuming => true,
+                    AutoResumeStatus::Waiting => r.resume_at.is_none_or(|at| at - now < BACK_SOON_MS),
+                    AutoResumeStatus::Manual => false,
+                }
+        })
+}
+
+/// Marks the shells chats left behind ([`PaneFacts::left_by`]): in the workspace for chats
+/// (`chats::board_workspace`), without an agent, in a chat's folder, alone in the tab hostd opened
+/// for that chat (told by its label), while that chat neither starts there nor is about to come
+/// back to it by itself. `workspaces` and `agents` as published, `all` made from them ([`facts`]).
+pub fn mark_left(all: &mut [WorkspaceFacts], chats: Chats<'_>, workspaces: &[Workspace], agents: &[Agent], now: Millis) {
+    let Some(ws) = chats::board_workspace(chats.root, workspaces) else { return };
+    let Some(all) = all.iter_mut().find(|w| w.id == ws.id) else { return };
+    for tab in &ws.tabs {
+        let [only] = tab.panes.as_slice() else { continue };
+        let Some(pane) = all.panes.iter_mut().find(|p| p.id == only.id) else { continue };
+        if pane.agent || chats.starting.contains(&pane.id) {
+            continue;
+        }
+        let Some(folder) = pane.cwd.as_deref().and_then(|c| chats::shell_folder(chats.root, c)) else { continue };
+        let its_tab = chats::labels_tab(&folder, &tab.label) || chats.names.get(&folder).is_some_and(|n| n.contains(&tab.label));
+        if its_tab && !agents.iter().any(|a| coming_back(a, now) && chat_folder(chats.root, a).as_ref() == Some(&folder)) {
+            pane.left_by = Some(tab.label.clone());
+        }
+    }
+}
+
+/// How long a shell must have had no input or output.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Limits {
+    /// Any idle shell.
+    pub idle: Millis,
+    /// One a chat left behind ([`mark_left`]).
+    pub left: Millis,
+}
+
+impl Limits {
+    /// The host's threshold; 2 minutes at the most for what a chat left.
+    pub fn after(minutes: u32) -> Limits {
+        let idle = i64::from(minutes) * 60_000;
+        Limits { idle, left: idle.min(2 * 60_000) }
+    }
+
+    /// As another chat starts beside them: what chats left, unless it was used a moment ago (the
+    /// kernel stamps a terminal's times in 8-second steps: 4 s ago at the least). Nothing else.
+    pub const CHAT_STARTS: Limits = Limits { idle: Millis::MAX, left: 12_000 };
+}
+
 /// The board's reasons to keep a pane, before anything is asked about its processes.
 pub fn screen(ws: &WorkspaceFacts, pane: &PaneFacts) -> Result<(), Keep> {
     if pane.agent {
         return Err(Keep::Agent);
     }
-    if ws.agent {
+    if ws.agent && pane.left_by.is_none() {
         return Err(Keep::WorkspaceAgent);
     }
     if pane.attached {
@@ -161,7 +264,7 @@ pub fn screen(ws: &WorkspaceFacts, pane: &PaneFacts) -> Result<(), Keep> {
 }
 
 /// One pane's verdict: `Ok(idle since)`.
-pub fn verdict(ws: &WorkspaceFacts, pane: &PaneFacts, probe: Option<&Probe>, now: Millis, minutes: u32) -> Result<Millis, Keep> {
+pub fn verdict(ws: &WorkspaceFacts, pane: &PaneFacts, probe: Option<&Probe>, now: Millis, limits: Limits) -> Result<Millis, Keep> {
     screen(ws, pane)?;
     let p = probe.ok_or(Keep::Unknown)?;
     let shell = p.shell.as_deref().ok_or(Keep::Unknown)?;
@@ -183,17 +286,17 @@ pub fn verdict(ws: &WorkspaceFacts, pane: &PaneFacts, probe: Option<&Probe>, now
         return Err(Keep::Unknown);
     }
     let since = p.quiet_since.ok_or(Keep::Used)?;
-    if now - since < i64::from(minutes) * 60_000 {
+    if now - since < if pane.left_by.is_some() { limits.left } else { limits.idle } {
         return Err(Keep::Used);
     }
     Ok(since)
 }
 
 /// Every pane's verdict, `(workspace index, pane index, verdict)`.
-pub fn assess(all: &[WorkspaceFacts], probes: &HashMap<String, Probe>, now: Millis, minutes: u32) -> Vec<(usize, usize, Result<Millis, Keep>)> {
+pub fn assess(all: &[WorkspaceFacts], probes: &HashMap<String, Probe>, now: Millis, limits: Limits) -> Vec<(usize, usize, Result<Millis, Keep>)> {
     all.iter()
         .enumerate()
-        .flat_map(|(wi, ws)| ws.panes.iter().enumerate().map(move |(pi, pane)| (wi, pi, verdict(ws, pane, probes.get(&pane.id), now, minutes))))
+        .flat_map(|(wi, ws)| ws.panes.iter().enumerate().map(move |(pi, pane)| (wi, pi, verdict(ws, pane, probes.get(&pane.id), now, limits))))
         .collect()
 }
 
@@ -235,7 +338,7 @@ mod tests {
     }
 
     fn verdicts(all: &[WorkspaceFacts], probes: &HashMap<String, Probe>, minutes: u32) -> Vec<(String, Result<Millis, Keep>)> {
-        assess(all, probes, NOW, minutes).into_iter().map(|(w, p, v)| (all[w].panes[p].id.clone(), v)).collect()
+        assess(all, probes, NOW, Limits::after(minutes)).into_iter().map(|(w, p, v)| (all[w].panes[p].id.clone(), v)).collect()
     }
 
     #[test]
@@ -375,6 +478,168 @@ mod tests {
         let v = verdicts(&all, &p, DAY);
         assert!(v[0].1.is_ok() && v[1].1.is_ok(), "{v:?}");
         assert_eq!(v[2].1, Err(Keep::Agent));
+    }
+
+    const CHATS: &str = "/h/.teleflock/chats";
+    const MIN: Millis = 60_000;
+
+    /// A tab's panes: `(id, chat folder, agent id)`.
+    type Panes<'a> = &'a [(&'a str, &'a str, Option<&'a str>)];
+
+    /// The workspace for chats (`w1`), a tab per `(label, panes)`.
+    fn chats_ws(tabs: &[(&str, Panes)]) -> Workspace {
+        let tabs: Vec<_> = tabs
+            .iter()
+            .map(|(label, panes)| {
+                let panes: Vec<_> = panes.iter().map(|(p, dir, a)| json!({ "id": p, "terminalId": format!("t-{p}"), "cwd": format!("{CHATS}/{dir}"), "agentId": a, "focused": false })).collect();
+                json!({ "id": format!("t-{label}"), "label": label, "panes": panes })
+            })
+            .collect();
+        serde_json::from_value(json!({ "id": "w1", "label": "Chats", "cwd": CHATS, "tabs": tabs, "rollup": "idle", "order": 0 })).unwrap()
+    }
+
+    /// The live agent `name` of chat folder `dir` in `pane`.
+    fn chat(name: &str, dir: &str, pane: &str) -> Agent {
+        Agent { name: name.into(), cwd: Some(format!("{CHATS}/{dir}")), ..agent(name, pane, "w1", "omp") }
+    }
+
+    /// The ended card of chat `name` in `dir`: its record, and the card with its `restart` ticket.
+    fn ended_chat(name: &str, dir: &str, ticket: serde_json::Value) -> (ParkedRecord, Agent) {
+        let r = ParkedRecord {
+            agent_id: name.into(),
+            name: name.into(),
+            kind: "omp".into(),
+            cwd: Some(format!("{CHATS}/{dir}")),
+            workspace_id: Some("w1".into()),
+            ended: Some(serde_json::from_value(json!({ "at": 1, "cause": "herdrStopped", "reason": "herdr stopped", "turn": "idle" })).unwrap()),
+            ..Default::default()
+        };
+        let mut t = json!({ "kind": "restart", "reason": "herdr stopped", "since": 1, "attempts": 0, "root": true, "subagentIds": [] });
+        t.as_object_mut().unwrap().extend(ticket.as_object().unwrap().clone());
+        let card = Agent { auto_resume: Some(serde_json::from_value(t).unwrap()), ..crate::state::parked::parked_agent(&r) };
+        (r, card)
+    }
+
+    /// The board as the janitor sees it, the shells chats left marked; a herdr window is open.
+    fn marked(workspaces: &[Workspace], agents: &[Agent], parked: &[ParkedRecord], attached: &[&str], starting: &[&str]) -> Vec<WorkspaceFacts> {
+        let root = ChatRoot::new(Path::new(CHATS));
+        let set = |ids: &[&str]| ids.iter().map(|id| id.to_string()).collect::<HashSet<_>>();
+        let mut all = facts(workspaces, agents, parked, &set(attached), true);
+        let mut names = ChatNames::new();
+        learn_names(&mut names, &root, agents);
+        mark_left(&mut all, Chats { root: &root, names: &names, starting: &set(starting) }, workspaces, agents, NOW);
+        all
+    }
+
+    fn quiet_for(ms: Millis) -> Probe {
+        Probe { quiet_since: Some(NOW - ms), ..idle_shell() }
+    }
+
+    /// The report: `Chats` showed the shell of an earlier chat below the new chat `any-idea-why`,
+    /// for as long as any chat ran or waited there.
+    #[test]
+    fn a_shell_a_chat_left_is_idle_beside_other_chats() {
+        let ws = [chats_ws(&[("trip", &[("w1:p1", "trip-abc123", None)]), ("any-idea-why", &[("w1:p2", "any-idea-why-def456", Some("any-idea-why"))])])];
+        let live = [chat("any-idea-why", "any-idea-why-def456", "w1:p2")];
+        let all = marked(&ws, &live, &[], &[], &[]);
+        let one = |all: &[WorkspaceFacts], quiet: Millis, minutes: u32| verdicts(all, &probes(&["w1:p1", "w1:p2"], quiet_for(quiet)), minutes);
+        assert_eq!(one(&all, 2 * MIN, DAY), [("w1:p1".to_string(), Ok(NOW - 2 * MIN)), ("w1:p2".to_string(), Err(Keep::Agent))]);
+        assert_eq!(one(&all, 2 * MIN - 1, DAY)[0].1, Err(Keep::Used));
+        // A host that closes idle shells after a minute closes this one then too.
+        assert!(one(&all, MIN, 1)[0].1.is_ok());
+
+        // Beside its own ended card, which waits for Continue (that opens a new tab then).
+        let (record, card) = ended_chat("trip", "trip-abc123", json!({ "status": "manual" }));
+        let agents = [live[0].clone(), card];
+        assert!(one(&marked(&ws, &agents, std::slice::from_ref(&record), &[], &[]), 2 * MIN, DAY)[0].1.is_ok());
+        // The last one there, its chat deleted with its folder.
+        let gone = [chats_ws(&[("trip", &[("w1:p1", "trip-abc123 (deleted)", None)])])];
+        assert!(one(&marked(&gone, &[], &[], &[], &[]), 2 * MIN, DAY)[0].1.is_ok());
+    }
+
+    #[test]
+    fn terminals_people_opened_beside_the_chats_keep_their_rules() {
+        let live = [chat("any-idea-why", "any-idea-why-def456", "w1:p2")];
+        let beside = |label: &str, panes: Panes| [chats_ws(&[(label, panes), ("any-idea-why", &[("w1:p2", "any-idea-why-def456", Some("any-idea-why"))])])];
+        let first = |ws: &[Workspace], attached: &[&str], p: Probe| verdicts(&marked(ws, &live, &[], attached, &[]), &probes(&["w1:p1", "w1:p3"], p), DAY)[0].1;
+        let day = || quiet_for(30 * H);
+        // herdr's own label (the tab's number), one somebody gave it, a folder that is no chat's.
+        for (label, dir) in [("3", "trip-abc123"), ("notes", "trip-abc123"), ("trip", "../../src/trip")] {
+            assert_eq!(first(&beside(label, &[("w1:p1", dir, None)]), &[], day()), Err(Keep::WorkspaceAgent), "{label} in {dir}");
+        }
+        // A split of the chat's tab.
+        assert_eq!(first(&beside("trip", &[("w1:p1", "trip-abc123", None), ("w1:p3", "trip-abc123", None)]), &[], day()), Err(Keep::WorkspaceAgent));
+        // The chat's own shell while someone uses it or may look at it.
+        let trip = beside("trip", &[("w1:p1", "trip-abc123", None)]);
+        assert!(first(&trip, &[], day()).is_ok());
+        assert_eq!(first(&trip, &[], Probe { at_prompt: Some(false), ..day() }), Err(Keep::Busy));
+        assert_eq!(first(&trip, &[], Probe { jobs: Some(true), ..day() }), Err(Keep::Jobs));
+        assert_eq!(first(&trip, &[], quiet_for(MIN)), Err(Keep::Used));
+        assert_eq!(first(&trip, &["w1:p1"], day()), Err(Keep::Attached));
+        let mut shown = trip.clone();
+        shown[0].tabs[0].panes[0].focused = true;
+        assert_eq!(first(&shown, &[], day()), Err(Keep::OnScreen));
+        // A chat's tab moved to another workspace.
+        let mut elsewhere = trip;
+        elsewhere[0].label = "work".into();
+        assert_eq!(first(&elsewhere, &[], day()), Err(Keep::WorkspaceAgent));
+    }
+
+    /// A chat's new tab is a shell at its prompt until its agent runs, and an ended chat that comes
+    /// back by itself does so in its restored shell: closing either would fail the start.
+    #[test]
+    fn a_chat_that_starts_or_comes_back_keeps_its_shell() {
+        let ws = [chats_ws(&[("trip", &[("w1:p1", "trip-abc123", None)]), ("any-idea-why", &[("w1:p2", "any-idea-why-def456", Some("any-idea-why"))])])];
+        let live = chat("any-idea-why", "any-idea-why-def456", "w1:p2");
+        let left = |agents: &[Agent], starting: &[&str]| marked(&ws, agents, &[], &[], starting)[0].panes[0].left_by.is_some();
+        assert!(left(std::slice::from_ref(&live), &[]));
+        assert!(!left(std::slice::from_ref(&live), &["w1:p1"]));
+        for (ticket, is_left) in [
+            (json!({ "status": "resuming" }), false),
+            (json!({ "status": "waiting" }), false),
+            (json!({ "status": "waiting", "resumeAt": NOW + 30_000 }), false),
+            // Hours from now (after a usage limit): it opens a new tab then.
+            (json!({ "status": "waiting", "resumeAt": NOW + 3 * H }), true),
+            (json!({ "status": "manual" }), true),
+        ] {
+            let agents = [live.clone(), ended_chat("trip", "trip-abc123", ticket.clone()).1];
+            assert_eq!(left(&agents, &[]), is_left, "{ticket}");
+        }
+        // Another chat coming back says nothing about this one.
+        assert!(left(&[live, ended_chat("plan", "plan-ghi789", json!({ "status": "resuming" })).1], &[]));
+    }
+
+    /// Resumed from Past sessions a chat is named after its session's title: its tab's label is not
+    /// its folder's name, and once its omp exited no card tells it either.
+    #[test]
+    fn a_chat_started_again_under_another_name_is_told_by_it() {
+        let root = ChatRoot::new(Path::new(CHATS));
+        let ws = |agent| [chats_ws(&[("weekend-ideas", &[("w1:p1", "trip-abc123", agent)])])];
+        let mut names = ChatNames::new();
+        let left = |names: &ChatNames| {
+            let mut all = facts(&ws(None), &[], &[], &HashSet::new(), false);
+            mark_left(&mut all, Chats { root: &root, names, starting: &HashSet::new() }, &ws(None), &[], NOW);
+            all[0].panes[0].left_by.clone()
+        };
+        assert_eq!(left(&names), None);
+        learn_names(&mut names, &root, &[chat("weekend-ideas", "trip-abc123", "w1:p1")]);
+        assert_eq!(left(&names).as_deref(), Some("weekend-ideas"));
+        // Not by an agent someone started in a tab they named after it.
+        let mut names = ChatNames::new();
+        learn_names(&mut names, &root, &[Agent { kind: "weekend-ideas".into(), ..chat("weekend-ideas", "trip-abc123", "w1:p1") }]);
+        assert_eq!(left(&names), None);
+    }
+
+    /// Another chat starting closes what chats left, not other shells however long they idle.
+    #[test]
+    fn a_chats_start_spares_what_was_just_used_and_other_shells() {
+        let mut other = ws("w2", "/r/a", &[("w2:p1", None)], None);
+        other.tabs[0].label = "trip".into();
+        let all = marked(&[chats_ws(&[("trip", &[("w1:p1", "trip-abc123", None)])]), other], &[], &[], &[], &[]);
+        let at_start = |quiet: Millis| assess(&all, &probes(&["w1:p1", "w2:p1"], quiet_for(quiet)), NOW, Limits::CHAT_STARTS).into_iter().map(|(_, _, v)| v.is_ok()).collect::<Vec<_>>();
+        assert_eq!(at_start(11_000), [false, false]);
+        assert_eq!(at_start(12_000), [true, false]);
+        assert_eq!(at_start(90 * H), [true, false]);
     }
 
     #[test]

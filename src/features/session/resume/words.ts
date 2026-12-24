@@ -1,4 +1,6 @@
-import type { AgentEnded, AutoResume, RetryResult, RetryWait } from "@/core/gen";
+import type { AgentEnded, AutoResume, RequestResponse, RequestTrace, RetryResult, RetryWait } from "@/core/gen";
+import { formatElapsed } from "@/design/lib/format";
+import { providerName } from "@/features/accounts/providers";
 import { ACTIONS } from "@/features/shell/vocab";
 
 /**
@@ -248,22 +250,33 @@ export interface F5Facts {
   autoResume?: unknown;
   parked?: unknown;
   live?: { lastEventAt?: number; tool?: { name: string } };
-  omp?: { link: string; retryable?: boolean; requestRestart?: boolean; retry?: unknown; jobs?: { waiting?: unknown }; turnStartedAt?: number };
+  omp?: { link: string; retryable?: boolean; requestRestart?: boolean; request?: RequestTrace; retry?: unknown; jobs?: { waiting?: unknown }; turnStartedAt?: number };
 }
 
 /** Silence from which a session offers to restart its request in flight: omp's connection line warns from 30 s without data. */
 export const STALL_AFTER_MS = 30_000;
 
+/** When a request's current attempt went out: the request itself, or the end of its last retry's wait (ahead while that wait runs). */
+export function attemptStartedAt(r: RequestTrace): number {
+  const last = r.retries?.at(-1);
+  return last ? last.at + last.delayMs : r.startedAt;
+}
+
 /**
- * Since when the agent's provider request has sent nothing (its last event), while omp's F5 can restart it: the agent
- * works and waits on the provider (no tool runs, nothing is asked, no background job or retry wait of omp's own holds it),
- * and its session's bridge restarts requests (`OmpInfo.requestRestart`). Undefined otherwise.
+ * Since when the agent's provider request has sent nothing, while omp's F5 can restart it: the agent works and waits on
+ * the provider (no tool runs, nothing is asked, no background job or retry wait of omp's own holds it), and its session's
+ * bridge restarts requests (`OmpInfo.requestRestart`). omp's trace of the request says it (`OmpInfo.request`, bridge
+ * ≥ 2.11.0): its newest event, shown or not, else its answer, else when the attempt went out; nothing while omp already
+ * restarts it. An older bridge has only the agent's last event, which a model thinking unseen does not move. Undefined
+ * otherwise.
  */
 export function stalledSince(a: F5Facts | undefined): number | undefined {
   const omp = a?.omp;
   if (!a || !omp?.requestRestart || omp.link !== "live" || a.column !== "running") return undefined;
   if (a.needs || a.autoResume || a.parked || a.live?.tool || omp.retry || omp.jobs?.waiting) return undefined;
-  return a.live?.lastEventAt ?? omp.turnStartedAt;
+  const r = omp.request;
+  if (!r) return a.live?.lastEventAt ?? omp.turnStartedAt;
+  return r.restarting ? undefined : (r.lastFrameAt ?? r.response?.at ?? attemptStartedAt(r));
 }
 
 /**
@@ -278,17 +291,36 @@ export function f5Offer(a: F5Facts | undefined, now: number): "resume" | "restar
   return since !== undefined && now - since >= STALL_AFTER_MS ? "restart" : null;
 }
 
-/** The stall strip's line: "No data from the provider for 0:45". */
-export function stallText(silentMs: number): string {
-  return `No data from the provider for ${countdown(silentMs)}`;
+/** What a provider answered a request with: "HTTP 200", "WebSocket". */
+export function answerText(a: RequestResponse): string {
+  return a.transport === "websocket" ? "WebSocket" : `HTTP ${a.status}`;
+}
+
+/**
+ * The stall strip's line: "No data from the provider for 45s". omp's trace names the provider, tells a request nobody
+ * answered yet ("No answer from Claude for 45s"), and `ping`: the connection's last sign of life since, "last ping 3s ago".
+ */
+export function stallText(silentMs: number, r?: RequestTrace, now = 0): { text: string; ping?: string } {
+  if (!r) return { text: `No data from the provider for ${formatElapsed(silentMs)}` };
+  const heardAt = r.lastFrameAt ?? r.response?.at;
+  return {
+    text: `No ${heardAt === undefined ? "answer" : "data"} from ${providerName(r.provider)} for ${formatElapsed(silentMs)}`,
+    ping: r.lastPingAt !== undefined && heardAt !== undefined && r.lastPingAt > heardAt ? `last ping ${formatElapsed(now - r.lastPingAt)} ago` : undefined,
+  };
 }
 
 /** Its tooltip: what the silence is, and what F5 does about it. */
-export function stallDetail(silentMs: number): string[] {
-  return [
-    `omp is waiting on the provider, which has sent nothing for ${countdown(silentMs)}.`,
-    "Restart request (F5) fails it as a stalled stream, and omp sends it again by itself; a model that was still thinking starts over.",
-  ];
+export function stallDetail(silentMs: number, r?: RequestTrace, now = 0): string[] {
+  const restart = "Restart request (F5) fails it as a stalled stream, and omp sends it again by itself; a model that was still thinking starts over.";
+  if (!r) return [`omp is waiting on the provider, which has sent nothing for ${formatElapsed(silentMs)}.`, restart];
+  const who = providerName(r.provider);
+  const silence =
+    r.lastFrameAt !== undefined
+      ? `${who} was sending its reply; its last event came ${formatElapsed(silentMs)} ago.`
+      : r.response
+        ? `${who} took the request (${answerText(r.response)}) and has sent nothing for ${formatElapsed(silentMs)}.`
+        : `omp sent the request ${formatElapsed(silentMs)} ago and ${who} has not answered yet.`;
+  return stallText(silentMs, r, now).ping ? [silence, "Pings still arrive: the connection is up, and the model may just be slow.", restart] : [silence, restart];
 }
 
 /** The toast after Don't auto-resume / Don't auto-continue: the ticket stays, waiting for a hand. */
@@ -312,7 +344,7 @@ export function isResumeKey(e: { key: string; code?: string; altKey: boolean; ct
 // ───────────────── while omp retries a provider error (`OmpInfo.retry`) ─────────────────
 
 /** Kind words of a provider error omp is retrying: the same family as a ticket's (`KINDS`). */
-const RETRY_KINDS: Record<RetryWait["kind"], string> = {
+export const RETRY_KINDS: Record<RetryWait["kind"], string> = {
   rateLimit: "Rate limit",
   usageLimit: "Usage limit",
   overloaded: "Overloaded",

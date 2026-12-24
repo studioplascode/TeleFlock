@@ -8,8 +8,9 @@
 //! through the forge layer). What it finds becomes items of the agent that made the pull request
 //! ([`store`]):
 //!
-//! * a live agent shows them as queued chips: Send hands them over as one follow-up
-//!   ([`message::compose`]), Edit takes that message into the composer, Dismiss puts them aside;
+//! * a live agent shows them as queued chips: Send hands them over as one message
+//!   ([`message::compose`]) into the turn that runs, Edit takes that message into the composer,
+//!   Dismiss puts them aside;
 //! * a parked or Done agent gets an Inbox item and a notification with Revive & address: Send
 //!   resumes it with the feedback;
 //! * with auto-send on for the repository, feedback from people with write access and from listed
@@ -348,7 +349,9 @@ impl Service {
             agent_id: agent_id.to_string(),
             text: text.clone(),
             images: Vec::new(),
-            delivery: Delivery::FollowUp,
+            // What the user sends is for now: it joins the turn that runs and ends a `wait` the
+            // agent sits in, as a message of theirs does. What goes by itself waits for its end.
+            delivery: if auto { Delivery::FollowUp } else { Delivery::Auto },
         };
         let went = if auto {
             crate::ops::agent::prompt_live(ctx, params, client).await

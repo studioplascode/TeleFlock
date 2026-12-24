@@ -44,8 +44,19 @@
  * the list's to let go: it stays while rows keep changing, so what comes next fills it with nothing on
  * screen moving, and once they have held still the list glides up onto the rows' end; a write to the
  * bottom (`scroll` with `bottom`: Jump to latest, the first rows, the view resized while following)
- * lets go of it first and lands on the rows' end, not in that room.
+ * lets go of it first and lands on the rows' end, not in that room. And it is never much (`ROOM_MAX`):
+ * a row that shrank by more, or that was tall for one layout only (its whole output before it was cut
+ * to its last lines) and carried the view down with it, brings the view up onto the rows' end in the
+ * same look, before the browser paints; a reader is never left with nothing but room either
+ * (`release`).
  */
+
+/**
+ * Following the bottom, the most room the keeper leaves in view below the rows: this many px, and no
+ * more than this share of the view. More of it is an empty screen, not a fold the next rows fill.
+ */
+const ROOM_MAX = 200;
+const ROOM_SHARE = 0.25;
 
 /**
  * How far to scroll (px) for the probes `was` (where they sat when the keeper last looked, in list
@@ -150,6 +161,29 @@ export class ScrollKeeper<P> {
       this.rest = !past && Math.abs(want - done) < 1 ? want - done : 0;
     } else this.rest = want;
     this.look(scrolled, past);
+    this.release();
+  }
+
+  /**
+   * Up onto the rows' end when the view shows too much room below them: following, more than
+   * `ROOM_MAX`; reading, nothing else (what the reader was in folded up).
+   */
+  private release(): void {
+    const { scrollTop: top, height } = this.view;
+    const bottom = Math.ceil(top + height);
+    const most = this.following() ? Math.min(ROOM_MAX, height * ROOM_SHARE) : height - 1;
+    // The last row rendered comes down far enough: the rows' end needs no measuring.
+    const last = this.probes.findLast((p) => p.h !== undefined);
+    if (!last || last.y + (last.h ?? 0) + most >= bottom) return;
+    const end = this.view.end();
+    if (end === null || bottom - Math.ceil(end) <= most) return;
+    const to = Math.max(0, Math.ceil(end) - height);
+    if (to >= top) return;
+    this.setFloor(Math.ceil(end));
+    this.view.scrollTop = to;
+    this.wrote = this.view.scrollTop;
+    this.rest = 0;
+    this.look(false);
   }
 
   /** Scrolls by `by` from `from`, where the view is (`past` the floor: `keep`); where the view is then. */

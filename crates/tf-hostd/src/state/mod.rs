@@ -14,6 +14,7 @@ pub mod persist;
 pub mod procs;
 pub mod recaps;
 pub mod subs;
+pub mod undo;
 
 use std::collections::{HashMap, HashSet};
 use std::path::Path;
@@ -143,12 +144,19 @@ struct Inner {
     /// agent id → what a restart onto a newer omp would bring it (`OmpInfo.fresh`,
     /// `crate::restart::fresh`, §3.9).
     fresh: HashMap<String, tf_proto::FreshOmp>,
+    /// agent id → the new omp default model its session would move onto (`OmpInfo.newDefault`,
+    /// `crate::restart::follow`, §3.25).
+    new_default: HashMap<String, tf_proto::NewDefault>,
     /// agent id → its card as it was when TeleFlock stopped its omp to start it on a newer one, and
     /// what that brings: shown while herdr has no agent in its pane (`crate::restart::fresh`).
     restarting: HashMap<String, (Agent, tf_proto::FreshOmp)>,
     /// omp session id → the dev servers it started that listen now (`OmpInfo.devServers`,
     /// `crate::devservers`, §3.48).
     dev_servers: HashMap<String, Vec<tf_proto::DevServer>>,
+    /// Agents a message to is being taken back ([`undo`]): their cards keep still.
+    undoing: HashSet<String>,
+    /// agent id → that it left Done for a message ([`undo`]).
+    left_done: HashMap<String, undo::LeftDone>,
 }
 
 struct Store {
@@ -207,8 +215,11 @@ impl StateHandle {
                     chats: None,
                     browser_lent: HashMap::new(),
                     fresh: HashMap::new(),
+                    new_default: HashMap::new(),
                     restarting: HashMap::new(),
                     dev_servers: HashMap::new(),
+                    undoing: HashSet::new(),
+                    left_done: HashMap::new(),
                 }),
                 dirty: Notify::new(),
                 resnap: Notify::new(),
@@ -627,15 +638,17 @@ impl StateHandle {
         self.mark_dirty();
     }
 
-    /// What a restart onto a newer omp would bring each agent (`OmpInfo.fresh`), as the restart
-    /// worker found it (`crate::restart::fresh::publish`).
-    pub fn set_fresh(&self, fresh: HashMap<String, tf_proto::FreshOmp>) {
+    /// What the next message to each idle agent does first, as the restart worker found it
+    /// (`crate::restart::fresh::publish`): restart it onto a newer omp (`OmpInfo.fresh`), or move
+    /// its session onto omp's new default model (`OmpInfo.newDefault`).
+    pub fn set_fresh(&self, fresh: HashMap<String, tf_proto::FreshOmp>, new_default: HashMap<String, tf_proto::NewDefault>) {
         {
             let mut m = self.lock();
-            if m.fresh == fresh {
+            if m.fresh == fresh && m.new_default == new_default {
                 return;
             }
             m.fresh = fresh;
+            m.new_default = new_default;
         }
         self.mark_dirty();
     }
@@ -693,6 +706,12 @@ impl StateHandle {
         self.lock().omp_of.iter().find(|(_, s)| *s == session_id).map(|(a, _)| a.clone())
     }
 
+    /// `f` over the board's agents, parked cards included, without copying them. The store's lock is
+    /// held meanwhile: `f` never comes back here.
+    pub fn with_agents<R>(&self, f: impl FnOnce(&[Agent]) -> R) -> R {
+        f(&self.lock().published.agents)
+    }
+
     /// Tests elsewhere in the crate: herdr's `snap` (when given) on the board, rebuilt as the
     /// session's loop does after a change.
     #[cfg(test)]
@@ -720,6 +739,7 @@ impl StateHandle {
             (sids, m.tracks.get(agent_id).map(|t| t.name.clone()))
         };
         let now = now_ms();
+        self.lock().left_done.remove(agent_id);
         self.inner.persist.session(&self.inner.session, |s| {
             if archived {
                 s.archived.insert(agent_id.to_string(), now);
@@ -808,9 +828,6 @@ impl StateHandle {
         let mut seen = HashSet::new();
         let mut new_turns: Vec<String> = Vec::new();
         let mut stopped_turns: HashSet<String> = HashSet::new();
-        // agent id → the key of its turn whose message is being sorted (`crate::replies`): the
-        // turn's "finished" notification waits for it.
-        let mut sorting: HashMap<String, String> = HashMap::new();
         let mut started: Vec<(String, String)> = Vec::new();
         let mut model_changes: Vec<(String, String, String)> = Vec::new();
         let mut recheck = false;
@@ -825,6 +842,18 @@ impl StateHandle {
             let id = build::agent_id(a);
             seen.insert(id.clone());
             agent_by_pane.insert(a.pane_id.clone(), id.clone());
+            // Its turn stops, and maybe goes on, for a message that is taken back: no news of either.
+            // Which message comes next is.
+            if m.undoing.contains(&id)
+                && let Some(card) = m.published.agents.iter().find(|x| x.id == id)
+            {
+                let mut card = card.clone();
+                if let (Some(o), Some(s)) = (card.omp.as_mut(), omp_of.get(&id).and_then(|s| store.omp.session(s))) {
+                    o.undo = s.undo_point(now);
+                }
+                agents.push(card);
+                continue;
+            }
             let state = build::herdr_state(a.agent_status);
             let sid = omp_of.get(&id).cloned().or_else(|| a.agent_session.as_ref().and_then(|s| s.session_id().map(str::to_string)));
             let view = sid.as_deref().and_then(|s| store.omp.session(s)).filter(|s| omp_of.get(&id) == Some(&s.session_id)).map(|s| s.view(now));
@@ -917,9 +946,7 @@ impl StateHandle {
                 // Suggested replies (§3.42): what the turn's last message asks and leaves for later.
                 let session = view.as_ref().and_then(|v| store.omp.session(&v.session_id));
                 if let (Some(r), Some(s), false) = (store.replies.get(), session, stopped_turns.contains(&id)) {
-                    if let Some(key) = r.turn_ended(&id, &s.session_id, &s, now) {
-                        sorting.insert(id.clone(), key);
-                    }
+                    r.turn_ended(&id, &s.session_id, &s, now);
                 }
             }
             let archived_at = persisted
@@ -934,6 +961,7 @@ impl StateHandle {
                 if new_turn || long_work {
                     archived = false;
                     unarchive.push(id.clone());
+                    m.left_done.insert(id.clone(), undo::LeftDone { done_at: at, at: now, parked: false });
                 }
             }
             // omp's settings approval on a bridge that cannot bring it here waits in the terminal
@@ -997,6 +1025,12 @@ impl StateHandle {
             // What a restart onto a newer omp brings it, or is bringing it now (`crate::restart::fresh`).
             if let Some(o) = agent.omp.as_mut() {
                 o.fresh = m.restarting.get(&id).map(|(_, f)| f).or_else(|| m.fresh.get(&id)).cloned();
+                // omp's new default model it moves onto, while it still runs the one that replaces
+                // (`crate::restart::follow`).
+                let runs = |n: &&tf_proto::NewDefault| {
+                    o.model.as_ref().is_some_and(|r| r.provider == n.from.provider && r.id == n.from.id) && (n.thinking_to.is_none() || n.thinking_from == o.thinking)
+                };
+                o.new_default = m.new_default.get(&id).filter(|_| o.fresh.is_none()).filter(runs).cloned();
                 // The dev servers its omp session started that listen now (`crate::devservers`).
                 o.dev_servers = sid.as_ref().and_then(|s| m.dev_servers.get(s)).cloned();
             }
@@ -1061,6 +1095,7 @@ impl StateHandle {
             }
         }
         m.tracks.retain(|k, _| seen.contains(k));
+        m.left_done.retain(|k, d| seen.contains(k) || now - d.at < undo::LEFT_DONE_KEPT);
         m.omp_of = omp_of;
         parked::merge_into(self, m, &persisted, &seen, &mut agents);
         if let Some(r) = store.replies.get() {
@@ -1168,12 +1203,7 @@ impl StateHandle {
                 if stopped_turns.contains(&agent.id) {
                     acts.push((agent.id.clone(), agent.name.clone(), ActivityKind::Stopped, "Turn stopped".into(), agent.live.line.clone()));
                 } else {
-                    let note = build::finished_notification(&agent, now);
-                    // Its message is being sorted: one notification, once it is (`crate::replies`).
-                    match (store.replies.get(), sorting.get(&agent.id)) {
-                        (Some(r), Some(key)) => r.hold(&agent.id, key, note, now),
-                        _ => notes.push(note),
-                    }
+                    notes.push(build::finished_notification(&agent, now));
                     acts.push((agent.id.clone(), agent.name.clone(), ActivityKind::Finished, agent.title.clone(), agent.live.line.clone()));
                 }
             }
@@ -1732,6 +1762,8 @@ async fn flusher(ctx: Arc<Ctx>) {
         };
         if rebuild {
             h.rebuild();
+            // Pull request sets go with their agents to the cards they have now (§3.40).
+            crate::ops::pulls::follow(&ctx);
             tokio::time::sleep(FLUSH_MIN).await;
         }
     }
@@ -2012,6 +2044,8 @@ async fn host_loop(ctx: Arc<Ctx>) {
         if !h.has_clients() {
             continue;
         }
+        // Pull requests merged or closed elsewhere, every few minutes (§3.40).
+        crate::ops::pulls::look_now_and_then(&ctx);
         let roots = h.load_roots();
         let sampler = sampler.clone();
         if connected {

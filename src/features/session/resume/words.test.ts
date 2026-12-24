@@ -1,8 +1,8 @@
 import { describe, expect, test } from "bun:test";
-import type { AgentEnded, AutoResume } from "@/core/gen";
+import type { AgentEnded, AutoResume, RequestTrace } from "@/core/gen";
 import { ACTIONS } from "@/features/shell/vocab";
 import { findCommand } from "../composer/slash";
-import { badgeText, dontToast, endedWords, f5Offer, formatResumeAt, isResumeKey, nothingReason, retryToast, STALL_AFTER_MS, stallText, stalledSince, stripWords, ticketActions, ticketTickMs } from "./words";
+import { badgeText, dontToast, endedWords, f5Offer, formatResumeAt, isResumeKey, nothingReason, retryToast, STALL_AFTER_MS, stallDetail, stallText, stalledSince, stripWords, ticketActions, ticketTickMs } from "./words";
 
 const UTC = { locale: "en-GB", timeZone: "UTC" };
 /** Tue 3 Nov 2026, 01:00 UTC. */
@@ -164,13 +164,53 @@ describe("resume words", () => {
     expect(f5Offer({ column: "review", omp: { link: "live" } }, now)).toBeNull();
     expect(f5Offer({ column: "review", autoResume: {}, omp: { link: "live", retryable: true } }, now)).toBeNull();
     expect(f5Offer({ column: "review", omp: { link: "notShared", retryable: true } }, now)).toBeNull();
-    expect(stallText(45_000)).toBe("No data from the provider for 0:45");
+    expect(stallText(45_000)).toEqual({ text: "No data from the provider for 45s" });
     expect(isResumeKey({ ...keys, key: "F5", code: "F5" })).toBe(true);
     expect(isResumeKey({ ...keys, key: "F5", code: "F5", ctrlKey: true })).toBe(false);
     expect(isResumeKey({ ...keys, key: "r", code: "KeyR", altKey: true })).toBe(true);
     expect(isResumeKey({ ...keys, key: "r", code: "KeyR" })).toBe(false);
     expect(isResumeKey({ ...keys, key: "®", code: "KeyR", altKey: true })).toBe(true);
     expect(isResumeKey({ ...keys, key: "p", code: "KeyR", altKey: true })).toBe(false);
+  });
+
+  test("a stall by omp's trace: from what the provider sent, never from what the agent showed", () => {
+    const now = 1_000_000;
+    const request: RequestTrace = { provider: "anthropic", model: "claude-opus-5", startedAt: now - 80_000, frames: 0, pings: 0, chars: 0, restarting: false };
+    const at = (over: Partial<RequestTrace>) => ({ column: "running", live: { lastEventAt: now - 80_000 }, omp: { link: "live", requestRestart: true, request: { ...request, ...over } } });
+    const answered = { at: now - 60_000, status: 200, transport: "http" as const };
+
+    // The false alarm: the model thinks unseen, so the agent's last event is 80 s old while events come in.
+    const thinking = at({ response: answered, firstFrameAt: now - 59_000, lastFrameAt: now - 2_000, frames: 67 });
+    expect(stalledSince(thinking)).toBe(now - 2_000);
+    expect(f5Offer(thinking, now)).toBeNull();
+    // Without the trace (a bridge before 2.11.0) the same agent reads as stalled, as before.
+    expect(f5Offer({ ...thinking, omp: { link: "live", requestRestart: true } }, now)).toBe("restart");
+
+    // Really silent: from its newest event, else its answer, else when it was sent.
+    const silent = at({ response: answered, firstFrameAt: now - 59_000, lastFrameAt: now - STALL_AFTER_MS, frames: 67 });
+    expect(f5Offer(silent, now)).toBe("restart");
+    expect(f5Offer(silent, now - 1)).toBeNull();
+    expect(stalledSince(at({ response: answered }))).toBe(now - 60_000);
+    expect(stalledSince(at({}))).toBe(now - 80_000);
+
+    // A retry's wait is no silence: it counts from when the next attempt went out.
+    const retry = { at: now - 70_000, delayMs: 40_000, attempt: 1, maxAttempts: 11, status: 429 };
+    expect(f5Offer(at({ retries: [retry] }), now)).toBe("restart");
+    expect(f5Offer(at({ retries: [{ ...retry, delayMs: 90_000 }] }), now)).toBeNull();
+    // omp already restarts it; no request in flight (the host says so): nothing to restart.
+    expect(stalledSince(at({ restarting: true }))).toBeUndefined();
+    expect(stalledSince({ column: "running", live: { lastEventAt: 0 }, omp: { link: "live" } })).toBeUndefined();
+
+    // The strip names the provider, a missing answer, and the ping that says the connection is up.
+    expect(stallText(45_000, silent.omp.request, now)).toEqual({ text: "No data from Claude for 45s", ping: undefined });
+    expect(stallText(45_000, { ...silent.omp.request, lastPingAt: now - 3_000 }, now).ping).toBe("last ping 3s ago");
+    expect(stallText(45_000, { ...silent.omp.request, lastPingAt: now - 50_000 }, now).ping).toBeUndefined();
+    expect(stallText(80_000, at({}).omp.request, now).text).toBe("No answer from Claude for 1:20");
+    expect(stallDetail(80_000, at({}).omp.request, now)[0]).toBe("omp sent the request 1:20 ago and Claude has not answered yet.");
+    expect(stallDetail(60_000, at({ response: answered, lastPingAt: now - 3_000 }).omp.request, now).slice(0, 2)).toEqual([
+      "Claude took the request (HTTP 200) and has sent nothing for 1:00.",
+      "Pings still arrive: the connection is up, and the model may just be slow.",
+    ]);
   });
 
   test("/retry in the composer is the native retry", () => {

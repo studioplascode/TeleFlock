@@ -50,6 +50,9 @@ pub const PLUGINS_CHANGE_TIMEOUT: Duration = Duration::from_secs(300);
 /// Rule changes start omp on the host twice (omp checks the file, then lists the rules again, up to
 /// 15 s and 20 s) around the write and the running sessions' `/reload keep` (`/reload-plugins` before omp 19.7.1).
 pub const RULES_CHANGE_TIMEOUT: Duration = Duration::from_secs(90);
+/// `agent.undoMessage` answers once the agent stopped what it ran (the host gives omp 60 s for the
+/// step back) and the transcript followed (up to 5 s), after a listing of its background jobs.
+pub const UNDO_TIMEOUT: Duration = Duration::from_secs(90);
 /// `ai.complete` / `ai.wait`: what the link allows beyond the request's own `timeoutMs`, by which the host
 /// answers (the answer, an error, or `pending` for a call that runs on).
 pub const AI_SLACK: Duration = Duration::from_secs(5);
@@ -78,6 +81,7 @@ pub fn timeout_for(method: &str) -> Duration {
         "skills.install" | "skills.update" | "skills.installArchive" | "plugins.install" | "plugins.remove" | "plugins.setEnabled" | "plugins.upgrade"
         | "plugins.marketplaceAdd" | "plugins.marketplaceUpdate" => PLUGINS_CHANGE_TIMEOUT,
         "rules.save" | "rules.remove" | "rules.setEnabled" | "rules.setBuiltin" => RULES_CHANGE_TIMEOUT,
+        "agent.undoMessage" => UNDO_TIMEOUT,
         _ => DEFAULT_TIMEOUT,
     }
 }

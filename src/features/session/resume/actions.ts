@@ -1,36 +1,15 @@
-import { create } from "zustand";
 import { core, getAgentViews, getTranscript, parseAgentKey, toApiError } from "@/core";
 import { lastRefusalRowId } from "@/core/refusal";
 import type { RetryResult } from "@/core/gen";
 import { toast } from "@/design";
+import { createInflight } from "../lib/inflight";
 import { dontToast, nothingReason, retryToast } from "./words";
 
-/** Resumes in flight, by agent key (`<key>/<subagentId>` for a subagent): spinners, and no double sends. */
-const usePending = create<{ keys: Record<string, true> }>(() => ({ keys: {} }));
-
-function setPending(key: string, on: boolean): void {
-  usePending.setState((s) => {
-    const keys = { ...s.keys };
-    if (on) keys[key] = true;
-    else delete keys[key];
-    return { keys };
-  });
-}
+/** Resumes in flight, by agent key (`<key>/<subagentId>` for a subagent). */
+const { once, usePending } = createInflight();
 
 /** A resume of this agent (or `<key>/<subagentId>`) is on its way. */
-export function useResumePending(key: string): boolean {
-  return usePending((s) => s.keys[key] === true);
-}
-
-async function once(key: string, run: () => Promise<boolean>): Promise<boolean> {
-  if (usePending.getState().keys[key]) return false;
-  setPending(key, true);
-  try {
-    return await run();
-  } finally {
-    setPending(key, false);
-  }
-}
+export const useResumePending = usePending;
 
 function failed(title: string, e: unknown): false {
   const err = toApiError(e);

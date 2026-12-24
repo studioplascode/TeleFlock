@@ -2,7 +2,7 @@ import { useEffect, useMemo } from "react";
 import { create } from "zustand";
 import { core, getTranscript, markResuming, onAgentMoved, parseAgentKey, type SessionEntry, useCore } from "@/core";
 import { composeFormAnswer, FORM_ANSWER_LEAD, FORM_ANSWER_LIMITS, type FormAnswer, type FormPresenter, parseFormAnswer, revealHidden } from "@/core/formAnswer";
-import type { Agent, Capabilities, SessionFindResult, UserItem } from "@/core/gen";
+import type { Agent, SessionFindResult, UserItem } from "@/core/gen";
 import { hostCall } from "../api";
 import { usePendingQueue, userRowsWithText } from "../composer/queue";
 import { loadUntil } from "../find/loadUntil";
@@ -10,8 +10,8 @@ import { answerFields, type FormSubmission } from "./forms";
 
 /**
  * Sending a presented page's form to the agent (architecture §3.32 "Forms"): the message goes to
- * the session's main agent through `agent.prompt`, as the composer's send does (a follow-up while
- * it works, a turn of its own while it is idle; a parked agent resumes with it). What was sent
+ * the session's main agent through `agent.prompt`, as the composer's Enter does (into the turn
+ * that runs, a turn of its own while it is idle; a parked agent resumes with it). What was sent
  * is read back from the session's own rows (another device's sends included; older rows than the
  * loaded ones are looked up on the host) and, until its row lands, from this device's sends.
  */
@@ -123,7 +123,7 @@ export interface LocalSend {
   before: readonly string[];
 }
 
-/** This device's sends, oldest first: whose rows may not be in the transcript yet (a follow-up lands after the turn), and when the user sent them. */
+/** This device's sends, oldest first: whose rows may not be in the transcript yet (one sent into a turn lands at its next step), and when the user sent them. */
 export const useLocalSends = create<{ list: LocalSend[] }>()(() => ({ list: [] }));
 /** Sends kept at most. */
 const LOCAL_MAX = 50;
@@ -138,7 +138,7 @@ onAgentMoved((from, to) => {
  * rows (`rows`, the page's) and this device's sends (`local`, the page's, in the order sent). A
  * send stands for the first row with its text that wasn't there when it went (`before`) and that
  * no earlier send stands for, so two answers sent before either landed count as two; its time is
- * when the user sent it, not when the row landed (after the turn, for a follow-up). A send whose
+ * when the user sent it, not when the row landed (later, into a turn that runs). A send whose
  * row hasn't landed counts as well.
  */
 export function sentForms(rows: readonly AnswerRow[], local: readonly LocalSend[]): Map<string, SentForm> {
@@ -243,19 +243,19 @@ export function formMessage(t: FormTarget, sub: FormSubmission, update?: number)
 }
 
 /**
- * Sends a form answer to the session's main agent: a follow-up while it works (it comes after the
- * turn, as the composer's follow-up), a turn of its own while it is idle; a parked agent resumes
- * with it. Shown in the Queued strip at once while it waits there. True when the host took it.
+ * Sends a form answer to the session's main agent: into the turn that runs, as the composer's
+ * Enter (an agent that waits for the answer gets it then, not once its turn is over), a turn of its
+ * own while it is idle; a parked agent resumes with it. Shown in the Queued strip at once until it
+ * lands. True when the host took it.
  */
-export async function sendFormAnswer(t: FormTarget, sub: FormSubmission, text: string, s: { agent: Agent; working: boolean; caps?: Capabilities }): Promise<boolean> {
+export async function sendFormAnswer(t: FormTarget, sub: FormSubmission, text: string, s: { agent: Agent; working: boolean }): Promise<boolean> {
   const { hostId, agentId } = parseAgentKey(t.agentKey);
   const at = Date.now();
   const before = userRowsWithText(getTranscript(t.agentKey).items, text);
-  const delivery = s.working && s.caps?.followUp !== false ? "followUp" : "auto";
-  const queued = s.working ? usePendingQueue.getState().add(t.agentKey, { text, kind: delivery === "followUp" ? "follow" : "steer", before }) : null;
+  const queued = s.working ? usePendingQueue.getState().add(t.agentKey, { text, kind: "steer", before }) : null;
   const done = s.agent.parked || s.agent.column === "done";
-  const success = s.agent.parked ? `Reviving ${s.agent.name} with your answers` : s.working ? `${s.agent.name} gets it after this turn` : done ? `Sent: ${s.agent.name} is working again` : `Sent to ${s.agent.name}`;
-  const r = await hostCall(hostId, "agent.prompt", { agentId, text, images: [], delivery }, { success, failure: "The form wasn't sent" });
+  const success = s.agent.parked ? `Reviving ${s.agent.name} with your answers` : !s.working && done ? `Sent: ${s.agent.name} is working again` : `Sent to ${s.agent.name}`;
+  const r = await hostCall(hostId, "agent.prompt", { agentId, text, images: [], delivery: "auto" }, { success, failure: "The form wasn't sent" });
   if (queued !== null) {
     if (r.ok) usePendingQueue.getState().sent(t.agentKey, queued);
     else usePendingQueue.getState().remove(t.agentKey, queued);

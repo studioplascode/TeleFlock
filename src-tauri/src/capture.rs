@@ -286,7 +286,7 @@ pub fn show<R: Runtime>(app: &AppHandle<R>) {
 /// The shortcut again while the box has focus puts it away; otherwise it comes to the front.
 pub fn toggle<R: Runtime>(app: &AppHandle<R>) {
     match app.get_webview_window(LABEL) {
-        Some(w) if w.is_visible().unwrap_or(false) && w.is_focused().unwrap_or(false) => hide(app),
+        Some(w) if w.is_visible().unwrap_or(false) && crate::front::focused(&w).unwrap_or(false) => hide(app),
         _ => show(app),
     }
 }
@@ -315,7 +315,8 @@ pub struct Usage {
 pub fn usage<R: Runtime>(app: &AppHandle<R>) -> Usage {
     let Some(cap) = app.try_state::<Capture>() else { return Usage::default() };
     let draft = *cap.draft.lock().unwrap_or_else(|e| e.into_inner());
-    let (visible, focused) = app.get_webview_window(LABEL).map_or((false, false), |w| (w.is_visible().unwrap_or(true), w.is_focused().unwrap_or(true)));
+    let (visible, focused) =
+        app.get_webview_window(LABEL).map_or((false, false), |w| (w.is_visible().unwrap_or(true), crate::front::focused(&w).unwrap_or(true)));
     Usage { visible, focused, typing: draft.typing, unsaved: draft.unsaved }
 }
 

@@ -32,12 +32,17 @@ const LSP_QUERIES: &[&str] = &["diagnostics", "definition", "references", "hover
 /// A note names at most this many calls or subagents of each kind.
 const NAMED: usize = 4;
 
-/// A call omp may run again without harm.
-pub fn safe(call: &Call) -> bool {
-    match call.name.as_str() {
-        "lsp" => call.action.as_deref().is_some_and(|a| LSP_QUERIES.contains(&a)),
+/// A call of tool `name` (`action`: `lsp`'s) only reads: it changes nothing.
+pub fn reads_only(name: &str, action: Option<&str>) -> bool {
+    match name {
+        "lsp" => action.is_some_and(|a| LSP_QUERIES.contains(&a)),
         name => READ_ONLY.contains(&name),
     }
+}
+
+/// A call omp may run again without harm.
+pub fn safe(call: &Call) -> bool {
+    reads_only(&call.name, call.action.as_deref())
 }
 
 /// What hostd saw of the agent last (its ledger entry).

@@ -294,6 +294,10 @@ impl Platform for TauriPlatform {
         SystemPresence::default()
     }
 
+    fn in_front(&self) -> Option<bool> {
+        crate::front::app_in_front()
+    }
+
     fn power(&self) -> Option<PowerState> {
         crate::power::read()
     }

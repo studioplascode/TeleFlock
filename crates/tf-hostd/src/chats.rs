@@ -2,9 +2,11 @@
 //!
 //! Each chat gets a folder TeleFlock makes and owns, `<hostd home>/chats/<name>-<id>/` (empty, never
 //! a repository). This module is the pure and file-system half: it tells whether a path is in a chat
-//! folder ([`ChatRoot`]), names a new chat and makes its folder, says what a folder holds beyond
-//! omp's own `.omp/` ([`inspect`]) and removes one that holds nothing else ([`remove_if_unused`]).
-//! The launch (`ops::agent`), the board marker (`state`) and `chat.*` (`ops::chat`) use it.
+//! folder ([`ChatRoot`]), names a new chat and makes its folder, finds the workspace for chats and
+//! a chat's tab in it ([`labels_tab`]), says what a folder holds beyond omp's own `.omp/`
+//! ([`inspect`]) and removes one that holds nothing else ([`remove_if_unused`]). The launch
+//! (`ops::agent`), the board marker (`state`), `chat.*` (`ops::chat`) and the idle-shell janitor
+//! (`ops::cleanup::shells`: what chats leave) use it.
 
 use std::collections::{BTreeMap, BinaryHeap};
 use std::ffi::OsStr;
@@ -33,6 +35,9 @@ const MAKE_TRIES: usize = 8;
 /// A name made from a prompt takes its first words within this many characters (`derive_handle`
 /// keeps 28).
 const SEED_CHARS: usize = 28;
+/// What Linux puts behind the folder of a process once that folder is removed (`/proc/<pid>/cwd`);
+/// herdr passes it on as the shell's cwd.
+const REMOVED: &str = " (deleted)";
 
 /// The chats folder (`<hostd home>/chats`). Paths are matched against it as given and as the file
 /// system resolved it once (herdr reports real cwds, and the home may sit behind a symlink, such as
@@ -194,6 +199,32 @@ pub fn chats_workspace(root: &ChatRoot, workspaces: &[WorkspaceInfo], panes: &[P
         .filter(|w| w.label == WORKSPACE_LABEL && panes.iter().any(|p| p.workspace_id == w.workspace_id && in_chats(p)))
         .min_by_key(|w| w.number)
         .map(|w| w.workspace_id.clone())
+}
+
+/// [`chats_workspace`] as the board shows it.
+pub fn board_workspace<'a>(root: &ChatRoot, workspaces: &'a [Workspace]) -> Option<&'a Workspace> {
+    let in_chats = |w: &Workspace| w.tabs.iter().flat_map(|t| &t.panes).filter_map(|p| p.cwd.as_deref()).any(|c| root.holds(Path::new(c)));
+    workspaces.iter().filter(|w| w.label == WORKSPACE_LABEL && in_chats(w)).min_by_key(|w| w.order)
+}
+
+/// The chat folder a pane's shell is in, also once that folder was removed under it.
+pub fn shell_folder(root: &ChatRoot, cwd: &str) -> Option<PathBuf> {
+    root.folder_of(Path::new(cwd.strip_suffix(REMOVED).unwrap_or(cwd)))
+}
+
+/// Whether hostd labels the tab of a chat in `folder` so, as far as the folder tells: with the
+/// chat's name (the folder is `<name>-<id>`), or with the folder's own when it started again there
+/// unnamed; each numbered (`-2`) while another agent had the name (`derive_handle`). Renaming the
+/// agent leaves the label as it was.
+pub fn labels_tab(folder: &Path, label: &str) -> bool {
+    let Some(folder) = folder.file_name().and_then(OsStr::to_str) else { return false };
+    let handle_of = |seed: &str| {
+        let rest = label.strip_prefix(crate::ops::agent::derive_handle(seed, &[]).as_str());
+        rest.is_some_and(|r| r.is_empty() || r.strip_prefix('-').is_some_and(|n| !n.is_empty() && n.bytes().all(|b| b.is_ascii_digit())))
+    };
+    let is_id = |id: &str| id.len() == ID_LEN && id.bytes().all(|b| b.is_ascii_lowercase() || b.is_ascii_digit());
+    let name = folder.rsplit_once('-').filter(|(_, id)| is_id(id)).map(|(name, _)| name);
+    name.is_some_and(|n| n == label || handle_of(n)) || handle_of(folder)
 }
 
 // ───────────────────────────── board ─────────────────────────────
@@ -624,6 +655,53 @@ mod tests {
         let panes = [pane("w1", "/h/.teleflock/chats"), pane("w3", "/h/.teleflock/chats/a-abc123")];
         assert_eq!(chats_workspace(&root, &ws, &panes).as_deref(), Some("w1"));
         assert_eq!(pane_env(&root).get("GIT_CEILING_DIRECTORIES").map(String::as_str), Some("/h/.teleflock/chats"));
+        // The board's view finds the same one.
+        let on_board = |id: &str, label: &str, order: u32, cwd: &str| -> Workspace {
+            let pane = serde_json::json!({ "id": format!("{id}:p1"), "cwd": cwd, "focused": false });
+            let tab = serde_json::json!({ "id": format!("{id}:t1"), "label": "1", "panes": [pane] });
+            serde_json::from_value(serde_json::json!({ "id": id, "label": label, "cwd": cwd, "tabs": [tab], "rollup": "idle", "order": order })).unwrap()
+        };
+        let board = [
+            on_board("w1", "Chats", 1, "/h/src/app"),
+            on_board("w2", "repo", 2, "/h/.teleflock/chats/b-abc123"),
+            on_board("w4", "Chats", 4, "/h/.teleflock/chats/a-abc123"),
+            on_board("w3", "Chats", 3, "/h/.teleflock/chats/a-abc123"),
+        ];
+        assert_eq!(board_workspace(&root, &board).map(|w| w.id.as_str()), Some("w3"));
+        assert!(board_workspace(&root, &board[..2]).is_none());
+    }
+
+    #[test]
+    fn a_chats_tab_is_told_by_its_label() {
+        let is = |folder: &str, label: &str| labels_tab(&Path::new("/h/.teleflock/chats").join(folder), label);
+        // A new chat's tab, and one started again while an agent of that name lived.
+        assert!(is("any-idea-why-abc123", "any-idea-why") && is("any-idea-why-abc123", "any-idea-why-2"));
+        assert!(is("fix-2-abc123", "fix-2"), "a chat numbered from the start");
+        // Started again without a name: after the folder.
+        assert!(is("any-idea-why-abc123", "any-idea-why-abc123") && is("any-idea-why-abc123", "any-idea-why-abc123-3"));
+        // A name longer than the 28 characters a numbered one keeps.
+        let long = "a-name-that-takes-all-32-letters";
+        assert_eq!(long.len(), 32);
+        let folder = format!("{long}-abc123");
+        assert!(is(&folder, long) && is(&folder, &crate::ops::agent::derive_handle(long, &[long[..28].trim_end_matches('-').to_string()])));
+        // herdr's own label (the tab's number), a name someone gave the tab, another chat's.
+        for label in ["2", "", "notes", "any", "any-idea-why-", "any-idea-why-x", "any-idea-why-not", "Any-idea-why"] {
+            assert!(!is("any-idea-why-abc123", label), "{label:?}");
+        }
+        // A folder that is not hostd's `<name>-<id>` only names itself.
+        assert!(!is("notes-old", "notes") && is("notes-old", "notes-old"));
+    }
+
+    #[test]
+    fn a_shell_is_in_its_chats_folder_also_once_that_is_gone() {
+        let root = ChatRoot::new(Path::new("/h/.teleflock/chats"));
+        let fix = Some(PathBuf::from("/h/.teleflock/chats/fix-abc123"));
+        for cwd in ["/h/.teleflock/chats/fix-abc123", "/h/.teleflock/chats/fix-abc123/src", "/h/.teleflock/chats/fix-abc123 (deleted)", "/h/.teleflock/chats/fix-abc123/src (deleted)"] {
+            assert_eq!(shell_folder(&root, cwd), fix, "{cwd}");
+        }
+        for cwd in ["/h/.teleflock/chats", "/h/src/fix-abc123", ""] {
+            assert_eq!(shell_folder(&root, cwd), None, "{cwd}");
+        }
     }
 
     #[test]

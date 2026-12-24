@@ -9,8 +9,8 @@ use tf_proto::{
 };
 
 use super::github::{self, Backoff};
-use super::store::{KEEP_MS, Presented, RECENT_MS, SETS_PER_SESSION, StoreData};
-use super::{Named, PullArg, merge_hint, pull_number, repo_name, set_name};
+use super::store::{KEEP_MS, Presented, RECENT_MS, SETS_PER_SESSION, Seen, StoreData, Unfinished};
+use super::{Named, PullArg, SetRepo, merge_hint, pull_number, repo_name, set_name};
 use crate::forge::{Forge, Repo};
 
 /// A pull request as tests need one: open, mergeable, its head `000…n`.
@@ -230,6 +230,7 @@ fn entry(n: u32) -> PullEntry {
         note: None,
         reviewed_head: None,
         reviewed_at: None,
+        state: None,
     }
 }
 
@@ -245,6 +246,7 @@ fn presented(title: Option<&str>, numbers: &[u32]) -> Presented {
         forge: None,
         cwd: None,
         pulls: numbers.iter().map(|n| entry(*n)).collect(),
+        ended_at: None,
         set: None,
     }
 }
@@ -426,6 +428,188 @@ fn summaries_put_the_users_turn_first() {
         Some("c"),
         "newest first"
     );
+}
+
+/// The agent went on in another card (herdr restored its pane, it was resumed): its omp session
+/// presents the next version of its set from there. Another session in the old card, or one of
+/// which no session is known in another card, presents a set of its own.
+#[test]
+fn the_session_presents_again_from_another_card() {
+    let mut d = StoreData::default();
+    d.present("default", presented(Some("Same"), &[1]), || "ps1".into(), 10)
+        .unwrap();
+    let from = |card: &str, session: Option<&str>| Presented {
+        agent_id: card.into(),
+        session_id: session.map(str::to_string),
+        ..presented(Some("Same"), &[1, 2])
+    };
+    let (set, new) = d
+        .present("default", from("bea", Some("s1")), || "ps2".into(), 20)
+        .unwrap();
+    assert_eq!(
+        (set.id.as_str(), set.version, set.agent_id.as_str(), new),
+        ("ps1", 2, "bea", false)
+    );
+    let (set, new) = d
+        .present("default", from("bea", Some("s2")), || "ps3".into(), 30)
+        .unwrap();
+    assert!(new && set.id == "ps3", "another session's set");
+    let (set, new) = d
+        .present("default", from("cat", None), || "ps4".into(), 40)
+        .unwrap();
+    assert!(new && set.id == "ps4", "nothing says it is one of theirs");
+}
+
+const REPO: SetRepo<'static> = SetRepo {
+    forge: None,
+    name: "o/r",
+};
+
+/// Pull request `n` merged (or closed) at `at`.
+fn ended(n: u32, state: &str, at: i64) -> PullRequest {
+    PullRequest {
+        state: state.into(),
+        merged_at: (state == "MERGED").then_some(at),
+        closed_at: Some(at),
+        ..pr(n, "main", &format!("b{n}"), &[])
+    }
+}
+
+/// Once the last pull request of a set is merged or closed the set is finished, whoever read it and
+/// in whatever session it was presented: no longer the user's turn, in the lists for a day as a sent
+/// one is. A partly merged one stays the user's turn, its merged ones out of what is to review.
+#[test]
+fn a_set_is_finished_with_its_last_pull_request() {
+    let mut d = StoreData::default();
+    d.present("default", presented(Some("Two"), &[1, 2]), || "two".into(), 10)
+        .unwrap();
+    d.present("default", presented(Some("One"), &[1, 3]), || "one".into(), 20)
+        .unwrap();
+    d.present("other", presented(Some("Else"), &[2]), || "else".into(), 30)
+        .unwrap();
+    d.noted("default", "two", "n1".into());
+    d.update(
+        "default",
+        "two",
+        None,
+        &[
+            review(1, Some(PullVerdict::Approved), None),
+            review(2, Some(PullVerdict::Approved), None),
+        ],
+        None,
+        40,
+    )
+    .unwrap();
+
+    let seen = d.seen(REPO, &[ended(1, "MERGED", 50)], 100);
+    assert!(seen.changed && seen.finished.is_empty());
+    let sets = d.info("default", 100).sets;
+    let two = sets.iter().find(|s| s.id == "two").unwrap();
+    assert_eq!(
+        (two.status, &two.finished),
+        (PullSetStatus::Review, &None)
+    );
+    assert_eq!((two.reviewed, two.ended), (1, Some(1)), "#2 alone is to review");
+    let rev = d.rev;
+    assert_eq!(d.seen(REPO, &[ended(1, "MERGED", 50)], 110), Seen::default());
+    assert_eq!(d.rev, rev, "nothing new: nothing to write or publish");
+
+    let seen = d.seen(REPO, &[ended(2, "CLOSED", 70)], 120);
+    assert_eq!(
+        seen.finished,
+        [
+            ("default".to_string(), Some("n1".to_string())),
+            ("other".to_string(), None)
+        ]
+    );
+    let sets = d.info("default", 130).sets;
+    assert_eq!(
+        sets.iter().map(|s| s.id.as_str()).collect::<Vec<_>>(),
+        ["one", "two"],
+        "what waits comes first"
+    );
+    let two = &sets[1];
+    assert_ne!(two.status, PullSetStatus::Review);
+    let finished = two.finished.as_ref().unwrap();
+    assert_eq!((finished.at, finished.merged), (70, 1));
+    assert_eq!(d.info("default", 120 + RECENT_MS).sets.len(), 1, "a day later");
+    // An app that knows no finished sets offers to take it back: it stays finished.
+    let set = d
+        .update("default", "two", None, &[], Some(PullSetStatus::Review), 140)
+        .unwrap();
+    assert!(set.finished.is_some() && set.status != PullSetStatus::Review);
+}
+
+/// A pull request opened again takes the finish back, to whose turn it was. Presented again with an
+/// open one, a finished set is the user's turn as its next version, reviews kept; with none, it is
+/// finished as it comes.
+#[test]
+fn finished_sets_come_back() {
+    let mut d = StoreData::default();
+    d.present("default", presented(Some("Set"), &[1, 2]), || "ps1".into(), 10)
+        .unwrap();
+    d.update(
+        "default",
+        "ps1",
+        None,
+        &[review(1, Some(PullVerdict::Changes), Some("rename it"))],
+        None,
+        20,
+    )
+    .unwrap();
+    let both = [ended(1, "MERGED", 50), ended(2, "CLOSED", 60)];
+    d.seen(REPO, &both, 100);
+    d.seen(REPO, &[pr(2, "main", "b2", &[])], 110);
+    let set = d.get("default", "ps1").unwrap();
+    assert_eq!((set.status, &set.finished), (PullSetStatus::Review, &None));
+
+    d.seen(REPO, &both, 120);
+    let mut again = presented(Some("Set"), &[1, 3]);
+    again.pulls[0].state = Some("MERGED".into());
+    again.pulls[1].state = Some("OPEN".into());
+    let (set, new) = d.present("default", again, || "ps2".into(), 130).unwrap();
+    assert_eq!(
+        (set.id.as_str(), set.version, set.status, new),
+        ("ps1", 2, PullSetStatus::Review, false)
+    );
+    assert_eq!(set.finished, None);
+    assert_eq!(set.pulls[0].note.as_deref(), Some("rename it"));
+
+    let mut done = presented(Some("Done"), &[1]);
+    done.pulls[0].state = Some("MERGED".into());
+    done.ended_at = Some(50);
+    let (set, _) = d.present("default", done, || "ps3".into(), 140).unwrap();
+    assert_ne!(set.status, PullSetStatus::Review);
+    assert_eq!(set.finished.map(|f| (f.at, f.merged)), Some((50, 1)));
+}
+
+/// What the background look asks the forge about: the open pull requests of sets that wait or were
+/// sent lately, each repository once.
+#[test]
+fn only_open_pull_requests_are_looked_at_again() {
+    let mut d = StoreData::default();
+    let mut one = presented(Some("One"), &[1, 2]);
+    one.cwd = Some("/w/r".into());
+    d.present("default", one, || "one".into(), 10).unwrap();
+    d.present("default", presented(Some("Two"), &[2, 3]), || "two".into(), 20)
+        .unwrap();
+    d.present("default", presented(Some("Aside"), &[4]), || "aside".into(), 30)
+        .unwrap();
+    let aside = Some(PullSetStatus::Dismissed);
+    d.update("default", "aside", None, &[], aside, 40).unwrap();
+    d.present("other", presented(Some("Else"), &[5]), || "else".into(), 50)
+        .unwrap();
+    d.seen(REPO, &[ended(1, "MERGED", 60)], 60);
+    let open = |numbers: &[u32]| Unfinished {
+        forge: None,
+        repo: "o/r".into(),
+        cwd: Some("/w/r".into()),
+        numbers: numbers.to_vec(),
+    };
+    assert_eq!(d.unfinished("default", 70), [open(&[2, 3])]);
+    let last = [ended(2, "MERGED", 80), ended(3, "MERGED", 80)];
+    d.seen(REPO, &last, 80);
+    assert_eq!(d.unfinished("default", 90), []);
 }
 
 /// Per session the newest 50; sets that are not the user's turn go after 30 days; an unreadable
@@ -973,4 +1157,320 @@ fn gitlab_sets_in_the_store() {
         .find(|s| s.id == "gl3")
         .unwrap();
     assert_eq!(summary.forge, Some(Forge::Gitlab));
+}
+
+/// Sets on a host: a board whose agents run omp sessions, the bridge of one of them taking prompts.
+#[cfg(unix)]
+mod on_a_host {
+    use std::sync::Arc;
+
+    use serde_json::json;
+    use tf_herdr::{AgentInfo, AgentSession, AgentSessionKind, Snapshot};
+    use tf_proto::host::ServerMsg;
+    use tf_proto::{ClientInfo, HostMethod, PullInstructions, PullSendParams, PullSetSummary};
+    use tokio_util::sync::CancellationToken;
+
+    use super::*;
+    use crate::bridge::fake::{FakeExt, handle};
+    use crate::clients::{ClientHandle, Features};
+    use crate::ops::Ctx;
+    use crate::ops::pulls::{Pulls, follow, note, service};
+    use crate::state::StateHandle;
+    use crate::state::persist::{ParkedRecord, Persist};
+
+    struct Host {
+        ctx: Arc<Ctx>,
+        svc: Arc<Pulls>,
+        ext: FakeExt,
+        app: ClientHandle,
+        /// The omp session the bridge serves.
+        sid: String,
+        running: CancellationToken,
+        bridge_dir: std::path::PathBuf,
+        _td: tempfile::TempDir,
+    }
+
+    impl Drop for Host {
+        fn drop(&mut self) {
+            self.running.cancel();
+            let _ = std::fs::remove_dir_all(&self.bridge_dir);
+        }
+    }
+
+    impl Host {
+        async fn start(sid: &str) -> Host {
+            let sid = format!("{sid}-{}", std::process::id());
+            let (bridge, bridge_dir) = handle();
+            let td = tempfile::tempdir().unwrap();
+            let registry_dir = td.path().join("collab-hosts");
+            std::fs::create_dir_all(&registry_dir).unwrap();
+            let registry =
+                tf_collab::Registry::with_dir(registry_dir).omp_bin("/nonexistent/omp");
+            let persist = Persist::load(td.path().join("state.json"));
+            let running = CancellationToken::new();
+            let omp = crate::omp::OmpHandle::start_with(
+                0,
+                persist.clone(),
+                running.clone(),
+                bridge.clone(),
+                registry,
+            )
+            .await;
+            let state = StateHandle::new("lab", persist, omp.clone(), bridge.clone());
+            let ext = FakeExt::connect(&bridge).await;
+            let ctx = Ctx::for_test("lab", td.path(), state, omp, bridge).await;
+            let info = ClientInfo {
+                app: "teleflock-android".into(),
+                version: "0.10.1".into(),
+                platform: "android".into(),
+                device: "Pixel".into(),
+                features: None,
+            };
+            let features = Features {
+                presence: true,
+                ..Features::default()
+            };
+            let app = ClientHandle::with_features("c1".into(), info, features);
+            ctx.state.attach_client(&app);
+            ctx.notify.client_attached("lab", &app);
+            Host {
+                svc: service(&ctx.paths.home),
+                ctx,
+                ext,
+                app,
+                sid,
+                running,
+                bridge_dir,
+                _td: td,
+            }
+        }
+
+        /// herdr's board: `(terminal, name, omp session)`.
+        fn board(&self, agents: &[(&str, &str, &str)]) {
+            let agents = agents
+                .iter()
+                .enumerate()
+                .map(|(i, (terminal, name, session))| AgentInfo {
+                    pane_id: format!("w1:p{i}"),
+                    terminal_id: (*terminal).into(),
+                    workspace_id: "w1".into(),
+                    tab_id: "w1:t1".into(),
+                    name: Some((*name).into()),
+                    agent: Some("omp".into()),
+                    agent_session: Some(AgentSession {
+                        kind: AgentSessionKind::Id,
+                        value: (*session).into(),
+                        ..Default::default()
+                    }),
+                    cwd: Some("/w".into()),
+                    ..Default::default()
+                })
+                .collect();
+            self.ctx.state.rebuild_with(Some(Snapshot {
+                agents,
+                ..Default::default()
+            }));
+        }
+
+        /// The bridge serves the session [`Self::sid`], in the middle of a turn.
+        async fn turn_runs(&mut self) {
+            self.ext.turn_runs(&self.ctx.omp, &self.sid).await;
+        }
+
+        /// A set of the open pull requests `numbers`, presented by `card` in session [`Self::sid`],
+        /// and announced as `n1`.
+        async fn set(&self, card: &str, numbers: &[u32]) {
+            let p = Presented {
+                agent_id: card.into(),
+                agent_name: card.into(),
+                session_id: Some(self.sid.clone()),
+                ..presented(Some("Set"), numbers)
+            };
+            self.svc.with(|d| {
+                d.present("lab", p, || "ps1".into(), 10).unwrap();
+                d.noted("lab", "ps1", "n1".into());
+            });
+            let open: Vec<PullRequest> = numbers
+                .iter()
+                .map(|n| pr(*n, "main", &format!("b{n}"), &[]))
+                .collect();
+            self.svc.cache.answered(REPO, &open).await;
+        }
+
+        /// The set as every app of the session has it (`HostInfo.pulls`).
+        fn published(&self) -> PullSetSummary {
+            let sets = self.ctx.state.snapshot().info.pulls.unwrap().sets;
+            sets.into_iter().next().unwrap()
+        }
+
+        /// Notifications the apps were told to take back since the last call, and who read them.
+        fn read_everywhere(&self) -> Vec<(Vec<String>, Option<String>)> {
+            let mut lines = Vec::new();
+            self.app.take_batch(&mut lines);
+            lines
+                .iter()
+                .filter_map(|l| match serde_json::from_str(l).unwrap() {
+                    ServerMsg::NotifyDone { ids, by } => Some((ids, by)),
+                    _ => None,
+                })
+                .collect()
+        }
+
+        async fn call(&self, req: HostMethod) -> Result<Value, tf_proto::ApiError> {
+            super::super::handle(&self.ctx, req, &self.app).await
+        }
+    }
+
+    fn send(message: &str) -> HostMethod {
+        HostMethod::PullsSend(PullSendParams {
+            id: "ps1".into(),
+            instructions: PullInstructions {
+                merge: true,
+                fix_conflicts: false,
+                wait_ci: false,
+                delete_branch: false,
+                method: None,
+            },
+            message: Some(message.into()),
+            dry_run: false,
+        })
+    }
+
+    /// herdr gave the agent's pane a new terminal, then the agent was done with and resumed: the set
+    /// is its card's each time, under the name it has there. While no card runs its session, the set
+    /// keeps the one it had; a card that runs another session by now isn't taken for it when the
+    /// session is elsewhere.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_set_goes_with_its_agents_session() {
+        let host = Host::start("s-follow").await;
+        let sid = host.sid.clone();
+        host.set("term_old", &[1]).await;
+        let of = |host: &Host| {
+            let s = host.published();
+            (s.agent_id, s.agent_name)
+        };
+        let card = |id: &str, name: &str| (id.to_string(), name.to_string());
+
+        host.board(&[("term_old", "bob", "s-other"), ("term_new", "ana", &sid)]);
+        follow(&host.ctx);
+        assert_eq!(of(&host), card("term_new", "ana"));
+        assert_eq!(host.published().session_id.as_deref(), Some(sid.as_str()));
+        let written = host.svc.file.metadata().unwrap().modified().unwrap();
+        let rev = host.svc.read(|d| d.rev);
+        follow(&host.ctx);
+        assert_eq!(host.svc.read(|d| d.rev), rev);
+        assert_eq!(host.svc.file.metadata().unwrap().modified().unwrap(), written, "nothing moved, nothing written");
+
+        host.ctx.state.park(ParkedRecord {
+            agent_id: "term_new".into(),
+            name: "ana".into(),
+            kind: "omp".into(),
+            session_id: Some(sid.clone()),
+            session_file: "/s/ana.jsonl".into(),
+            ..Default::default()
+        });
+        host.board(&[]);
+        follow(&host.ctx);
+        assert_eq!(of(&host), card("term_new", "ana"), "done, and still on the board");
+
+        host.board(&[("term_resumed", "ana 2", &sid)]);
+        follow(&host.ctx);
+        assert_eq!(of(&host), card("term_resumed", "ana 2"), "the running card before the parked one");
+
+        host.ctx.state.unpark("term_new");
+        host.board(&[("term_else", "eve", "s-else")]);
+        follow(&host.ctx);
+        assert_eq!(of(&host), card("term_resumed", "ana 2"), "gone from the board");
+        let e = host.call(send("ship it")).await.unwrap_err();
+        assert_eq!(e.code, "not_found");
+    }
+
+    /// A review of a set whose agent goes on under another card reaches it, and in the turn that
+    /// runs: a steer, which ends the `wait` the agent sits in, not a message for after the turn.
+    /// The set is sent then, and its notification read on every device.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_review_reaches_the_turn_that_runs() {
+        let mut host = Host::start("s-steer").await;
+        host.set("term_old", &[1, 2]).await;
+        let sid = host.sid.clone();
+        host.board(&[("term_new", "ana", &sid)]);
+        host.turn_runs().await;
+        host.read_everywhere();
+
+        let (ctx, app) = (host.ctx.clone(), host.app.clone());
+        let sent = tokio::spawn(async move {
+            super::super::handle(&ctx, send("Take #1 first."), &app).await
+        });
+        let req = host.ext.recv_req().await;
+        assert_eq!(req["op"], "prompt", "{req}");
+        assert_eq!(req["params"]["delivery"], "auto", "{req}");
+        let text = req["params"]["text"].as_str().unwrap();
+        assert!(text.ends_with("Take #1 first."), "{text}");
+        host.ext.ok(&req, json!({ "queued": true })).await;
+        let set = sent.await.unwrap().unwrap()["set"].clone();
+        assert_eq!((set["status"].as_str(), set["agentId"].as_str()), (Some("sent"), Some("term_new")));
+        assert_eq!(set["updatedAt"], set["sent"]["at"], "nothing changed since it was sent");
+        assert_eq!(host.published().status, PullSetStatus::Sent);
+        assert_eq!(host.read_everywhere(), [(vec!["n1".to_string()], Some("Pixel".to_string()))]);
+    }
+
+    /// A read that finds the last pull request merged finishes the set for every device, and takes
+    /// its notification back; nothing is sent for it any more. A read that finds one of two merged
+    /// leaves it waiting, and the message names that one as merged.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_read_finishes_the_set() {
+        let host = Host::start("s-finish").await;
+        host.set("ana", &[1, 2]).await;
+        let sid = host.sid.clone();
+        host.board(&[("ana", "ana", &sid)]);
+        let get = || {
+            HostMethod::PullsGet(tf_proto::PullSetGetParams {
+                id: "ps1".into(),
+                refresh: false,
+            })
+        };
+        host.svc.with(|d| {
+            let reviews = [1, 2].map(|n| review(n, Some(PullVerdict::Approved), None));
+            d.update("lab", "ps1", None, &reviews, None, 20).unwrap();
+        });
+
+        host.svc.cache.answered(REPO, &[ended(1, "MERGED", 50)]).await;
+        let view = host.call(get()).await.unwrap();
+        assert_eq!(view["set"]["status"], "review");
+        assert_eq!(host.published().ended, Some(1));
+        let mut dry = send("");
+        if let HostMethod::PullsSend(p) = &mut dry {
+            p.dry_run = true;
+        }
+        let text = host.call(dry).await.unwrap()["text"].as_str().unwrap().to_string();
+        assert!(text.contains("Already merged: #1"), "{text}");
+        assert!(!text.contains("1. #1"), "{text}");
+        assert_eq!(host.read_everywhere(), []);
+
+        // The user merges the last one in the app: what `pulls.merge` reads right after.
+        let last = [ended(2, "MERGED", 60)];
+        host.svc.cache.answered(REPO, &last).await;
+        note(&host.ctx, &host.svc, REPO, &last, "Pixel");
+        let done = host.published();
+        assert_ne!(done.status, PullSetStatus::Review);
+        assert_eq!(done.finished.map(|f| f.merged), Some(2));
+        assert_eq!(host.read_everywhere(), [(vec!["n1".to_string()], Some("Pixel".to_string()))]);
+        assert_eq!(host.call(send("again")).await.unwrap_err().code, "invalid_params");
+    }
+
+    /// Putting a set aside deals with it: its notification goes from every device.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_set_put_aside_is_read_everywhere() {
+        let host = Host::start("s-aside").await;
+        host.set("ana", &[1]).await;
+        host.read_everywhere();
+        let aside = HostMethod::PullsUpdate(tf_proto::PullSetUpdateParams {
+            id: "ps1".into(),
+            order: None,
+            reviews: vec![],
+            status: Some(PullSetStatus::Dismissed),
+        });
+        host.call(aside).await.unwrap();
+        assert_eq!(host.read_everywhere(), [(vec!["n1".to_string()], Some("Pixel".to_string()))]);
+    }
 }

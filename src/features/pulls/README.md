@@ -10,8 +10,10 @@ the user reviews them in TeleFlock and answers with one message, or merges one t
    opened them. tf-hostd reads every pull request through `gh` on the host, keeps the set for the session and notifies
    every device: "ana wants you to review 4 pull requests". The agent is told not to merge before the user's message.
 2. **The user finds it** in the agent's transcript (a card on the tool row), the Inbox ("Pull requests to review"),
-   the notification, or `#/pulls`.
-3. **The user reviews** each pull request: its description (TeleFlock's Markdown), its changes (Review's diff viewer,
+   the notification, or `#/pulls`. The set belongs to the agent's omp session: resumed or restored, in another card,
+   the agent still has it.
+3. **The user reviews** each pull request: its description (TeleFlock's Markdown, its pictures read through the host's
+   `gh` sign-in: hosts ≥ 0.10.1), its changes (Review's diff viewer,
    `review/DiffPane.tsx`), its checks (failures first, links to their logs), GitHub's reviews, its mergeability; marks
    it Approved or Request changes with a note. The merge order shows what each pull request means for the others:
    stacks, the agent's dependencies, and the files two of them both change (whichever merges second may conflict).
@@ -20,11 +22,17 @@ the user reviews them in TeleFlock and answers with one message, or merges one t
    - **Tell the agent**: one message with the approved pull requests in the chosen order (each with the commit it was
      approved at), the requested changes with the notes, and the standing instructions: merge in this order, wait for
      CI and fix what fails, resolve conflicts as they arise, delete branches. Preview shows the message as the agent
-     gets it. After changes the agent presents the set again: version 2, the user's order and reviews kept, "changed
-     since you reviewed it" where a head moved.
+     gets it. It reaches a working agent in its current turn (hosts ≥ 0.10.1; before: after it), an idle one starts a
+     turn with it, a done one is resumed. After changes the agent presents the set again: version 2, the user's order
+     and reviews kept, "changed since you reviewed it" where a head moved.
    - **Merge it yourself**: GitHub's merge box through `gh pr merge` (the repository's allowed methods, branch
      protection decides, never `--admin`), "Merge when checks pass" (GitHub's auto-merge), pinned to the commit the
      user saw (`--match-head-commit`).
+5. **The set is dealt with.** Sent, its page shows what the agent has and leads to the agent; "Send again…" and any
+   change of the review bring the form back. Once every pull request is merged or closed, wherever that happened, the
+   set is finished: its notification is settled, there is nothing left to tell or to approve, and the page leads to the
+   next set waiting. `#/pulls` lists what waits for the user; sent, finished and put-aside sets fold away below it
+   ("Dealt with"), and one the agent presents again waits again.
 
 ## GitLab (hosts ≥ 0.10.0)
 
@@ -61,8 +69,9 @@ GitLab host); it then speaks of merge requests (`!7`), and the host lists what G
   triage the batch, review overlapping pull requests together, merge in dependency order
   ([Cork](https://corkcli.com/blog/review-pull-requests-from-multiple-ai-agents)).
 - **Whose turn it is.** Gerrit's attention set ([docs](https://gerrit-review.googlesource.com/Documentation/user-attention-set.html))
-  answers "whose turn": a set is the user's (`review`) until they tell the agent (`sent`), and the agent's next version
-  makes it the user's again. The Inbox lists only sets that are the user's turn, longest waiting first.
+  answers "whose turn": a set is the user's (`review`) until they tell the agent (`sent`) or nothing is left to merge,
+  and the agent's next version makes it the user's again. The Inbox and `#/pulls` put only sets that are the user's
+  turn in front, longest waiting first.
 - **Reviews tied to a revision.** Reviewable marks files reviewed per revision ([docs](https://docs.reviewable.io/files));
   a verdict here records the head commit it was given at, the message names it, and a moved head shows.
 - **"Merge when ready".** GitHub's auto-merge merges once requirements pass
@@ -75,15 +84,20 @@ GitLab host); it then speaks of merge requests (`!7`), and the host lists what G
 
 ## Files
 
-- `model.ts`: pure: every host's sets, CI and merge state in words, what the merge button offers, order problems and
-  conflicts in an order, defaults (tests: `model.test.ts`).
+- `model.ts`: pure: every host's sets and where each stands, the set of a transcript row, CI and merge state in words,
+  what the merge button offers, order problems and conflicts in an order, defaults, a description's HTML (tests:
+  `model.test.ts`).
 - `PullsView.tsx`: `#/pulls` and one set (desktop and phone); `SetRow.tsx`: the light list parts the Inbox, the
   transcript card and the page share.
-- `PlanPanel.tsx`: the merge order (drag, arrows on phones) and "Tell the agent".
-- `PullDetail.tsx`, `PullChecks.tsx`, `PullChanges.tsx`, `MergeMenu.tsx`: one pull request.
+- `PlanPanel.tsx`: the merge order (drag, arrows on phones) and "Tell the agent"; `SetOutcome.tsx`: what takes the
+  form's place once the set is sent or finished.
+- `PullDetail.tsx`, `PullChecks.tsx`, `PullChanges.tsx`, `MergeMenu.tsx`: one pull request; `PullPicture.tsx`: a
+  picture of its description.
 - `useSetReview.ts` (the user's review, saved on the host), `api.ts` (`usePullSet`).
 - `PullsCard.tsx` (the transcript row), `InboxSection.tsx` (the Inbox).
-- Demo: `src/core/demo/pulls.ts` (forge's "Reliable reconnects" set, and "Rate limiter", two GitLab merge requests;
-  studio-pc plays a host before 0.10.0).
+- Demo: `src/core/demo/pulls.ts` (forge's "Reliable reconnects" set, with pictures, and "Rate limiter", two GitLab
+  merge requests, wait; a sent set, two of its three merged, and a finished one are dealt with; studio-pc plays a host
+  before 0.10.0).
 
-Tests: `bun test src/features/pulls src/core/demo/pulls.test.ts`.
+Tests: `bun test src/features/pulls src/core/demo/pulls.test.ts`; layout at phone and desktop sizes: the `pulls*`
+scenes of `scripts/lab/mobilefit`.

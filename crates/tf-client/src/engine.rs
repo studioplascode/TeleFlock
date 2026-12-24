@@ -146,6 +146,8 @@ pub(crate) struct Inner {
 struct PresenceInputs {
     ui: Option<UiPresence>,
     sent: Option<Presence>,
+    /// The screen was locked when the system was last asked.
+    locked: Option<bool>,
 }
 
 /// [`SessionHost`] of one host for the session mirrors.
@@ -436,21 +438,22 @@ impl Inner {
     /// Notification policy: always forward to the UI; reach the OS per settings, per-agent
     /// mute and quiet hours. A host that routes by presence says whether this device alerts
     /// (`alert: false`: another device is in use; it may escalate here later, `notifyAlert`); a
-    /// device that does not share its presence alerts for everything, like older apps. A
+    /// device that does not share its presence alerts for everything, like older apps. While
+    /// TeleFlock is in front of the user the OS gets nothing and the UI alerts instead (`in_app`). A
     /// notification this app already has, sent again with new text (the host merged a newer
     /// version of a presented document into it), changes in place without alerting again.
     pub fn on_notify(&self, rt: &HostRt, mut n: Notification, alert: Option<bool>) {
         // A browser request on a core without the browser: Deny only, in the OS and in the app.
         crate::browser::notification_for_device(self, &rt.id, &mut n);
         if rt.update_notification(&n) {
-            self.send(AppEvent::Notify { host_id: rt.id.clone(), notification: n, alert: Some(false) });
+            self.send(AppEvent::Notify { host_id: rt.id.clone(), notification: n, alert: Some(false), in_app: None });
             return;
         }
         let alert = alert.filter(|_| presence::sharing(&self.settings()));
-        self.send(AppEvent::Notify { host_id: rt.id.clone(), notification: n.clone(), alert });
+        let (style, in_app) = if alert == Some(false) { (None, None) } else { self.route_here(rt, &n) };
+        self.send(AppEvent::Notify { host_id: rt.id.clone(), notification: n.clone(), alert, in_app });
         // tf-hostd publishes the state carrying the request before notifying about it.
         let seen = n.kind == NotifyKind::Needs && request_pending(rt, &n) == Some(true);
-        let style = if alert == Some(false) { None } else { self.os_style(rt, &n) };
         rt.remember_notification(Tracked { n: n.clone(), posted: style.is_some(), seen, read: false, resolved: false });
         if let Some(style) = style {
             let profile = self.profile(&rt.id);
@@ -459,24 +462,46 @@ impl Inner {
     }
 
     /// The host escalated notification `id` here: nobody saw it on the device in use. Posted now
-    /// (unless it was read, resolved or posted meanwhile), and the UI alerts for it.
+    /// (unless it was read, resolved or posted meanwhile, or TeleFlock is in front of the user),
+    /// and the UI alerts for it.
     pub fn on_notify_alert(&self, rt: &HostRt, id: &str) {
         let Some(t) = rt.find_notification(id) else { return };
         if t.read || t.resolved || t.posted {
             return;
         }
-        if let Some(style) = self.os_style(rt, &t.n) {
+        let (style, in_app) = self.route_here(rt, &t.n);
+        if let Some(style) = style {
             rt.mark_posted(id);
             let profile = self.profile(&rt.id);
             self.platform.notify(profile.as_ref(), &t.n, style);
         }
-        self.send(AppEvent::Notify { host_id: rt.id.clone(), notification: t.n, alert: Some(true) });
+        self.send(AppEvent::Notify { host_id: rt.id.clone(), notification: t.n, alert: Some(true), in_app });
     }
 
     /// Read on another device (`notifyDone`): read here too, like a read in this app, without
     /// telling the host again.
     pub fn on_remote_read(&self, rt: &HostRt, ids: &[String]) {
         self.settle_read(rt, |n| ids.contains(&n.id));
+    }
+
+    /// Where this device shows `n`: how the OS does, or `Some(true)` when the OS would but the app
+    /// is in front of the user, whose toast tells them instead.
+    fn route_here(&self, rt: &HostRt, n: &Notification) -> (Option<NotifyStyle>, Option<bool>) {
+        match self.os_style(rt, n) {
+            Some(_) if self.in_front() => (None, Some(true)),
+            style => (style, None),
+        }
+    }
+
+    /// TeleFlock is what the user has in front of them: its page says the window has the focus,
+    /// the system doesn't contradict it (a page can miss that its window lost the focus, and then
+    /// alerts would go unseen) and the screen isn't locked.
+    fn in_front(&self) -> bool {
+        let focused = {
+            let p = self.presence.lock().unwrap();
+            p.locked != Some(true) && p.ui.as_ref().is_some_and(|ui| ui.visible && ui.focused)
+        };
+        focused && self.platform.in_front() != Some(false)
     }
 
     /// How `n` reaches the OS, or `None` when it stays in the app.
@@ -551,7 +576,11 @@ impl Inner {
     /// one in use (it alerts for everything by itself).
     async fn current_presence(&self) -> Presence {
         let sys = presence::read_system(self.platform.clone(), presence::SYSTEM_DEADLINE).await;
-        let ui = self.presence.lock().unwrap().ui.clone().unwrap_or(UiPresence { visible: false, focused: false, input_at: None });
+        let ui = {
+            let mut p = self.presence.lock().unwrap();
+            p.locked = sys.locked;
+            p.ui.clone().unwrap_or(UiPresence { visible: false, focused: false, input_at: None })
+        };
         let settings = self.settings();
         let mut p = presence::compute(&ui, sys, &settings, &self.cfg.platform_name, self.platform.supports_notifications(), now_ms());
         if !presence::sharing(&settings) {
@@ -1252,6 +1281,8 @@ impl Engine {
     /// Multi-client embedders (the devserver) track ownership per client instead.
     pub fn page_closed(&self) {
         self.inner.page_epoch.fetch_add(1, Ordering::SeqCst);
+        // Until the next page reports, nobody shows toasts.
+        self.inner.presence.lock().unwrap().ui = None;
         self.inner.dictation.page_closed();
         let hosts: Vec<Arc<HostRt>> = self.inner.hosts.lock().unwrap().values().cloned().collect();
         for rt in hosts {
@@ -1827,6 +1858,8 @@ mod tests {
 
     #[derive(Default)]
     pub(crate) struct TestPlatform {
+        /// What `in_front` answers.
+        pub front: Mutex<Option<bool>>,
         pub notified: Mutex<Vec<(Option<String>, Notification, NotifyStyle)>>,
         /// `(host_id, notification_id)` per `retract` call.
         pub retracted: Mutex<Vec<(String, String)>>,
@@ -1853,6 +1886,9 @@ mod tests {
         }
         fn set_badge(&self, b: BadgeState) {
             self.badges.lock().unwrap().push(b);
+        }
+        fn in_front(&self) -> Option<bool> {
+            *self.front.lock().unwrap()
         }
         fn device_name(&self) -> String {
             "test-device".into()
@@ -2473,6 +2509,59 @@ mod tests {
         assert_eq!(os.len(), 1);
         assert_eq!(os[0].1.agent_id, "a2");
         assert!(rt.find_notification("n-a1").is_some(), "muted notifications stay actionable");
+    }
+
+    /// While TeleFlock's window has the focus, the UI is told to alert and the OS gets nothing. It
+    /// gets the notification as soon as anything says the user isn't looking at the window: another
+    /// window is in front (even if the page missed it), the screen is locked, the page is gone.
+    /// What wouldn't have reached the OS anyway isn't the UI's to announce.
+    #[tokio::test]
+    async fn in_front_the_app_alerts_instead_of_the_system() {
+        let dir = tempfile::tempdir().unwrap();
+        let (engine, platform, rt, mut rx) = notify_host(dir.path()).await;
+        let mut n = 0;
+        let mut arrive = |agent: &str, alert: Option<bool>| {
+            n += 1;
+            engine.inner.on_notify(&rt, note(&format!("n{n}"), NotifyKind::Finished, agent, None), alert);
+            let in_app = std::iter::from_fn(|| rx.try_recv().ok()).find_map(|e| match e {
+                AppEvent::Notify { in_app, .. } => Some(in_app),
+                _ => None,
+            });
+            (std::mem::take(&mut *platform.notified.lock().unwrap()).len(), in_app.expect("the UI always hears of it"))
+        };
+        let page = |visible: bool, focused: bool| engine.inner.presence.lock().unwrap().ui = Some(UiPresence { visible, focused, input_at: None });
+        let (system, app) = ((1, None), (0, Some(true)));
+
+        assert_eq!(arrive("a1", None), system, "no page has reported yet");
+        page(true, true);
+        assert_eq!(arrive("a1", None), app);
+        assert_eq!(arrive("a1", Some(true)), app, "routed here");
+        assert_eq!(arrive("a1", Some(false)), (0, None), "routed to another device");
+        page(true, false);
+        assert_eq!(arrive("a1", None), system, "shown beside the window in use");
+        page(true, true);
+        *platform.front.lock().unwrap() = Some(false);
+        assert_eq!(arrive("a1", None), system, "the system knows better than the page");
+        *platform.front.lock().unwrap() = Some(true);
+        assert_eq!(arrive("a1", None), app);
+        engine.inner.presence.lock().unwrap().locked = Some(true);
+        assert_eq!(arrive("a1", None), system, "a locked screen shows no window");
+        engine.inner.presence.lock().unwrap().locked = Some(false);
+        let mut s = engine.inner.settings();
+        s.muted_agents = vec!["lab::a2".into()];
+        engine.call(None, "settings.set", to_value(&s).unwrap()).await.unwrap();
+        assert_eq!(arrive("a2", None), (0, None), "muted");
+        engine.page_closed();
+        assert_eq!(arrive("a1", None), system, "the page is reloading");
+
+        // Escalated here after another device didn't react: the same rule.
+        page(true, true);
+        assert_eq!(arrive("a1", Some(false)), (0, None));
+        engine.inner.on_notify_alert(&rt, &format!("n{n}"));
+        assert!(platform.notified.lock().unwrap().is_empty());
+        page(false, false);
+        engine.inner.on_notify_alert(&rt, &format!("n{n}"));
+        assert_eq!(platform.notified.lock().unwrap().len(), 1);
     }
 
     /// A newer version of a presented document that the host merged into a notification this app

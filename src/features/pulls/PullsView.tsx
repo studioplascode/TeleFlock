@@ -1,19 +1,38 @@
 import { motion } from "motion/react";
 import { Archive, ArchiveRestore, ChevronDown, ChevronUp, ExternalLink, GitPullRequest, RefreshCw, Send, TriangleAlert } from "lucide-react";
-import { useCallback, useEffect, useMemo, useState } from "react";
-import { navigate, openLink, useCore, useHosts } from "@/core";
+import { type ReactNode, useCallback, useEffect, useMemo, useState } from "react";
+import { agentKey, navigate, openLink, useCore, useHosts } from "@/core";
 import { BottomSheet, Button, Chip, EmptyState, IconButton, PageHeader, Skeleton, StatusOrb, Tooltip, cn, fadeRise, formatAge, useIsMobile } from "@/design";
 import { Markdown } from "@/features/session/markdown/Markdown";
 import { MobileHeader } from "@/features/shell/MobileHeader";
 import { usePullSet } from "./api";
 import { MergeMenu } from "./MergeMenu";
-import { countWords, forgeWords, hostReviewsMergeRequests } from "./model";
-import { MergeOrder, TellAgent } from "./PlanPanel";
+import { endOf, finishOf, forgeWords, type HostSet, hostReviewsMergeRequests, landingWords, openWords, SET_TONE, SET_WORDS, setState, showsSent, waits } from "./model";
+import { EndedPulls, MergeOrder, TellAgent } from "./PlanPanel";
 import { PullDetail, type PullTab, VerdictBar } from "./PullDetail";
-import { SetRow, STATUS_WORDS, useAllSets } from "./SetRow";
+import { FinishedSet, SentReview } from "./SetOutcome";
+import { SetRow, useAllSets } from "./SetRow";
 import { useSetReview } from "./useSetReview";
 
-/** `#/pulls`: every set agents presented, on every host; hosts whose TeleFlock predates the feature say so. */
+/** The sets that wait for nobody (sent, merged or closed, put aside), folded until the user looks; hosts leave them out a day after. */
+function DealtWith({ sets, children }: { sets: readonly HostSet[]; children: (s: HostSet) => ReactNode }) {
+  const [open, setOpen] = useState(false);
+  if (!sets.length) return null;
+  return (
+    <section aria-label="Dealt with" className="flex flex-col gap-2.5">
+      <button type="button" aria-expanded={open} onClick={() => setOpen(!open)} className="focus-ring flex min-h-8 items-center gap-1.5 self-start rounded-xs px-1 text-xs font-bold text-mute hover:text-ink">
+        Dealt with · {sets.length}
+        <ChevronDown className={cn("size-3.5 transition-transform duration-200", open && "rotate-180")} />
+      </button>
+      {open && sets.map(children)}
+    </section>
+  );
+}
+
+/**
+ * `#/pulls`: the sets that wait for the user on every host, longest waiting first, and folded below
+ * them what is dealt with; hosts whose TeleFlock predates the feature say so.
+ */
 function SetsList() {
   const mobile = useIsMobile();
   const sets = useAllSets();
@@ -26,28 +45,35 @@ function SetsList() {
       .join(", "),
   );
   const gitlab = useCore((s) => s.profiles.some((p) => hostReviewsMergeRequests(s.hosts[p.id])));
-  const waiting = sets.filter((s) => s.status === "review").length;
+  const waiting = sets.filter(waits);
+  const dealt = sets.filter((s) => !waits(s));
   const name = (id: string) => (profiles.length > 1 ? profiles.find((p) => p.id === id)?.name : undefined);
+  const row = (s: HostSet) => (
+    <motion.div key={`${s.hostId}:${s.id}`} {...fadeRise}>
+      <SetRow s={s} hostName={name(s.hostId)} compact={mobile} />
+    </motion.div>
+  );
   const body = (
     <div className="flex flex-col gap-2.5">
-      {sets.map((s) => (
-        <motion.div key={`${s.hostId}:${s.id}`} {...fadeRise}>
-          <SetRow s={s} hostName={name(s.hostId)} compact={mobile} />
-        </motion.div>
-      ))}
-      {sets.length === 0 && (
+      {waiting.map(row)}
+      {waiting.length === 0 && (
         <div className="card-surface rounded-xl">
           <EmptyState
             icon={<GitPullRequest />}
-            title="No pull requests to review"
-            description={`When an agent opens pull requests${gitlab ? " (or GitLab merge requests)" : ""}, it presents them here (its present_pull_requests tool): their descriptions, changes, CI and conflicts, a merge order, and one message back to it.`}
+            title={dealt.length ? "Nothing waits for you" : "No pull requests to review"}
+            description={
+              dealt.length
+                ? "What you sent back to an agent, what is merged or closed and what you put aside stays below for a day."
+                : `When an agent opens pull requests${gitlab ? " (or GitLab merge requests)" : ""}, it presents them here (its present_pull_requests tool): their descriptions, changes, CI and conflicts, a merge order, and one message back to it.`
+            }
           />
         </div>
       )}
+      <DealtWith sets={dealt}>{row}</DealtWith>
       {older && <p className="px-1 text-2xs text-mute">{older}: update TeleFlock on the host (0.10.0) to review pull requests there.</p>}
     </div>
   );
-  const subtitle = waiting ? `${waiting} waiting for you` : "Nothing waiting";
+  const subtitle = waiting.length ? `${waiting.length} waiting for you` : "Nothing waiting";
   if (mobile)
     return (
       <div className="flex min-h-full flex-col">
@@ -61,7 +87,7 @@ function SetsList() {
         title="Pull requests"
         meta={
           <>
-            <StatusOrb status={waiting ? "needs-you" : "done"} size={7} label={null} />
+            <StatusOrb status={waiting.length ? "needs-you" : "done"} size={7} label={null} />
             {subtitle}
           </>
         }
@@ -107,12 +133,16 @@ function SetView({ hostId, setId, pr: picked }: { hostId: string; setId: string;
   const mobile = useIsMobile();
   const q = usePullSet(hostId, setId);
   const view = q.view;
-  const agentGone = useCore((s) => (view ? !s.hosts[hostId]?.state.agents.some((a) => a.id === view.set.agentId) : false));
+  const agent = view && agentKey(hostId, view.set.agentId);
+  const agentGone = useCore((s) => !!agent && !s.agents[agent]);
+  const landing = useCore((s) => landingWords(agent ? s.agents[agent] : undefined, s.hosts[hostId]?.state.info.hostdVersion));
   const heads = useMemo(() => new Map(view?.pulls.map((p) => [p.number, p.headOid]) ?? []), [view?.pulls]);
   const review = useSetReview(hostId, view?.set, heads, q.patch);
   const [tab, setTab] = useState<PullTab>("description");
-  const [tellOpen, setTellOpen] = useState(false);
-  const selected = picked ?? review.order[0];
+  /** The form is open: the phone's sheet; on desktop once more in place of what was sent. */
+  const [telling, setTelling] = useState(false);
+  // The first one left to merge; of a finished set, the first.
+  const selected = picked ?? review.order.find((n) => !view?.set.pulls.some((e) => e.number === n && endOf(view, e))) ?? review.order[0];
   useEffect(() => setTab("description"), [selected]);
   const select = useCallback((n: number) => navigate({ name: "pulls", hostId, setId, pr: n }, { replace: !mobile }), [hostId, setId, mobile]);
 
@@ -146,9 +176,13 @@ function SetView({ hostId, setId, pr: picked }: { hostId: string; setId: string;
   const w = forgeWords(set.forge);
   const pr = view.pulls.find((p) => p.number === selected);
   const openAgent = () => navigate({ name: "agent", hostId, agentId: set.agentId });
+  const finished = finishOf(view);
+  const state = setState({ status: set.status, finished });
+  const ended = set.pulls.filter((e) => endOf(view, e)).length;
+  const sent = !finished && showsSent(set) ? set.sent : undefined;
   const status = (
-    <Chip tone={set.status === "review" ? "needs-you" : set.status === "sent" ? "done" : "neutral"}>
-      {STATUS_WORDS[set.status]}
+    <Chip tone={SET_TONE[state]}>
+      {SET_WORDS[state]}
       {set.version > 1 ? ` · v${set.version}` : ""}
     </Chip>
   );
@@ -167,9 +201,34 @@ function SetView({ hostId, setId, pr: picked }: { hostId: string; setId: string;
       )}
     </>
   );
-  const tell = <TellAgent hostId={hostId} view={view} review={review} agentName={set.agentName} agentGone={agentGone} onSent={() => setTellOpen(false)} />;
+  const tell = (
+    <TellAgent
+      hostId={hostId}
+      view={view}
+      review={review}
+      agentName={set.agentName}
+      agentGone={agentGone}
+      landing={landing}
+      onSent={(next) => {
+        q.patch(next);
+        setTelling(false);
+      }}
+      onCancel={sent && !mobile ? () => setTelling(false) : undefined}
+    />
+  );
+  const outcome = finished ? (
+    <FinishedSet hostId={hostId} set={set} finished={finished} />
+  ) : sent ? (
+    <SentReview set={set} sent={sent} agentGone={agentGone} onAgent={openAgent} onAgain={() => setTelling(true)} />
+  ) : undefined;
+  const endedPulls = ended > 0 && (
+    <section className="flex flex-col gap-1.5">
+      {!finished && <span className={cn("kicker", !mobile && "px-1")}>No longer open</span>}
+      <EndedPulls view={view} selected={selected} mobile={mobile} onSelect={select} />
+    </section>
+  );
   const putAside =
-    set.status === "dismissed" ? (
+    finished ? null : set.status === "dismissed" ? (
       <Button size="sm" variant="ghost" icon={<ArchiveRestore />} onClick={() => review.setStatus("review")}>
         Bring back
       </Button>
@@ -188,13 +247,8 @@ function SetView({ hostId, setId, pr: picked }: { hostId: string; setId: string;
         <div className="flex h-full flex-col">
           <MobileHeader
             back
-            title={<span className="truncate">{pr.title}</span>}
-            subtitle={
-              <span className="font-mono">
-                {w.sigil}
-                {pr.number} · {set.repo}
-              </span>
-            }
+            title={`${w.sigil}${pr.number}`}
+            subtitle={pr.title}
             actions={
               <IconButton label={`Open on ${w.site}`} size="sm" onClick={() => openLink(pr.url)}>
                 <ExternalLink />
@@ -204,10 +258,18 @@ function SetView({ hostId, setId, pr: picked }: { hostId: string; setId: string;
           <div className="min-h-0 flex-1 px-3">
             <PullDetail hostId={hostId} setId={setId} pr={pr} repo={view.repo} forge={set.forge} review={review} tab={tab} onTab={setTab} mobile onChanged={() => q.reload(true)} />
           </div>
-          <div className="glass flex shrink-0 flex-col gap-2 border-t border-line px-3 pt-2 pb-3">
-            <VerdictBar pr={pr} review={review} forge={set.forge} compact />
-            <MergeMenu hostId={hostId} setId={setId} pr={pr} repo={view.repo} forge={set.forge} className="w-full" onDone={() => q.reload(true)} />
-          </div>
+          {(pr.state === "OPEN" || finished) && (
+            <div className="glass flex shrink-0 flex-col gap-2 border-t border-line px-3 pt-2 pb-3">
+              {finished ? (
+                outcome
+              ) : (
+                <>
+                  <VerdictBar key={pr.number} pr={pr} review={review} forge={set.forge} compact />
+                  <MergeMenu hostId={hostId} setId={setId} pr={pr} repo={view.repo} forge={set.forge} mobile onDone={() => q.reload(true)} />
+                </>
+              )}
+            </div>
+          )}
         </div>
       );
     return (
@@ -226,22 +288,27 @@ function SetView({ hostId, setId, pr: picked }: { hostId: string; setId: string;
           <div className="flex items-center gap-2">
             {status}
             <span className="flex-1" />
-            <Button size="sm" variant="ghost" onClick={openAgent}>
-              Open {set.agentName}
-            </Button>
+            {!agentGone && !sent && (
+              <Button size="sm" variant="ghost" className="min-w-0" onClick={openAgent}>
+                <span className="truncate">Open {set.agentName}</span>
+              </Button>
+            )}
             {putAside}
           </div>
           {set.note && <AgentNote note={set.note} agentName={set.agentName} />}
           {notes}
-          <span className="kicker">Merge order</span>
+          {!finished && <span className="kicker">Merge order</span>}
           <MergeOrder view={view} review={review} mobile onSelect={select} />
+          {endedPulls}
         </div>
-        <div className="shrink-0 px-3 pt-1.5 pb-2">
-          <Button variant="primary" icon={<Send />} className="w-full" onClick={() => setTellOpen(true)}>
-            Tell {set.agentName}…
-          </Button>
+        <div className="shrink-0 border-t border-line px-3 pt-2.5 pb-2">
+          {outcome ?? (
+            <Button variant="primary" icon={<Send />} className="w-full" onClick={() => setTelling(true)}>
+              <span className="truncate">Tell {set.agentName}…</span>
+            </Button>
+          )}
         </div>
-        <BottomSheet open={tellOpen} onOpenChange={setTellOpen} title={`Tell ${set.agentName}`} description={`One message: the approved ${w.noun}s in this order, the changes you asked for, and how to go about it.`} autoFocus={false}>
+        <BottomSheet open={telling && !finished} onOpenChange={setTelling} title={`Tell ${set.agentName}`} description={`One message: the approved ${w.noun}s in this order, the changes you asked for, and how to go about it.`} autoFocus={false}>
           {tell}
         </BottomSheet>
       </div>
@@ -261,13 +328,19 @@ function SetView({ hostId, setId, pr: picked }: { hostId: string; setId: string;
           </h1>
           <div className="flex min-w-0 items-center gap-2.5 text-2xs text-mute">
             {status}
-            <button type="button" className="focus-ring truncate rounded-xs font-semibold text-ink-2 hover:underline" onClick={openAgent}>
-              {set.agentName}
-            </button>
+            {agentGone ? (
+              <span className="truncate font-semibold text-ink-2" title={`${set.agentName} is no longer on the board`}>
+                {set.agentName}
+              </span>
+            ) : (
+              <button type="button" className="focus-ring truncate rounded-xs font-semibold text-ink-2 hover:underline" onClick={openAgent}>
+                {set.agentName}
+              </button>
+            )}
             <span className="text-line-3">·</span>
             <span className="truncate font-mono">{set.repo}</span>
             <span className="text-line-3">·</span>
-            <span>{countWords(w, set.pulls.length)}</span>
+            <span className="shrink-0">{openWords(w, set.pulls.length, ended)}</span>
           </div>
         </div>
         <Tooltip content={`Ask ${w.site} again`}>
@@ -281,14 +354,23 @@ function SetView({ hostId, setId, pr: picked }: { hostId: string; setId: string;
         <aside className="tile flex w-[360px] shrink-0 flex-col gap-3 overflow-y-auto overscroll-contain p-3" aria-label="Merge plan">
           {set.note && <AgentNote note={set.note} agentName={set.agentName} />}
           {notes}
-          <div className="flex items-center gap-2 px-1">
-            <span className="kicker">Merge order</span>
-            <span className="text-2xs text-mute-2">drag to reorder</span>
-          </div>
+          {!finished && (
+            <div className="flex items-center gap-2 px-1">
+              <span className="kicker">Merge order</span>
+              {set.pulls.length - ended > 1 && <span className="text-2xs text-mute-2">drag to reorder</span>}
+            </div>
+          )}
           <MergeOrder view={view} review={review} selected={selected} mobile={false} onSelect={select} />
+          {endedPulls}
           <div className="mt-1 flex flex-col gap-2 border-t border-line pt-3">
-            <span className="kicker px-1">Tell {set.agentName}</span>
-            {tell}
+            {outcome && !(sent && telling) ? (
+              outcome
+            ) : (
+              <>
+                <span className="kicker px-1">Tell {set.agentName}</span>
+                {tell}
+              </>
+            )}
           </div>
         </aside>
         <main className="tile min-h-0 min-w-0 flex-1 p-4">

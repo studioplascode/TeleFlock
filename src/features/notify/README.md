@@ -39,6 +39,16 @@ each host. Turning "Alert the device I'm using" off therefore needs no UI work h
 | `false` | the host routed it to another device in use | listed in the bell and inbox (the store does that), **no** toast, haptic or chime; open toasts of that agent stay |
 | `true` (same id again) | the host escalated it to this device | toast, haptic and chime now; it replaces that agent's open toast like any newer notification |
 
+**While TeleFlock is in front** (apps ≥ 0.10.1) the system gets no notification: the toast in the
+window is the alert, and the event says so with `inApp: true`. In front means the page's last
+`app.presence` said shown and focused, the shell doesn't contradict it (`Platform::in_front`: the
+foreground window on Windows, the app on screen on Android) and the screen isn't locked
+(`Engine::in_front`). Any doubt posts the system notification as before. Only what would have
+reached the system carries `inApp`: a kind switched off, a muted agent or `alert: false` doesn't.
+The chime then is TeleFlock's own (`chimes` in `chime.ts`: Sound on, outside quiet hours); on a phone
+there is only the haptic, since a chime would ignore the silent switch. Settings' Test button always
+posts to the system.
+
 ## Presented documents (`presented`, apps and hosts ≥ 0.9.1)
 
 When an agent, or one of its subagents, presents a document live (the bridge's `present` tool, a new

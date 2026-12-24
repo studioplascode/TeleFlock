@@ -43,8 +43,10 @@ export function RepliesSetting(): JSX.Element | null;        // host.repliesSet 
 ## Behaviour
 
 - Reuses the ask surfaces: a sure reply ask is an ordinary needs-you ask (`QuickAnswer`, Inbox, HUD,
-  Wall, notification buttons and inline reply); `QuickAnswer replies` draws an unsure one on its
-  Review card (desktop; the phone's compact Review row leaves it to the session's strip).
+  Wall); `QuickAnswer replies` draws an unsure one on its Review card (desktop; the phone's compact
+  Review row leaves it to the session's strip).
+- Quiet: it never notifies (hosts ≥ 0.10.1). The turn sends the "finished" notification every turn
+  sends, and the question waits in Needs you.
 - Dismiss: where a sure one waits, `QuickAnswer` offers "Dismiss (back to Review)" in Skip's place
   (`inbox/AnswerParts.tsx` `DismissButton`; the phone's Flock card, board cards, Inbox, HUD,
   Dispatch) and the strip pins its own Dismiss (`dismissReply`): `agent.answer` cancel, the host

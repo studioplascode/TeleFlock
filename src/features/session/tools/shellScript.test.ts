@@ -5,6 +5,7 @@ import {
   effectTip,
   footerText,
   gutterMark,
+  hardRows,
   liveElapsed,
   rowStateLabel,
   rowText,
@@ -160,5 +161,11 @@ describe("output tail", () => {
     expect(wrappedRows(18.4 * 10 + 8, 8, 18.4)).toBe(10);
     expect(wrappedRows(8, 8, 18.4)).toBe(0);
     expect(wrappedRows(100, 0, 0)).toBe(0);
+  });
+  test("the lines an output has before it is measured: a line end at its very end is no line of its own", () => {
+    expect(hardRows("one")).toBe(1);
+    expect(hardRows("one\ntwo\n")).toBe(2);
+    expect(hardRows("one\n\n")).toBe(2);
+    expect(hardRows(Array.from({ length: 300 }, (_, i) => `line ${i}\n`).join(""))).toBe(300);
   });
 });

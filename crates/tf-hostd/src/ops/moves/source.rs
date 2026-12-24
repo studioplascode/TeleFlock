@@ -342,6 +342,7 @@ async fn close(ctx: &Ctx, s: &Subject, mark: ParkedMove, entry: &Entry) -> Resul
         undo_archive(ctx);
         return Err(ApiError::new("not_found", format!("omp has not saved {}'s session yet", s.name)));
     };
+    rec.follows = crate::restart::follow::follows_of(ctx, &a);
     rec.moved = Some(mark);
     ctx.state.park(rec);
     let closed = parked::close_agent(ctx, &a, None).await;

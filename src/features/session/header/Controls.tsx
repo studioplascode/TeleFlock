@@ -27,6 +27,7 @@ import {
   Target,
   Timer,
   Trash2,
+  Undo2,
   X,
   Zap,
 } from "lucide-react";
@@ -85,6 +86,7 @@ import { useModels, useSessionRoles } from "./useModels";
 import { openFind } from "../find/store";
 import { openBoard } from "../irc/boardUi";
 import { useHasAgentChat } from "../irc/store";
+import { lastMessageOffer, undoLastMessage } from "../takeback/actions";
 
 const chipBase =
   "pressable focus-ring inline-flex h-8 shrink-0 items-center gap-1.5 rounded-full px-3 text-[11.5px] font-bold whitespace-nowrap shadow-[inset_0_0_0_1px_var(--color-line-2)] disabled:opacity-45 max-md:gap-1 max-md:px-2";
@@ -601,6 +603,8 @@ export function ActionsMenu({ agentKey, trigger }: { agentKey: string; trigger?:
   groups.push({
     label: "Session",
     items: [
+      // first: it is for a slip of a moment ago
+      ...(lastMessageOffer(agent) ? [{ key: "undoMessage", icon: <Undo2 />, def: ACTIONS.undoMessage, run: () => void undoLastMessage(agentKey) }] : []),
       { key: "compact", icon: <Layers />, def: ACTIONS.compact, disabled: !caps?.compact, run: () => open("compact") },
       { key: "handoff", icon: <Send />, def: ACTIONS.handoff, disabled: !caps?.handoff, run: () => open("handoff") },
       {

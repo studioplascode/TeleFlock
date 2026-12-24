@@ -1,6 +1,7 @@
 import type { HostEntry } from "@/core";
-import type { CheckBucket, Forge, MergeMethod, PullApprovals, PullCheck, PullEdge, PullEntry, PullInstructions, PullOverlap, PullRepo, PullRequest, PullSet, PullSetSummary } from "@/core/gen";
+import type { Agent, CheckBucket, Forge, MergeMethod, PullApprovals, PullCheck, PullEdge, PullEntry, PullInstructions, PullOverlap, PullRepo, PullRequest, PullSet, PullSetFinished, PullSetStatus, PullSetSummary, PullSetView } from "@/core/gen";
 import type { Status } from "@/design";
+import { versionBelow } from "@/features/hosts/version";
 
 /*
  * Pull request review, the pure parts (architecture §6.29): the sets every host shows, what one
@@ -42,24 +43,66 @@ export interface HostSet extends PullSetSummary {
   hostId: string;
 }
 
+/** Where a set stands: whose turn it is, or that it is over (every pull request merged; closed when none was). */
+export type SetState = PullSetStatus | "merged" | "closed";
+
+export function setState(s: Pick<PullSetSummary, "status" | "finished">): SetState {
+  if (s.finished) return s.finished.merged > 0 ? "merged" : "closed";
+  return s.status;
+}
+
+export const SET_WORDS: Record<SetState, string> = { review: "Waiting for you", sent: "Sent to the agent", dismissed: "Put aside", merged: "Merged", closed: "Closed" };
+export const SET_TONE: Record<SetState, Status | "neutral"> = { review: "needs-you", sent: "done", dismissed: "neutral", merged: "done", closed: "neutral" };
+
+/** The set waits for the user's review: what the badge, the Inbox and the lists count. */
+export const waits = (s: Pick<PullSetSummary, "status" | "finished">): boolean => setState(s) === "review";
+
 /**
  * Every host's sets (`HostInfo.pulls`, hosts ≥ 0.10.0), in the hosts' order: the user's turn first,
- * oldest first (the longest waiting at the top, as the Inbox orders questions), then the rest,
- * newest first.
+ * oldest first (the longest waiting at the top, as the Inbox orders questions), then those dealt
+ * with (sent, merged or closed, put aside), newest first.
  */
 export function collectSets(hosts: Readonly<Record<string, Pick<HostEntry, "state"> | undefined>>, order: readonly string[]): HostSet[] {
   const all = order.flatMap((hostId) => (hosts[hostId]?.state.info.pulls?.sets ?? []).map((s) => ({ ...s, hostId })));
-  const waiting = all.filter((s) => s.status === "review").sort((a, b) => a.updatedAt - b.updatedAt);
-  const rest = all.filter((s) => s.status !== "review").sort((a, b) => b.updatedAt - a.updatedAt);
+  const waiting = all.filter(waits).sort((a, b) => a.updatedAt - b.updatedAt);
+  const rest = all.filter((s) => !waits(s)).sort((a, b) => b.updatedAt - a.updatedAt);
   return [...waiting, ...rest];
 }
 
-/** Same sets (ids, statuses, versions, reviews): `useCore` re-renders on a change only. */
+/** Same sets (ids, agents, statuses, versions, reviews): `useCore` re-renders on a change only. */
 export function sameSets(a: readonly HostSet[], b: readonly HostSet[]): boolean {
   return a.length === b.length && a.every((s, i) => {
     const t = b[i];
-    return !!t && s.hostId === t.hostId && s.id === t.id && s.status === t.status && s.version === t.version && s.reviewed === t.reviewed && s.updatedAt === t.updatedAt && s.title === t.title;
+    return (
+      !!t &&
+      s.hostId === t.hostId &&
+      s.id === t.id &&
+      s.agentId === t.agentId &&
+      s.agentName === t.agentName &&
+      s.sessionId === t.sessionId &&
+      setState(s) === setState(t) &&
+      s.version === t.version &&
+      s.reviewed === t.reviewed &&
+      s.ended === t.ended &&
+      s.updatedAt === t.updatedAt &&
+      s.title === t.title
+    );
   });
+}
+
+/** The set to review next: the longest waiting one other than `id` of `hostId`. */
+export function nextWaiting(sets: readonly HostSet[], hostId: string, id: string): HostSet | undefined {
+  return sets.find((s) => waits(s) && !(s.hostId === hostId && s.id === id));
+}
+
+/** `5 pull requests`, `3 of 5 pull requests open` once some are merged or closed. */
+export function openWords(w: ForgeWords, total: number, ended: number): string {
+  return ended > 0 && ended < total ? `${total - ended} of ${countWords(w, total)} open` : countWords(w, total);
+}
+
+/** `2 merged, 1 closed`. */
+export function endedWords(merged: number, closed: number): string {
+  return [merged > 0 && `${merged} merged`, closed > 0 && `${closed} closed`].filter(Boolean).join(", ");
 }
 
 /** Whether a host reviews pull requests (its daemon publishes `HostInfo.pulls`). */
@@ -230,11 +273,52 @@ export function reviewMoved(entry: Pick<PullEntry, "reviewedHead">, pr: Pick<Pul
   return !!entry.reviewedHead && !!pr?.headOid && entry.reviewedHead !== pr.headOid;
 }
 
-/** Approved / changes requested / not reviewed, for the plan's summary line. */
-export function verdictCounts(set: Pick<PullSet, "pulls">): { approved: number; changes: number; open: number } {
-  const approved = set.pulls.filter((e) => e.verdict === "approved").length;
-  const changes = set.pulls.filter((e) => e.verdict === "changes").length;
-  return { approved, changes, open: set.pulls.length - approved - changes };
+/**
+ * How a pull request of the set ended, if it did: as read now, else as the host last knew it. It is
+ * out of the merge order and of what is to review then.
+ */
+export function endOf(view: Pick<PullSetView, "pulls">, e: Pick<PullEntry, "number" | "state">): "merged" | "closed" | undefined {
+  const state = view.pulls.find((p) => p.number === e.number)?.state ?? e.state;
+  return state === "MERGED" ? "merged" : state === "CLOSED" ? "closed" : undefined;
+}
+
+/**
+ * The set is over: every pull request of it is merged or closed. The host says so (≥ 0.10.1); of an
+ * older host's set its pull requests do, once they are read.
+ */
+export function finishOf(view: Pick<PullSetView, "set" | "pulls">): PullSetFinished | undefined {
+  if (view.set.finished) return view.set.finished;
+  const ends = view.set.pulls.map((e) => endOf(view, e));
+  if (!ends.length || ends.some((e) => !e)) return undefined;
+  return { at: Math.max(0, ...view.pulls.map((p) => p.mergedAt ?? p.closedAt ?? 0)), merged: ends.filter((e) => e === "merged").length };
+}
+
+/** Approved / changes requested / not reviewed of the set's open pull requests, for the plan's summary line. */
+export function verdictCounts(view: Pick<PullSetView, "set" | "pulls">): { approved: number; changes: number; open: number } {
+  const entries = view.set.pulls.filter((e) => !endOf(view, e));
+  const approved = entries.filter((e) => e.verdict === "approved").length;
+  const changes = entries.filter((e) => e.verdict === "changes").length;
+  return { approved, changes, open: entries.length - approved - changes };
+}
+
+/**
+ * The set's page shows what was sent in place of the form: the agent has the user's review as it
+ * stands. A new version makes the set the user's turn again; a verdict, note or order changed since
+ * moves `updatedAt` past the send.
+ */
+export function showsSent(set: Pick<PullSet, "status" | "sent" | "updatedAt">): boolean {
+  return set.status === "sent" && !!set.sent && set.updatedAt <= set.sent.at;
+}
+
+/** Hosts before this one hand a review over when the agent's turn ends (0.10.0), later ones to the turn that runs. */
+const STEERS_FROM = "0.10.1";
+
+/** What becomes of a review sent to the agent now: the toast's and the send button's words. */
+export function landingWords(agent: Agent | undefined, hostdVersion: string | undefined): string {
+  if (agent?.parked) return "It resumes with it.";
+  const working = agent?.column === "running" || agent?.live.streaming === true || agent?.live.tool != null;
+  if (!working) return "It starts a turn with it.";
+  return versionBelow(hostdVersion, STEERS_FROM) ? "Queued: it reads it when this turn ends." : "It lands in the current turn.";
 }
 
 /** What "Tell the agent" starts with: merge in order, fix conflicts, wait for CI, the repository's default method. */
@@ -254,9 +338,28 @@ export function checksByStage(checks: readonly PullCheck[]): { stage: string; ch
   return stages.map((s) => ({ stage: s.stage, checks: sortChecks(s.checks) }));
 }
 
-/** A description as GitHub shows it: HTML comments (a template's hints) hidden, Windows line ends gone. */
+/** A description's HTML that only places what it holds: comments, a line break, a paragraph's end, wrappers. Code comes first, and stays. */
+const LAYOUT_HTML = /(`+|~{3,})[\s\S]*?\1|<!--[\s\S]*?-->|(<br\s*\/?>)|(<\/(?:p|div|center|figure)\s*>)|<\/?(?:p|div|center|figure|picture|source)(?:\s[^<>]*)?>/gi;
+/** A picture in an HTML link, after code. */
+const LINKED_PICTURE = /(`+|~{3,})[\s\S]*?\1|<a\s[^<>]*?\bhref\s*=\s*["']?([^"'<>\s]+)["']?[^<>]*>\s*(<img\s[^<>]*>)\s*<\/a>/gi;
+
+/**
+ * A description as GitHub shows it: HTML comments (a template's hints) hidden, Windows line ends
+ * gone; `<p align="center">`, `<picture>` and the like leave what they hold (an `<img>` is the
+ * Markdown renderer's own), `<br>` breaks the line, a picture in a link is a linked picture.
+ */
 export function bodyText(body: string): string {
-  return body.replace(/\r\n?/g, "\n").replace(/<!--[\s\S]*?-->/g, "").trim();
+  return body
+    .replace(/\r\n?/g, "\n")
+    .replace(LAYOUT_HTML, (all: string, code: string | undefined, br: string | undefined, end: string | undefined, at: number, text: string) => {
+      if (code) return all;
+      if (!br && !end) return "";
+      // A table's row is one line: there a break is a blank.
+      if (/^\s*\|/.test(text.slice(text.lastIndexOf("\n", at) + 1, at))) return " ";
+      return br ? "\\\n" : "\n\n";
+    })
+    .replace(LINKED_PICTURE, (all: string, code: string | undefined, href: string, img: string) => (code ? all : `[${img}](${href})`))
+    .trim();
 }
 
 /** The set's numbers moved: `from` to `to` (a drag, or the phone's up / down). */
@@ -268,8 +371,34 @@ export function moveInOrder(order: readonly number[], from: number, to: number):
   return next;
 }
 
-/** The transcript row's set: by its call id, else the newest of the agent's sets naming the same pull requests. */
-export function setOfCall(sets: readonly HostSet[], hostId: string, agentId: string, callId: string, pulls: readonly number[]): HostSet | undefined {
-  const mine = sets.filter((s) => s.hostId === hostId && s.agentId === agentId);
-  return mine.find((s) => s.callId === callId) ?? mine.filter((s) => pulls.length > 0 && pulls.every((n) => s.numbers.includes(n))).sort((a, b) => b.updatedAt - a.updatedAt)[0];
+/**
+ * The set's whole order once its open pull requests are ordered `open`: merged and closed ones keep
+ * their places (the host takes an order of them all).
+ */
+export function withOpen(order: readonly number[], open: readonly number[]): number[] {
+  const next = [...open];
+  return order.map((n) => (open.includes(n) ? (next.shift() as number) : n));
+}
+
+/** A `present_pull_requests` call in an agent's transcript. */
+export interface PresentCall {
+  hostId: string;
+  agentId: string;
+  /** The omp session the transcript is of. */
+  sessionId?: string;
+  callId: string;
+  /** The pull requests it named. */
+  pulls: readonly number[];
+}
+
+/**
+ * The transcript row's set: by its call id, else the newest of its session's (its agent's) sets
+ * naming the same pull requests. A set under another agent is the call's only when both the call id
+ * and the pull requests say so: hosts before 0.10.1 kept the card the set was presented from.
+ */
+export function setOfCall(sets: readonly HostSet[], call: PresentCall): HostSet | undefined {
+  const here = sets.filter((s) => s.hostId === call.hostId);
+  const names = (s: HostSet) => call.pulls.length > 0 && call.pulls.every((n) => s.numbers.includes(n));
+  const mine = here.filter((s) => s.agentId === call.agentId || (!!call.sessionId && s.sessionId === call.sessionId));
+  return mine.find((s) => s.callId === call.callId) ?? mine.filter(names).sort((a, b) => b.updatedAt - a.updatedAt)[0] ?? here.find((s) => s.callId === call.callId && names(s));
 }

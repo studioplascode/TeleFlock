@@ -7,7 +7,8 @@ import type { TpsSplit } from "./TpsSplit";
  */
 export type Liveness = { 
 /**
- * Last structured event (collab) or terminal activity (non-omp) for this agent.
+ * Last structured event (collab), event of the provider request in flight
+ * ([`RequestTrace::last_frame_at`]) or terminal activity (non-omp) for this agent.
  */
 lastEventAt?: number, 
 /**

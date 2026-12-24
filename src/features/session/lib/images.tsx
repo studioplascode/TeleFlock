@@ -1,7 +1,7 @@
 import { ImageIcon } from "lucide-react";
 import { useContext, useEffect, useMemo, useState } from "react";
 import { CoreError, core } from "@/core";
-import type { ImageParams, ImageRef } from "@/core/gen";
+import type { ImageBlob, ImageRef } from "@/core/gen";
 import { cn, Shimmer } from "@/design";
 import { SessionCtx } from "../context";
 
@@ -12,13 +12,13 @@ export type ImageSource =
   | { state: "loading" }
   | { state: "unavailable" };
 
-/** Fetched images as data URLs by `${hostId}:${blob or original}`, most recently used last, bounded by size. */
+/** Fetched images as data URLs by `${hostId}:${blob or original}` (a session's; others' keys start with their own word), most recently used last, bounded by size. */
 const CACHE_CHARS = 96 * 1024 * 1024;
 const cache = new Map<string, string>();
 let cacheChars = 0;
 const inflight = new Map<string, Promise<string>>();
 
-function cached(key: string): string | undefined {
+export function cachedImage(key: string): string | undefined {
   const hit = cache.get(key);
   if (hit !== undefined) {
     cache.delete(key);
@@ -37,12 +37,11 @@ function remember(key: string, src: string): void {
   }
 }
 
-function fetchImage(hostId: string, key: string, params: ImageParams, mime: string): Promise<string> {
+/** The image `load` asks a host for, as a data URL, cached under `key`; everyone asking for it at once shares one call. `mime`: when the host doesn't say. */
+export function loadImage(key: string, load: () => Promise<ImageBlob>, mime: string): Promise<string> {
   let p = inflight.get(key);
   if (!p) {
-    p = core
-      .host(hostId)
-      .call("session.image", params)
+    p = load()
       .then((r) => {
         const src = `data:${r.mime ?? mime};base64,${r.data}`;
         remember(key, src);
@@ -72,10 +71,10 @@ export function useImageSources(images: readonly ImageRef[]): ImageSource[] {
       const blob = img.blob;
       if (img.data || img.url || !blob) continue;
       const key = `${hostId}:${blob}`;
-      const hit = cached(key);
+      const hit = cachedImage(key);
       const done = (src: string) => alive && setFetched((m) => (m.get(blob) === src ? m : new Map(m).set(blob, src)));
       if (hit !== undefined) done(hit);
-      else fetchImage(hostId, key, { blob }, img.mime).then(done, () => alive && setFailed((s) => new Set(s).add(blob)));
+      else loadImage(key, () => core.host(hostId).call("session.image", { blob }), img.mime).then(done, () => alive && setFailed((s) => new Set(s).add(blob)));
     }
     return () => {
       alive = false;
@@ -115,9 +114,9 @@ export function useOriginal(img: ImageRef | undefined): string | undefined {
   const [loaded, setLoaded] = useState<{ key: string; src: string }>();
 
   useEffect(() => {
-    if (!hostId || !original || !key || missingOriginals.has(key) || cached(key) !== undefined) return;
+    if (!hostId || !original || !key || missingOriginals.has(key) || cachedImage(key) !== undefined) return;
     let alive = true;
-    fetchImage(hostId, key, { original, agentId }, mime).then(
+    loadImage(key, () => core.host(hostId).call("session.image", { original, agentId }), mime).then(
       (src) => alive && setLoaded({ key, src }),
       (e: unknown) => e instanceof CoreError && !e.retryable && missingOriginals.add(key),
     );

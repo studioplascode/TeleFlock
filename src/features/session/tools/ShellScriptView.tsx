@@ -15,6 +15,7 @@ import {
   flat,
   footerText,
   gutterMark,
+  hardRows,
   liveElapsed,
   OUTPUT_TAIL_ROWS,
   rowStateLabel,
@@ -263,10 +264,12 @@ function ScriptOutput({ text, live, findRow }: { text: string; live: boolean; fi
 /**
  * The output clipped to its last OUTPUT_TAIL_ROWS lines as they wrap at the card's width: the whole
  * text stays in the pane (Find counts it), scrolled to its end, and the marker counts what is above.
+ * Never taller, not even in the layout it is measured in: a call finishing with hundreds of lines
+ * made its card that tall for a moment, and the transcript following it scrolled past its own end.
  */
 function OutputTail({ text, onExpand }: { text: string; onExpand: () => void }) {
   const ref = useRef<HTMLPreElement>(null);
-  const [rows, setRows] = useState(0);
+  const [rows, setRows] = useState(() => hardRows(text));
   useLayoutEffect(() => {
     const el = ref.current;
     if (!el) return;
@@ -302,8 +305,9 @@ function OutputTail({ text, onExpand }: { text: string; onExpand: () => void }) 
           clipped ? "pt-0" : "pt-2",
         )}
         // exactly the last rows: no padding above them, where the row before would peek in; a row is a line
-        // (text zoom grows lh in Blink, Android's WebView, and em in WebKitGTK's text-only zoom: the larger)
-        style={clipped ? { maxHeight: `calc(max(${OUTPUT_TAIL_ROWS * 1.6}em, ${OUTPUT_TAIL_ROWS}lh) + 0.5rem)` } : undefined}
+        // (text zoom grows lh in Blink, Android's WebView, and em in WebKitGTK's text-only zoom: the larger).
+        // Unclipped, with its padding above, the cap is never reached.
+        style={{ maxHeight: `calc(max(${OUTPUT_TAIL_ROWS * 1.6}em, ${OUTPUT_TAIL_ROWS}lh) + ${clipped ? 0.5 : 1}rem)` }}
       >
         {parseAnsi(text).map((s, i) => {
           const style = ansiCss(s.style);

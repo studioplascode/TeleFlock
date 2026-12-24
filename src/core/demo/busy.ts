@@ -8,6 +8,15 @@ import { bash, edit, grep, read, say, type Step, type SubagentSpec, think } from
  * lab (scripts/lab/scroll) measures how still the view stays under this load.
  */
 
+/**
+ * The `?output=N` page knob: every test run of the busy turn prints N lines (at most 2000) and is one omp
+ * traced, whose card shows the script and only the output's last lines; 0: a dozen, as usual.
+ */
+function outputKnob(): number {
+  const v = typeof location === "undefined" ? null : new URLSearchParams(location.search).get("output");
+  return v === null ? 0 : Math.max(0, Math.min(2000, Math.floor(Number(v)) || 0));
+}
+
 /** How long the subagents work. */
 const BUSY_MS = 15 * 60_000;
 /** The first task call started this long before the demo opened: estimates are in, timers run in minutes. */
@@ -62,8 +71,25 @@ function busySub(i: number, ms: number, ircFrom: number): SubagentSpec {
   };
 }
 
+/**
+ * A test run of `lines` output lines; `traced` by omp's shell engine (`BashView.script`), it prints them all
+ * at once right before it ends, so its card meets the whole output in one go.
+ */
+function testRun(r: number, lines: number, traced: boolean): Step {
+  const command = "go test ./internal/... -run Pool -count=1";
+  const printed = Array.from({ length: lines }, (_, k) => (k % 4 === 3 ? `--- PASS: TestPool/case_${r}_${k} (0.${(k * 37) % 90}s)` : `=== RUN   TestPool/case_${r}_${k}`));
+  const step = bash(command, printed, 3_600);
+  if (traced && step.t === "tool" && step.spec.view?.type === "bash") {
+    const row = { depth: 0, segments: [{ text: "go", style: "cmd" }, { text: command.slice(2), style: "arg" }] };
+    step.spec.view.script = { rows: [{ ...row, state: "ok", meta: "3.60s" }], traced: true };
+    const running = { rows: [{ ...row, state: "running" as const, active: true }], traced: true, running: true, executing: true };
+    step.spec.frames = [{ at: 0, script: running, printed: 0 }, { at: 3_500, script: running, printed: lines }];
+  }
+  return step;
+}
+
 /** One round of the coordinator's own work while the subagents run: text, reads, a test run, an edit. */
-function round(r: number): Step[] {
+function round(r: number, output: number): Step[] {
   const f = FILES[r % FILES.length] as string;
   return [
     say(
@@ -72,11 +98,7 @@ function round(r: number): Step[] {
         (r % 3 === 0 ? "\n\n- `/v1/search` drops from 3 opens per request to none\n- `/v1/tenants` keeps its read-only transaction\n- billing stays on its own connection" : "Next I wire the remaining handlers and re-run the race tests."),
     ),
     read(f, 80 + r),
-    bash(
-      `go test ./internal/... -run Pool -count=1`,
-      Array.from({ length: 8 + (r % 5) }, (_, k) => (k % 4 === 3 ? `--- PASS: TestPool/case_${r}_${k} (0.${(k * 37) % 90}s)` : `=== RUN   TestPool/case_${r}_${k}`)),
-      3_600,
-    ),
+    testRun(r, output || 8 + (r % 5), output > 0),
     grep("db\\.Open|QueryRow", [{ path: f, line: 20 + r, text: "conn, err := pool.Acquire(ctx)" }]),
     edit({ path: f, added: 6 + (r % 9), removed: 3 + (r % 4), status: "modified" }, "Acquire from the shared pool"),
     think(`Round ${r + 1} done; the next handler is ${FILES[(r + 1) % FILES.length]}.`, 1_800),
@@ -100,8 +122,9 @@ export function busyTurn(n: number): Step[] {
       },
     },
   ];
+  const output = outputKnob();
   for (let r = 0; r < 60; r++) {
-    steps.push(...round(r));
+    steps.push(...round(r, output));
     if (r === 2) {
       // A second, smaller task while the first runs: for a while it is the transcript's last row.
       steps.push({

@@ -492,6 +492,14 @@ impl Notifier {
         }
     }
 
+    /// The notifications of agent `agent_id` since `since` are about work that was taken back (`by`,
+    /// `crate::ops::undo`): read everywhere.
+    pub fn read_since(&self, session: &str, agent_id: &str, since: Millis, by: &str) {
+        let about = |e: &Entry| e.session == session && e.n.agent_id == agent_id && e.n.at >= since && e.read_by.is_none();
+        let ids = lock(&self.inner.ledger).entries.values().filter(|e| about(e)).map(|e| e.n.id.clone()).collect();
+        self.read_everywhere(session, ids, by);
+    }
+
     // ───────────────────────────── push ─────────────────────────────
 
     /// Pushes entry `id` to every enabled channel whose `when` gives a reason (and takes its kind)

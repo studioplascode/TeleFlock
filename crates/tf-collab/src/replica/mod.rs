@@ -33,6 +33,7 @@
 
 mod access;
 mod ask_context;
+pub mod branch;
 mod failure;
 mod irc;
 mod live_rows;
@@ -58,13 +59,14 @@ use tf_proto::{
 
 use crate::frame::{AgentSnapshot, HostFrame, SessionHeader, SessionState, UiRequestFrame};
 use crate::guest::{EndReason, GuestEvent, Snapshot};
-use util::{arr, b, clip, content_images, content_text, f, first_line, is_session_internal, non_empty, s, shown_sha256, ts, u};
+use util::{arr, b, clip, content_images, content_text, f, first_line, non_empty, s, shown_sha256, ts, u};
 
 pub use access::{refused_model, CredentialUse, TranscriptTail};
 pub use irc::{may_hold_irc, IrcFileScan, IrcRecord, IRC_USER};
 pub use live_rows::{LiveRow, MAX_LIVE_ROWS};
 pub use spend::{ArtifactCall, ArtifactKind, ArtifactLedger, ModelKey, Spend};
 pub use ui::UiReply;
+pub use util::is_session_internal;
 use failure::{error_row_id, visible_text, Ending};
 use spend::{ByModel, Playback};
 
@@ -78,6 +80,8 @@ const ENTRY_MEMORY: usize = 256;
 /// `customType` of omp's hidden companion to a TUI-pasted image (`details: {index, path}`, sharing
 /// the user row's timestamp): `path` is the file as pasted, before omp downscaled it.
 const IMAGE_ATTACHMENT: &str = "image-attachment";
+/// `customType` of a skill's prompt (`/skill:…`), the user's own when its `attribution` is `user`.
+const SKILL_PROMPT: &str = "skill-prompt";
 /// A bash or eval call that changed more files than this outside the edit tools (a checkout, a
 /// worktree added or removed, a copy, a generator: omp lists every file, each with up to 64 KiB of
 /// it) shows them in one card instead of one card each ([`Replica::change_cards`]).
@@ -309,6 +313,16 @@ struct Journal {
     /// User rows' images as the journal keeps them (omp blobs), by row id (`u<ts>`). They stand in
     /// for payloads collab cut from entries over 1 MiB, whichever of the two arrives first.
     images: HashMap<String, Vec<ImageRef>>,
+    left: Left,
+}
+
+/// What the session file holds of branches the session left ([`Replica::leave_entries`]).
+#[derive(Debug, Clone, Default)]
+struct Left {
+    /// The newest entries' ids ([`ENTRY_MEMORY`] of them, oldest first).
+    entries: VecDeque<String>,
+    /// The ids their rows would have.
+    rows: HashSet<String>,
 }
 
 impl Default for Journal {
@@ -322,6 +336,7 @@ impl Default for Journal {
             side: Spend::default(),
             side_models: ByModel::default(),
             images: HashMap::new(),
+            left: Left::default(),
         }
     }
 }
@@ -498,6 +513,9 @@ pub struct Replica {
     /// The rows each settled bash or eval call drew for the files it changed ([`Self::change_cards`]):
     /// a call settled again with other changes keeps only the rows it draws then.
     change_rows: HashMap<String, Vec<String>>,
+    /// Rows of skills the user ran (`/skill:…`, omp's `skill-prompt` in the user's name): messages of
+    /// theirs, unlike the ones an agent or omp loads ([`Self::last_sent`]).
+    skills_run: HashSet<String>,
 }
 
 impl Replica {
@@ -568,6 +586,7 @@ impl Replica {
             script_order: VecDeque::new(),
             reply_calls: HashSet::new(),
             change_rows: HashMap::new(),
+            skills_run: HashSet::new(),
         }
     }
 
@@ -808,9 +827,10 @@ impl Replica {
     }
 
     /// The session entry `id` (omp's `id` of a `message`, `custom_message`, `compaction`, … entry)
-    /// is among the newest ones this replica applied.
+    /// is among the newest ones this replica applied, or left out as one of a branch the session
+    /// left ([`Self::leave_entries`]).
     pub fn knows_entry(&self, id: &str) -> bool {
-        self.recent_entries.iter().rev().any(|e| e == id)
+        self.recent_entries.iter().rev().chain(self.journal.left.entries.iter().rev()).any(|e| e == id)
     }
 
     /// The tool rows of the assistant entry `id` (omp's entry id, as the session tree names it) in
@@ -864,6 +884,25 @@ impl Replica {
     /// wait to retry it itself. A rebuild from the session file knows it too.
     pub fn tail_retryable(&self) -> bool {
         !self.running && self.retry_wait.is_none() && self.tail_stop.is_some_and(|(_, retryable)| retryable)
+    }
+
+    /// The newest message the user sent (a skill they ran included), while the conversation still
+    /// holds it as they sent it: `None` once omp summed it up.
+    pub fn last_sent(&self) -> Option<&UserItem> {
+        for item in self.order.iter().rev().filter_map(|id| self.items.get(id)) {
+            match item {
+                TranscriptItem::User(u) if !u.synthetic || self.skills_run.contains(&u.id) => return Some(u),
+                TranscriptItem::Compaction(_) => return None,
+                _ => {}
+            }
+        }
+        None
+    }
+
+    /// The rows after row `id`, oldest first; none when it is not there.
+    pub fn rows_after(&self, id: &str) -> impl Iterator<Item = &TranscriptItem> {
+        let from = self.order.iter().rposition(|x| x == id).map_or(self.order.len(), |i| i + 1);
+        self.order[from..].iter().filter_map(|id| self.items.get(id))
     }
 
     /// When the newest conversation row (user, assistant, thinking or tool; not notices,
@@ -1179,7 +1218,7 @@ impl Replica {
         for entry in entries {
             self.entry(entry, &mut scratch);
         }
-        live_rows::restore(&mut self.order, &mut self.items, &self.live_rows);
+        live_rows::restore(&mut self.order, &mut self.items, &self.live_rows, &self.journal.left.rows);
         // What a reload links or notes (a prompt echoed only in the snapshot) must be kept too.
         out.signals.extend(scratch.signals.into_iter().filter(|s| matches!(s, Signal::Noted { .. } | Signal::OriginalsKept { .. })));
         // Rows from a durable snapshot are final.
@@ -1330,6 +1369,8 @@ impl Replica {
                     None => {}
                 }
             }
+            // A stopped command's last output can come after its message was taken back.
+            "tool_execution_start" | "tool_execution_update" | "tool_execution_end" if self.left_call(s(ev, "toolCallId").unwrap_or("")) => {}
             "tool_execution_start" => self.tool_start(ev, out),
             "tool_execution_update" => self.tool_update(ev, out),
             "tool_execution_end" => {
@@ -1783,8 +1824,9 @@ impl Replica {
             apply_originals(&mut images, slots);
         }
         let is_new = !self.items.contains_key(&id);
-        // Arrived while the agent was producing this turn's output: a steer. The session file
-        // can't tell, so it is noted for rows rebuilt from it.
+        // Arrived while the agent was producing this turn's output: a steer. An omp that does not
+        // say so itself (`steering` on the message) leaves none in its file either, so it is noted
+        // for rows rebuilt from it.
         if is_new && self.emit && self.running && self.turn_output {
             self.note(&id, RowNote { steering: true, ..RowNote::default() }, out);
         }
@@ -1810,7 +1852,10 @@ impl Replica {
                 self.queued_sent.remove(i);
             }
         }
-        let steering = self.notes.get(&id).is_some_and(|n| n.steering);
+        if custom_type == Some(SKILL_PROMPT) && s(msg, "attribution") == Some("user") {
+            self.skills_run.insert(id.clone());
+        }
+        let steering = b(msg, "steering") || self.notes.get(&id).is_some_and(|n| n.steering);
         let item = TranscriptItem::User(UserItem { id, at: t, text: text.clone(), images, author: author.clone(), steering, synthetic });
         self.upsert(item, out);
         if is_new && self.emit {
@@ -2592,14 +2637,7 @@ impl Replica {
         for entry in entries {
             match s(entry, "type") {
                 Some("mode_change" | "custom") => self.journal_entry(entry),
-                // Side calls billed to the main agent (omp `entryUsage`); collab never mirrors them.
-                Some("model_usage") => {
-                    if let Some(usage) = entry.get("usage") {
-                        let call = Spend::of_usage(usage);
-                        self.journal.side.add(&call);
-                        self.journal.side_models.add(ModelKey::of_call(entry).as_ref(), call.usd);
-                    }
-                }
+                Some("model_usage") => self.side_call(entry),
                 // Same timestamps as `entry` uses for the row id.
                 Some("custom_message") if s(entry, "customType") == Some(IMAGE_ATTACHMENT) => {
                     if let Some(t) = ts(entry) {
@@ -2624,9 +2662,51 @@ impl Replica {
         out
     }
 
-    /// Forgets what the journal said (goal, plan mode, todo edits, side-call spend, user images),
-    /// before tf-hostd re-reads a session file from its start. The rows and meta stay until the
-    /// re-read replaces them.
+    /// A call billed to the main agent beside its turns (omp `entryUsage` of a `model_usage` entry);
+    /// collab never mirrors them.
+    fn side_call(&mut self, entry: &Value) {
+        let Some(usage) = entry.get("usage") else { return };
+        let call = Spend::of_usage(usage);
+        self.journal.side.add(&call);
+        self.journal.side_models.add(ModelKey::of_call(entry).as_ref(), call.usd);
+    }
+
+    /// Entries of the session file on branches the session left ([`branch::split`]: a message taken
+    /// back, a step back with `/tree`), oldest first; call it before [`Self::apply_journal_entries`]
+    /// of the same read. Nothing of them is shown, and rows only seen live there go with them; what
+    /// they cost stays in the session's spend, as in omp's own total.
+    pub fn leave_entries(&mut self, left: &[Value]) {
+        if left.is_empty() {
+            return;
+        }
+        let mut gone = Replica::new("");
+        gone.emit = false;
+        for entry in left {
+            match s(entry, "type") {
+                Some("model_usage") => self.side_call(entry),
+                _ => gone.entry(entry, &mut Update::default()),
+            }
+        }
+        if let Some(spend) = &gone.main_spend {
+            self.journal.side.add(spend);
+        }
+        self.journal.side_models.merge(&gone.main_models);
+        let known = &mut self.journal.left;
+        known.entries.extend(gone.recent_entries);
+        known.entries.drain(..known.entries.len().saturating_sub(ENTRY_MEMORY));
+        known.rows.extend(gone.items.into_keys());
+    }
+
+    /// Tool call `call_id` was made on a branch the session left ([`Self::leave_entries`]), and is no
+    /// part of the conversation.
+    fn left_call(&self, call_id: &str) -> bool {
+        let id = tool_id(call_id);
+        self.journal.left.rows.contains(&id) && !self.items.contains_key(&id)
+    }
+
+    /// Forgets what the journal said (goal, plan mode, todo edits, side-call spend, user images, the
+    /// branches the session left), before tf-hostd re-reads a session file from its start. The rows
+    /// and meta stay until the re-read replaces them.
     pub fn reset_journal(&mut self) {
         self.journal = Journal::default();
     }
@@ -3194,11 +3274,12 @@ fn settled(mut script: tf_proto::ShellScript) -> tf_proto::ShellScript {
 }
 
 /// Render a subagent transcript (JSONL session file slice from `fetch-transcript`) with the same
-/// row mapping as the live replica. Unknown / header lines are skipped.
+/// row mapping as the live replica: the branch omp shows. Unknown / header lines are skipped.
 pub fn transcript_page(jsonl: &str) -> HistoryPage {
     let mut r = Replica::new("");
     r.emit = false;
     let entries: Vec<Value> = jsonl.lines().filter_map(|l| serde_json::from_str::<Value>(l).ok()).collect();
+    let (entries, _) = branch::split(entries, branch::Leaf::File);
     let (entries, retried) = failure::retried_attempts(&entries);
     r.retried = retried;
     for e in entries {
@@ -3224,6 +3305,39 @@ mod turn_errors;
 
 #[cfg(test)]
 mod retry_state;
+
+#[cfg(test)]
+mod last_sent_tests {
+    use serde_json::{Value, json};
+
+    use super::Replica;
+    use crate::frame::HostFrame;
+    use crate::guest::GuestEvent;
+
+    /// The message an app offers to take back is the user's own (a skill they ran too), never one
+    /// omp or an extension put in, and none once omp summed it up.
+    #[test]
+    fn the_newest_message_the_user_sent() {
+        const T0: i64 = 1_797_840_000_000;
+        let mut r = Replica::new("a");
+        let apply = |r: &mut Replica, frame: HostFrame| drop(r.apply(&GuestEvent::Frame(frame), T0));
+        let lands = |r: &mut Replica, message: Value| apply(r, HostFrame::Event { event: json!({ "type": "message_end", "message": message }) });
+        let newest = |r: &Replica| r.last_sent().map(|u| u.text.clone());
+        assert_eq!(newest(&r), None);
+        lands(&mut r, json!({ "role": "user", "content": "fix the login", "timestamp": T0 }));
+        lands(&mut r, json!({ "role": "assistant", "content": [{ "type": "text", "text": "Fixed." }], "stopReason": "stop", "timestamp": T0 + 1 }));
+        lands(&mut r, json!({ "role": "custom", "customType": "async-result", "attribution": "agent", "display": true, "content": "job bg_1 ended", "timestamp": T0 + 2 }));
+        assert_eq!(newest(&r).as_deref(), Some("fix the login"));
+        assert_eq!(r.rows_after(&format!("u{T0}")).count(), 2, "the answer and the job's result");
+        lands(&mut r, json!({ "role": "custom", "customType": "skill-prompt", "attribution": "user", "display": true, "content": "Review the diff.", "timestamp": T0 + 3 }));
+        assert_eq!(newest(&r).as_deref(), Some("Review the diff."));
+        apply(
+            &mut r,
+            HostFrame::Entry { entry: json!({ "type": "compaction", "id": "c1", "parentId": null, "timestamp": "2026-12-22T10:00:00.000Z", "summary": "They fixed the login.", "tokensBefore": 100 }) },
+        );
+        assert_eq!(newest(&r), None);
+    }
+}
 
 #[cfg(test)]
 mod sentence_tests {

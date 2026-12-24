@@ -23,6 +23,7 @@ import {
   Square,
   SquareTerminal,
   SquareX,
+  Undo2,
   X,
 } from "lucide-react";
 import { AnimatePresence, motion } from "motion/react";
@@ -83,6 +84,7 @@ import { PeekLayer } from "@/features/peek/PeekLayer";
 import { usePeekRow } from "@/features/peek/store";
 import { retryTurn } from "@/features/session/resume/actions";
 import { f5Offer } from "@/features/session/resume/words";
+import { lastMessageOffer, undoLastMessage } from "@/features/session/takeback/actions";
 import { openNewAgent } from "@/features/workspace/NewAgentDialog";
 import { closePane, WorkspaceActionsMenu } from "@/features/workspace/workspaceActions";
 import { paneDetail, paneName } from "@/features/terminal/panes";
@@ -252,6 +254,11 @@ function AgentMenuItems({ a, open }: { a: AgentView; open: () => void }) {
       {f5 && (
         <ContextMenuItem icon={<RotateCw />} shortcut={f5Def.shortcut} title={f5Def.description} onSelect={() => void retryTurn(a.key)}>
           {f5Def.label}
+        </ContextMenuItem>
+      )}
+      {lastMessageOffer(a) && (
+        <ContextMenuItem icon={<Undo2 />} title={ACTIONS.undoMessage.description} onSelect={() => void undoLastMessage(a.key)}>
+          {ACTIONS.undoMessage.label}
         </ContextMenuItem>
       )}
       <ContextMenuItem icon={<SquareTerminal />} onSelect={() => navigate({ name: "terminal", hostId: a.hostId, agentId: a.id })}>

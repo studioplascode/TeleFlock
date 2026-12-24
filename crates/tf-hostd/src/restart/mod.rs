@@ -36,9 +36,12 @@
 //!   ledger has agents for: herdr starts again and the agents come back with no app connected.
 //! * [`fresh`]: an idle agent on an older omp or TeleFlock bridge than the host's restarts in place
 //!   onto them before the next message sent to it; that restart is no end (§3.9).
+//! * [`follow`]: an agent launched on omp's default model follows it: every launch of it again, and
+//!   the next message to an idle one, puts it on the default omp has by then.
 
 pub mod decide;
 pub mod detect;
+pub mod follow;
 pub mod fresh;
 pub mod herdr;
 pub mod images;
@@ -383,8 +386,12 @@ pub(crate) async fn keep_first_prompt(ctx: &Ctx, spec: &tf_proto::methods::Agent
     if let Err(why) = &images {
         warn!("agent ledger: the images of a first prompt cannot be kept: {why}");
     }
-    let card = Some(launch_card(&ctx.state.snapshot().workspaces, spec, at, now_ms()));
-    Some(FirstPrompt { text, images, guard: Some(guard), card })
+    let card = launch_card(&ctx.state.snapshot().workspaces, spec, at, now_ms());
+    if card.record.follows.is_some() {
+        // omp's default as this launch gets it: known by the time the agent runs.
+        follow::known(&ctx.paths, card.record.cwd.as_deref());
+    }
+    Some(FirstPrompt { text, images, guard: Some(guard), card: Some(card) })
 }
 
 /// Where and under what name a launch starts its agent.
@@ -425,6 +432,7 @@ fn launch_card(workspaces: &[tf_proto::model::Workspace], spec: &tf_proto::metho
         worktree,
         workspace_id: Some(at.workspace_id).filter(|w| !w.is_empty()),
         workspace_cwd: ws.map(|w| w.cwd.clone()),
+        follows: follow::Follows::at_launch(spec),
         ..Default::default()
     };
     e.launch_boot = ledger::boot_stamp();
@@ -443,6 +451,9 @@ pub(crate) fn record_first_prompt(ctx: &Ctx, agent_id: &str, mut k: FirstPrompt)
             card.settings = r.omp;
         }
         card.auto_answer = crate::autoanswer::own(ctx, agent_id);
+        if let Some(f) = card.record.follows.as_mut() {
+            f.default = follow::known(&ctx.paths, card.record.cwd.as_deref());
+        }
     }
     let _gate = k.guard.take();
     let book = ledger::book(&ctx.paths.home, &ctx.herdr_session);
@@ -1323,7 +1334,9 @@ impl Worker {
             } else {
                 None
             };
-            let Some(rec) = snapshot(a, snap, now) else { continue };
+            let Some(mut rec) = snapshot(a, snap, now) else { continue };
+            let follows = before.iter().any(|(id, e)| e.record.follows.is_some() && (*id == a.id || runs(e, a)));
+            let default = follows.then(|| follow::known(&ctx.paths, a.cwd.as_deref())).flatten();
             let busy = active(a) || a.live.streaming;
             let tool = a.live.tool.as_ref().map(|t| crate::util::clip(&t.label, 100));
             let mut successor = None;
@@ -1395,6 +1408,7 @@ impl Worker {
                     e.launching = None;
                     changed = true;
                 }
+                rec.follows = follow::sighted(a, e, carried.as_ref(), default.as_ref());
                 let moved = stable(&e.record) != stable(&rec);
                 e.record = rec;
                 changed |= moved;
@@ -2373,11 +2387,12 @@ async fn start_fresh(
         .map_err(|e| ApiError::new("internal", format!("reading the kept images: {e}")))?
         .map_err(|why| ApiError::new("io_error", format!("the images of {}'s first prompt cannot be given again: {why}", rec.name)).with_hint("Dismiss the card; the prompt's images are not there any more"))?;
     drop(images);
+    let ran = follow::afresh(rec);
     let spec = tf_proto::methods::AgentSpec {
         name: Some(launch_name.clone()),
         kind: "omp".into(),
-        model: rec.model.as_ref().map(|m| format!("{}/{}", m.provider, m.id)),
-        thinking: rec.thinking,
+        model: ran.model,
+        thinking: ran.thinking,
         plan: false,
         prompt: None,
         command: None,
@@ -2495,11 +2510,13 @@ async fn full_launch(ctx: &Ctx, book: &Arc<Mutex<Book>>, a: &Agent) -> Result<Ag
     let Some(file) = session_file(a).map(str::to_string) else { return Ok(a.clone()) };
     let e = entry.unwrap_or_default();
     let own = Store::new(&ctx.paths).get(&ctx.herdr_session, &a.id).map(|r| r.omp).unwrap_or(e.settings.clone());
+    let again = follow::again(ctx, &e.record, &own).await;
+    let name = if a.name.is_empty() { e.record.name.clone() } else { a.name.clone() };
     let spec = tf_proto::methods::AgentSpec {
-        name: Some(if a.name.is_empty() { e.record.name.clone() } else { a.name.clone() }),
+        name: Some(name.clone()),
         kind: "omp".into(),
-        model: e.record.model.as_ref().map(|m| format!("{}/{}", m.provider, m.id)),
-        thinking: e.record.thinking,
+        model: again.runs.model.clone(),
+        thinking: again.runs.thinking,
         plan: false,
         prompt: None,
         command: None,
@@ -2527,6 +2544,7 @@ async fn full_launch(ctx: &Ctx, book: &Arc<Mutex<Book>>, a: &Agent) -> Result<Ag
             b.touch();
         }
     }
+    follow::launched(ctx, &new_id, &name, &e.record, again).await;
     let sid = a.omp.as_ref().and_then(|o| o.session_id.clone());
     wait_live(ctx, &new_id, sid.as_deref())
         .await

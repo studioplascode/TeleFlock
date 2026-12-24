@@ -4,8 +4,8 @@ import type { PullSetSummary } from "./PullSetSummary";
 
 /**
  * `HostInfo.pulls` (hosts ≥ 0.10.0; its presence says the host reviews pull requests): the
- * sets waiting on the user, oldest first, then those sent or dismissed in the last day,
- * newest first; at most 30.
+ * sets waiting on the user, oldest first, then those sent, dismissed or finished in the last
+ * day, newest first; at most 30.
  */
 export type PullsInfo = { 
 /**

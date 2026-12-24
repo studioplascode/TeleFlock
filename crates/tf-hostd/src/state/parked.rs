@@ -84,6 +84,8 @@ pub fn record_from_agent(
         worktree,
         workspace_id: Some(a.workspace_id.clone()).filter(|w| !w.is_empty()),
         workspace_cwd,
+        // Not on the card: who parks it knows (`crate::restart::follow`).
+        follows: None,
         moved: None,
         ended: None,
     })
@@ -116,6 +118,8 @@ pub fn parked_agent(r: &ParkedRecord) -> Agent {
         retry: None,
         retryable: None,
         request_restart: None,
+        request: None,
+        undo: None,
         queue: QueueInfo { steering: vec![], follow_up: vec![], after_reload: None },
         turn_started_at: None,
         last_turn_ended_at: r.last_turn_ended_at,
@@ -123,6 +127,7 @@ pub fn parked_agent(r: &ParkedRecord) -> Agent {
         recap: None,
         progress: None,
         fresh: None,
+        new_default: None,
         dev_servers: None,
     };
     Agent {

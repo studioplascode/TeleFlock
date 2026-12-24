@@ -151,6 +151,7 @@ export const ACTIONS = {
   resume: { label: "Resume", description: "Reopen the closed omp session in a new pane" },
   moveHost: { label: "Move to host…", description: "Continue this agent on another connected host: its branch, changes and session travel along" },
   stopTurn: { label: "Stop turn", shortcut: "Esc", description: "Interrupt the current turn; the session stays" },
+  undoMessage: { label: "Undo last message", description: "Take it out of the conversation, as if never sent" },
   resumeTurn: { label: "Resume", shortcut: "F5", slash: "/retry", description: "Resume the stopped turn" },
   restartRequest: { label: "Restart request", shortcut: "F5", description: "The provider sends nothing: abort this request and send it again" },
   resumeNow: { label: "Resume now", description: "Resume it and its stopped subagents now, without waiting for the limit" },

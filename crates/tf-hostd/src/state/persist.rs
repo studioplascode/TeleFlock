@@ -94,6 +94,10 @@ pub struct ParkedRecord {
     /// workspace is still open at the same folder.
     pub workspace_id: Option<String>,
     pub workspace_cwd: Option<String>,
+    /// It was launched on omp's default model and follows it (`crate::restart::follow`): started
+    /// again, it gets the default omp has then.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub follows: Option<crate::restart::follow::Follows>,
     /// Moving, or moved, to another host (`ops::moves`). `moving` is read back as `interrupted`
     /// after a restart: no move survives the daemon.
     pub moved: Option<tf_proto::ParkedMove>,

@@ -6,13 +6,14 @@ use std::collections::HashMap;
 use std::path::Path;
 
 use serde::{Deserialize, Serialize};
+use tf_proto::model::Agent;
 use tf_proto::{
-    ApiError, Forge, Millis, PullEntry, PullReviewEdit, PullSend, PullSet, PullSetStatus,
-    PullSetSummary, PullVerdict, PullsInfo,
+    ApiError, Forge, Millis, PullEntry, PullRequest, PullReviewEdit, PullSend, PullSet,
+    PullSetFinished, PullSetStatus, PullSetSummary, PullVerdict, PullsInfo,
 };
 use tracing::warn;
 
-use super::Words;
+use super::{SetRepo, Words};
 
 /// Sets kept per herdr session (the newest).
 pub const SETS_PER_SESSION: usize = 50;
@@ -20,7 +21,7 @@ pub const SETS_PER_SESSION: usize = 50;
 pub const KEEP_MS: Millis = 30 * 24 * 3600 * 1000;
 /// Summaries in `HostInfo.pulls`.
 pub const SUMMARIES: usize = 30;
-/// Sent and dismissed sets stay in the summaries this long.
+/// Sent, dismissed and finished sets stay in the summaries this long.
 pub const RECENT_MS: Millis = 24 * 3600 * 1000;
 /// A note the user leaves on one pull request.
 pub const NOTE_MAX: usize = 8 * 1024;
@@ -30,6 +31,103 @@ pub const NOTE_MAX: usize = 8 * 1024;
 pub struct Stored {
     pub herdr_session: String,
     pub set: PullSet,
+    /// While the set is finished: the status it goes back to when one of its pull requests opens
+    /// again (`set.status` is never `review` meanwhile).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub turn: Option<PullSetStatus>,
+}
+
+impl Stored {
+    /// Finishes the set once every pull request is merged or closed (the last of them at `at`,
+    /// else now), and takes that back when one is open again. True when something changed.
+    fn settle(&mut self, at: Option<Millis>, now: Millis) -> bool {
+        let set = &mut self.set;
+        let done = !set.pulls.is_empty() && set.pulls.iter().all(ended);
+        let merged = set.pulls.iter().filter(|e| merged(e)).count() as u32;
+        match (done, set.finished.as_mut()) {
+            (true, None) => {
+                self.turn = Some(set.status);
+                if set.status == PullSetStatus::Review {
+                    set.status = PullSetStatus::Dismissed;
+                }
+                set.finished = Some(PullSetFinished {
+                    at: at.unwrap_or(now),
+                    merged,
+                });
+                set.updated_at = now;
+                true
+            }
+            (true, Some(f)) if f.merged != merged => {
+                f.merged = merged;
+                true
+            }
+            (false, Some(_)) => {
+                set.finished = None;
+                set.status = self.turn.take().unwrap_or(PullSetStatus::Review);
+                set.updated_at = now;
+                true
+            }
+            _ => false,
+        }
+    }
+}
+
+/// Merged or closed when tf-hostd last read it.
+pub fn ended(e: &PullEntry) -> bool {
+    e.state.as_deref().is_some_and(|s| s != "OPEN")
+}
+
+fn merged(e: &PullEntry) -> bool {
+    e.state.as_deref() == Some("MERGED")
+}
+
+/// What [`StoreData::seen`] changed.
+#[derive(Debug, Default, PartialEq)]
+pub struct Seen {
+    pub changed: bool,
+    /// The sets that finished with it: their herdr session and the notification that announced them.
+    pub finished: Vec<(String, Option<String>)>,
+}
+
+/// A set whose agent goes on under another card or name ([`StoreData::moved`]).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Moved {
+    pub set: String,
+    pub agent_id: String,
+    pub agent_name: String,
+}
+
+/// The card of the agent a set belongs to now: the one it names, while that runs the set's omp
+/// session (or no card is known to); else the card of that session, a running one before a parked
+/// one. `None`: neither is on the board.
+fn agent_now<'a>(set: &PullSet, agents: &'a [Agent]) -> Option<&'a Agent> {
+    let named = agents.iter().find(|a| a.id == set.agent_id);
+    let Some(sid) = set.session_id.as_deref() else {
+        return named;
+    };
+    let runs = |a: &&Agent| {
+        a.omp
+            .as_ref()
+            .is_some_and(|o| o.session_id.as_deref() == Some(sid))
+    };
+    if named.is_some_and(|a| runs(&a)) {
+        return named;
+    }
+    agents
+        .iter()
+        .filter(runs)
+        .find(|a| a.parked.is_none())
+        .or_else(|| agents.iter().find(runs))
+        .or(named)
+}
+
+/// A presentation comes from the agent that presented `set`: the same omp session where both name
+/// theirs (its card changes when herdr restores its pane or it is resumed), else the same card.
+fn same_agent(set: &PullSet, p: &Presented) -> bool {
+    match (&set.session_id, &p.session_id) {
+        (Some(a), Some(b)) => a == b,
+        _ => set.agent_id == p.agent_id,
+    }
 }
 
 #[derive(Debug, Default, Serialize, Deserialize)]
@@ -56,8 +154,10 @@ pub struct Presented {
     /// `None`: GitHub.
     pub forge: Option<Forge>,
     pub cwd: Option<String>,
-    /// In the agent's order, each with its dependencies, title and head.
+    /// In the agent's order, each with its dependencies, title, head and state.
     pub pulls: Vec<PullEntry>,
+    /// When the last of them was merged or closed, as far as the forge says.
+    pub ended_at: Option<Millis>,
     /// The id of the set this presents again.
     pub set: Option<String>,
 }
@@ -99,11 +199,10 @@ impl StoreData {
             .ok_or_else(|| not_found(id))
     }
 
-    fn get_mut(&mut self, session: &str, id: &str) -> Result<&mut PullSet, ApiError> {
+    fn stored_mut(&mut self, session: &str, id: &str) -> Result<&mut Stored, ApiError> {
         self.sets
             .iter_mut()
             .find(|s| s.herdr_session == session && s.set.id == id)
-            .map(|s| &mut s.set)
             .ok_or_else(|| not_found(id))
     }
 
@@ -121,9 +220,9 @@ impl StoreData {
 
     /// Records a presentation: a new set, or the next version of the set it presents again (by id,
     /// else by the title the agent gave, for the same agent, forge and repository). A next version is the
-    /// user's turn again; it keeps the user's order where they had changed it (new pull requests go
-    /// last, in the agent's order), and every pull request's review. Returns the set and whether it
-    /// is new.
+    /// user's turn again, a finished set's too (unless every pull request it names is merged or
+    /// closed); it keeps the user's order where they had changed it (new pull requests go last, in the
+    /// agent's order), and every pull request's review. Returns the set and whether it is new.
     pub fn present(
         &mut self,
         session: &str,
@@ -142,7 +241,7 @@ impl StoreData {
             None => p.title.as_deref().and_then(|t| {
                 self.sets.iter().position(|s| {
                     s.herdr_session == session
-                        && s.set.agent_id == p.agent_id
+                        && same_agent(&s.set, &p)
                         && s.set.repo == p.repo
                         && s.set.forge == p.forge
                         && s.set.title.eq_ignore_ascii_case(t)
@@ -157,7 +256,8 @@ impl StoreData {
             ),
             many => words.count(many.len()),
         });
-        let set = match found {
+        let ended_at = p.ended_at;
+        let (i, new) = match found {
             Some(i) => {
                 let old = &self.sets[i].set;
                 let kept: HashMap<u32, &PullEntry> =
@@ -213,10 +313,15 @@ impl StoreData {
                     version: old.version + 1,
                     updated_at: now,
                     notification_id: None,
+                    finished: None,
                     ..old.clone()
                 };
-                self.sets[i].set = set.clone();
-                (set, false)
+                self.sets[i] = Stored {
+                    herdr_session: session.to_string(),
+                    set,
+                    turn: None,
+                };
+                (i, false)
             }
             None => {
                 let set = PullSet {
@@ -238,24 +343,56 @@ impl StoreData {
                     updated_at: now,
                     notification_id: None,
                     sent: None,
+                    finished: None,
                 };
                 self.sets.push(Stored {
                     herdr_session: session.to_string(),
-                    set: set.clone(),
+                    set,
+                    turn: None,
                 });
-                (set, true)
+                (self.sets.len() - 1, true)
             }
         };
+        self.sets[i].settle(ended_at, now);
+        let set = self.sets[i].set.clone();
         self.prune(now);
         self.rev += 1;
-        Ok(set)
+        Ok((set, new))
     }
 
     /// The notification that announced the set's newest version.
     pub fn noted(&mut self, session: &str, id: &str, notification: String) {
-        if let Ok(set) = self.get_mut(session, id) {
-            set.notification_id = Some(notification);
+        if let Ok(s) = self.stored_mut(session, id) {
+            s.set.notification_id = Some(notification);
             self.rev += 1;
+        }
+    }
+
+    /// The sets of `session` whose agent goes on under another card or name on the board `agents`
+    /// (parked cards included): compared in place, nothing is copied while every set is current.
+    pub fn moved(&self, session: &str, agents: &[Agent]) -> Vec<Moved> {
+        self.sets
+            .iter()
+            .filter(|s| s.herdr_session == session)
+            .filter_map(|s| {
+                let a = agent_now(&s.set, agents)?;
+                (a.id != s.set.agent_id || a.name != s.set.agent_name).then(|| Moved {
+                    set: s.set.id.clone(),
+                    agent_id: a.id.clone(),
+                    agent_name: a.name.clone(),
+                })
+            })
+            .collect()
+    }
+
+    /// Sets go to the agents [`Self::moved`] found.
+    pub fn follow(&mut self, session: &str, moved: Vec<Moved>) {
+        for m in moved {
+            if let Ok(s) = self.stored_mut(session, &m.set) {
+                s.set.agent_id = m.agent_id;
+                s.set.agent_name = m.agent_name;
+                self.rev += 1;
+            }
         }
     }
 
@@ -269,7 +406,8 @@ impl StoreData {
         status: Option<PullSetStatus>,
         now: Millis,
     ) -> Result<PullSet, ApiError> {
-        let set = self.get_mut(session, id)?;
+        let stored = self.stored_mut(session, id)?;
+        let set = &mut stored.set;
         if let Some(order) = order {
             let mut want: Vec<u32> = order.to_vec();
             want.sort_unstable();
@@ -334,7 +472,11 @@ impl StoreData {
             }
         }
         if let Some(status) = status {
-            set.status = status;
+            // A finished set is nobody's turn, whatever an app before 0.10.1 offers for it.
+            match set.finished {
+                Some(_) => stored.turn = Some(status),
+                None => set.status = status,
+            }
         }
         set.updated_at = now;
         let out = set.clone();
@@ -342,27 +484,90 @@ impl StoreData {
         Ok(out)
     }
 
-    /// The last read of a pull request's title and head (summaries count reviews against the head).
-    /// True when something changed.
-    pub fn seen(&mut self, session: &str, id: &str, number: u32, title: &str, head: &str) -> bool {
-        let Ok(set) = self.get_mut(session, id) else {
-            return false;
-        };
-        let Some(e) = set.pulls.iter_mut().find(|e| e.number == number) else {
-            return false;
-        };
-        if e.title.as_deref() == Some(title) && e.head.as_deref() == Some(head) {
-            return false;
+    /// What the forge says of pull requests of `repo` now, noted in every set that has them: their
+    /// titles, heads (what summaries count reviews against) and states, and which sets they finish.
+    pub(crate) fn seen(&mut self, repo: SetRepo<'_>, pulls: &[PullRequest], now: Millis) -> Seen {
+        let mut out = Seen::default();
+        for s in self
+            .sets
+            .iter_mut()
+            .filter(|s| s.set.forge == repo.forge && s.set.repo.eq_ignore_ascii_case(repo.name))
+        {
+            let (mut changed, mut ended_at) = (false, None);
+            for e in &mut s.set.pulls {
+                let Some(pr) = pulls.iter().find(|p| p.number == e.number) else {
+                    continue;
+                };
+                ended_at = ended_at.max(pr.merged_at.or(pr.closed_at));
+                let head = Some(pr.head_oid.as_str()).filter(|h| !h.is_empty());
+                if e.title.as_deref() == Some(pr.title.as_str())
+                    && e.head.as_deref() == head
+                    && e.state.as_deref() == Some(pr.state.as_str())
+                {
+                    continue;
+                }
+                e.title = Some(pr.title.clone());
+                e.head = head.map(str::to_string);
+                e.state = Some(pr.state.clone());
+                changed = true;
+            }
+            let was = s.set.finished.is_some();
+            changed |= s.settle(ended_at, now);
+            if !was && s.set.finished.is_some() {
+                out.finished
+                    .push((s.herdr_session.clone(), s.set.notification_id.clone()));
+            }
+            out.changed |= changed;
         }
-        e.title = Some(title.to_string());
-        e.head = Some(head.to_string()).filter(|h| !h.is_empty());
-        self.rev += 1;
-        true
+        if out.changed {
+            self.rev += 1;
+        }
+        out
     }
 
-    /// `pulls.send` delivered: the agent's turn now.
+    /// The open pull requests of `session`'s sets that wait on the user or were sent within
+    /// [`RECENT_MS`], by repository, each repository with a checkout of it: what may have been merged
+    /// or closed since it was read.
+    pub fn unfinished(&self, session: &str, now: Millis) -> Vec<Unfinished> {
+        let mut out: Vec<Unfinished> = Vec::new();
+        for s in self.sets.iter().filter(|s| {
+            s.herdr_session == session
+                && s.set.finished.is_none()
+                && match s.set.status {
+                    PullSetStatus::Review => true,
+                    PullSetStatus::Sent => now - s.set.updated_at < RECENT_MS,
+                    PullSetStatus::Dismissed => false,
+                }
+        }) {
+            let i = out
+                .iter()
+                .position(|u| u.forge == s.set.forge && u.repo.eq_ignore_ascii_case(&s.set.repo))
+                .unwrap_or_else(|| {
+                    out.push(Unfinished {
+                        forge: s.set.forge,
+                        repo: s.set.repo.clone(),
+                        cwd: None,
+                        numbers: Vec::new(),
+                    });
+                    out.len() - 1
+                });
+            let u = &mut out[i];
+            if u.cwd.is_none() {
+                u.cwd = s.set.cwd.clone();
+            }
+            for e in s.set.pulls.iter().filter(|e| !ended(e)) {
+                if !u.numbers.contains(&e.number) {
+                    u.numbers.push(e.number);
+                }
+            }
+        }
+        out
+    }
+
+    /// `pulls.send` delivered: the agent's turn now. `updated_at` is the send's own time, so the app
+    /// tells a review changed after it.
     pub fn sent(&mut self, session: &str, id: &str, send: PullSend) -> Result<PullSet, ApiError> {
-        let set = self.get_mut(session, id)?;
+        let set = &mut self.stored_mut(session, id)?.set;
         set.updated_at = send.at;
         set.sent = Some(send);
         set.status = PullSetStatus::Sent;
@@ -402,8 +607,8 @@ impl StoreData {
         }
     }
 
-    /// `HostInfo.pulls` of `session`: the sets waiting on the user, oldest first, then those sent or
-    /// dismissed within [`RECENT_MS`], newest first; at most [`SUMMARIES`].
+    /// `HostInfo.pulls` of `session`: the sets waiting on the user, oldest first, then those sent,
+    /// dismissed or finished within [`RECENT_MS`], newest first; at most [`SUMMARIES`].
     pub fn info(&self, session: &str, now: Millis) -> PullsInfo {
         let mut waiting: Vec<&PullSet> = Vec::new();
         let mut recent: Vec<&PullSet> = Vec::new();
@@ -435,6 +640,15 @@ impl StoreData {
     }
 }
 
+/// Pull requests of one repository to look at again ([`StoreData::unfinished`]).
+#[derive(Debug, Clone, PartialEq)]
+pub struct Unfinished {
+    pub forge: Option<Forge>,
+    pub repo: String,
+    pub cwd: Option<String>,
+    pub numbers: Vec<u32>,
+}
+
 /// A verdict or note that is about the pull request's head as last read.
 pub fn reviewed_now(e: &PullEntry) -> bool {
     (e.verdict.is_some() || e.note.is_some())
@@ -442,6 +656,7 @@ pub fn reviewed_now(e: &PullEntry) -> bool {
 }
 
 pub fn summary(s: &PullSet) -> PullSetSummary {
+    let gone = s.pulls.iter().filter(|e| ended(e)).count() as u32;
     PullSetSummary {
         id: s.id.clone(),
         agent_id: s.agent_id.clone(),
@@ -455,18 +670,26 @@ pub fn summary(s: &PullSet) -> PullSetSummary {
         reviewed: s
             .pulls
             .iter()
-            .filter(|e| e.verdict.is_some() && reviewed_now(e))
+            .filter(|e| !ended(e) && e.verdict.is_some() && reviewed_now(e))
             .count() as u32,
+        ended: (gone > 0).then_some(gone),
         created_at: s.created_at,
         updated_at: s.updated_at,
         notification_id: s.notification_id.clone(),
         sent_at: s.sent.as_ref().map(|x| x.at),
         call_id: s.call_id.clone(),
+        session_id: s.session_id.clone(),
+        finished: s.finished.clone(),
     }
 }
 
-/// Approved and changes-requested counts, for words.
+/// Approved and changes-requested counts of the open ones, for words.
 pub fn verdicts(s: &PullSet) -> (usize, usize) {
-    let n = |v: PullVerdict| s.pulls.iter().filter(|e| e.verdict == Some(v)).count();
+    let n = |v: PullVerdict| {
+        s.pulls
+            .iter()
+            .filter(|e| !ended(e) && e.verdict == Some(v))
+            .count()
+    };
     (n(PullVerdict::Approved), n(PullVerdict::Changes))
 }

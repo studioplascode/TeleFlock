@@ -1,13 +1,23 @@
 /**
  * Demo restarts onto a newer omp (`OmpInfo.fresh`, `ToolUpdates.restartIdle`; architecture §3.9
- * "Restarts onto a newer omp"). On forge, `assets` (Review, idle) runs omp 18.12.1 while the host
+ * "Restarts onto a newer omp"). On forge, `linear` (Review, idle) runs omp 18.12.1 while the host
  * has 18.12.3, so its composer says that sending restarts it first; once forge's automatic update
  * installs 18.12.6 every idle omp agent there says so. A message to such an agent while it is idle
  * shows "Restarting onto omp …" on every device for {@link RESTART_MS}, then the agent runs the
  * host's omp ("Restarted on omp …" in Activity) and the message starts its turn; to a busy agent it
  * goes the normal way. studio-pc plays a host before 0.10.0: no setting, no restarts.
+ *
+ * And demo agents on omp's default model (`OmpInfo.newDefault`, §3.25 "The default model"): the ones
+ * launched without a model, and on forge {@link ON_DEFAULT}, follow `modelRoles.default` until a model
+ * is picked for them. `hero` and `linear` were started before the default became Opus 5: `hero`'s
+ * composer says that sending switches it first, `linear`'s restart brings it along. Another default in
+ * omp's settings reaches the others the same way.
  */
-import type { Agent, FreshOmp, OmpInfo } from "../gen";
+import type { Agent, FreshOmp, NewDefault, OmpInfo } from "../gen";
+import { selectorParts } from "./roleModels";
+
+/** forge's seeded agents that were launched without a model. */
+export const ON_DEFAULT = ["hero", "linear", "reconnect", "kanban"];
 
 /** How long a demo restart takes (stop, start, the bridge's hello). */
 export const RESTART_MS = 2400;
@@ -29,11 +39,22 @@ export function olderVersion(a: string, b: string): boolean {
  * What a restart would bring a demo agent: it runs an older omp than the host, linked through the
  * bridge, the host's setting is on, and it is in no state a restart would lose (plan mode, a goal).
  */
-export function demoFresh(agent: Agent, hostOmp: string | undefined, enabled: boolean): FreshOmp | undefined {
+export function demoFresh(agent: Agent, hostOmp: string | undefined, enabled: boolean, newDefault?: NewDefault): FreshOmp | undefined {
   const o = agent.omp;
   if (!enabled || !hostOmp || !o || agent.kind !== "omp" || agent.parked || o.link !== "live" || !o.bridge || !o.version) return undefined;
   if (o.mode !== "normal" || o.goal || !olderVersion(o.version, hostOmp)) return undefined;
-  return { ompFrom: o.version, ompTo: hostOmp };
+  return { ompFrom: o.version, ompTo: hostOmp, ...(newDefault ? { newDefault } : {}) };
+}
+
+/** What omp's default model `selector` (`provider/id[:level]`) changes for an agent that follows it. */
+export function demoNewDefault(o: OmpInfo, selector: string | undefined): NewDefault | undefined {
+  if (!selector || !o.model || o.link !== "live" || o.mode !== "normal") return undefined;
+  const { model, thinking } = selectorParts(selector);
+  const slash = model.indexOf("/");
+  const to = { provider: model.slice(0, slash), id: model.slice(slash + 1) };
+  const level = thinking !== undefined && thinking !== o.thinking ? { thinkingFrom: o.thinking, thinkingTo: thinking } : undefined;
+  if (to.provider === o.model.provider && to.id === o.model.id && !level) return undefined;
+  return { from: o.model, to, ...level };
 }
 
 /** Idle the way tf-hostd asks before it restarts an agent (nothing running, nothing asked or queued). */

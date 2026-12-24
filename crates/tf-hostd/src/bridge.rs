@@ -42,6 +42,8 @@ const MAX_LINE: usize = 64 * 1024 * 1024;
 const QUICK: Duration = Duration::from_secs(10);
 /// Ops that go through the TUI composer or switch sessions.
 const TUI: Duration = Duration::from_secs(30);
+/// `undoMessage`: the agent's tools may take a while to stop (the bridge gives them 30 s).
+const UNDO: Duration = Duration::from_secs(60);
 /// Compaction and handoff run a summarisation turn.
 const LONG: Duration = Duration::from_secs(600);
 
@@ -117,6 +119,11 @@ pub struct CtlState {
     /// omp's precise mode is on (bridge ≥ 2.10.0 on omp ≥ 19.6; `SessionMeta.precise`).
     #[serde(default)]
     pub precise: bool,
+    /// The main session's provider request in flight as omp traces it (bridge ≥ 2.11.0,
+    /// `caps.requestTrace`, for a hostd whose `welcome` says so too); absent while none is. Times are
+    /// the omp process's clock (epoch ms, this host).
+    #[serde(default, deserialize_with = "lenient")]
+    pub request: Option<tf_proto::RequestTrace>,
 }
 
 impl Default for CtlState {
@@ -139,6 +146,7 @@ impl Default for CtlState {
             progress: None,
             secret_masking: None,
             precise: false,
+            request: None,
         }
     }
 }
@@ -345,6 +353,14 @@ pub struct BridgeCaps {
     /// automatic retry sends it again ([`BridgeHandle::restart_request`], §3.22 "F5").
     #[serde(default)]
     pub restart_request: bool,
+    /// [`CtlState::request`] carries the provider request in flight (2.11.0, omp ≥ 19.5): without
+    /// one there, none is in flight.
+    #[serde(default)]
+    pub request_trace: bool,
+    /// `undoMessage` (2.11.0): the newest message the user sent is taken back
+    /// ([`BridgeHandle::undo_message`], §3.5 "Undo").
+    #[serde(default)]
+    pub undo_message: bool,
 }
 
 impl BridgeCaps {
@@ -588,6 +604,17 @@ pub struct RequestRestart {
     pub started: bool,
 }
 
+/// `undoMessage` result (2.11.0 `caps.undoMessage`).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Deserialize)]
+#[serde(rename_all = "camelCase", default)]
+pub struct Undone {
+    /// The agent goes on: with the turn the message steered, or with what came meanwhile. False: it
+    /// rests where it was before the message.
+    pub resumed: bool,
+    /// Background jobs begun since the message that were stopped with it.
+    pub stopped_jobs: u32,
+}
+
 /// `retryRefused` result (2.3.0 `refusals`).
 #[derive(Debug, Clone, Default, PartialEq, Deserialize)]
 #[serde(rename_all = "camelCase", default)]
@@ -663,7 +690,7 @@ impl From<BridgeError> for ApiError {
             BridgeError::Disconnected { .. } => ApiError::new("not_connected", text).retryable(),
             BridgeError::BadResponse { .. } => ApiError::new("omp_error", text),
             BridgeError::Rejected { code, message, .. } => match code.as_str() {
-                "invalid_params" | "not_found" | "unsupported" | "auth_required" => ApiError::new(code, message),
+                "invalid_params" | "not_found" | "unsupported" | "auth_required" | "conflict" => ApiError::new(code, message),
                 "busy" => ApiError::new("busy", message).retryable(),
                 "not_ready" => ApiError::new("not_connected", message).retryable(),
                 "unknown_op" => ApiError::new("unsupported", message)
@@ -1285,6 +1312,13 @@ impl BridgeHandle {
     /// sends it again.
     pub async fn restart_request(&self, session_id: &str, agent_id: Option<&str>) -> Result<RequestRestart, BridgeError> {
         self.typed(session_id, "restartRequest", json!({ "agentId": agent_id }), QUICK).await
+    }
+
+    /// Takes back the message the user sent at `at` (2.11.0 `undoMessage`), the newest one: what runs
+    /// stops, the session steps back to right before it, and a turn it steered goes on without it.
+    /// `not_found`: it is no part of the conversation (any more); `conflict`: it cannot go, with why.
+    pub async fn undo_message(&self, session_id: &str, at: Millis) -> Result<Undone, BridgeError> {
+        self.typed(session_id, "undoMessage", json!({ "at": at }), UNDO).await
     }
 
     /// The sessions of the omp process whose last turn failed or was stopped (2.1.0 `failedTails`).
@@ -1909,12 +1943,13 @@ fn on_hello(shared: &Shared, conn_id: u64, h: Hello) {
     let agent_tools = lock(&shared.calls).is_some().then_some(AGENT_TOOLS);
     if let Some(conn) = lock(&shared.reg).conns.get(&conn_id) {
         // `caps`: what this hostd reads that costs the extension something to produce (bridge ≥
-        // 2.6.0 asks the main agent its progress only for a hostd with `progress`), and what it can
-        // be trusted with: `secretDialogs` (bridge ≥ 2.9.0 offers an input with `secret: true` only
-        // to a hostd that masks it and never keeps its answer, §3.38).
+        // 2.6.0 asks the main agent its progress only for a hostd with `progress`; ≥ 2.11.0 sends
+        // `state.request`, a state a second while a provider streams, only to one with
+        // `requestTrace`), and what it can be trusted with: `secretDialogs` (bridge ≥ 2.9.0 offers an
+        // input with `secret: true` only to a hostd that masks it and never keeps its answer, §3.38).
         let caps = match agent_tools {
-            Some(v) => json!({ "progress": true, "secretDialogs": true, "agentTools": v }),
-            None => json!({ "progress": true, "secretDialogs": true }),
+            Some(v) => json!({ "progress": true, "requestTrace": true, "secretDialogs": true, "agentTools": v }),
+            None => json!({ "progress": true, "requestTrace": true, "secretDialogs": true }),
         };
         let _ = conn.tx.send(json!({ "t": "welcome", "v": BRIDGE_PROTOCOL, "hostd": crate::HOSTD_VERSION, "caps": caps }).to_string());
     }
@@ -2236,6 +2271,45 @@ pub(crate) mod fake {
             self.send(hello).await;
             // Registration is complete once hostd answers with `welcome`.
             assert_eq!(self.recv().await["t"], "welcome");
+        }
+        /// The bridge says hello again with its data plane, serving session `sid` in the middle of
+        /// a turn.
+        pub(crate) async fn turn_runs(&mut self, omp: &crate::omp::OmpHandle, sid: &str) {
+            let state = json!({ "fast": false, "mode": "normal", "idle": true, "queue": { "steering": [], "followUp": [] }, "attached": false });
+            self.send(json!({
+                "t": "hello", "v": 2, "reason": "connect", "pid": std::process::id(), "sessionId": sid,
+                "sessionFile": format!("/tmp/{sid}.jsonl"), "cwd": "/w", "ompVersion": "19.7.1", "bridgeVersion": "2.10.0",
+                "tui": true, "caps": { "live": 1, "dialogs": true, "prompt": true }, "state": state,
+            }))
+            .await;
+            // hostd's feed can ask before the hello's `welcome` arrives.
+            let mut subscribe = None;
+            loop {
+                let line = self.recv().await;
+                match line["t"].as_str() {
+                    Some("welcome") => break,
+                    Some("req") => subscribe = Some(line),
+                    _ => {}
+                }
+            }
+            let subscribe = match subscribe {
+                Some(req) => req,
+                None => self.recv_req().await,
+            };
+            self.send(json!({ "t": "resync", "seq": 1, "sessionId": sid, "leafId": null, "lastEntryId": null, "live": { "streaming": false, "frames": [
+                { "t": "state", "state": { "isStreaming": false, "queuedMessageCount": 0, "cwd": "/w", "participants": [] } },
+                { "t": "agents", "agents": [{ "id": "Main", "displayName": "main", "kind": "main", "status": "running" }] },
+            ] } }))
+            .await;
+            self.ok(&subscribe, json!({})).await;
+            self.send(json!({ "t": "live", "seq": 2, "f": { "t": "event", "event": { "type": "agent_start" } } })).await;
+            for tries in 0.. {
+                if omp.session(sid).is_some_and(|s| s.follow_up_prompts() && s.is_streaming()) {
+                    return;
+                }
+                assert!(tries < 1000, "the turn never started");
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
         }
         /// A `state` event titled `title` (tells which connection's events reach HostdCore).
         pub(crate) async fn state_titled(&mut self, sid: &str, title: &str) {
@@ -2666,6 +2740,49 @@ mod tests {
         ext.send(state(json!({ "pct": "lots" }))).await;
         let BridgeEvent::State { state: s, .. } = next_event(&mut events).await else { panic!("expected State") };
         assert_eq!((s.progress, s.title.as_deref()), (None, Some("T")));
+    }
+
+    /// Bridge 2.11.0's `state.request` (a snapshot of omp 19.8.14's trace, `scripts/lab/f5`): what it
+    /// leaves out while there is nothing to say reads as nothing, a malformed one is dropped without
+    /// losing the rest of the frame, and `welcome` tells the bridge this hostd reads it.
+    #[tokio::test]
+    async fn bridge_state_carries_the_request_in_flight() {
+        let (h, _dir) = handle();
+        let mut events = h.subscribe();
+        let mut ext = FakeExt::connect(&h).await;
+        ext.send(json!({ "t": "hello", "v": 2, "pid": 4, "sessionId": "s1", "bridgeVersion": "2.11.0", "caps": { "live": 1, "restartRequest": true, "requestTrace": true } })).await;
+        let welcome = ext.recv().await;
+        assert_eq!(welcome["caps"]["requestTrace"].as_bool(), Some(true));
+        let BridgeEvent::Connected { session } = next_event(&mut events).await else { panic!("expected Connected") };
+        assert!(session.caps.request_trace);
+        let state = |request: Value| {
+            json!({ "t": "event", "event": "state", "sessionId": "s1", "data": {
+                "fast": false, "mode": "normal", "idle": false, "title": "T",
+                "queue": { "steering": [], "followUp": [] }, "attached": false, "request": request } })
+        };
+        // Just sent: no answer, no retry, no events yet.
+        ext.send(state(json!({ "provider": "f5-lab", "model": "lab-claude", "startedAt": 1_798_143_178_920_i64, "frames": 0, "pings": 0, "chars": 0 }))).await;
+        let BridgeEvent::State { state: s, .. } = next_event(&mut events).await else { panic!("expected State") };
+        let r = s.request.unwrap();
+        assert_eq!((r.started_at, r.retries.len(), r.response, r.last_frame_at, r.restarting), (1_798_143_178_920, 0, None, None, false));
+        // Streaming, after a refused attempt.
+        ext.send(state(json!({
+            "provider": "f5-lab", "model": "lab-claude", "host": "127.0.0.1:18791", "startedAt": 1_798_143_178_920_i64,
+            "retries": [{ "at": 1_798_143_178_940_i64, "delayMs": 3000, "attempt": 1, "maxAttempts": 11, "status": 429, "reason": "429 Slow down, lab" }],
+            "response": { "at": 1_798_143_186_443_i64, "status": 200, "transport": "http", "requestId": "req_lab_3" },
+            "firstFrameAt": 1_798_143_186_444_i64, "lastFrameAt": 1_798_143_189_447_i64, "lastPingAt": 1_798_143_186_444_i64,
+            "lastEvent": "content_block_delta", "frames": 14, "pings": 1, "chars": 1549, "eventsPerSec": 4.3, "lineAfterMs": 60_000
+        }))).await;
+        let BridgeEvent::State { state: s, .. } = next_event(&mut events).await else { panic!("expected State") };
+        let r = s.request.unwrap();
+        assert_eq!((r.retries[0].attempt, r.retries[0].max_attempts, r.retries[0].status, r.retries[0].delay_ms), (1, Some(11), Some(429), 3000));
+        let answer = r.response.as_ref().unwrap();
+        assert_eq!((answer.status, answer.transport, answer.request_id.as_deref()), (200, tf_proto::RequestTransport::Http, Some("req_lab_3")));
+        assert_eq!((r.last_frame_at, r.frames, r.line_after_ms), (Some(1_798_143_189_447), 14, Some(60_000)));
+        assert_eq!(h.by_session("s1").unwrap().state.request, Some(r));
+        ext.send(state(json!({ "provider": "f5-lab" }))).await;
+        let BridgeEvent::State { state: s, .. } = next_event(&mut events).await else { panic!("expected State") };
+        assert_eq!((s.request, s.title.as_deref()), (None, Some("T")));
     }
 
     #[tokio::test]

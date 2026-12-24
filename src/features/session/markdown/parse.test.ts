@@ -186,6 +186,37 @@ describe("inline markup", () => {
     expect(parseInline("![alt text](./pic.png) and ![](data:image/png;base64,AAAA)")).toEqual([{ t: "image", alt: "alt text", src: "./pic.png" }, t(" and "), { t: "image", alt: "", src: "data:image/png;base64,AAAA" }]);
   });
 
+  test("an <img> is a picture: its source, alt text and size, in any order and quoting", () => {
+    const img = (raw: string, rest: object) => ({ t: "image" as const, alt: "", raw, ...rest });
+    const pasted = '<img width="1080" height="2400" alt="Settings &amp; more" src="https://x.dev/a?b=1&amp;c=2" />';
+    expect(parseInline(`Before ${pasted} after`)).toEqual([t("Before "), img(pasted, { alt: "Settings & more", src: "https://x.dev/a?b=1&c=2", width: 1080, height: 2400 }), t(" after")]);
+    for (const [raw, rest] of [
+      ["<img src=a.png>", { src: "a.png" }],
+      ["<IMG\n  SRC='a.png'\n  align=right\n  width=50%>", { src: "a.png", width: "50%" }],
+      ['<img alt="a > b" src="a.png" height="20px" data-x>', { src: "a.png", alt: "a > b", height: 20 }],
+      ['<img src="a.png" width="auto" height="0"/>', { src: "a.png" }],
+    ] as const) {
+      expect(parseInline(raw)).toEqual([img(raw, rest)]);
+    }
+    // no source, never closed, another word: text, as other HTML is
+    for (const s of ["<img alt=\"x\">", "<img src=\"a.png\" and more", "<img src=\"a <b> c", "<imgs src=a.png>", "<image src=a.png>"]) expect(parseInline(s)).toEqual([t(s)]);
+  });
+
+  test("a picture may be a link's text, and GitLab writes its size after it", () => {
+    const image = (alt: string, src: string) => ({ t: "image" as const, alt, src });
+    expect(parseInline("[![CI](ci.svg)](https://x.dev/ci) end")).toEqual([link("https://x.dev/ci", image("CI", "ci.svg")), t(" end")]);
+    expect(parseInline('[![CI](ci.svg "t")](https://x.dev "CI") [![a](b)] [![x')).toEqual([link("https://x.dev", image("CI", "ci.svg")), t(" ["), image("a", "b"), t("] [![x")]);
+    expect(parseInline('[<img alt="a" src="b">](c)')).toEqual([link("c", { ...image("a", "b"), raw: '<img alt="a" src="b">' })]);
+    expect(parseInline("![a](/uploads/x/a.png){width=600 height=400} ![b](b.png){width=75%} ![c](c.png){.big}")).toEqual([
+      { ...image("a", "/uploads/x/a.png"), width: 600, height: 400 },
+      t(" "),
+      { ...image("b", "b.png"), width: "75%" },
+      t(" "),
+      image("c", "c.png"),
+      t("{.big}"),
+    ]);
+  });
+
   test("escapes, soft breaks and hard breaks", () => {
     expect(parseInline("a\\*b\\_c \\\\ d \\q")).toEqual([t("a*b_c \\ d \\q")]);
     // an escaped `_` or `*` inside emphasis is text, never its end; an escaped backslash before one isn't an escape
@@ -649,6 +680,15 @@ describe("whatever an agent wrote, parsing takes linear time", () => {
     "unclosed emphasis chained to its closers": { make: (n) => `${"_a ".repeat(n / 6)}${"_".repeat(n / 2)}` },
     "[INFERENCE": { make: rep("[INFERENCE"), plain: true },
     "[INFERENCE] ": { make: rep("[INFERENCE] ") },
+    "[![": { make: rep("[!["), plain: true },
+    "[![a](b)](": { make: rep("[![a](b)](") },
+    "[![a](b)] ": { make: rep("[![a](b)] ") },
+    "<img ": { make: rep("<img "), plain: true },
+    '<img a="': { make: rep('<img a="'), plain: true },
+    "<img a … then one >": { make: (n) => `${rep('<img a="b" c=')(n)}>`, plain: true },
+    "an <img> of many attributes": { make: (n) => `<img ${"a ".repeat(n / 2)}` , plain: true },
+    "an <img> of many blanks": { make: (n) => `<img a${" ".repeat(n)}`, plain: true },
+    "![a](b){width=": { make: rep("![a](b){width=") },
   };
   for (const [name, { make, plain }] of Object.entries(inlineCases)) {
     test(`inline: ${name}`, () => {
