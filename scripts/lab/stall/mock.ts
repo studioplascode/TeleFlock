@@ -4,7 +4,7 @@
  * /v1/messages, SSE). Keyless, never calls anything. A turn whose prompt holds `STALL-LAB work <s>` streams text for
  * <s> seconds (an agent at work), one with `STALL-LAB bash <command>` runs that command in omp's bash tool first; any
  * other turn answers `Done: <prompt>` at once. Side calls (no tools) get a short title. Log (`MOCK_LOG`): one line per
- * turn with its prompt, so the driver can count deliveries.
+ * model call with its last prompt, for looking into a run.
  */
 import { appendFileSync } from "node:fs";
 

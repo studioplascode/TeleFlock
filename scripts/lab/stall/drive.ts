@@ -2,15 +2,16 @@
 /**
  * Stall lab driver (setup.sh starts the stack): plays the user in headless Chromium while the lab's tf-hostd is frozen
  * (SIGSTOP: the connection stands, nothing answers, as on a host with no CPU to spare) and times every action from its
- * input event to the first frame that shows it. Then the daemon runs again, and each action has to have happened
- * exactly once. Last, with the daemon running and an agent writing, the board: an agent's update may not restyle the page.
+ * input event to the first frame that shows it. Then the daemon runs again, and what was done has to have happened: each
+ * message is in omp's session record exactly once, the turn stopped, the model changed, the agent is in Done, one agent
+ * started. Last, with the daemon running and an agent writing, the board: an agent's update may not restyle the page.
  *
  *   open      a board card whose session this device holds: its transcript shows (twice the time: a whole view is built)
  *   openNew   a card never opened here: the session's header shows (its transcript may load)
  *   type      a key in the composer
  *   send      Enter to an idle agent: the message is in the transcript and out of the text box
  *   sendMore  a second message right behind it
- *   steer     Enter to a working agent: out of the text box, in the queue
+ *   steer     Enter to a working agent: out of the text box, in the queue; its turn ends 20 s after it began and takes it
  *   stop      Stop turn: says it is stopping
  *   model     another model picked: the chip shows it
  *   done      Mark done on a board card: the card is in Done
@@ -21,7 +22,7 @@
  * Usage: bun scripts/lab/stall/drive.ts <lab> [--only a,b] [--max MS] [--out DIR]
  *   --max MS    the slowest an action may show (default 250: a loaded build machine, headless)
  *   --out DIR   evidence (default <repo>/target/evidence/stall): <lab>.json and a screenshot per action
- * Exit 0 when every action showed in time and was delivered once, 2 when not, 1 on an error.
+ * Exit 0 when every action showed in time and happened, each message once, 2 when not, 1 on an error.
  */
 import { existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
 import path from "node:path";
@@ -99,8 +100,20 @@ async function until<T>(what: string, secs: number, probe: () => Promise<T | und
 	throw new Error(`${what} within ${secs}s${last ? ` (last error: ${last})` : ""}`);
 }
 const agents = async (): Promise<Json[]> => (await call("state.get", {})).agents;
-/** What the model was asked, per prompt: an action delivered twice shows here. */
-const asked = (text: string) => readFileSync(L.MOCK_LOG!, "utf8").split("\n").filter(l => l.includes(JSON.stringify(text).slice(1, -1))).length;
+/** How often omp has `text` from the user on record, in any session of the lab. Its whole lines only: it may be writing. */
+function delivered(text: string): number {
+	const dir = `${L.ROOT}/omp-agent/sessions`;
+	if (!existsSync(dir)) return 0;
+	let n = 0;
+	for (const file of new Bun.Glob("**/*.jsonl").scanSync(dir)) {
+		for (const line of readFileSync(`${dir}/${file}`, "utf8").split("\n").slice(0, -1)) {
+			if (!line.includes(text)) continue;
+			const message = JSON.parse(line).message;
+			if (message?.role === "user" && JSON.stringify(message.content).includes(text)) n++;
+		}
+	}
+	return n;
+}
 
 await until("the lab host online", 60, async () => (await agents()) !== undefined);
 for (const name of ["alpha", "beta", "gamma", "worker"]) {
@@ -130,9 +143,9 @@ async function write(text: string): Promise<void> {
 	await page.click(composer, "the composer");
 	await page.type(text);
 }
-async function working(id: string): Promise<void> {
+async function working(id: string, seconds = 600): Promise<void> {
 	const a = (await agents()).find(x => x.id === id);
-	if (a?.column !== "running") await call("agent.prompt", { agentId: id, text: "STALL-LAB work 600", images: [], delivery: "auto" });
+	if (a?.column !== "running") await call("agent.prompt", { agentId: id, text: `STALL-LAB work ${seconds}`, images: [], delivery: "auto" });
 	await until("the worker at work", 30, async () => (await agents()).find(x => x.id === id)?.column === "running");
 }
 
@@ -155,9 +168,9 @@ interface Step {
 }
 const run = Date.now().toString(36);
 const once = async (text: string): Promise<string | null> => {
-	await until(`"${text}" delivered`, 40, () => asked(text) >= 1).catch(() => {});
+	await until(`"${text}" delivered`, 40, () => delivered(text) >= 1).catch(() => {});
 	await Bun.sleep(1500);
-	const n = asked(text);
+	const n = delivered(text);
 	return n === 1 ? null : `delivered ${n} times`;
 };
 const second = `second ${run}`;
@@ -168,7 +181,7 @@ const steps: Step[] = [
 	{
 		name: "open",
 		prep: async () => {
-			if (!asked("warm the cache")) await call("agent.prompt", { agentId: beta, text: "warm the cache", images: [], delivery: "auto" });
+			if (!delivered("warm the cache")) await call("agent.prompt", { agentId: beta, text: "warm the cache", images: [], delivery: "auto" });
 			await openSession(beta);
 			await page.until(shown(beta, "warm the cache"), 20);
 			await board();
@@ -202,9 +215,17 @@ const steps: Step[] = [
 	},
 	{
 		name: "steer",
-		prep: async () => (await working(worker), await openSession(worker), write(`steer ${run}`)),
+		prep: async () => {
+			// A turn left over from an earlier run goes on for minutes: this one has to end.
+			await call("agent.stop", { agentId: worker, mode: "interrupt" }).catch(() => {});
+			await until("the worker idle", 20, async () => (await agents()).find(a => a.id === worker)?.column !== "running");
+			await working(worker, 20);
+			await openSession(worker);
+			await write(`steer ${run}`);
+		},
 		act: () => page.key("Enter"),
 		test: `${composer}.value === "" && ${shown(worker, `steer ${run}`)}`,
+		after: () => once(`steer ${run}`),
 	},
 	{
 		name: "stop",
@@ -227,7 +248,7 @@ const steps: Step[] = [
 	},
 	{
 		name: "done",
-		prep: board,
+		prep: async () => (await call("agent.archive", { agentId: gamma, archived: false }), board()), // an earlier run marked it done
 		act: () => page.click(button(card(gamma), /^\s*Mark done/), "Mark done"),
 		test: `${card(gamma)}?.closest('section')?.getAttribute('aria-label')?.startsWith('Done')`,
 		after: async () => ((await until("gamma is done", 20, async () => (await agents()).find(a => a.name === "gamma")?.column === "done").catch(() => null)) ? null : "not marked done"),
