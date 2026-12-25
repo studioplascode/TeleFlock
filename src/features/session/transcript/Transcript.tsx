@@ -12,6 +12,7 @@ import { useTranscriptFind } from "../find/hooks";
 import { type TranscriptFind, useFindPainter } from "../find/painter";
 import { FindScopeCtx } from "../find/reveal";
 import { useSessionUi } from "../state";
+import { useOutbox } from "../composer/queue";
 import { arrivedSince, type ListMark } from "./arrivals";
 import { estimateRowHeight, heldEstimates, initialScrollOffset } from "./estimate";
 import { domView, prepended, ScrollKeeper } from "./keeper";
@@ -19,6 +20,7 @@ import { EmptyTranscript } from "./FreshStart";
 import { lastMessage, type MessageKind, messageKind, nearestMessage, type ReadingRows, readingRows, sameMessage, type StepDir, stepMessage } from "./lastMessage";
 import { LimitRunRow } from "./LimitRunRow";
 import { foldLimitRuns, limitSignature } from "./limitRuns";
+import { PendingMessages } from "./PendingMessages";
 import { Row } from "./rows";
 import { WorkingFooter } from "./WorkingFooter";
 
@@ -184,6 +186,10 @@ export function Transcript({ agentKey, pageKeys = false, ...layout }: Transcript
     () => ({ kindOf: (id) => messageKind(getSessionItem(agentKey, id)), names: SESSION_STEPS, keys: (t) => inSessionScope(t, agentKey, pageKeys) }),
     [agentKey, pageKeys],
   );
+  // The message sent last: a new one brings the end of the list into view, one that landed moves nothing.
+  const sentAt = useOutbox((s) => s.byAgent[agentKey]?.at(-1)?.at ?? 0);
+  const newestSent = useRef(0);
+  newestSent.current = Math.max(newestSent.current, sentAt);
   return (
     <FindScopeCtx.Provider value={agentKey}>
       <TranscriptLog
@@ -198,8 +204,14 @@ export function Transcript({ agentKey, pageKeys = false, ...layout }: Transcript
           const run = folded?.runs.get(id);
           return run ? <LimitRunRow agentKey={agentKey} run={run} /> : <Row agentKey={agentKey} itemId={id} prevId={prevId} nextId={nextId} rail={rail} />;
         }}
-        empty={<EmptyTranscript agentKey={agentKey} />}
-        footer={<WorkingFooter agentKey={agentKey} lastId={ids[ids.length - 1]} />}
+        empty={sentAt ? null : <EmptyTranscript agentKey={agentKey} />}
+        followSignal={newestSent.current}
+        footer={
+          <>
+            <PendingMessages agentKey={agentKey} />
+            <WorkingFooter agentKey={agentKey} lastId={ids[ids.length - 1]} />
+          </>
+        }
         jumpLabel={(unseen) => <JumpLabel agentKey={agentKey} unseen={unseen} />}
         jumpBack={last && (last.kind === "assistant" ? { id: last.id, label: "Agent's last message", short: "Agent's message" } : { id: last.id, label: "Your last message", short: "Your message" })}
         steps={steps}

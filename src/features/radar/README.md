@@ -20,7 +20,7 @@ still work. Host side: architecture §3.44 (`crates/tf-hostd/src/radar/`); app: 
 - **Store** (`store.ts`): one core-store subscription, started by the first chip; reads `radar.get`
   only from hosts that share a remote with another connected host, again when `rev` moves.
 - **Tell both** (`tell.ts`): one factual steer per agent from a template (no model call).
-- **Settings → Collision radar** (`IgnoreSettings.tsx`): each host's ignore list (gitignore-style,
+- **Settings → Agents → More → Collision radar** (`IgnoreSettings.tsx`): the host's ignore list (gitignore-style,
   TeleFlock's default leaves out lockfiles and generated files) and its ignored pairs.
 
 ```ts

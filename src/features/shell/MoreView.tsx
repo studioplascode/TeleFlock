@@ -8,11 +8,11 @@ import { connAction } from "@/features/hosts/ConnStatusCard";
 import { profileAddress } from "@/features/hosts/kinds";
 import { haptic } from "./haptics";
 import { MobileHeader } from "./MobileHeader";
-import { connSummary, PHASE_STATUS, phaseBusy } from "./status";
+import { connSummary, orbPhase, PHASE_STATUS, phaseBusy } from "./status";
 import { VIEWS } from "./vocab";
 
 /** The pages More lists, in order. Label, icon and description come from `VIEWS`, like every other entry point. */
-const PAGES = ["pulls", "usage", "activity", "automations", "browser", "omp", "mcp", "plugins", "rules", "accounts", "cleanup", "forward", "settings"] as const satisfies readonly (Route["name"] & keyof typeof VIEWS)[];
+const PAGES = ["pulls", "usage", "activity", "automations", "settings", "browser", "omp", "mcp", "plugins", "rules", "accounts", "cleanup", "forward"] as const satisfies readonly (Route["name"] & keyof typeof VIEWS)[];
 
 /** A phone row that opens a page, with its icon, label and description from `VIEWS`: More's list, Usage's Flock Wrapped. */
 export function LinkRow({ id }: { id: Route["name"] & keyof typeof VIEWS }) {
@@ -88,7 +88,7 @@ export function MoreView() {
               return (
                 <div key={p.id} className="flex items-center gap-3 px-3.5 py-2">
                   <button type="button" onClick={() => navigate({ name: "hosts" })} className="flex min-h-11 min-w-0 flex-1 items-center gap-3 rounded-sm text-left focus-ring">
-                    <StatusOrb status={PHASE_STATUS[phase]} size={10} label={null} />
+                    <StatusOrb status={PHASE_STATUS[orbPhase(s)]} size={10} label={null} />
                     <span className="min-w-0 flex-1">
                       <span className="flex min-w-0 items-baseline gap-2">
                         <span className="truncate text-md font-bold text-ink">{p.name}</span>

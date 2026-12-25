@@ -1,7 +1,7 @@
 import { create } from "zustand";
 import { agentKey as agentKeyOf, core, getRoute, navigate, onAppEvent, parseAgentKey, refreshHost, useHosts } from "@/core";
 import { type MoveChoice, type MoveOutcome, type MoveProgress, reconcileMoves, runMove } from "@/core/move";
-import { toast } from "@/design";
+import { announce, toast } from "@/design";
 import { haptic } from "@/features/shell/haptics";
 
 /*
@@ -167,7 +167,7 @@ export async function reconcileNow(): Promise<void> {
       online: (id) => useHosts.getState().status[id]?.phase === "online",
     });
     for (const r of results) {
-      if (r.action === "rolledBack") toast({ title: `Move of ${r.record.name} rolled back`, description: `It didn't finish, so ${r.record.name} runs on ${r.record.fromLabel} again.`, status: "review" });
+      if (r.action === "rolledBack") announce({ title: `Move of ${r.record.name} rolled back`, description: `It didn't finish, so ${r.record.name} runs on ${r.record.fromLabel} again.`, status: "review" });
       else if (r.notes.length > 0) toast({ title: `Move of ${r.record.name} to ${r.record.toLabel}`, description: r.notes[0], status: "needs-you" });
     }
   } finally {

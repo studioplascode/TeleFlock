@@ -8,7 +8,7 @@ export const TAILSCALE_MACHINES = "https://login.tailscale.com/admin/machines";
 const SOON_MS = 14 * 24 * 3600_000;
 
 /**
- * Which part of Settings → Tailscale fits: signing in (`signedOut`; `expired`, with Sign out too), a sign-in
+ * Which part of Settings → Connections → Tailscale fits: signing in (`signedOut`; `expired`, with Sign out too), a sign-in
  * in the browser (`signingIn`: reopen its page, or Cancel), an auth key being used (`working`), signed in
  * (`signedIn`: device name, Sign out), or nothing to do here (`unavailable`).
  */
@@ -37,7 +37,7 @@ export interface TailnetViewOptions {
   date: (ms: number) => string;
 }
 
-/** What Settings → Tailscale says about the app core's Tailscale node. */
+/** What Settings → Connections says about the app core's Tailscale node. */
 export function tailnetView(s: TailnetStatus, o: TailnetViewOptions): TailnetView {
   const tailnet = s.tailnet ?? "your tailnet";
   const server = s.controlUrl ? [`Control server: ${s.controlUrl}`] : [];

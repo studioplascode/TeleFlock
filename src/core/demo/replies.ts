@@ -6,13 +6,12 @@ import { bash, edit, read, say, type Step, think, todo } from "./scripts";
 
 /*
  * Suggested replies and follow-ups on the demo host (tf-hostd's `replies/`, architecture §3.42): two agents
- * whose last message asks something, as the host's tiny model sorted it. `retries` (api-gateway) ends with
- * a question in prose the model is sure about: it waits in Needs you with `Yes, go ahead` / `No, stop
- * here`, and named two next steps. `purge` (infra) ends with three options as an offer after finished work:
- * not sure, so it stays in Review with them, with a follow-up it left out of scope and an open todo.
- * A reply (`agent.answer` of a `reply:` request) goes to the agent as a message; a cancel dismisses the
- * replies; `agent.followUpsDone` and `host.repliesSet` work as on a host. studio-pc plays a tf-hostd before
- * 0.10.0: no replies, no follow-ups, `unknown_method`.
+ * whose last message asks something, as the host's tiny model sorted it, both resting in Review. `retries`
+ * (api-gateway) ends with a yes/no question (`Yes, go ahead` / `No, stop here`) and named two next steps.
+ * `purge` (infra) ends with three options after finished work, a follow-up it left out of scope and an open
+ * todo. A reply (`agent.answer` of a `reply:` request) goes to the agent as a message; `agent.followUpsDone`
+ * and `host.repliesSet` work as on a host. studio-pc plays a tf-hostd before 0.10.0: no replies, no
+ * follow-ups, `unknown_method`.
  */
 
 /** What the demo host gives the replies demo (closures over its state). */
@@ -34,7 +33,6 @@ interface Seed {
   def: AgentDef;
   steps: Step[];
   kind: ReplyKind;
-  sure: boolean;
   question: string;
   replies: string[];
   followUps: Omit<FollowUp, "at">[];
@@ -60,7 +58,6 @@ const SEEDS: Seed[] = [
       ),
     ],
     kind: "continue",
-    sure: true,
     question: "Shall I also update the docs to match?",
     replies: ["Yes, go ahead", "No, stop here"],
     followUps: [
@@ -97,7 +94,6 @@ const SEEDS: Seed[] = [
       ),
     ],
     kind: "options",
-    sure: false,
     question: "The old keys are still cached. Three ways to clear them:",
     replies: ["Purge everything tonight", "Let them expire", "Only the tenants that collided"],
     followUps: [
@@ -123,19 +119,14 @@ function askOf(id: string, s: Seed, since: number): NeedsYou {
   };
 }
 
-/** How long the director leaves an agent alone whose question the user dismissed. */
-const DISMISSED_REST_MS = 5 * 60_000;
-
 export class DemoReplies {
   private enabled = true;
-  /** When the user dismissed an agent's question, per agent. */
-  private readonly dismissedAt = new Map<string, number>();
   /** Per seeded agent: its replies and open follow-ups, kept while suggested replies are off. */
   private readonly kept = new Map<string, { replies?: TurnReplies; followUps: FollowUp[] }>();
 
   constructor(private readonly host: RepliesHost) {}
 
-  /** Seeds `retries` (Needs you) and `purge` (Review) on forge. */
+  /** Seeds `retries` and `purge` on forge. */
   seed(): void {
     if (!this.host.supported()) return;
     const now = this.host.now();
@@ -145,7 +136,7 @@ export class DemoReplies {
       sim.seed(s.steps, now - s.def.age * 1000, ended);
       sim.refreshDerived();
       const ask = askOf(s.def.id, s, ended);
-      this.kept.set(s.def.id, { replies: { kind: s.kind, sure: s.sure, ask }, followUps: s.followUps.map((f) => ({ ...f, at: ended })) });
+      this.kept.set(s.def.id, { replies: { kind: s.kind, sure: false, ask }, followUps: s.followUps.map((f) => ({ ...f, at: ended })) });
       this.apply(sim.agent);
     }
   }
@@ -159,23 +150,9 @@ export class DemoReplies {
   private apply(a: Agent): void {
     const k = this.kept.get(a.id);
     if (!k) return;
-    const replies = this.enabled ? k.replies : undefined;
-    a.replies = replies;
+    a.replies = this.enabled ? k.replies : undefined;
     a.followUps = this.enabled && k.followUps.length ? [...k.followUps] : undefined;
-    if (replies?.sure) {
-      a.needs = replies.ask;
-      a.column = "needs";
-    } else if (a.needs?.requestId?.startsWith("reply:")) {
-      a.needs = undefined;
-      a.column = a.archived ? "done" : "review";
-    }
     this.host.changed(a.id);
-  }
-
-  /** The user dismissed this agent's question just now: a message from another device would look like Dismiss had sent it. */
-  holds(sim: AgentSim): boolean {
-    const at = this.dismissedAt.get(sim.agent.id);
-    return at !== undefined && this.host.now() - at < DISMISSED_REST_MS;
   }
 
   /** Handles the replies methods and the answers to its asks; `undefined` lets the host answer. */
@@ -203,16 +180,11 @@ export class DemoReplies {
     }
     const replies = sim.agent.replies;
     if (!k || !replies || replies.ask.requestId !== p.requestId) throw apiError("stale", "The agent has moved on: this reply is no longer offered", { hint: "Open the agent to see where it is" });
-    const answer = (p.answer ?? {}) as { choices?: string[]; text?: string; cancel?: boolean };
-    const own = answer.text?.trim();
-    const text = own || replies.ask.options.find((o) => o.id === answer.choices?.[0])?.label;
-    if (!answer.cancel && !text) throw apiError("invalid_params", "pick a reply or write your own");
+    const answer = (p.answer ?? {}) as { choices?: string[]; text?: string };
+    const text = answer.text?.trim() || replies.ask.options.find((o) => o.id === answer.choices?.[0])?.label;
+    if (!text) throw apiError("invalid_params", "pick a reply or write your own");
     k.replies = undefined;
     this.apply(sim.agent);
-    if (answer.cancel) {
-      this.dismissedAt.set(id, this.host.now());
-      return {};
-    }
     return this.host.prompt({ agentId: id, text, images: [], delivery: "auto" });
   }
 

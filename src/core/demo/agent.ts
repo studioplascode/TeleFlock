@@ -64,11 +64,12 @@ export interface SimHost {
 }
 
 type Active =
-  | { k: "think"; itemId: string; start: number; ms: number; text: string; shown: number }
+  /** `itemId` null: the model sends nothing of the thought until it is over (`unseen`). */
+  | { k: "think"; itemId: string | null; start: number; ms: number; text: string; shown: number }
   | { k: "say"; itemId: string; text: string; shown: number; rate: number }
   | { k: "tool"; itemId: string; start: number; spec: ToolSpec; outShown: number; output: string; subs: TaskSub[]; irc: Map<string, string>; frame: number }
   | { k: "retry"; until: number }
-  | { k: "wait"; until: number };
+  | { k: "wait"; start: number; until: number };
 
 interface PendingUi {
   request: UiRequest;
@@ -87,6 +88,8 @@ const CHARS_PER_SEC = 160; // ≈ 40 tok/s
 const STEER_LAND_MS = 2500;
 /** omp's F5 mid-request: the old request ends, and the next one is answered, after this long. */
 const RESTART_MS = 1500;
+/** omp compacts a demo session for this long. */
+const COMPACT_MS = 25_000;
 /** The advisor reviews each finished reply/tool with a reviewer model (omp `modelRoles.advisor`). */
 const ADVISOR_MODEL = MODELS.find((m) => m.id === "gpt-5.5");
 /** omp's `smol` role, which serves the main agent's side calls (session titles, judges). */
@@ -579,7 +582,7 @@ export class AgentSim {
   }
 
   get busy(): boolean {
-    return this.state === "working" || this.state === "blocked";
+    return this.state === "working" || this.state === "blocked" || this.compaction !== null;
   }
 
   /** Working, with nothing to see: its provider request shows nothing (`wait`). */
@@ -671,6 +674,7 @@ export class AgentSim {
     const now = this.host.now();
     if (c.k === "wait") {
       this.request?.restart(now);
+      c.start = now;
       c.until = now + RESTART_MS;
     } else this.request = new DemoRequest(this.model, now);
     this.tellRequest();
@@ -812,11 +816,11 @@ export class AgentSim {
     const prevColumn = a.column;
     a.state = state;
     a.stateSince = now;
-    a.column = state === "blocked" ? "needs" : state === "working" ? "running" : a.archived ? "done" : "review";
+    this.placeColumn();
     if (state !== "blocked") a.needs = undefined;
     if (state === "working") this.stopped = false;
     if (state !== "working") {
-      a.live = { ...a.live, streaming: false, thinking: false, tool: undefined, tps: undefined, tpsSplit: undefined };
+      a.live = { ...a.live, streaming: false, thinking: false, thinkingSince: undefined, tool: undefined, tps: undefined, tpsSplit: undefined };
       this.request = null;
       this.tellRequest();
     }
@@ -828,6 +832,12 @@ export class AgentSim {
     if (prevColumn !== a.column) this.host.pulse(a.id, "state", 1);
     this.refreshDerived();
     this.host.agentChanged(a.id);
+  }
+
+  /** The card's column, as tf-hostd places it: an agent whose session is compacted works. */
+  private placeColumn(): void {
+    const a = this.agent;
+    a.column = a.state === "blocked" ? "needs" : a.state === "working" || this.compaction ? "running" : a.archived ? "done" : "review";
   }
 
   private openUi(spec: UiSpec, then: PendingUi["then"], at: number, live: boolean): void {
@@ -950,7 +960,7 @@ export class AgentSim {
     a.column = "needs";
     a.needs = needs;
     const tool = terminal && spec.tool ? { name: spec.tool.tool, label: `${spec.tool.tool} ${spec.tool.title}`, startedAt: at } : undefined;
-    a.live = { ...a.live, streaming: false, thinking: false, tool, tps: undefined, tpsSplit: undefined, line: message?.split("\n")[0] ?? spec.title };
+    a.live = { ...a.live, streaming: false, thinking: false, thinkingSince: undefined, tool, tps: undefined, tpsSplit: undefined, line: message?.split("\n")[0] ?? spec.title };
     if (!live) return;
     if (!terminal) this.host.session(a.id, { k: "ui", request });
     if (first) this.host.pulse(a.id, "state", 1);
@@ -1099,7 +1109,7 @@ export class AgentSim {
     a.column = "needs";
     a.needs = needs;
     a.browser = { ...a.browser, request: { id: needs.requestId, reason: needs.question, at } };
-    a.live = { ...a.live, streaming: false, thinking: false, tool: undefined, tps: undefined, tpsSplit: undefined, line: needs.title };
+    a.live = { ...a.live, streaming: false, thinking: false, thinkingSince: undefined, tool: undefined, tps: undefined, tpsSplit: undefined, line: needs.title };
     if (!live) return;
     this.host.pulse(a.id, "state", 1);
     this.host.agentChanged(a.id);
@@ -1130,6 +1140,7 @@ export class AgentSim {
   private browserAsk: { id: string; toolItemId: string; then: (allowed: boolean) => Step[] } | null = null;
 
   abort(reason = "Interrupted by user"): void {
+    this.cancelCompaction();
     if (!this.busy) return;
     const now = this.host.now();
     const c = this.cur;
@@ -1137,8 +1148,8 @@ export class AgentSim {
       const item = this.byId.get(c.itemId);
       if (item?.kind === "tool") this.put({ ...item, status: "aborted", durationMs: now - c.start });
       this.endSubagents("aborted");
-    } else if (c?.k === "say" || c?.k === "think") {
-      const item = this.byId.get(c.itemId);
+    } else if (c?.k === "say" || (c?.k === "think" && c.itemId !== null)) {
+      const item = this.byId.get(c.itemId as string);
       if (item && (item.kind === "assistant" || item.kind === "thinking")) this.put({ ...item, streaming: false, ...(item.kind === "assistant" ? { stopReason: "aborted" } : { durationMs: now - item.at }) });
     }
     if (this.pending) {
@@ -1253,6 +1264,10 @@ export class AgentSim {
   /** Advance the simulation; `dt` is the tick length (ms). */
   tick(dt: number): void {
     if (!this.omp) return;
+    if (this.compaction) {
+      if (this.host.now() < this.compaction.until) return;
+      this.compactionOver(true);
+    }
     if (this.state !== "working") return;
     const now = this.host.now();
     const subBefore = this.subagentUsd();
@@ -1294,10 +1309,13 @@ export class AgentSim {
     const c = this.cur as Active | null;
     // as tf-hostd: what the provider sends is an event of the agent's, shown or not
     const heardAt = this.agent.omp?.request?.lastFrameAt ?? 0;
+    // As tf-hostd: since the request's last attempt went out.
+    const retried = this.agent.omp?.request?.retries?.at(-1);
     const nextLive = {
       ...live,
       streaming: c?.k === "say",
       thinking: c?.k === "think" || c?.k === "wait",
+      thinkingSince: c?.k === "think" || c?.k === "wait" ? (retried ? retried.at + retried.delayMs : c.start) : undefined,
       tool: c?.k === "tool" ? { name: c.spec.tool, label: c.spec.title, startedAt: c.start } : undefined,
       tps,
       tpsSplit: split,
@@ -1306,6 +1324,7 @@ export class AgentSim {
     if (
       nextLive.streaming !== live.streaming ||
       nextLive.thinking !== live.thinking ||
+      nextLive.thinkingSince !== live.thinkingSince ||
       nextLive.tool?.label !== live.tool?.label ||
       nextLive.tps !== live.tps ||
       JSON.stringify(nextLive.tpsSplit) !== JSON.stringify(live.tpsSplit) ||
@@ -1327,8 +1346,8 @@ export class AgentSim {
         this.openUi(step.ui, step.then, now, true);
         return true;
       case "think": {
-        const itemId = this.id();
-        this.put({ kind: "thinking", id: itemId, at: now, text: "", streaming: true, redacted: false });
+        const itemId = step.unseen ? null : this.id();
+        if (itemId !== null) this.put({ kind: "thinking", id: itemId, at: now, since: now, text: "", streaming: true, redacted: false });
         this.cur = { k: "think", itemId, start: now, ms: step.ms, text: step.text, shown: 0 };
         this.agent.live = { ...this.agent.live, line: "thinking…" };
         return true;
@@ -1336,7 +1355,8 @@ export class AgentSim {
       case "say": {
         const itemId = this.id();
         this.put({ kind: "assistant", id: itemId, at: now, text: "", streaming: true, model: this.model?.label });
-        this.cur = { k: "say", itemId, text: step.text, shown: 0, rate: CHARS_PER_SEC * this.host.rng.range(0.8, 1.25) * (this.fast ? 1.6 : 1) };
+        this.cur = { k: "say", itemId, text: step.text, shown: 0, rate: CHARS_PER_SEC * this.host.rng.range(0.8, 1.25) * (this.fast ? 1.6 : 1) * (this.burst ? 20 : 1) };
+        this.burst = false;
         this.termLine("\r\n\x1b[35m●\x1b[0m ");
         return true;
       }
@@ -1385,7 +1405,7 @@ export class AgentSim {
         return true;
       }
       case "wait":
-        this.cur = { k: "wait", until: now + step.ms };
+        this.cur = { k: "wait", start: now, until: now + step.ms };
         return true;
       default:
         this.instantLive(step, now);
@@ -1444,6 +1464,12 @@ export class AgentSim {
         this.request = null;
         return true;
       case "think": {
+        if (c.itemId === null) {
+          if (now - c.start < c.ms) return false;
+          this.put({ kind: "thinking", id: this.id(), at: c.start, text: c.text, streaming: false, durationMs: now - c.start, redacted: false });
+          this.burst = true;
+          return true;
+        }
         const target = Math.min(c.text.length, Math.ceil((c.text.length * (now - c.start)) / c.ms));
         if (target > c.shown) {
           const chunk = c.text.slice(c.shown, target);
@@ -1454,7 +1480,7 @@ export class AgentSim {
         }
         if (now - c.start < c.ms) return false;
         const item = this.byId.get(c.itemId);
-        if (item?.kind === "thinking") this.put({ ...item, text: c.text, streaming: false, durationMs: now - c.start });
+        if (item?.kind === "thinking") this.put({ ...item, since: undefined, text: c.text, streaming: false, durationMs: now - c.start });
         return true;
       }
       case "say": {
@@ -1730,15 +1756,63 @@ export class AgentSim {
     this.termLine(`\r\n\x1b[2m${run.python ? ">>>" : "$"} ${run.body.replace(/\n/g, "\r\n")}\x1b[0m\r\n${run.output.replace(/\n/g, "\r\n")}`);
   }
 
-  compact(instructions?: string): void {
+  /** What an unseen thought was followed by: all of the reply at once. */
+  private burst = false;
+  /** omp compacts the session until then; `line`: what the card said before. */
+  private compaction: { until: number; summary: string; handoff: boolean; line?: string; turnStartedAt?: number; over: () => void } | null = null;
+
+  /**
+   * omp begins to compact the session, or to write its handoff; the turn under way waits, and so do messages. `tell`:
+   * the card and the session say so (`OmpInfo.compaction`; a host before 0.10.2 doesn't). Resolves once omp is done.
+   */
+  compact(instructions: string | undefined, handoff: boolean, tell: boolean): Promise<Record<string, never>> {
+    if (this.compaction) throw apiError("busy", "omp is compacting this session already", { retryable: true });
     const now = this.host.now();
-    const before = this.ctxTokens;
-    this.ctxTokens = Math.round(this.ctxTokens * 0.28);
-    this.put({ kind: "compaction", id: this.id(), at: now, summary: instructions ? `Compacted with focus: ${instructions}` : "Compacted the conversation: decisions, open todos and changed files kept.", tokensBefore: before });
+    const summary = instructions ? `Compacted with focus: ${instructions}` : "Compacted the conversation: decisions, open todos and changed files kept.";
+    // Executor form: tsconfig lib is ES2023, so Promise.withResolvers is not typed.
+    const over = new Promise<Record<string, never>>((resolve) => {
+      this.compaction = { until: now + COMPACT_MS, summary, handoff, line: this.agent.live.line, turnStartedAt: this.agent.omp?.turnStartedAt, over: () => resolve({}) };
+    });
+    if (!tell || !this.agent.omp) return over;
+    const turnStartedAt = this.state === "working" ? this.agent.omp.turnStartedAt : now;
+    this.agent.omp = { ...this.agent.omp, turnStartedAt, compaction: { since: now, mode: handoff ? "handoff" : undefined, auto: false, background: false, cancel: true } };
+    this.agent.live = { streaming: false, thinking: false, line: handoff ? "Handing off…" : "Compacting…" };
+    this.placeColumn();
+    this.host.agentChanged(this.agent.id);
+    return over;
+  }
+
+  /** omp's Esc while it compacts. False: nothing to cancel. */
+  cancelCompaction(): boolean {
+    if (!this.compaction) return false;
+    this.compactionOver(false);
+    return true;
+  }
+
+  private compactionOver(done: boolean): void {
+    const c = this.compaction;
+    if (!c) return;
+    const now = this.host.now();
+    this.compaction = null;
+    if (this.agent.omp) this.agent.omp = { ...this.agent.omp, turnStartedAt: c.turnStartedAt, compaction: undefined };
+    this.agent.live = { ...this.agent.live, line: c.line, lastEventAt: now };
+    if (done) {
+      const before = this.ctxTokens;
+      this.ctxTokens = Math.round(before * 0.28);
+      this.put({ kind: "compaction", id: this.id(), at: now, summary: c.summary, tokensBefore: before });
+      if (c.handoff) this.note("mode", "Handed off to a fresh session with the summary");
+      this.host.activity(this.agent.id, "compacted", `${this.agent.name} compacted`, `${Math.round(before / 1000)}k → ${Math.round(this.ctxTokens / 1000)}k tokens`);
+    } else this.put({ kind: "notice", id: this.id(), at: now, level: "info", text: c.handoff ? "Handoff cancelled" : "Compaction cancelled", source: "compaction" });
+    this.placeColumn();
     this.refreshDerived();
     this.host.agentChanged(this.agent.id);
     this.host.metaChanged(this.agent.id);
-    this.host.activity(this.agent.id, "compacted", `${this.agent.name} compacted`, `${Math.round(before / 1000)}k → ${Math.round(this.ctxTokens / 1000)}k tokens`);
+    c.over();
+    if (this.busy) return;
+    // What was sent meanwhile has its turn now.
+    const next = this.queueSteer.shift() ?? this.queueFollow.shift();
+    this.steerAuthors = [];
+    if (next !== undefined) this.startTurn(next);
   }
 
   /** Resets transcript for `agent.newSession`. */

@@ -23,7 +23,7 @@ const WIDTH: f64 = 640.0;
 const INITIAL_HEIGHT: f64 = 300.0;
 const MIN_HEIGHT: f64 = 150.0;
 const MAX_HEIGHT: f64 = 640.0;
-/// Status changes (Settings → Quick capture listens).
+/// Status changes (Settings → Shortcuts listens).
 pub const STATUS_EVENT: &str = "capture-status";
 
 /// What Settings offers when the user turns the shortcut on (it is off until they do: a global

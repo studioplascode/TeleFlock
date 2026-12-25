@@ -425,8 +425,8 @@ impl Sub {
     }
 }
 
-/// The subscribers of one omp session. Every method is called under the session's lock, in the
-/// order the replica produced the events.
+/// The subscribers of one omp session, which hands them its events in the order the replica
+/// produced them ([`crate::omp::OmpSession`]).
 #[derive(Default)]
 pub struct Fanout {
     subs: Vec<Sub>,

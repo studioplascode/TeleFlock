@@ -65,7 +65,8 @@ export function Button({
   }
   return (
     <button type={type ?? "button"} className={cls} disabled={disabled || loading} aria-busy={loading || undefined} {...rest}>
-      {loading ? <Spinner size={size === "lg" ? 18 : 14} /> : icon}
+      {/* In the text's colour: omp's gradient is lost on the primary and sunset buttons, which wear it themselves. */}
+      {loading ? <Spinner size={size === "lg" ? 18 : 14} className="[&_path]:stroke-current" /> : icon}
       {children}
       {trailing}
     </button>

@@ -1,11 +1,11 @@
 import { Bot } from "lucide-react";
 import { AnimatePresence, motion } from "motion/react";
 import { type ReactNode, useEffect, useState } from "react";
-import { navigate, openSession, parseAgentKey, useAgent, useCore, useHosts, useSession, useUi } from "@/core";
-import { Button, cn, EmptyState, spring, StatusOrb, toastAnchorsChanged } from "@/design";
+import { navigate, openSession, parseAgentKey, useAgent, useCore, useHosts, useHostSilence, useSession, useUi } from "@/core";
+import { Button, cn, Elapsed, EmptyState, spring, StatusOrb, toastAnchorsChanged } from "@/design";
 import { ConnStatusCard } from "@/features/hosts/ConnStatusCard";
+import { useHostName } from "@/features/hosts/HerdrControls";
 import { PHASE_LABEL, PHASE_STATUS, phaseBusy } from "@/features/shell/status";
-import { hostCall } from "./api";
 import { AskCard } from "./ask/AskCard";
 import { SecretAskCard } from "./secrets/SecretAnswer";
 import { terminalWait, TerminalWaitCard } from "./ask/TerminalWait";
@@ -17,6 +17,7 @@ import { FocusHeader } from "./header/FocusHeader";
 import { SessionHeader } from "./header/SessionHeader";
 import { LinkGate } from "./LinkGate";
 import { NonOmpView } from "./NonOmpView";
+import { stopTurn } from "./stop";
 import { SubagentViewer } from "./subagents/SubagentViewer";
 import { Transcript, TRANSCRIPT_MAX_WIDTH, TranscriptSkeleton } from "./transcript/Transcript";
 import { SessionBrowserAsk } from "@/features/browser/RequestCard";
@@ -118,11 +119,11 @@ export function SessionPane({ agentKey, compact = false, header = true, mobile =
       if (useUi.getState().focusMode) return;
       if (document.querySelector('[role="dialog"][data-state="open"], [role="menu"][data-state="open"], [cmdk-root]')) return;
       e.preventDefault();
-      void hostCall(hostId, "agent.abort", { agentId }, { failure: "Stop failed" });
+      void stopTurn(agentKey);
     };
     window.addEventListener("keydown", onKey);
     return () => window.removeEventListener("keydown", onKey);
-  }, [hotkeys, stoppable, hostId, agentId]);
+  }, [hotkeys, stoppable, agentKey]);
   // F5 / Alt+R (omp's retry) are the app's (`resume/useResumeKeys`): this pane's `data-session-root` points them here.
   // Ctrl+F / Cmd+F: Find in this transcript.
   useFindHotkey(agentKey, hotkeys);
@@ -147,6 +148,35 @@ export function SessionPane({ agentKey, compact = false, header = true, mobile =
   );
 }
 
+/**
+ * Over the top of the transcript while its host has stopped answering: what shows is how things stood then. It takes no
+ * room, so nothing moves under the reader when it comes or goes.
+ */
+function SilenceNote({ hostId }: { hostId: string }) {
+  const since = useHostSilence(hostId);
+  const name = useHostName(hostId);
+  return (
+    <AnimatePresence>
+      {since !== undefined && (
+        <motion.div
+          key="silent"
+          role="status"
+          initial={{ opacity: 0, y: -8 }}
+          animate={{ opacity: 1, y: 0, transition: { ...spring.snappy, delay: 0.6 } }}
+          exit={{ opacity: 0, y: -8, transition: { duration: 0.15 } }}
+          className="pointer-events-none absolute inset-x-3 top-2 z-raised flex justify-center"
+        >
+          <span className="flex max-w-full min-w-0 items-center gap-2 rounded-full bg-float/96 px-3 py-1.5 text-xs font-semibold text-ink-2 shadow-[var(--shadow-d2),inset_0_0_0_1px_color-mix(in_srgb,var(--color-warn)_35%,transparent)]">
+            <StatusOrb status="running" activity="calm" size={7} label={null} />
+            <span className="min-w-0 truncate">{name} isn't answering</span>
+            <Elapsed since={since} className="shrink-0 text-mute tabular" />
+          </span>
+        </motion.div>
+      )}
+    </AnimatePresence>
+  );
+}
+
 function SessionBody({ agentKey, hotkeys, mobile, compact, focus, ready, dock, composer, bloom }: { agentKey: string; hotkeys: boolean; mobile: boolean; compact: boolean; focus: boolean; ready: boolean; dock?: ReactNode; composer: boolean; bloom: boolean }) {
   const { ui } = useSession(agentKey);
   return (
@@ -161,6 +191,7 @@ function SessionBody({ agentKey, hotkeys, mobile, compact, focus, ready, dock, c
           </div>
         )}
         {ready && <SessionFindBar agentKey={agentKey} mobile={mobile} />}
+        <SilenceNote hostId={parseAgentKey(agentKey).hostId} />
       </div>
       <AnimatePresence mode="popLayout" onExitComplete={toastAnchorsChanged}>
         {ui && (

@@ -1,6 +1,6 @@
 import { useEffect } from "react";
 import { useCore, useSettings } from "@/core";
-import { toast, useNow } from "@/design";
+import { announce, useNow } from "@/design";
 import { awayUntil, quietOffer } from "./away";
 import { openBeforeYouGo } from "./store";
 
@@ -9,7 +9,8 @@ const OFFERED_KEY = "tf.beforeYouGo.offered";
 
 /**
  * Offers Before you go once a night as quiet hours start (within their first 2 hours), on the
- * device in use, while agents work or wait and no Away window holds yet.
+ * computer in use, while agents work or wait and no Away window holds yet. Phones have it in the
+ * Flock's ⋯ menu.
  */
 export function useQuietHoursOffer(): void {
   const now = useNow(60_000);
@@ -26,6 +27,6 @@ export function useQuietHoursOffer(): void {
     } catch {
       return;
     }
-    toast({ title: "Quiet hours", description: "Before you go: what could stall tonight, and Away until.", duration: 15_000, action: { label: "Before you go…", onClick: openBeforeYouGo } });
+    announce({ title: "Quiet hours", description: "Before you go: what could stall tonight, and Away until.", duration: 15_000, action: { label: "Before you go…", onClick: openBeforeYouGo } });
   }, [now, start, end, busy, away]);
 }

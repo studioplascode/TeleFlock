@@ -5,6 +5,7 @@ import type { Automation } from "@/core/gen";
 import { Button, EmptyState, IconButton, PageHeader, Skeleton, useIsMobile, useNow } from "@/design";
 import { HostPicker } from "@/features/dispatch/RepoBar";
 import { MobileHeader } from "@/features/shell/MobileHeader";
+import { RefreshNote } from "@/features/workspace/shared/RefreshNote";
 import { AutomationCard } from "./AutomationCard";
 import { AutomationEditor, type AutomationEditorProps } from "./AutomationEditor";
 import { OutdatedHost, SchedulerBanner } from "./parts";
@@ -52,8 +53,8 @@ export function AutomationsView({ hostId: routeHost }: { hostId?: string }) {
     setRunFilter("all");
     setEditor(null);
   }
-  // What the host offers is read once, when the editor opens: a failed poll (which drops the list) must not turn an open
-  // editor into another one (an older host's schedule-only form) and change what Save sends.
+  // What the host offers is read once, when the editor opens: the list of a later poll (the host was updated meanwhile)
+  // must not turn an open editor into another one (an older host's schedule-only form) and change what Save sends.
   const openEditor = (automation?: Automation) => {
     const list = q.data;
     const host: EditorHost = { timezone: list?.scheduler.timezone, worktreeModes: list?.worktreeModes, triggerKinds: list?.triggerKinds, fireCommand: list?.fireCommand };
@@ -170,7 +171,11 @@ export function AutomationsView({ hostId: routeHost }: { hostId?: string }) {
       {...editor.host}
       hostName={hostName}
       open={editor.open}
-      onOpenChange={(open) => setEditor((e) => e && { ...e, open })}
+      onOpenChange={(open) => {
+        // A save that failed after this editor was closed offers to open it again: not the one opened since.
+        const key = editor.key;
+        setEditor((e) => (e && e.key === key ? { ...e, open } : e));
+      }}
       onSaved={() => {
         // A slow save answering after this editor was replaced must not close the new one.
         const key = editor.key;
@@ -196,6 +201,7 @@ export function AutomationsView({ hostId: routeHost }: { hostId?: string }) {
           }
         />
         {hostPicker && <div className="px-3 pt-1 pb-1">{hostPicker}</div>}
+        {!q.outdated && <RefreshNote query={q} polled className="px-3.5 pt-1" />}
         <div className="flex flex-col gap-3 px-3 pt-1 pb-6">{body}</div>
         {editorEl}
       </div>
@@ -207,7 +213,12 @@ export function AutomationsView({ hostId: routeHost }: { hostId?: string }) {
       <PageHeader
         kicker="Schedules"
         title="Automations"
-        meta={hostPicker}
+        meta={
+          <>
+            {hostPicker}
+            {!q.outdated && <RefreshNote query={q} polled />}
+          </>
+        }
         description={`omp agents ${hostName || "a host"} starts ${data?.triggerKinds ? "on a schedule, on GitHub events or when fired" : "on a schedule"}, in a fresh worktree each run, in a worktree of their own or in place, whether or not an app is connected.`}
         actions={
           canCreate && !q.outdated ? (

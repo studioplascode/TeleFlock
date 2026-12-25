@@ -1,12 +1,11 @@
-import { Download, ExternalLink, Mic, RefreshCw, Trash2, Wifi, X } from "lucide-react";
-import { type ReactNode, useEffect, useRef, useState } from "react";
+import { ChevronDown, Download, ExternalLink, Mic, RefreshCw, Trash2, Wifi, X } from "lucide-react";
+import { type ReactNode, useEffect, useState } from "react";
 import { core, toApiError } from "@/core";
 import type { AppMethods, DictationMicrophone, DictationModel, DictationState } from "@/core/gen";
 import { formatBytes } from "@/core/upload";
 import { Badge, Button, cn, IconButton, isAndroid, isTauri, SegmentedControl, Select, type SelectOption, Skeleton, toast } from "@/design";
-import { bringIntoView } from "@/features/refusal/focus";
 import { checkRecognizer, hasWebSpeech } from "@/features/session/composer/useDictation";
-import { Row, Section } from "@/features/settings/parts";
+import { Row, Section, SettingRow } from "@/features/settings/parts";
 import { RamblerRows } from "@/features/settings/RamblerSettings";
 import { confirmAction } from "@/features/workspace/shared/overlays";
 import { downloadLabel, downloadPercent, isSlow, type Link, languageNote, languageOptions, linkOf, onDevicePick, takeoverAfterRemoving, wifiHint } from "./models";
@@ -31,44 +30,40 @@ async function change<M extends StateMethod>(method: M, params: AppMethods[M]["p
 /**
  * Settings → Dictation: what keeps the microphone from TeleFlock when something does, which speech recognition
  * listens when you tap a composer's mic (the system's, or a speech model running on this device), the models
- * (download with progress, cancel, resume, delete, use), the language and the microphone, then Rambler's rows. An app
- * core without speech models (a devserver built without them, older) says what listens; a phone where the engine
+ * (download with progress, cancel, resume, delete, use), the language and the microphone, then Rambler and Your words.
+ * An app core without speech models (a devserver built without them, older) says what listens; a phone where the engine
  * can't run says why. On a phone (`device` `phone`: the Android app) the sizes are on the buttons, big downloads get a
  * Wi-Fi hint, and Android picks the microphone.
  */
-export function DictationSettings({ index }: { index: number }) {
+export function DictationPage() {
   const state = useDictationModels((s) => s.state);
   const missing = useDictationModels((s) => s.missing);
-  const focus = useDictationModels((s) => s.focus);
-  const card = useRef<HTMLDivElement>(null);
   useEffect(() => startDictation(), []);
-  // A composer's "Open settings" (no speech model yet) brings the card into view.
-  useEffect(() => {
-    if (!focus) return;
-    bringIntoView(card.current);
-    useDictationModels.setState({ focus: false });
-  }, [focus]);
   return (
-    <div id="settings-dictation" ref={card} className="scroll-mt-4 max-md:scroll-mt-16">
-      <Section index={index} icon={<Mic />} title="Dictation" description="Talking to the composers: what turns your speech into text, and Rambler.">
-        <MicAccessRow />
-        {state?.supported ? (
-          <DeviceRows state={state} />
-        ) : state?.unavailable ? (
-          <UnavailableRows state={state} />
-        ) : (
-          <SystemRows missing={state ? { code: "unsupported", message: "" } : missing} />
-        )}
+    <>
+      {state?.supported ? (
+        <DeviceSections state={state} />
+      ) : state?.unavailable ? (
+        <Unavailable state={state} />
+      ) : (
+        <Section>
+          <MicAccessRow />
+          <SystemRow missing={state ? { code: "unsupported", message: "" } : missing} />
+        </Section>
+      )}
+      <Section>
         <RamblerRows />
+      </Section>
+      <Section>
         <YourWordsRows />
       </Section>
-    </div>
+    </>
   );
 }
 
 /**
  * What keeps the microphone from TeleFlock (the system's privacy setting, Android's permission, the window's own
- * Block), with the button that undoes it; no row while nothing does. Checked when the card opens and whenever the
+ * Block), with the button that undoes it; no row while nothing does. Checked when the page opens and whenever the
  * window comes back to the front, so it goes as soon as the switch is turned on.
  */
 function MicAccessRow() {
@@ -78,7 +73,7 @@ function MicAccessRow() {
   return (
     <Row
       label="Microphone access"
-      description={
+      about={
         <>
           <span className="font-semibold text-warn">{block.title}</span> {block.detail}
         </>
@@ -95,25 +90,23 @@ function MicAccessRow() {
 }
 
 /** This app core has no speech models: what listens instead. `missing` null: not known yet. */
-function SystemRows({ missing }: { missing: { code: string; message: string } | null }) {
-  if (!missing) {
-    return (
-      <Row label="Speech recognition" description={<Skeleton className="mt-1 h-3 w-64" />}>
-        {null}
-      </Row>
-    );
-  }
-  const listens = hasWebSpeech()
-    ? "This browser's speech recognition turns what you say into text (Chrome and Edge send your voice to Google or Microsoft for it)."
-    : "This browser has no speech recognition, so the composers show no mic.";
-  const models =
-    missing.code === "unknown_method"
-      ? "Speech models that run on the device came with TeleFlock 0.9.0: update this app core to use them."
-      : "Speech models that run on the device itself are in the desktop and Android apps.";
+function SystemRow({ missing }: { missing: { code: string; message: string } | null }) {
+  if (!missing) return <SettingRow id="speechRecognition" about={<Skeleton className="mt-1 h-3 w-64" />} />;
   return (
-    <Row label="Speech recognition" description={`${listens} ${models}`}>
-      {null}
-    </Row>
+    <SettingRow
+      id="speechRecognition"
+      about={hasWebSpeech() ? "This browser's own turns what you say into text." : "This browser has none, so there is no mic beside the message box."}
+      help={
+        <>
+          {hasWebSpeech() && <p>Chrome and Edge send your voice to Google or Microsoft for it.</p>}
+          <p>
+            {missing.code === "unknown_method"
+              ? "Speech models that run on this computer came with TeleFlock 0.9.0: update this app to use them."
+              : "Speech models that run on the device itself are in the desktop and Android apps."}
+          </p>
+        </>
+      }
+    />
   );
 }
 
@@ -138,42 +131,39 @@ function usePhoneRecognizer(phone: boolean): boolean {
 
 /** What System is here: Android's recognizer on a phone (none on some), else the window's or the browser's speech recognition. */
 function systemRecognition(phone: boolean, recognizer: boolean): string {
-  if (phone) {
-    return recognizer ? "Android's speech recognizer (Google's, unless you chose another in Android's settings)." : "None on this phone: the composers' mic listens once you use a speech model.";
-  }
-  if (isTauri()) {
-    return hasWebSpeech() ? "The speech recognition built into this window." : "None in this window: the composers' mic listens once you use a speech model.";
-  }
-  return hasWebSpeech()
-    ? "This browser's speech recognition (Chrome and Edge send your voice to Google or Microsoft)."
-    : "None in this browser: the composers' mic listens once you use a speech model.";
+  if (phone) return recognizer ? "Android's speech recognizer listens (Google's, unless you chose another in Android)." : "This phone has no speech recognizer: use a speech model.";
+  if (isTauri()) return hasWebSpeech() ? "The speech recognition built into this window listens." : "This window has no speech recognition: use a speech model.";
+  return hasWebSpeech() ? "This browser's speech recognition listens." : "This browser has no speech recognition: use a speech model.";
 }
 
 /**
  * The build carries the engine, but it can't run on this device (the Android app: its libraries didn't load, or ended
  * the app while loading): what listens, why, and the models still on the device, to delete.
  */
-function UnavailableRows({ state }: { state: DictationState }) {
+function Unavailable({ state }: { state: DictationState }) {
   const phone = state.device === "phone";
+  const kept = state.models.filter((m) => m.phase === "installed");
   return (
     <>
-      <Row
-        label="Speech recognition"
-        description={
-          <>
-            <span className="font-semibold text-warn">Speech models can't run on {phone ? "this phone" : "this device"}:</span> {state.unavailable}.{" "}
-            {phone ? "Dictation uses Android's speech recognizer." : "Dictation uses the system's speech recognition."}
-          </>
-        }
-        wide
-      >
-        {null}
-      </Row>
-      {state.models
-        .filter((m) => m.phase === "installed")
-        .map((m) => (
-          <ModelRow key={m.id} model={m} state={state} link="wifi" />
-        ))}
+      <Section>
+        <MicAccessRow />
+        <SettingRow
+          id="speechRecognition"
+          about={
+            <>
+              <span className="font-semibold text-warn">Speech models can't run on {phone ? "this phone" : "this device"}:</span> {state.unavailable}.{" "}
+              {phone ? "Android's speech recognizer listens." : "The system's speech recognition listens."}
+            </>
+          }
+        />
+      </Section>
+      {kept.length > 0 && (
+        <Section title="Speech models still here">
+          {kept.map((m) => (
+            <ModelRow key={m.id} model={m} state={state} link="wifi" />
+          ))}
+        </Section>
+      )}
     </>
   );
 }
@@ -191,69 +181,75 @@ function useLink(): Link {
   return link;
 }
 
-function DeviceRows({ state }: { state: DictationState }) {
+/** A model worth a row at once: it is on the device or on its way there, or the one to take here. */
+const inFront = (m: DictationModel) => m.recommended || m.phase !== "available" || (m.downloaded ?? 0) > 0 || m.error != null;
+
+function DeviceSections({ state }: { state: DictationState }) {
   const chosen = state.models.find((m) => m.id === state.selected) ?? null;
-  const phone = state.device === "phone";
   const link = useLink();
-  const [more, setMore] = useState(false);
-  const { shown, hidden } = phone ? phoneModels(state.models) : { shown: state.models, hidden: [] };
+  const [all, setAll] = useState(false);
+  const front = state.models.filter(inFront);
+  const rest = state.models.filter((m) => !inFront(m));
   return (
     <>
-      <EngineRow state={state} chosen={chosen} />
-      <Row
-        label="Speech models"
-        description={`Downloaded once from Hugging Face, every file checked against its pinned SHA-256; then they work offline. ${state.engine}.`}
-      >
-        {null}
-      </Row>
-      {(more ? [...shown, ...hidden] : shown).map((m) => (
-        <ModelRow key={m.id} model={m} state={state} link={link} />
-      ))}
-      {hidden.length > 0 && (
-        <Row
-          label={more ? "Models for computers" : `${hidden.length} more for computers`}
-          description={`${hidden.map((m) => m.name).join(" and ")}: seconds per sentence on a phone, too slow for live dictation.`}
-        >
-          <Button size="sm" variant="ghost" aria-expanded={more} onClick={() => setMore(!more)}>
-            {more ? "Hide" : "Show"}
-          </Button>
-        </Row>
-      )}
-      <LanguageRow state={state} chosen={chosen} />
-      {!phone && <MicrophoneRow state={state} />}
+      <Section>
+        <MicAccessRow />
+        <EngineRow state={state} chosen={chosen} />
+        <LanguageRow state={state} chosen={chosen} />
+        {state.device !== "phone" && <MicrophoneRow state={state} />}
+      </Section>
+      <Section>
+        <SettingRow
+          id="speechModels"
+          help={
+            <>
+              <p>They come from Hugging Face, and every file is checked against its known SHA-256.</p>
+              <p>{state.engine}.</p>
+            </>
+          }
+        />
+        {(all ? [...front, ...rest] : front).map((m) => (
+          <ModelRow key={m.id} model={m} state={state} link={link} />
+        ))}
+        {rest.length > 0 && (
+          <button
+            type="button"
+            aria-expanded={all}
+            onClick={() => setAll(!all)}
+            className="flex min-h-11 w-full items-center gap-1.5 rounded-sm text-left text-xs font-bold text-ink-2 focus-ring hover:text-ink"
+          >
+            <ChevronDown className={cn("size-4 shrink-0 text-mute transition-transform", all && "rotate-180")} aria-hidden />
+            <span className="shrink-0">{all ? "Show fewer" : `${rest.length} more`}</span>
+            {!all && <span className="min-w-0 truncate font-medium text-mute">{rest.map((m) => m.name).join(", ")}</span>}
+          </button>
+        )}
+      </Section>
     </>
   );
-}
-
-/** A phone's list: the models it can dictate with live, and every one it has or is getting; the slow ones (Whisper's large ones) behind "Show". */
-function phoneModels(models: DictationModel[]): { shown: DictationModel[]; hidden: DictationModel[] } {
-  const keep = (m: DictationModel) => !isSlow(m) || m.phase !== "available" || (m.downloaded ?? 0) > 0 || m.error != null;
-  return { shown: models.filter(keep), hidden: models.filter((m) => !keep(m)) };
 }
 
 function EngineRow({ state, chosen }: { state: DictationState; chosen: DictationModel | null }) {
   const pick = onDevicePick(state);
   const phone = state.device === "phone";
   const recognizer = usePhoneRecognizer(phone);
-  const where = phone ? "the phone" : "this device";
   // The model that takes hotwords, by its family's name ("Parakeet TDT 0.6B v3" → Parakeet).
   const words = state.models.find((m) => m.hotwords)?.name.split(" ", 1)[0];
-  const description = chosen ? (
-    `${chosen.name} listens on ${where}: offline and private, nothing you say leaves it.${chosen.hotwords ? " It knows your project's words: file names, identifiers, agents." : ""}`
-  ) : (
-    // The two choices, as the control names them; what On this device gives: offline, private, the project's words.
-    <>
-      <span className="block">
-        <b className="font-semibold text-ink-2">System:</b> {systemRecognition(phone, recognizer)}
-      </span>
-      <span className="block">
-        <b className="font-semibold text-ink-2">On this device:</b> {pick ? `${pick.name}, downloaded.` : "a speech model you download below."} Offline and private:
-        nothing you say leaves {where}.{words ? ` ${words} also knows your project's words.` : ""}
-      </span>
-    </>
-  );
   return (
-    <Row label="Speech recognition" description={description} wide>
+    <SettingRow
+      id="speechRecognition"
+      about={chosen ? `${chosen.name} listens on this device: nothing you say leaves it.` : systemRecognition(phone, recognizer)}
+      help={
+        <>
+          <p>
+            <b className="text-ink">System:</b> {phone ? "Android's own speech recognizer." : "the speech recognition of this window. Chrome and Edge send your voice to Google or Microsoft."}
+          </p>
+          <p>
+            <b className="text-ink">On this device:</b> a speech model you download below, offline and private.{words ? ` ${words} also knows your project's words: file names, identifiers, agents.` : ""}
+          </p>
+        </>
+      }
+      wide
+    >
       <SegmentedControl<"system" | "device">
         size="sm"
         aria-label="Speech recognition"
@@ -264,14 +260,14 @@ function EngineRow({ state, chosen }: { state: DictationState; chosen: Dictation
           { value: "device", label: "On this device", disabled: !pick },
         ]}
       />
-    </Row>
+    </SettingRow>
   );
 }
 
 function Meter({ label, value }: { label: string; value: number }) {
   return (
     <span className="inline-flex items-center gap-1" title={`${label}: ${value} of 5`}>
-      <span className="text-2xs font-bold text-mute-2">{label}</span>
+      <span className="text-2xs font-bold text-mute">{label}</span>
       {[1, 2, 3, 4, 5].map((i) => (
         <span key={i} aria-hidden className={cn("size-1.5 rounded-full", i <= value ? "bg-accent" : "bg-ink/15")} />
       ))}
@@ -351,41 +347,54 @@ function ModelRow({ model, state, link }: { model: DictationModel; state: Dictat
     );
   }
 
+  const progress = (downloading || resumable) && pct !== null && (
+    <span className="flex items-center gap-2 text-2xs text-mute">
+      <span role="progressbar" aria-label={`${model.name} download`} aria-valuemin={0} aria-valuemax={100} aria-valuenow={pct} className="h-1.5 flex-1 overflow-hidden rounded-full bg-tile-4">
+        <span className={cn("block h-full rounded-full transition-[width] duration-300", downloading ? "bg-omp" : "bg-ink/30")} style={{ width: `${pct}%` }} />
+      </span>
+      <span className="shrink-0 tabular-nums">
+        {formatBytes(model.downloaded ?? 0)} of {formatBytes(model.size)}
+        {downloading ? ` · ${pct}%` : " · paused"}
+      </span>
+    </span>
+  );
+  const failed = model.error && !downloading && <p className="text-xs font-semibold text-error">Download failed: {model.error}</p>;
+
   return (
-    <div className="flex flex-wrap items-start gap-x-4 gap-y-2 py-3 max-md:py-2.5" data-model={model.id}>
-      <div className="min-w-0 flex-1 basis-80 max-md:basis-full">
-        <div className="flex flex-wrap items-center gap-1.5">
-          <span className="text-sm font-bold text-ink">{model.name}</span>
-          {inUse && <Badge tone="done">In use</Badge>}
-          {model.recommended && <Badge tone="accent">Recommended</Badge>}
-          {model.hotwords && <Badge title="It listens for your project's words (file names, identifiers, agents) and spells them as they are.">Knows your words</Badge>}
-          {isSlow(model) && <Badge className="bg-sun/16 text-sun-2">Slow for live dictation</Badge>}
-        </div>
-        <p className="mt-0.5 text-xs text-mute">
-          {formatBytes(model.size)} · {model.languages} · about {model.ramMb >= 1000 ? `${(model.ramMb / 1000).toFixed(1)} GB` : `${model.ramMb} MB`} of memory
-        </p>
-        <p className="mt-1 text-xs text-mute-2">
-          {/* The notes are measured on a desktop CPU: a phone shows the summary alone. */}
-          {phone ? model.summary : `${model.summary} ${model.notes}`}
-        </p>
-        <div className="mt-1.5 flex flex-wrap items-center gap-x-4 gap-y-1">
-          <Meter label="Speed" value={model.speed} />
-          <Meter label="Accuracy" value={model.accuracy} />
-        </div>
-        {(downloading || resumable) && pct !== null && (
-          <span className="mt-2 flex items-center gap-2 text-2xs text-mute">
-            <span role="progressbar" aria-label={`${model.name} download`} aria-valuemin={0} aria-valuemax={100} aria-valuenow={pct} className="h-1.5 flex-1 overflow-hidden rounded-full bg-tile-4">
-              <span className={cn("block h-full rounded-full transition-[width] duration-300", downloading ? "bg-omp" : "bg-ink/30")} style={{ width: `${pct}%` }} />
-            </span>
-            <span className="shrink-0 tabular-nums">
-              {formatBytes(model.downloaded ?? 0)} of {formatBytes(model.size)}
-              {downloading ? ` · ${pct}%` : " · paused"}
-            </span>
-          </span>
-        )}
-        {model.error && !downloading && <p className="mt-1.5 text-xs font-semibold text-error">Download failed: {model.error}</p>}
-      </div>
-      <div className="flex shrink-0 items-center gap-2 max-md:w-full max-md:justify-end">{actions}</div>
+    <div data-model={model.id}>
+      <Row
+        label={model.name}
+        tag={
+          <>
+            {inUse && <Badge tone="done">In use</Badge>}
+            {model.recommended && !inUse && <Badge tone="accent">Recommended</Badge>}
+            {isSlow(model) && <Badge className="bg-sun/16 text-sun-2">Slow for live dictation</Badge>}
+          </>
+        }
+        about={`${formatBytes(model.size)} · ${model.languages}`}
+        help={
+          <>
+            {/* The notes are measured on a desktop CPU: a phone shows the summary alone. */}
+            <p>{phone ? model.summary : `${model.summary} ${model.notes}`}</p>
+            {model.hotwords && <p>It listens for your project's words (file names, identifiers, agents) and spells them as they are.</p>}
+            <p>It takes about {model.ramMb >= 1000 ? `${(model.ramMb / 1000).toFixed(1)} GB` : `${model.ramMb} MB`} of memory.</p>
+            <div className="flex flex-wrap items-center gap-x-4 gap-y-1">
+              <Meter label="Speed" value={model.speed} />
+              <Meter label="Accuracy" value={model.accuracy} />
+            </div>
+          </>
+        }
+        below={
+          (progress || failed) && (
+            <div className="flex flex-col gap-1.5">
+              {progress}
+              {failed}
+            </div>
+          )
+        }
+      >
+        {actions}
+      </Row>
     </div>
   );
 }
@@ -393,7 +402,7 @@ function ModelRow({ model, state, link }: { model: DictationModel; state: Dictat
 function LanguageRow({ state, chosen }: { state: DictationState; chosen: DictationModel | null }) {
   const locale = typeof navigator === "undefined" ? "" : navigator.language;
   return (
-    <Row label="Language" htmlFor="tf-dictation-language" description={languageNote(chosen, state, locale)} wide>
+    <SettingRow id="dictationLanguage" htmlFor="tf-dictation-language" about={languageNote(chosen, state, locale)} wide>
       <Select
         id="tf-dictation-language"
         className="w-56"
@@ -401,13 +410,13 @@ function LanguageRow({ state, chosen }: { state: DictationState; chosen: Dictati
         onValueChange={(language) => void change("dictation.setLanguage", { language }, "Couldn't change the language")}
         options={languageOptions(state, chosen).map((l) => ({ value: l.code, label: l.name, ...(l.fits ? {} : { hint: `${chosen?.name ?? "This model"} doesn't know it` }) }))}
       />
-    </Row>
+    </SettingRow>
   );
 }
 
 const DEFAULT_MIC = "__default";
 
-/** The input to listen to: the devices this computer has now (listed when Settings opens), the system default first. */
+/** The input to listen to: the devices this computer has now (listed when the page opens), the system default first. */
 function MicrophoneRow({ state }: { state: DictationState }) {
   const [mics, setMics] = useState<DictationMicrophone[] | null>(null);
   const [failed, setFailed] = useState<string | null>(null);
@@ -424,7 +433,7 @@ function MicrophoneRow({ state }: { state: DictationState }) {
       setListing(false);
     }
   };
-  // biome-ignore lint/correctness/useExhaustiveDependencies: listed once when the card opens; the button lists again.
+  // biome-ignore lint/correctness/useExhaustiveDependencies: listed once when the page opens; the button lists again.
   useEffect(() => {
     void list();
   }, []);
@@ -435,12 +444,15 @@ function MicrophoneRow({ state }: { state: DictationState }) {
     ...(mics ?? []).map((m) => ({ value: m.id, label: m.name })),
   ];
   if (chosen && mics && !mics.some((m) => m.id === chosen.id)) options.push({ value: chosen.id, label: chosen.name, hint: "not connected: the default listens" });
-  const description = failed
-    ? `Couldn't list the microphones: ${failed}`
-    : "Dictation and browser recordings listen to this one; one that isn't connected leaves it to the system default.";
   return (
-    <Row label="Microphone" htmlFor="tf-dictation-mic" description={description} wide>
-      <IconButton label="List the microphones again" size="sm" variant="ghost" disabled={listing} onClick={() => void list()}>
+    <SettingRow
+      id="microphone"
+      htmlFor="tf-dictation-mic"
+      about={failed ? `Couldn't list the microphones: ${failed}` : undefined}
+      help={<p>While the chosen one isn't connected, the system's default listens.</p>}
+      wide
+    >
+      <IconButton label="List the microphones again" size="sm" variant="ghost" className="max-md:w-7!" disabled={listing} onClick={() => void list()}>
         <RefreshCw className={cn(listing && "animate-spin")} />
       </IconButton>
       <Select
@@ -451,6 +463,6 @@ function MicrophoneRow({ state }: { state: DictationState }) {
         onValueChange={(v) => void change("dictation.setMicrophone", v === DEFAULT_MIC ? {} : { id: v }, "Couldn't change the microphone")}
         options={options}
       />
-    </Row>
+    </SettingRow>
   );
 }

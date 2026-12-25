@@ -102,6 +102,8 @@ wire_struct! {
         pub fallback_chains: BTreeMap<String, Vec<String>>,
         /// The agent's own decide-for-me policy (as in `AgentSpec`).
         pub auto_answer: Option<crate::autoanswer::AutoAnswer>,
+        /// The user's note on the agent (hosts ≥ 0.10.2): it goes along.
+        pub note: Option<crate::notes::AgentNote>,
         /// The agent is parked (its pane is closed); otherwise `move.start` closes it.
         pub parked: bool,
         pub omp_version: Option<String>,

@@ -1,9 +1,10 @@
 import { AppWindow, Download, Globe, Play, Plus, RotateCw, Settings2, ShieldAlert, TriangleAlert, X } from "lucide-react";
 import { type ReactNode, useEffect, useRef, useState } from "react";
-import { navigate, parseAgentKey, useAgent, useBrowser, useHosts } from "@/core";
+import { parseAgentKey, useAgent, useBrowser, useHosts } from "@/core";
 import type { BrowserStatus } from "@/core/gen";
 import { Button, cn, isAndroid, Spinner, toast, useNow } from "@/design";
 import { useMultiHost } from "@/features/hosts/HostBadge";
+import { openSetting } from "@/features/settings/links";
 import { browserCall, cancelInstall, chooseOwnBrowser, ownBrowserLabel, startBrowser } from "./actions";
 import { AgentBar } from "./AgentBar";
 import { browserController, type Surface, useBrowserUi } from "./controller";
@@ -262,7 +263,7 @@ function NotRunning({ status }: { status: BrowserStatus }) {
             <Button size="sm" variant="secondary" icon={<RotateCw />} loading={busy} onClick={() => start()}>
               Try again
             </Button>
-            <Button size="sm" variant="ghost" icon={<Settings2 />} onClick={() => navigate({ name: "settings" })}>
+            <Button size="sm" variant="ghost" icon={<Settings2 />} onClick={() => openSetting("browserEngine")}>
               Browser settings
             </Button>
           </div>
@@ -281,7 +282,7 @@ function NotRunning({ status }: { status: BrowserStatus }) {
             <Button size="sm" variant="primary" icon={<Download />} onClick={() => void browserCall("browser.installEngine", {}, "Couldn't download Chrome for Testing")}>
               Download Chrome for Testing
             </Button>
-            <Button size="sm" variant="ghost" icon={<Settings2 />} onClick={() => navigate({ name: "settings" })}>
+            <Button size="sm" variant="ghost" icon={<Settings2 />} onClick={() => openSetting("browserEngine")}>
               Browser settings
             </Button>
           </div>

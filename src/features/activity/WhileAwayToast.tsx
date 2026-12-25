@@ -1,11 +1,10 @@
 import { useEffect, useRef } from "react";
-import { type CoreState, core, navigate, useCore, useUi } from "@/core";
-import type { AwayWindow, ConnStatus } from "@/core/gen";
-import { formatAge, toast } from "@/design";
+import { type CoreState, core, useCore, useUi } from "@/core";
+import type { ConnStatus } from "@/core/gen";
+import { announce, formatAge } from "@/design";
 import { decidedSince } from "@/features/autoAnswer/review";
 import { clock } from "@/features/beforeYouGo/forecast";
-import { openHostPage } from "@/features/notify/openNotification";
-import { type AwayDigest, awayDigest, planDigest } from "./awayDigest";
+import { awayDigest, type EndedWindow, endedWindow, planDigest, planOutcome, stillWaiting } from "./awayDigest";
 
 /** Gaps shorter than this are network blips, not "being away". */
 const MIN_AWAY_MS = 45_000;
@@ -26,8 +25,6 @@ const MARKS: Record<string, HostMark> = {};
 /** Away windows this device reported against their plan (window ids, newest last). */
 const REPORTED_KEY = "tf.away.reported";
 const REPORTED_MAX = 20;
-/** A window shorter than this was no night away: no digest. */
-const MIN_WINDOW_MS = 10 * 60_000;
 /** A window that ended longer ago than this is old news (hosts keep it a day). */
 const WINDOW_NEWS_MS = 18 * 3_600_000;
 /** When this device last reported a host's window: its connection gap's digest then says nothing new. */
@@ -51,7 +48,7 @@ function markReported(id: string): void {
   }
 }
 
-/** Runs `fn` now while the page shows, else the next time it does (the phone's morning). */
+/** Runs `fn` now while the page shows, else the next time it does. */
 function whenVisible(fn: () => void): void {
   if (document.visibilityState === "visible") return fn();
   const on = () => {
@@ -63,9 +60,11 @@ function whenVisible(fn: () => void): void {
 }
 
 /**
- * "While you were away" digest (spec §5 Activity): when a host comes back online after a real
- * gap, toast what finished, what needs you now, the questions decide for me answered for you in
- * between (still unreviewed) and what it cost. Renders nothing.
+ * "While you were away" digest (spec §5 Activity) on computers: when a host comes back online after
+ * a real gap, or its Away window ended, and an agent waits for the user, a toast with what waits,
+ * what finished, what decide for me answered in between (still unreviewed) and what it cost. While
+ * nobody waits there is nothing to act on and nothing pops up: Activity, the Inbox and Usage have it.
+ * Renders nothing.
  */
 export function WhileAwayToast(): null {
   const statuses = useCore((s) => s.status);
@@ -102,12 +101,12 @@ export function WhileAwayToast(): null {
   }, [statuses]);
 
   // Away windows that ended (by themselves at their `until`, or ended early): one digest against
-  // their plan per window and device, also on the phone that stayed connected all night.
+  // their plan per window and device. Activity keeps the report of every one.
   const ended = useCore((s) =>
     Object.entries(s.hosts)
       .map(([hostId, e]) => {
-        const w = e.state.info.away?.window;
-        return w?.endedAt !== undefined ? `${hostId}\n${w.id}` : "";
+        const w = endedWindow(e.state.info);
+        return w ? `${hostId}\n${w.id}` : "";
       })
       .filter(Boolean)
       .join("\n\n"),
@@ -116,10 +115,11 @@ export function WhileAwayToast(): null {
     if (!ended) return;
     const seen = reportedWindows();
     for (const [hostId, id] of ended.split("\n\n").map((p) => p.split("\n") as [string, string])) {
-      const w = costsRef.current[hostId]?.state.info.away?.window;
-      if (!w || w.id !== id || w.endedAt === undefined || seen.includes(id)) continue;
+      const state = costsRef.current[hostId]?.state;
+      const w = state && endedWindow(state.info);
+      if (!w || w.id !== id || seen.includes(id)) continue;
       markReported(id);
-      if (w.endedAt - w.since < MIN_WINDOW_MS || Date.now() - w.endedAt > WINDOW_NEWS_MS) continue;
+      if (Date.now() - w.endedAt > WINDOW_NEWS_MS || stillWaiting(state.agents, w).length === 0) continue;
       PLAN_SHOWN[hostId] = Date.now();
       whenVisible(() => void planReport(hostId, w, costsRef));
     }
@@ -129,78 +129,42 @@ export function WhileAwayToast(): null {
   return null;
 }
 
-function digestToast(hostId: string, hostname: string, d: AwayDigest, description: string): void {
-  toast({
+function digestToast(hostname: string, description: string): void {
+  announce({
     title: `While you were away · ${hostname}`,
     description,
-    status: d.status,
+    status: "needs-you",
     duration: 14_000,
-    action:
-      d.action === "answer"
-        ? { label: "Answer next", onClick: () => useUi.getState().setAnswerNext(true) }
-        : d.action === "review"
-          ? { label: "Review", onClick: () => openHostPage(hostId, "decisions") }
-          : { label: "Activity", onClick: () => navigate({ name: "activity" }) },
+    action: { label: "Answer next", onClick: () => useUi.getState().setAnswerNext(true) },
   });
 }
 
-/** The morning digest of an Away window that ended: what the plan foresaw and what the night brought. */
-async function planReport(hostId: string, w: AwayWindow, costsRef: { current: CoreState["hosts"] }) {
-  const end = w.endedAt ?? w.until;
-  let finished = 0;
+/** Turns that finished on a host from `since` to `until`; null when its activity can't be read. */
+async function finishedIn(hostId: string, since: number, until: number): Promise<number | null> {
   try {
     const page = await core.host(hostId).call("host.activity", { limit: 200 });
-    finished = page.events.filter((ev) => ev.kind === "finished" && ev.at >= w.since && ev.at <= end).length;
+    return page.events.filter((ev) => ev.kind === "finished" && ev.at >= since && ev.at <= until).length;
   } catch {
-    // activity unavailable: report what the state tells us
+    return null;
   }
-  const entry = costsRef.current[hostId];
-  if (!entry) return;
-  const info = entry.state.info;
-  const inWindow = (at: number) => at >= w.since && at <= end;
-  const plan = w.plan ?? [];
-  const foreseen = new Set(plan.filter((i) => i.kind === "prompt" && !i.fixed && i.agentId).map((i) => i.agentId));
-  const waiting = entry.state.agents.filter((a) => !a.parked && a.column === "needs" && a.needs && a.needs.since < end).map((a) => ({ name: a.name, foreseen: foreseen.has(a.id) }));
-  const d = planDigest(
-    {
-      since: w.since,
-      until: w.until,
-      endedAt: end,
-      endedBy: w.endedBy,
-      plan,
-      finished,
-      decided: (info.decisions ?? []).filter((x) => inWindow(x.at)).length,
-      declined: (info.declines ?? []).filter((x) => inWindow(x.at)).length,
-      waiting,
-      spent: null,
-    },
-    clock,
-  );
-  const text = d.parts.join(" · ");
-  digestToast(hostId, info.hostname, d, `${text.charAt(0).toUpperCase()}${text.slice(1)}.`);
+}
+
+/** The morning digest of an Away window that ended: what the plan foresaw and what the night brought. */
+async function planReport(hostId: string, w: EndedWindow, costsRef: { current: CoreState["hosts"] }) {
+  const finished = await finishedIn(hostId, w.since, w.endedAt);
+  const state = costsRef.current[hostId]?.state;
+  if (!state) return;
+  const text = planDigest(planOutcome(state, w, finished), clock).parts.join(" · ");
+  digestToast(state.info.hostname, `${text.charAt(0).toUpperCase()}${text.slice(1)}.`);
 }
 
 async function digest(hostId: string, since: number, costBefore: number | null, costsRef: { current: CoreState["hosts"] }) {
-  let finished = 0;
-  let asked = 0;
-  try {
-    const page = await core.host(hostId).call("host.activity", { limit: 200 });
-    for (const ev of page.events) {
-      if (ev.at < since) continue;
-      if (ev.kind === "finished") finished++;
-      else if (ev.kind === "asked") asked++;
-    }
-  } catch {
-    // activity unavailable: still report what the state tells us
-  }
-  const entry = costsRef.current[hostId];
-  if (!entry) return;
+  const state = costsRef.current[hostId]?.state;
+  const needsNow = state?.agents.filter((a) => a.column === "needs").length ?? 0;
   // The night's Away window was reported against its plan just now: that digest covers this gap.
-  if (Date.now() - (PLAN_SHOWN[hostId] ?? 0) < PLAN_COVERS_MS) return;
-  const needsNow = entry.state.agents.filter((a) => a.column === "needs").length;
-  const spent = costBefore !== null ? Math.max(0, entry.state.usage.costUsd - costBefore) : null;
-  const decided = decidedSince(entry.state.info.decisions, since);
-  const d = awayDigest({ finished, asked, needsNow, decided, spent });
-  if (!d) return;
-  digestToast(hostId, entry.state.info.hostname, d, `${d.parts.join(" · ")} — over the last ${formatAge(Date.now() - since).replace(/ ago$/, "")}.`);
+  if (!state || needsNow === 0 || Date.now() - (PLAN_SHOWN[hostId] ?? 0) < PLAN_COVERS_MS) return;
+  const finished = (await finishedIn(hostId, since, Number.POSITIVE_INFINITY)) ?? 0;
+  const spent = costBefore !== null ? Math.max(0, state.usage.costUsd - costBefore) : null;
+  const parts = awayDigest({ finished, needsNow, decided: decidedSince(state.info.decisions, since), spent });
+  digestToast(state.info.hostname, `${parts.join(" · ")} — over the last ${formatAge(Date.now() - since).replace(/ ago$/, "")}.`);
 }

@@ -10,12 +10,13 @@ function andList(items: readonly string[]): string {
 export type PriorityLine = { text: string; note?: string; raised: boolean };
 
 /**
- * What tf-hostd keeps above the agents' work so the host stays responsive while they load it
- * (hosts ≥ 0.9.5, `HostInfo.priority`): "Kept responsive: TeleFlock, SSH server and Tailscale run
- * above agents", with the host's own words for what it could not raise. `null` for older hosts.
+ * What tf-hostd keeps above what the agents run so the host stays responsive while that loads it
+ * (hosts ≥ 0.9.5, `HostInfo.priority`): "Kept responsive: TeleFlock, SSH server, Tailscale, herdr and
+ * omp run above what the agents run", with the host's own words for what it could not raise. `null`
+ * for older hosts.
  */
 export function priorityLine(p: PriorityStatus | undefined): PriorityLine | null {
   if (!p) return null;
-  if (p.raised.length === 0) return { text: "Not kept above agents", note: p.note ?? "nothing could be raised", raised: false };
-  return { text: `Kept responsive: ${andList(p.raised)} ${p.raised.length === 1 ? "runs" : "run"} above agents`, note: p.note, raised: true };
+  if (p.raised.length === 0) return { text: "Nothing is kept above what the agents run", note: p.note ?? "nothing could be raised", raised: false };
+  return { text: `Kept responsive: ${andList(p.raised)} ${p.raised.length === 1 ? "runs" : "run"} above what the agents run`, note: p.note, raised: true };
 }

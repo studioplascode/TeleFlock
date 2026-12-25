@@ -4,7 +4,7 @@ import { useState } from "react";
 import { Button, cn, dismissToast, formatAge, Shimmer, Spinner, spring, toast, useNow } from "@/design";
 import { core, navigate, onAppEvent, useHosts, useUi } from "@/core";
 import type { ApiError, ConnPhase, ConnStatus, HostKeyInfo, SetupIssue } from "@/core/gen";
-import { openTailnetSettings } from "@/features/settings/tailnet";
+import { openSetting } from "@/features/settings/links";
 import { errorHint, errorMessage } from "@/features/shell/errors";
 import { haptic } from "@/features/shell/haptics";
 import { isPaused, PHASE_LABEL, phaseLabel } from "@/features/shell/status";
@@ -75,7 +75,7 @@ export function connAction(status: ConnStatus | undefined, hostId: string): Conn
   switch (phase) {
     case "authRequired": {
       const url = status?.authUrl;
-      return { label: "Sign in", run: () => (url ? openExternal(url) : status?.appTailnet ? openTailnetSettings() : navigate({ name: "hosts" })) };
+      return { label: "Sign in", run: () => (url ? openExternal(url) : status?.appTailnet ? openSetting("tailscale") : navigate({ name: "hosts" })) };
     }
     case "hostKey":
       return { label: "Verify", run: () => navigate({ name: "hosts" }) };
@@ -130,7 +130,7 @@ export function connectAndFollow(hostId: string, name: string): void {
       id = toast({ title: `${name}: ${PHASE_LABEL[phase]}`, description: "Finish it on the host card.", status: "needs-you", action: open, duration: 12_000 });
     } else if (phase === "error") {
       const err = status?.error;
-      const settings = tailnetFix(err)?.action === "tailscale" ? { label: "Tailscale settings", onClick: openTailnetSettings } : open;
+      const settings = tailnetFix(err)?.action === "tailscale" ? { label: "Tailscale settings", onClick: () => openSetting("tailscale") } : open;
       id = toast({ title: `Couldn't connect ${name}: ${err?.message ?? "connection failed"}`, description: fixHint(err), status: "error", action: settings });
     }
   };
@@ -232,7 +232,7 @@ function AuthRequired({ hostId, url, appTailnet }: { hostId: string; url?: strin
           {appTailnet ? "Open sign-in page" : "Open browser"}
         </Button>
         {appTailnet ? (
-          <Button size="sm" variant="ghost" className="text-on-sun/90 hover:bg-white/15 hover:text-on-sun" icon={<Network />} onClick={openTailnetSettings}>
+          <Button size="sm" variant="ghost" className="text-on-sun/90 hover:bg-white/15 hover:text-on-sun" icon={<Network />} onClick={() => openSetting("tailscale")}>
             Tailscale settings
           </Button>
         ) : (
@@ -418,7 +418,7 @@ function Failed({ hostId, status }: { hostId: string; status: ConnStatus }) {
           Try again
         </Button>
         {fix === "tailscale" && (
-          <Button size="sm" variant="primary" icon={<Network />} onClick={openTailnetSettings}>
+          <Button size="sm" variant="primary" icon={<Network />} onClick={() => openSetting("tailscale")}>
             Tailscale settings
           </Button>
         )}

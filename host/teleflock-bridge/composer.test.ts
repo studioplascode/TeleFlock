@@ -392,22 +392,23 @@ async function startHostd() {
 		fs.rmSync(dir, { recursive: true, force: true });
 	});
 	let id = 0;
+	/** The next line that arrives and matches `pred` (driven by the socket alone, no timer). */
+	const next = (pred: (line: Json) => boolean): Promise<Json> => {
+		const { promise, resolve } = Promise.withResolvers<Json>();
+		waiters.add({ pred, resolve });
+		return promise;
+	};
 	return {
 		dir,
 		sock,
 		lines,
 		events: (name: string) => lines.filter(l => l.t === "event" && l.event === name).map(l => l.data as Json),
-		/** The next line that arrives and matches `pred` (driven by the socket alone, no timer). */
-		next(pred: (line: Json) => boolean): Promise<Json> {
-			const { promise, resolve } = Promise.withResolvers<Json>();
-			waiters.add({ pred, resolve });
-			return promise;
-		},
-		async request(op: string, params: Json = {}): Promise<Json> {
+		next,
+		request(op: string, params: Json = {}): Promise<Json> {
 			const reqId = ++id;
+			const answer = next(l => l.t === "res" && l.id === reqId);
 			conn?.write(`${JSON.stringify({ t: "req", id: reqId, op, params })}\n`);
-			await until(() => lines.some(l => l.t === "res" && l.id === reqId), 8_000);
-			return lines.find(l => l.t === "res" && l.id === reqId)!;
+			return answer;
 		},
 	};
 }
@@ -420,7 +421,8 @@ async function bridgedOmp19(hostd: Hostd) {
 	const artifacts = path.join(hostd.dir, "artifacts");
 	fs.mkdirSync(path.join(artifacts, "btw-history"), { recursive: true });
 	const sm = {
-		getSessionId: () => "S19",
+		id: "S19",
+		getSessionId: () => sm.id,
 		getSessionFile: () => path.join(hostd.dir, "S19.jsonl"),
 		getLeafId: () => null,
 		getEntries: () => [],
@@ -434,11 +436,19 @@ async function bridgedOmp19(hostd: Hostd) {
 	const tiers: Record<string, string | undefined> = {};
 	class Session {
 		isStreaming = false;
+		isCompacting = false;
+		isBackgroundCompacting = false;
 		sessionManager = sm;
 		agent = { state: { messages: [] } };
-		subscribe() {
-			return () => {};
+		listeners = new Set<(event: Json) => void>();
+		subscribe(fn: (event: Json) => void) {
+			this.listeners.add(fn);
+			return () => this.listeners.delete(fn);
 		}
+		emit(event: Json) {
+			for (const fn of this.listeners) fn(event);
+		}
+		abortCompaction() {}
 		getQueuedMessages() {
 			return { steering: [...queue.steering], followUp: [...queue.followUp], liveSteered: 0 };
 		}
@@ -463,6 +473,8 @@ async function bridgedOmp19(hostd: Hostd) {
 	const composer = new FakeComposer();
 	const overlays: unknown[] = [];
 	const commands = new Map<string, (args: string, ctx: unknown) => Promise<void>>();
+	/** More of omp's own commands, by name: what running one does. */
+	const builtins = new Map<string, () => Promise<void>>();
 	const submitted: Array<[string, number]> = [];
 	const newSessions: unknown[] = [];
 	const btw = { records: [] as Json[], followUps: [] as string[] };
@@ -525,6 +537,8 @@ async function bridgedOmp19(hostd: Hostd) {
 			} else if (text.startsWith("/") && commands.has(text.slice(1))) {
 				composer.setText("");
 				await commands.get(text.slice(1))!("", cmdCtx);
+			} else {
+				await builtins.get(text.split(" ")[0]!)?.();
 			}
 		})();
 	};
@@ -620,7 +634,7 @@ async function bridgedOmp19(hostd: Hostd) {
 		await until(() => btwGates.length > 0);
 		btwGates.shift()!.resolve();
 	};
-	return { session, ctx, composer, queue, overlays, submitted, newSessions, btw, custom, answerBtw };
+	return { session, sm, ctx, composer, queue, overlays, submitted, builtins, newSessions, btw, custom, answerBtw };
 }
 
 describe("the TUI operations on omp 19.3", () => {
@@ -667,6 +681,73 @@ describe("the TUI operations on omp 19.3", () => {
 		omp.ctx.hasPendingMessages = () => false;
 		expect((await hostd.request("slash", { command: "/fast off", idleOnly: true })).result).toEqual({ settled: true });
 		expect(omp.submitted.slice(before).map(([text]) => text)).toEqual(["/fast on", "/fast off"]);
+	});
+
+	test("a handoff is answered once omp is at it, beside the command; what omp refuses comes back in its words (2.12.0)", async () => {
+		const hostd = await startHostd();
+		const omp = await bridgedOmp19(hostd);
+		const { session } = omp;
+		// Too few messages: omp's terminal says so, and nothing begins.
+		expect((await hostd.request("handoff")).error).toMatchObject({ code: "omp_error" });
+		// omp's /handoff is over at once, its compaction goes on beside it.
+		const summary = Promise.withResolvers<void>();
+		omp.builtins.set("/handoff", async () => {
+			session.isBackgroundCompacting = true;
+			session.emit({ type: "manual_compaction_start", mode: "handoff" });
+			void summary.promise.then(() => {
+				session.emit({ type: "manual_compaction_end", result: { summary: "…", tokensBefore: 9_000 }, aborted: false });
+				session.isBackgroundCompacting = false;
+			});
+		});
+		jest.useFakeTimers();
+		const begun = hostd.next(l => l.event === "state" && (l.data as Json).compaction !== undefined);
+		const answer = hostd.request("handoff", { focus: "the open bugs,\nnot the fixed ones" });
+		expect(((await begun).data as Json).compaction).toEqual({ since: Date.now(), mode: "handoff", background: true });
+		expect(omp.submitted.at(-1)).toEqual(["/handoff the open bugs, not the fixed ones", 0]);
+		jest.advanceTimersByTime(1_500);
+		expect((await answer).result).toEqual({ running: true });
+		// Nothing else copies or ends the session meanwhile.
+		for (const [op, params] of [["handoff", {}], ["fork", {}], ["slash", { command: "/exit", idleOnly: true }]] as const) {
+			expect((await hostd.request(op, params)).error).toMatchObject({ code: "busy" });
+		}
+		summary.resolve();
+		await hostd.next(l => l.event === "state" && (l.data as Json).compaction === undefined);
+
+		// The same command typed in the app.
+		omp.builtins.set("/compact", async () => {
+			session.emit({ type: "manual_compaction_start", mode: "shake" });
+			session.emit({ type: "manual_compaction_end", aborted: false, skipped: true, errorMessage: "Nothing to shake" });
+		});
+		expect((await hostd.request("slash", { command: "/compact shake" })).error).toEqual({ code: "nothing_to_compact", message: "Nothing to shake" });
+	});
+
+	test("fork and export answer when omp is done with them, however long that takes (2.12.0)", async () => {
+		const hostd = await startHostd();
+		const omp = await bridgedOmp19(hostd);
+		const out = path.join(hostd.dir, "session.html");
+		const slow = [
+			{ command: "/fork", op: "fork", params: {}, done: () => (omp.sm.id = "S20"), result: { sessionId: "S20" } },
+			{ command: "/export", op: "export", params: { path: out }, done: () => fs.writeFileSync(out, "<html>"), result: { path: out } },
+		];
+		for (const { command, op, params, done, result } of slow) {
+			const entered = Promise.withResolvers<void>();
+			const gate = Promise.withResolvers<void>();
+			omp.builtins.set(command, async () => {
+				entered.resolve();
+				await gate.promise;
+				done();
+			});
+			jest.useFakeTimers();
+			let answered = false;
+			const answer = hostd.request(op, params).finally(() => (answered = true));
+			await entered.promise;
+			jest.advanceTimersByTime(5 * 60_000);
+			await hostd.request("ping");
+			expect(answered).toBe(false);
+			gate.resolve();
+			expect((await answer).result).toMatchObject(result);
+			jest.useRealTimers();
+		}
 	});
 
 	test("btw: omp's own /btw answers, streamed from its ephemeral turn; a follow-up goes through the history sheet's model", async () => {

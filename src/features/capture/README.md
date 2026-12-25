@@ -35,14 +35,14 @@ export function mainPort(): Port<ToMain, ToCapture> | null; export function capt
 export function QuickCaptureBridge(); // mounted once in App: does what the capture window asks, posts it the snapshot while it shows; starts the Android share inbox
 export function CaptureWindow();      // the page of capture.html (src/capture/main.tsx); never starts the core. It imports the Dispatch store for its planning code, whose startup work (resume naming, fail cut-short uploads, image sweep) only the main window runs (`isCaptureWebview`)
 export function PrefillBanner({ target, repo, mobile }); // above Dispatch's composer
-export function QuickCaptureSettings({ index });         // Settings → Quick capture (desktop app only)
+export function QuickCaptureSettings();                  // Settings → Shortcuts → Quick capture (desktop app only)
 ```
 
 ## Quick capture (desktop)
 
 - Opened by the system-wide shortcut (`Settings.captureShortcut`; absent or empty = off until the user
   turns it on in Settings, which suggests `Ctrl+Alt+Space`, macOS `Cmd+Shift+Space`), the tray's **Quick capture…**, `teleflock://capture`, or
-  Settings → Quick capture → **Open Quick capture**. The shortcut again while the box has focus
+  Settings → Shortcuts → **Open Quick capture**. The shortcut again while the box has focus
   hides it. The window is created on first use (`src-tauri/src/capture.rs`): 640 px wide,
   undecorated, always on top, on all workspaces, not in the taskbar, placed top-centre of the
   monitor under the pointer; its height follows the content (`capture_resize`, 150–640 px).
@@ -73,7 +73,7 @@ export function QuickCaptureSettings({ index });         // Settings → Quick c
 
 ### Shortcut clashes and platforms
 
-- Settings → Quick capture shows the state the shell reports (`capture_status` / `capture-status`):
+- Settings → Shortcuts shows the state the shell reports (`capture_status` / `capture-status`):
   works, off, taken by another app (the OS refused: `already registered`), not a valid shortcut,
   unsupported, or refused. **Change…** records a key press (needs Ctrl, Alt or Super/⌘; F1–F24 may
   stand alone; Esc cancels); the default comes back with one click. It warns when the combination

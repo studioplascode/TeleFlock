@@ -1,7 +1,7 @@
 import { ChevronLeft } from "lucide-react";
 import { animate, motion, useMotionValue, useTransform } from "motion/react";
 import { useEffect } from "react";
-import { isAndroid, spring } from "@/design";
+import { isAndroid, scrolledSideways, spring } from "@/design";
 import { haptic } from "./haptics";
 import { goBack } from "./MobileHeader";
 
@@ -12,7 +12,7 @@ const TRIGGER = 84;
  * Edge swipe (web, iOS): drag from the left edge and a glowing back bubble follows your thumb;
  * release past the threshold to go back. Disabled on root tabs, and on Android, where the system
  * back gesture already claims the edge and maps to history back (`backButton.ts`): one swipe, one
- * meaning.
+ * meaning. A drag that starts on something scrolled to the right (wide code, a diff) scrolls it back.
  */
 export function EdgeSwipeBack({ enabled: wanted }: { enabled: boolean }) {
   const enabled = wanted && !isAndroid;
@@ -30,7 +30,7 @@ export function EdgeSwipeBack({ enabled: wanted }: { enabled: boolean }) {
     let armed = false;
     const onStart = (e: TouchEvent) => {
       const t = e.touches[0];
-      if (!t || e.touches.length !== 1 || t.clientX > EDGE) return;
+      if (!t || e.touches.length !== 1 || t.clientX > EDGE || scrolledSideways(e.target)) return;
       start = { x: t.clientX, y: t.clientY };
       tracking = false;
       armed = false;

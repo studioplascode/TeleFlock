@@ -6,11 +6,15 @@
 //! - with no device in use, the escalation devices alert at once: the phones (they go with you),
 //!   or every device when the policy says so or no phone is connected.
 //!
-//! Whoever alerted first, an unseen needs-you, error or stall notification escalates after the
+//! A device whose settings switch the notification off (`Presence::alerts`) never alerts. In use,
+//! nobody is told in its stead: its user is there and doesn't want to hear of it. Not in use, a
+//! phone that wants none counts as not connected, so a computer still tells of a finished turn.
+//!
+//! Whoever alerted first, an unseen notification that waits for the user escalates after the
 //! policy's delay: to the escalation devices that have not alerted yet, and to the push channels
 //! that deliver unseen notifications (an iPhone with ntfy while the desktop app sits idle).
 
-use tf_proto::{DeviceKind, EscalateTo, NotifyKind, NotifyPolicy, Presence, PresenceState};
+use tf_proto::{DeviceKind, EscalateTo, Notification, NotifyPolicy, Presence, PresenceState};
 
 /// One app connected to the notification's herdr session.
 #[derive(Debug, Clone, Copy)]
@@ -20,9 +24,17 @@ pub struct Candidate<'a> {
     pub capable: bool,
     /// Its last report (`None`: not reported yet).
     pub presence: Option<&'a Presence>,
+    /// Its settings let the notification alert (one that hasn't said, or an app before 0.10.2: yes).
+    pub wants: bool,
 }
 
-impl Candidate<'_> {
+impl<'a> Candidate<'a> {
+    /// An app and what it said about its user and its alerts, for notification `n`.
+    pub fn new(id: &'a str, capable: bool, presence: Option<&'a Presence>, n: &Notification) -> Candidate<'a> {
+        let wants = presence.and_then(|p| p.alerts.as_deref()).is_none_or(|kinds| n.wanted(kinds));
+        Candidate { id, capable, presence, wants }
+    }
+
     fn active(&self) -> bool {
         self.presence.is_some_and(|p| p.state == PresenceState::Active)
     }
@@ -40,21 +52,17 @@ pub struct Decision {
     pub escalate_later: bool,
 }
 
-/// Kinds that escalate when nobody saw them: they wait on you or went wrong.
-pub fn escalates(kind: NotifyKind) -> bool {
-    matches!(kind, NotifyKind::Needs | NotifyKind::Error | NotifyKind::Quiet)
-}
-
-/// Routes a new notification. `escalatable` overrides [`escalates`] (routed tests).
+/// Routes a notification; `escalatable`: it escalates while nobody sees it.
 pub fn route(policy: &NotifyPolicy, escalatable: bool, cands: &[Candidate]) -> Decision {
     let escalate_later = escalatable && policy.escalate_after_s > 0;
+    let chosen = |of: &[&Candidate]| of.iter().filter(|c| c.wants).map(|c| c.id.to_string()).collect();
     let capable: Vec<&Candidate> = cands.iter().filter(|c| c.capable).collect();
     if !policy.route {
-        return Decision { alert: capable.iter().map(|c| c.id.to_string()).collect(), escalate_later };
+        return Decision { alert: chosen(&capable), escalate_later };
     }
-    let in_use: Vec<String> = capable.iter().filter(|c| c.active()).map(|c| c.id.to_string()).collect();
+    let in_use: Vec<&Candidate> = capable.iter().filter(|c| c.active()).copied().collect();
     if !in_use.is_empty() {
-        return Decision { alert: in_use, escalate_later };
+        return Decision { alert: chosen(&in_use), escalate_later };
     }
     // Nobody is using a device: alert where you are likely to be, now.
     Decision { alert: escalation_targets(policy, cands, &[]), escalate_later }
@@ -62,14 +70,10 @@ pub fn route(policy: &NotifyPolicy, escalatable: bool, cands: &[Candidate]) -> D
 
 /// The apps an escalation alerts, minus the ones that alerted already.
 pub fn escalation_targets(policy: &NotifyPolicy, cands: &[Candidate], alerted: &[String]) -> Vec<String> {
-    let fresh = |c: &&Candidate| c.capable && !alerted.iter().any(|a| a == c.id);
-    let all_capable = || cands.iter().filter(|c| c.capable);
-    let phones = all_capable().any(|c| c.phone());
-    match policy.escalate_to {
-        // A phone notified already (it was the device in use) still counts: no desktop pile-on.
-        EscalateTo::Phones if phones => cands.iter().filter(|c| c.phone()).filter(fresh).map(|c| c.id.to_string()).collect(),
-        _ => cands.iter().filter(fresh).map(|c| c.id.to_string()).collect(),
-    }
+    let wanting: Vec<&Candidate> = cands.iter().filter(|c| c.capable && c.wants).collect();
+    // A phone notified already (it was the device in use) still counts: no desktop pile-on.
+    let phones = policy.escalate_to == EscalateTo::Phones && wanting.iter().any(|c| c.phone());
+    wanting.iter().filter(|c| (!phones || c.phone()) && !alerted.iter().any(|a| a == c.id)).map(|c| c.id.to_string()).collect()
 }
 
 #[cfg(test)]
@@ -81,11 +85,16 @@ mod tests {
     }
 
     fn p(state: PresenceState, device: DeviceKind) -> Presence {
-        Presence { state, device, input_at: None, os_notifications: true }
+        Presence { state, device, input_at: None, os_notifications: true, alerts: None }
     }
 
     fn c<'a>(id: &'a str, presence: Option<&'a Presence>) -> Candidate<'a> {
-        Candidate { id, capable: true, presence }
+        Candidate { id, capable: true, presence, wants: true }
+    }
+
+    /// The same device, whose settings switch this notification off.
+    fn off(c: Candidate) -> Candidate {
+        Candidate { wants: false, ..c }
     }
 
     #[test]
@@ -121,7 +130,7 @@ mod tests {
     #[test]
     fn older_apps_and_routing_off() {
         let desk = p(PresenceState::Active, DeviceKind::Desktop);
-        let old = Candidate { id: "old", capable: false, presence: None };
+        let old = Candidate { id: "old", capable: false, presence: None, wants: true };
         let cands = [c("desk", Some(&desk)), old];
         assert_eq!(route(&policy(true, 60, EscalateTo::All), true, &cands).alert, ["desk"], "older apps alert on their own");
         assert_eq!(escalation_targets(&policy(true, 60, EscalateTo::All), &cands, &["desk".into()]), Vec::<String>::new());
@@ -140,5 +149,21 @@ mod tests {
         assert_eq!(route(&pol, true, &cands), Decision { alert: vec!["phone".into()], escalate_later: true });
         assert!(escalation_targets(&pol, &cands, &["phone".into()]).is_empty(), "the phone had it: no desktop pile-on");
         assert_eq!(escalation_targets(&policy(true, 120, EscalateTo::All), &cands, &["phone".into()]), ["desk"]);
+    }
+
+    /// A phone alerts for what needs the user, not for a finished turn (`off`).
+    #[test]
+    fn a_device_whose_settings_say_no_never_alerts() {
+        let (away, held) = (p(PresenceState::Idle, DeviceKind::Desktop), p(PresenceState::Idle, DeviceKind::Phone));
+        let pol = policy(true, 300, EscalateTo::Phones);
+        let cands = [c("desk", Some(&away)), off(c("phone", Some(&held)))];
+        assert_eq!(route(&pol, false, &cands).alert, ["desk"], "the computer tells of it, as with no phone connected");
+        assert_eq!(route(&policy(true, 300, EscalateTo::All), false, &cands).alert, ["desk"]);
+        assert_eq!(route(&policy(false, 300, EscalateTo::Phones), false, &cands).alert, ["desk"], "without routing either");
+        let using = p(PresenceState::Active, DeviceKind::Phone);
+        let cands = [c("desk", Some(&away)), off(c("phone", Some(&using)))];
+        assert!(route(&pol, false, &cands).alert.is_empty(), "the user is on the phone: no computer rings in its stead");
+        assert_eq!(escalation_targets(&pol, &cands, &[]), ["desk"], "but what waits still finds them");
+        assert!(route(&pol, false, &[off(c("phone", Some(&held)))]).alert.is_empty());
     }
 }

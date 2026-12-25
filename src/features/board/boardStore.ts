@@ -2,7 +2,6 @@ import { create } from "zustand";
 import { createJSONStorage, persist } from "zustand/middleware";
 import { type BoardSort, draftKey, drafts } from "@/core";
 import { deviceStorage } from "@/core/deviceStorage";
-import type { Column } from "@/core/gen";
 import { pickRangeTo, togglePicked } from "./selection";
 
 /** The board's "Filter agents…" text, kept as a draft so it survives navigation and reload. */
@@ -17,8 +16,6 @@ interface BoardState {
   groupBy: GroupBy;
   /** Card order inside each lane (desktop and phone); kept on this device (localStorage "tf.board"). */
   sort: BoardSort;
-  /** Optimistic lane overrides after a drop, until the host's state confirms (or the call fails). */
-  moves: Record<string, Column>;
   doneOpen: boolean;
   /** Multi-selection (agent keys, in pick order). Separate from the keyboard cursor (`useUi().selectedKey`). */
   picked: string[];
@@ -30,7 +27,6 @@ interface BoardState {
   setQ(q: string): void;
   setGroupBy(g: GroupBy): void;
   setSort(sort: BoardSort): void;
-  setMove(key: string, column: Column | null): void;
   toggleDone(): void;
   togglePick(key: string): void;
   /**
@@ -53,7 +49,6 @@ export const useBoard = create<BoardState>()(
       q: drafts.get(FILTER_DRAFT),
       groupBy: "status",
       sort: "lane",
-      moves: {},
       doneOpen: false,
       picked: [],
       anchor: null,
@@ -65,13 +60,6 @@ export const useBoard = create<BoardState>()(
       },
       setGroupBy: (groupBy) => set({ groupBy }),
       setSort: (sort) => set({ sort }),
-      setMove: (key, column) =>
-        set((s) => {
-          const moves = { ...s.moves };
-          if (column) moves[key] = column;
-          else delete moves[key];
-          return { moves };
-        }),
       toggleDone: () => set((s) => ({ doneOpen: !s.doneOpen })),
       togglePick: (key) => set((s) => togglePicked(s, key)),
       pickRange: (key, opts) => set((s) => pickRangeTo(s, key, opts?.order ?? s.order, opts?.additive ?? true)),

@@ -62,6 +62,9 @@ pub mod worktree;
 pub mod wrapped;
 pub mod xray;
 
+#[cfg(all(test, unix))]
+mod compaction_tests;
+
 /// Everything a handler needs for one herdr session. Shared (`Arc`) by all clients
 /// attached to that session.
 pub struct Ctx {
@@ -84,6 +87,8 @@ pub struct Ctx {
     pub auto_answer: crate::autoanswer::AutoAnswers,
     /// Shared across herdr sessions: presence, notification routing and push (`crate::notify`).
     pub notify: crate::notify::Notifier,
+    /// Shared across herdr sessions: the messages delivered, or on their way (`crate::sends`).
+    pub sends: crate::sends::Sends,
     /// Where chat tasks get their folders (`<home>/chats`, `crate::chats`, §3.31), resolved once.
     pub chats: crate::chats::ChatRoot,
     /// Agents of this session attached to an app's TeleFlock Browser (`crate::browser`, §3.33).
@@ -127,6 +132,7 @@ impl Ctx {
             tools: daemon.tools.clone(),
             auto_answer: crate::autoanswer::AutoAnswers::open(&daemon.paths, session),
             notify: daemon.notify.clone(),
+            sends: daemon.sends.clone(),
             chats: crate::chats::ChatRoot::new(&daemon.paths.chats),
             browser,
             cancel,
@@ -141,6 +147,8 @@ impl Ctx {
         let health = crate::herdr_health::begin(&ctx).await;
         tools::follow(&ctx);
         crate::priority::follow(&ctx);
+        // The app settings saved on this host: `HostInfo.clientSettings` (§3.50).
+        crate::client_settings::follow(&ctx);
         // TeleFlock's recommended omp settings: `HostInfo.ompRecommendations` (§3.10).
         omp_recommend::follow(&ctx);
         upload::start(&daemon.paths, daemon.shutdown.child_token());
@@ -197,6 +205,7 @@ impl Ctx {
             terms: term::TermRegistry::default(),
             auto_answer: crate::autoanswer::AutoAnswers::open(&paths, session),
             notify: crate::notify::Notifier::load(&paths.home, cancel.clone()),
+            sends: crate::sends::Sends::load(&paths.home),
             chats: crate::chats::ChatRoot::new(&paths.home.join("chats")),
             tools: tools::Tools::load(paths.home.join("tools.json"), false),
             paths,

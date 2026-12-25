@@ -1,5 +1,5 @@
 import { Eye, EyeOff } from "lucide-react";
-import { useState } from "react";
+import { useEffect, useRef, useState } from "react";
 import { Button, cn, Field, IconButton, Input, Select, Switch, toast } from "@/design";
 import { core } from "@/core";
 import type { NotifyConfig, NotifyKind, PushChannel, PushChannelSave, PushKind, PushWhen } from "@/core/gen";
@@ -7,7 +7,7 @@ import { errorHint, errorMessage } from "@/features/shell/errors";
 import { haptic } from "@/features/shell/haptics";
 import { closeSheet } from "@/features/shell/sheets";
 import { Ticks } from "@/features/shell/Ticks";
-import { choiceOn, DEFAULT_PUSH_KINDS, PUSH_KIND_CHOICES, PUSH_KIND_LABEL, PUSH_WHEN_LABEL, toggleChoice } from "./alerts";
+import { DEFAULT_PUSH_KINDS, PUSH_KIND_LABEL, PUSH_KINDS, PUSH_WHEN_LABEL, pushKinds } from "./alerts";
 
 type Secret = "url" | "token" | "user" | "secret";
 
@@ -19,7 +19,7 @@ interface FieldSpec {
   description?: string;
 }
 
-/** The secret fields each channel kind takes, in order. */
+/** The secret fields each service takes, in order. */
 const FIELDS: Record<PushKind, FieldSpec[]> = {
   ntfy: [
     { key: "url", label: "Topic URL", required: true, placeholder: "https://ntfy.sh/your-topic", description: "Anyone who knows a public topic can read it: pick a long, random name." },
@@ -103,29 +103,37 @@ function SecretInput({ spec, value, saved, cleared, error, onChange, onClear }: 
 }
 
 /**
- * Add or edit one push channel of a host (`notify.saveChannel`). A secret you leave empty stays as
+ * Add or edit one push service of a host (`notify.saveChannel`). A secret you leave empty stays as
  * stored on the host; "Clear" deletes it. The host validates what it needs and says so in its error.
  */
 export function PushChannelForm({ hostId, initial, onSaved }: { hostId: string; initial?: PushChannel; onSaved: (config: NotifyConfig) => void }) {
   const [kind, setKind] = useState<PushKind>(initial?.kind ?? "ntfy");
   const [name, setName] = useState(initial?.name ?? "");
   const [when, setWhen] = useState<PushWhen>(initial?.when ?? "unseen");
-  const [kinds, setKinds] = useState<NotifyKind[]>(initial ? [...initial.kinds] : [...DEFAULT_PUSH_KINDS]);
+  const [kinds, setKinds] = useState<readonly NotifyKind[]>(initial?.kinds ?? DEFAULT_PUSH_KINDS);
   const [priv, setPriv] = useState(initial?.private ?? false);
   const [values, setValues] = useState<Record<Secret, string>>({ url: "", token: "", user: "", secret: "" });
   const [cleared, setCleared] = useState<Record<Secret, boolean>>({ url: false, token: false, user: false, secret: false });
   const [touched, setTouched] = useState(false);
   const [saving, setSaving] = useState(false);
+  // A save may be answered after the user closed the form and opened something else in its place.
+  const open = useRef(false);
+  useEffect(() => {
+    open.current = true;
+    return () => {
+      open.current = false;
+    };
+  }, []);
 
   const specs = FIELDS[kind];
   const isSaved = (k: Secret) => initial?.saved.includes(k) === true;
   const missing = (s: FieldSpec) => s.required && touched && !(values[s.key].trim() !== "" || (isSaved(s.key) && !cleared[s.key]));
-  const nameError = touched && !name.trim() ? "Give the channel a name." : undefined;
+  const nameError = touched && !name.trim() ? "Give it a name." : undefined;
 
   const submit = () => {
     setTouched(true);
     if (!name.trim() || specs.some((s) => s.required && !(values[s.key].trim() !== "" || (isSaved(s.key) && !cleared[s.key])))) return;
-    const save: PushChannelSave = { ...(initial ? { id: initial.id } : {}), kind, name: name.trim(), enabled: initial?.enabled ?? true, when, kinds, private: priv };
+    const save: PushChannelSave = { ...(initial ? { id: initial.id } : {}), kind, name: name.trim(), enabled: initial?.enabled ?? true, when, kinds: pushKinds(kinds), private: priv };
     for (const s of specs) {
       if (cleared[s.key]) save[s.key] = "";
       else if (values[s.key].trim() !== "") save[s.key] = values[s.key].trim();
@@ -138,12 +146,12 @@ export function PushChannelForm({ hostId, initial, onSaved }: { hostId: string; 
         (config) => {
           haptic("success");
           toast({ title: initial ? `Saved “${save.name}”` : `Added “${save.name}”`, status: "done" });
-          closeSheet();
+          if (open.current) closeSheet();
           onSaved(config);
         },
         (err: unknown) => {
           haptic("warning");
-          toast({ title: `Couldn't save the channel: ${errorMessage(err)}`, description: errorHint(err), status: "error" });
+          toast({ title: `Couldn't save “${save.name}”: ${errorMessage(err)}`, description: errorHint(err), status: "error" });
         },
       )
       .finally(() => setSaving(false));
@@ -158,7 +166,7 @@ export function PushChannelForm({ hostId, initial, onSaved }: { hostId: string; 
       }}
     >
       <div className="grid gap-3 sm:grid-cols-[1fr_1.4fr]">
-        <Field label="Service" description={initial ? "A channel keeps its service; add another to switch." : undefined}>
+        <Field label="Service" description={initial ? "To switch, add another one." : undefined}>
           {(id) => <Select id={id} className="w-full" value={kind} disabled={initial !== undefined} onValueChange={(v) => setKind(v as PushKind)} options={KIND_OPTIONS} />}
         </Field>
         <Field label="Name" error={nameError}>
@@ -189,21 +197,21 @@ export function PushChannelForm({ hostId, initial, onSaved }: { hostId: string; 
       <div>
         <div className="mb-1.5 text-sm font-bold text-ink">Send for</div>
         <div className="flex flex-wrap gap-1.5">
-          {PUSH_KIND_CHOICES.map((c) => {
-            const on = choiceOn(kinds, c);
+          {PUSH_KINDS.map(({ kind: k, label }) => {
+            const on = kinds.includes(k);
             return (
               <button
-                key={c.id}
+                key={k}
                 type="button"
                 aria-pressed={on}
-                onClick={() => setKinds((k) => toggleChoice(k, c, !on))}
+                onClick={() => setKinds((ks) => (on ? ks.filter((x) => x !== k) : [...ks, k]))}
                 className={cn(
                   // tight: the chips wrap 6 px apart
                   "relative h-8 rounded-full px-3 text-xs font-bold transition-colors touch-hit-tight focus-ring",
                   on ? "bg-accent/18 text-accent-ink shadow-[inset_0_0_0_1px_color-mix(in_srgb,var(--color-accent)_50%,transparent)]" : "bg-ink/6 text-mute shadow-hairline hover:text-ink",
                 )}
               >
-                {c.label}
+                {label}
               </button>
             );
           })}
@@ -225,7 +233,7 @@ export function PushChannelForm({ hostId, initial, onSaved }: { hostId: string; 
           Cancel
         </Button>
         <Button type="submit" variant="primary" loading={saving}>
-          {initial ? "Save channel" : "Add channel"}
+          {initial ? "Save" : "Add"}
         </Button>
       </div>
     </form>

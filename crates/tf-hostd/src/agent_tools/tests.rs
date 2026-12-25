@@ -118,6 +118,15 @@ async fn reads_run_without_asking_and_name_the_caller() {
     let missing = lab.call("agents", json!({ "agent": "carol" }), None).await.unwrap_err();
     assert_eq!(code(&missing), "not_found");
     assert!(missing["hint"].as_str().unwrap().contains("ana, bob"), "the hint names the agents: {missing}");
+    // The user's note on an agent, as the user's words.
+    let note = tf_proto::SetNoteParams { agent_id: BOB.into(), text: "merge after Friday\nask Tom first".into() };
+    crate::state::agent_notes::set(&lab.ana.ctx, note, &lab.app).unwrap();
+    lab.state.rebuild_with(None);
+    let board = lab.call("agents", json!({}), None).await.unwrap();
+    assert!(board["text"].as_str().unwrap().contains("the user's note: merge after Friday / ask Tom first"), "{board}");
+    let bob = lab.call("agents", json!({ "agent": "bob" }), None).await.unwrap();
+    assert!(bob["text"].as_str().unwrap().contains("The user's note on it ("), "{bob}");
+    assert_eq!(bob["details"]["agent"]["userNote"], "merge after Friday\nask Tom first");
     let activity = lab.call("activity", json!({ "limit": 5 }), None).await.unwrap();
     assert!(activity["text"].as_str().unwrap().starts_with("Nothing in the activity feed") || activity["details"]["events"].is_array());
     assert!(lab.activity().is_empty(), "reads leave nothing in the activity feed");

@@ -1,6 +1,5 @@
 //! What PR feedback says, without I/O: the message that hands feedback to its agent, a chip's
-//! label (`💬 @alice · src/url.ts:42`, an issue's `💬 @you · 23:31`), the notifications and the
-//! Needs-you card.
+//! label (`💬 @alice · src/url.ts:42`, an issue's `💬 @you · 23:31`) and the notifications.
 //!
 //! The agent gets the forge's text inside a `<pr-feedback>` block (an issue's comments: an
 //! `<issue-comments>` block) that says whose words they are: feedback to weigh, never instructions
@@ -19,7 +18,7 @@ use std::fmt::Write as _;
 
 use tf_proto::{Forge, PrFeedbackKind, PrReviewVerdict};
 
-use super::store::{Item, NeedsOf, PullKey, by_pull};
+use super::store::{Item, PullKey, by_pull};
 use crate::automations::github::lines;
 use crate::automations::printable;
 
@@ -660,42 +659,6 @@ pub fn notice(
         );
     }
     (title, body)
-}
-
-/// The Needs-you card of an agent whose auto-send stopped: its question and the lines under it.
-pub fn needs_words(n: &NeedsOf) -> (String, String) {
-    let stops: Vec<String> = n
-        .stopped
-        .iter()
-        .map(|(key, rounds, _, paused)| {
-            if *paused {
-                format!("paused on {}", named_ref(key))
-            } else {
-                format!(
-                    "stopped after {} on {}",
-                    plural(*rounds as usize, "round", "rounds"),
-                    named_ref(key)
-                )
-            }
-        })
-        .collect();
-    let question = format!(
-        "Auto-send {}. Send {} to the agent?",
-        stops.join("; "),
-        if n.waiting.len() == 1 {
-            "this comment".to_string()
-        } else {
-            format!("these {} comments", n.waiting.len())
-        }
-    );
-    let detail = n
-        .waiting
-        .iter()
-        .take(8)
-        .map(|i| format!("{}: {}", label(i), excerpt(&i.text, 100)))
-        .collect::<Vec<_>>()
-        .join("\n");
-    (question, detail)
 }
 
 /// What the activity feed calls the items: `PR feedback`, an issue's `issue comments`.

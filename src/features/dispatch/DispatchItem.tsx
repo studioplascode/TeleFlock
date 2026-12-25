@@ -390,7 +390,7 @@ const ghost = `${action} text-mute hover:bg-ink/6 hover:text-ink`;
 
 function Body({ shown, entry, agentKey: key, parkedKey, ctx, online }: { shown: Shown; entry: DispatchEntry; agentKey?: string; parkedKey?: string; ctx: ThreadContext; online: boolean }) {
   const agent = shown.k === "live" ? shown.agent : undefined;
-  const quiet = useQuiet(agent?.column === "running" && online && !retryOf(agent), agent?.live.lastEventAt);
+  const quiet = useQuiet(agent?.column === "running" && online, agent);
 
   if (shown.k === "unconfirmed") {
     return (

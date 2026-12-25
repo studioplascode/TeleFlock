@@ -482,7 +482,7 @@ fn summarize(ctx: &Ctx, j: &Janitor, closed: &[Closed], minutes: u32) {
     *lock(&j.last_closed) = Some(IdleShellsClosed { at, count: n as u32, workspaces });
     // Opening it (or its Review button) opens the host's Cleanup page at its idle shells.
     let review = NotifyAction { id: HostPage::IdleShells.action_id().to_string(), label: "Review".into(), answer: None };
-    ctx.state.broadcast_notification(Notification { id: new_id("n"), at, kind: NotifyKind::Info, agent_id: String::new(), title, body, request_id: None, actions: vec![review] });
+    ctx.state.broadcast_notification(Notification { id: new_id("n"), at, kind: NotifyKind::Info, agent_id: String::new(), title, body, request_id: None, actions: vec![review], waits: None });
 }
 
 /// `a`, `a and b`, `a, b and c`, `a, b, c and 2 more`.

@@ -2,12 +2,12 @@ import { motion } from "motion/react";
 import { Archive, ArrowUpRight, CalendarDays, FolderGit2, FolderOpen, History, MessagesSquare, RotateCcw, Search, TriangleAlert } from "lucide-react";
 import { type KeyboardEvent, type ReactNode, useEffect, useMemo, useRef, useState } from "react";
 import { agentKey, core, draftKey, navigate, useDraft, useHostIds, useHostState, useHosts, useUi } from "@/core";
-import type { PastSession, SearchSnippet, Started, StartTarget, Workspace } from "@/core/gen";
+import type { PastSession, SearchSnippet, Started, Workspace } from "@/core/gen";
 import { Button, EmptyState, Input, Kbd, SegmentedControl, Select, Skeleton, Spinner, spring, useIsMobile, useNow } from "@/design";
 import { openFind } from "../session/find/store";
 import { ACTIONS } from "@/features/shell/vocab";
-import { describeError } from "../workspace/shared/errors";
-import { LaunchSuccess, WorkingPanel } from "../workspace/shared/LaunchProgress";
+import { LaunchSuccess, LeaveActions, WorkingPanel } from "../workspace/shared/LaunchProgress";
+import { dropLaunch, startLaunch, useLaunchBack, useShownLaunch, whyFailed } from "../workspace/shared/launches";
 import { basename, tildify } from "../workspace/shared/paths";
 import { ResponsiveDialog } from "../workspace/shared/ResponsiveDialog";
 import { useDialogSession } from "../workspace/shared/useDialogSession";
@@ -17,8 +17,15 @@ import { type GroupBy, type ListRow, SessionList, stopId } from "./SessionList";
 import { type PreviewTarget, SessionPreview } from "./SessionPreview";
 import { useSessionSearch } from "./useSessionSearch";
 
+interface Scope {
+  cwd?: string;
+  workspaceId?: string;
+  file?: string;
+  preview?: PreviewTarget;
+}
+
 /** Scope for the next open (the ui dialog payload only carries the host). */
-let pendingScope: { cwd?: string; workspaceId?: string; file?: string; preview?: PreviewTarget } | null = null;
+let pendingScope: Scope | null = null;
 
 /**
  * Open Past sessions, optionally scoped to a workspace's folder (the sidebar's "Past sessions…"),
@@ -48,7 +55,15 @@ export function PastSessionsDialog() {
 
 /** A keyboard position: a session row (`k` -1) or one of its snippets. */
 type Stop = { s: PastSession; k: number; sn?: SearchSnippet };
-type Submit = { phase: "idle" } | { phase: "working"; since: number; title: string } | { phase: "failed"; title: string; hint?: string } | { phase: "done"; started: Started; title: string };
+
+/** What a resume was asked for, and the dialog as it was then. */
+interface Sent {
+  scope: Scope | null;
+  session: PastSession;
+  title: string;
+  target: string;
+  preview: PreviewTarget | null;
+}
 
 /** Repository a session belongs to: its workspace's repo, herdr's worktree dir layout, else the folder. */
 function repoOf(s: PastSession, workspaces: readonly Workspace[]): string {
@@ -70,23 +85,32 @@ function PastSessionsBody({ open, initialHostId, onClose }: { open: boolean; ini
   const mobile = useIsMobile();
   const hostIds = useHostIds();
   const profiles = useHosts((s) => s.profiles);
-  const [scope] = useState(() => pendingScope);
+  const [asked] = useState(() => pendingScope);
   useEffect(() => {
     pendingScope = null;
   }, []);
-  const [hostId, setHostId] = useState<string | undefined>(initialHostId ?? hostIds[0]);
+  // Opened for one session, or a folder's: only what is being resumed of that.
+  const about = asked?.preview?.session.file ?? asked?.file;
+  const back = useLaunchBack<Sent, Started>(
+    "pastSessions",
+    (l) => (!initialHostId || l.hostId === initialHostId) && (about ? l.form.session.file === about : !asked?.cwd || l.form.scope?.cwd === asked.cwd),
+  );
+  const scope = asked ?? back?.form.scope ?? null;
+  const [hostId, setHostId] = useState<string | undefined>(back?.hostId ?? initialHostId ?? hostIds[0]);
   const host = useHostState(hostId ?? "");
   const home = host?.info.home;
   const [scoped, setScoped] = useState(!!scope?.cwd);
   // the search is kept: one for the global list, one per folder the dialog was opened scoped to
   const [q, setQ] = useDraft(scope?.cwd ? draftKey("history.search", initialHostId ?? "", scope.cwd) : draftKey("history.search"));
   const [groupBy, setGroupBy] = useState<GroupBy>("date");
-  const [selected, setSelected] = useState<string | null>(scope?.preview?.session.file ?? null);
+  const [selected, setSelected] = useState<string | null>(back?.form.session.file ?? scope?.preview?.session.file ?? null);
   // keyboard position: a session row, then its snippets (see `stops`)
   const [active, setActive] = useState(0);
-  const [preview, setPreview] = useState<PreviewTarget | null>(scope?.preview ?? null);
-  const [target, setTarget] = useState<string>(NEW_AT_CWD);
-  const [submit, setSubmit] = useState<Submit>({ phase: "idle" });
+  const [preview, setPreview] = useState<PreviewTarget | null>(asked?.preview ?? back?.form.preview ?? null);
+  const [target, setTarget] = useState<string>(back?.form.target ?? NEW_AT_CWD);
+  // Resuming the selected session: shown instead of what could be done with it.
+  const slot = hostId && selected ? draftKey("pastSessions", hostId, selected) : null;
+  const launch = useShownLaunch<Sent, Started>(open, slot);
   const now = useNow(30000);
   const searchRef = useRef<HTMLInputElement>(null);
   const workspaces = useMemo(() => host?.workspaces ?? [], [host?.workspaces]);
@@ -131,7 +155,8 @@ function PastSessionsBody({ open, initialHostId, onClose }: { open: boolean; ini
   }, [sessions.data, search.hits, needle, groupBy, workspaces, now]);
   const sessionCount = rows.filter((r) => r.t === "item").length;
 
-  const current = stops.find((st) => st.k < 0 && st.s.file === selected)?.s ?? (preview && preview.session.file === selected ? preview.session : undefined);
+  // A session being resumed, or that couldn't be, is known before the host has listed it again.
+  const current = stops.find((st) => st.k < 0 && st.s.file === selected)?.s ?? (preview && preview.session.file === selected ? preview.session : launch?.form.session);
   const clampedActive = Math.min(active, Math.max(0, stops.length - 1));
   const activeStop = stops[clampedActive];
 
@@ -140,11 +165,10 @@ function PastSessionsBody({ open, initialHostId, onClose }: { open: boolean; ini
     setActive(Math.max(0, stops.findIndex((st) => st.k < 0 && st.s.file === s.file)));
     const match = workspaces.find((w) => w.id === scope?.workspaceId) ?? workspaces.find((w) => s.cwd && (w.cwd === s.cwd || w.worktree?.path === s.cwd));
     setTarget(match?.id ?? NEW_AT_CWD);
-    if (submit.phase === "failed") setSubmit({ phase: "idle" });
   };
 
   // Opened for one session: select it and show its preview once the list has it (only once).
-  const wanted = useRef(scope?.file);
+  const wanted = useRef(back ? undefined : scope?.file);
   useEffect(() => {
     const file = wanted.current;
     if (!file || !sessions.data) return;
@@ -157,17 +181,36 @@ function PastSessionsBody({ open, initialHostId, onClose }: { open: boolean; ini
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [sessions.data]);
 
-  const resume = async (s: PastSession) => {
+  const resume = (s: PastSession) => {
     if (!hostId || isArchived(s)) return;
-    const t: StartTarget = target === NEW_AT_CWD || s.file !== selected ? { kind: "cwd", cwd: s.cwd ?? home ?? "~", label: null } : { kind: "workspace", workspaceId: target, split: "right" };
+    const into = s.file === selected ? target : NEW_AT_CWD;
     const title = s.title || basename(s.cwd ?? s.file);
-    setSubmit({ phase: "working", since: Date.now(), title });
-    try {
-      const started = await core.host(hostId).call("host.resume", { sessionFile: s.file, target: t });
-      setSubmit({ phase: "done", started, title });
-    } catch (e) {
-      setSubmit({ phase: "failed", ...describeError(e) });
-    }
+    const before = new Set(host?.agents.filter((a) => !a.parked).map((a) => a.id));
+    setSelected(s.file);
+    startLaunch<Sent, Started>({
+      place: draftKey("pastSessions", hostId, s.file),
+      n: 0,
+      dialog: { kind: "pastSessions", hostId: initialHostId },
+      hostId,
+      label: `Resuming ${title}`,
+      detail: "omp --resume",
+      what: title,
+      failed: `Couldn't resume ${title}`,
+      names: [],
+      form: { scope, session: s, title, target: into, preview },
+      drafts: [],
+      run: () =>
+        core.host(hostId).call("host.resume", {
+          sessionFile: s.file,
+          target: into === NEW_AT_CWD ? { kind: "cwd", cwd: s.cwd ?? home ?? "~", label: null } : { kind: "workspace", workspaceId: into, split: "right" },
+        }),
+      agentOf: (r) => r,
+      up: (_, a) => ({ title: `Resumed ${title}`, description: a?.name }),
+      find: (h) => {
+        const a = h.agents.find((x) => !x.parked && !before.has(x.id) && x.omp?.sessionFile === s.file);
+        return a && { agentId: a.id, paneId: a.paneId, workspaceId: a.workspaceId };
+      },
+    });
   };
 
   /** The agent whose session view shows this file: the live one, or the parked agent that ran it. */
@@ -211,7 +254,7 @@ function PastSessionsBody({ open, initialHostId, onClose }: { open: boolean; ini
       if (sn) openAtMatch(s, sn);
       else if (selected === s.file) {
         if (s.live && s.agentId && !e.ctrlKey && !e.metaKey) openLive(s);
-        else void resume(s);
+        else resume(s);
       } else select(s);
     } else if (e.key === "Escape" && q) {
       e.preventDefault();
@@ -220,14 +263,26 @@ function PastSessionsBody({ open, initialHostId, onClose }: { open: boolean; ini
     }
   };
 
-  const busy = submit.phase === "working" || submit.phase === "done";
+  const busy = launch !== undefined && launch.phase !== "failed";
+  const why = launch?.phase === "failed" ? whyFailed(launch) : undefined;
   const targetOptions = [
     { value: NEW_AT_CWD, label: current?.cwd ? `New workspace at ${tildify(current.cwd, home)}` : "New workspace", icon: <FolderOpen /> },
     ...workspaces.map((w) => ({ value: w.id, label: w.label, hint: `split right · ${tildify(w.cwd, home)}` })),
   ];
 
   const footer =
-    submit.phase === "working" || submit.phase === "done" ? undefined : current && isArchived(current) ? (
+    busy ? (
+      <div className="flex w-full items-center gap-2">
+        <LeaveActions
+          onLeave={onClose}
+          another="Back to the list"
+          onAnother={() => {
+            setSelected(null);
+            setPreview(null);
+          }}
+        />
+      </div>
+    ) : current && isArchived(current) ? (
       <div className="flex w-full items-center gap-3">
         <Archive className="size-4 shrink-0 text-mute-2" aria-hidden />
         <p className="min-w-0 flex-1 text-xs text-mute">
@@ -246,7 +301,7 @@ function PastSessionsBody({ open, initialHostId, onClose }: { open: boolean; ini
           <div className="flex gap-2">
             {current.live && current.agentId ? (
               <>
-                <Button icon={<RotateCcw />} onClick={() => void resume(current)} className={mobile ? "flex-1" : undefined}>
+                <Button icon={<RotateCcw />} onClick={() => resume(current)} className={mobile ? "flex-1" : undefined}>
                   Fork
                 </Button>
                 <Button variant="primary" icon={<ArrowUpRight />} onClick={() => openLive(current)} className={mobile ? "flex-[2]" : undefined}>
@@ -254,8 +309,8 @@ function PastSessionsBody({ open, initialHostId, onClose }: { open: boolean; ini
                 </Button>
               </>
             ) : (
-              <Button variant="primary" icon={<RotateCcw />} onClick={() => void resume(current)} className={mobile ? "flex-1" : undefined}>
-                {submit.phase === "failed" ? "Try again" : "Resume"}
+              <Button variant="primary" icon={<RotateCcw />} onClick={() => resume(current)} className={mobile ? "flex-1" : undefined}>
+                {why ? "Try again" : "Resume"}
               </Button>
             )}
           </div>
@@ -284,7 +339,7 @@ function PastSessionsBody({ open, initialHostId, onClose }: { open: boolean; ini
     );
 
   const failure =
-    submit.phase === "failed" ? (
+    why ? (
             <motion.div
               role="alert"
               initial={{ opacity: 0, y: -6 }}
@@ -294,8 +349,9 @@ function PastSessionsBody({ open, initialHostId, onClose }: { open: boolean; ini
             >
               <TriangleAlert className="size-4 shrink-0 text-error" />
               <div className="min-w-0">
-                <p className="font-bold">Couldn't resume: {submit.title}</p>
-                {submit.hint && <p className="text-mute">{submit.hint}</p>}
+                <p className="font-bold">{why.title}</p>
+                <p className="text-ink-2">{why.reason}</p>
+                {why.hint && <p className="text-mute">{why.hint}</p>}
               </div>
             </motion.div>
     ) : null;
@@ -374,7 +430,7 @@ function PastSessionsBody({ open, initialHostId, onClose }: { open: boolean; ini
         now={now}
         onHover={setActive}
         onSelect={(s) => (s.file === selected ? setSelected(null) : select(s))}
-        onOpen={(s) => (s.live && s.agentId ? openLive(s) : void resume(s))}
+        onOpen={(s) => (s.live && s.agentId ? openLive(s) : resume(s))}
         onSnippet={openAtMatch}
       />
     );
@@ -383,7 +439,7 @@ function PastSessionsBody({ open, initialHostId, onClose }: { open: boolean; ini
   return (
     <ResponsiveDialog
       open={open}
-      onOpenChange={(o) => !o && !busy && onClose()}
+      onOpenChange={(o) => !o && onClose()}
       title="Past sessions"
       description={ACTIONS.pastSessions.description}
       icon={<History />}
@@ -392,13 +448,22 @@ function PastSessionsBody({ open, initialHostId, onClose }: { open: boolean; ini
       tall
       footer={footer}
     >
-      {submit.phase === "done" && hostId ? (
+      {launch?.phase === "started" ? (
         <div className="flex h-full flex-col">
-          <LaunchSuccess hostId={hostId} started={submit.started} title={() => `Resuming ${submit.title}`} onClose={onClose} />
+          <LaunchSuccess
+            open={open}
+            hostId={launch.hostId}
+            started={launch.result}
+            title={() => launch.label}
+            onClose={() => {
+              if (slot) dropLaunch(slot);
+              onClose();
+            }}
+          />
         </div>
-      ) : submit.phase === "working" ? (
+      ) : busy ? (
         <div className="flex h-full flex-col">
-          <WorkingPanel since={submit.since} label={`Resuming ${submit.title}`} detail="omp --resume" />
+          <WorkingPanel launch={launch} />
         </div>
       ) : preview && hostId ? (
         <div className="flex h-full min-h-[320px] flex-col gap-3">

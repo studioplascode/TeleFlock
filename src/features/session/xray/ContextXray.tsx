@@ -2,10 +2,11 @@ import { ChevronDown, ChevronRight, ImageOff, Layers, RefreshCw, ScanSearch, Squ
 import { useEffect, useRef, useState } from "react";
 import { core, getTranscript, parseAgentKey, toApiError, useAgent, useSession } from "@/core";
 import type { ContextXray as Xray, XrayCategory } from "@/core/gen";
-import { BottomSheet, Button, cn, contextHint, contextPct, Dialog, DialogContent, EmptyState, formatAge, IconButton, Input, Skeleton, toast, useIsMobile, useNow } from "@/design";
+import { BottomSheet, Button, cn, contextHint, contextPct, Dialog, DialogContent, Elapsed, EmptyState, formatAge, IconButton, Input, Skeleton, toast, useIsMobile, useNow } from "@/design";
 import { openTerminal } from "@/features/board/agentActions";
 import { confirmAction } from "@/features/workspace/shared/overlays";
 import { hostCall, usePending } from "../api";
+import { compactSession } from "../compaction";
 import { useSessionUi } from "../state";
 import { biggestOutputs, roomText, sharePct, suggestFocus, toolRowOf, XRAY_COLOR, xraySegments } from "./xray";
 
@@ -68,9 +69,9 @@ function XrayView({ agentKey }: { agentKey: string }) {
   const [focus, setFocus] = useState(() => suggestFocus(meta, getTranscript(agentKey).items));
   const [busy, run] = usePending();
   const compact = async () => {
-    const r = await run(hostCall(hostId, "agent.compact", { agentId, instructions: focus.trim() || undefined }, { success: "Compacting…" }));
-    if (r.ok) setNonce((n) => n + 1);
+    if (await run(compactSession(agentKey, { instructions: focus }))) setNonce((n) => n + 1);
   };
+  const compacting = agent?.omp?.compaction;
   const data = load.data;
   const images = data?.dropImages ? data.images : 0;
   const dropImages = async () => {
@@ -111,11 +112,19 @@ function XrayView({ agentKey }: { agentKey: string }) {
       <div className="min-w-56 flex-1">
         <Input value={focus} onChange={(e) => setFocus(e.target.value)} placeholder="Focus: what the summary should keep" aria-label="Compaction focus" className="w-full" />
       </div>
-      <Button variant="primary" icon={<Layers />} loading={busy} disabled={meta ? !meta.caps.compact : false} onClick={() => void compact()}>
-        {focus.trim() ? "Compact with focus" : "Compact"}
+      <Button variant="primary" icon={<Layers />} loading={busy || compacting !== undefined} disabled={meta ? !meta.caps.compact : false} onClick={() => void compact()}>
+        {compacting ? (
+          <>
+            {compacting.mode === "handoff" ? "Handing off…" : "Compacting…"} <Elapsed since={compacting.since} />
+          </>
+        ) : focus.trim() ? (
+          "Compact with focus"
+        ) : (
+          "Compact"
+        )}
       </Button>
       {images > 0 && (
-        <Button icon={<ImageOff />} disabled={busy} onClick={() => void dropImages()} title="omp's /shake images: drops every image block from the session">
+        <Button icon={<ImageOff />} disabled={busy || compacting !== undefined} onClick={() => void dropImages()} title="omp's /shake images: drops every image block from the session">
           Drop {images} image{images === 1 ? "" : "s"}
         </Button>
       )}

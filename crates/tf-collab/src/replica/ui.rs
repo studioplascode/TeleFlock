@@ -579,6 +579,14 @@ impl UiState {
         self.driver = None;
     }
 
+    /// The answer of several rounds under way in `old`, which this state replaces, goes on here while
+    /// both have the same dialog open: its next round comes here.
+    pub(crate) fn carry_on(&mut self, old: &mut UiState) {
+        if self.driver.is_none() && self.pending.keys().next_back() == old.pending.keys().next_back() {
+            self.driver = old.driver.take();
+        }
+    }
+
     pub(crate) fn current(&self) -> Option<&UiRequest> {
         self.pending.values().find(|p| !p.hidden).map(|p| &p.req)
     }

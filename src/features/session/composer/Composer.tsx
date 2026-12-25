@@ -1,20 +1,21 @@
-import { ArrowUp, AtSign, CornerDownRight, FileText, ListPlus, Lock, Mic, MicOff, Paperclip, Square, SquareTerminal, X } from "lucide-react";
+import { ArrowUp, AtSign, Clock, CornerDownRight, FileText, ListPlus, Lock, Mic, MicOff, Paperclip, Square, SquareTerminal, X } from "lucide-react";
 import { AnimatePresence, motion } from "motion/react";
 import { type ClipboardEvent, type DragEvent, type KeyboardEvent, type RefObject, useEffect, useRef, useState } from "react";
-import { core, drafts, getTranscript, markResuming, navigate, parseAgentKey, useAgent, useCore, useDraft, useDraftImages, useResuming, useSession, useUi } from "@/core";
+import { core, drafts, getTranscript, navigate, parseAgentKey, useAgent, useDraft, useDraftImages, useSession, useUi } from "@/core";
 import { attachImages, dragHasFiles, IMAGES_TOO_LARGE, imageChars, MAX_PROMPT_IMAGE_CHARS, splitAttachments, transferFiles } from "@/core/clipboardImages";
 import { attachUploads, detachDraftUploads, releaseUploads, removeDraftUpload, retryUploads, startUploads, type UploadRef, useDraftUploads, whenUploaded, withUploadRefs } from "@/core/draftUploads";
-import type { CommandInfo, ImageInput } from "@/core/gen";
-import { useHerdrDown, useHostName } from "@/features/hosts/HerdrControls";
+import type { CommandInfo } from "@/core/gen";
 import { openTerminal } from "@/features/board/agentActions";
-import { cn, GlowBorder, IconButton, Kbd, Lightbox, LightboxTrigger, Spinner, spring, Textarea, toast } from "@/design";
+import { cn, GlowBorder, IconButton, Kbd, Lightbox, LightboxTrigger, Spinner, spring, Textarea, toast, toastWhile } from "@/design";
 import { useFirstUse } from "@/features/shell/hints";
-import { errorText, hostCall, usePending } from "../api";
+import { errorText, hostCall } from "../api";
+import { copyText } from "../artifacts/artifacts";
 import { composerDraftKey, useSessionUi } from "../state";
+import { stopTurn, useStopping } from "../stop";
+import { inLane, sendMessage } from "./outbox";
 import { PhoneTools } from "./PhoneTools";
-import { usePendingQueue, userRowsWithText } from "./queue";
 import { QueueStrip } from "./QueueStrip";
-import { sendBlock } from "./sendBlock";
+import { useSendBlock } from "./useSendBlock";
 import { FeedbackStrip } from "@/features/prFeedback/FeedbackStrip";
 import { quickCommand } from "@/core/quickCommand";
 import { quickUnavailable, runRowsOf, usePendingRuns } from "./quick";
@@ -86,8 +87,7 @@ export function Composer({ agentKey, mobile = false, className, autoFocus = fals
   const [dragging, setDragging] = useState(false);
   /** The text box has focus: `1`–`9` send a suggested reply while it is empty (their badges show). */
   const [focused, setFocused] = useState(false);
-  const [sending, run] = usePending();
-  /** A send on its way (from the tap or key until it is delivered or failed): the next one waits for it. */
+  /** A send being put together (its files upload): the next one waits for it. From there it is the outbox's. */
   const sendRunning = useRef(false);
   /** A send waiting for its files to finish uploading. */
   const [waitingUploads, setWaitingUploads] = useState(false);
@@ -109,11 +109,8 @@ export function Composer({ agentKey, mobile = false, className, autoFocus = fals
 
   const caps = meta?.caps;
   const working = agent?.column === "running" || agent?.live.streaming === true || agent?.live.tool != null;
-  const queue = meta?.queue ?? agent?.omp?.queue;
+  const stopping = useStopping(agentKey);
   const cwd = meta?.cwd ?? agent?.cwd;
-  /** The latest render's agent state, for a send that waited for its uploads. */
-  const live = useRef({ working, caps });
-  live.current = { working, caps };
   // omp's quick commands (`!ls`, `!!git status`, `$ print(1)`), judged on what was typed as slash
   // commands are, never with attachments: they run in the session and go to the model only as output.
   const quick = images.length === 0 && uploads.length === 0 ? quickCommand(text) : null;
@@ -134,14 +131,10 @@ export function Composer({ agentKey, mobile = false, className, autoFocus = fals
       setAltHeld(false);
     };
   }, [working, mobile]);
-  // A parked agent (pane closed when it was marked done) takes prompts: the host resumes it first.
-  const resuming = useResuming(agentKey);
-  // Not online: the transcript is the copy saved on this device, and every control needs the host.
-  const phase = useCore((s) => s.status[hostId]?.phase);
-  // herdr is down on the host: that is the reason, not the link to omp
-  const herdr = useHerdrDown(hostId);
-  const hostName = useHostName(hostId);
-  const disabledReason = sendBlock({ agent, hostName, phase, herdr, caps, resuming }, "composer") ?? null;
+  // What passes by itself (the host reconnects, omp starts) doesn't take the composer away: a message waits for it.
+  const block = useSendBlock(agentKey, "composer");
+  const disabledReason = block && !block.passing ? block.why : null;
+  const waits = block?.passing ? block.why : null;
 
   // Dictation, tidied into a prompt by a model on the agent's host when Rambler is on (Settings → Dictation).
   const ramble = useRamblerDictation({
@@ -198,7 +191,7 @@ export function Composer({ agentKey, mobile = false, className, autoFocus = fals
     setText,
     ta,
     mobile,
-    run: (command) => void run(runSlash(slashCtx, command)),
+    run: (command) => void toastWhile(`Running ${command}…`, runSlash(slashCtx, command)),
     unavailable: (c) => c.mode === "native" && c.cap != null && meta != null && !meta.caps[c.cap],
   });
   // What the text box shows: the draft, and what dictation hears meanwhile.
@@ -266,13 +259,25 @@ export function Composer({ agentKey, mobile = false, className, autoFocus = fals
     });
   };
 
-  /** Takes the sent text off the draft (what was typed meanwhile stays); undo starts over from there. */
-  const takeSent = () => {
+  /** Takes the sent text and the pastes in it off the draft (what was typed meanwhile stays); undo starts over from there. */
+  const takeSent = (carried: readonly number[]) => {
     const cur = drafts.get(draftKey);
-    if (!cur.startsWith(text)) return;
-    const rest = cur.slice(text.length).trimStart();
-    drafts.set(draftKey, rest);
-    undo.reset(rest);
+    if (cur.startsWith(text)) {
+      const rest = cur.slice(text.length).trimStart();
+      drafts.set(draftKey, rest);
+      undo.reset(rest);
+    }
+    paste.sent(carried);
+    setPopup(null);
+  };
+
+  /** Runs a command taken off the draft: `typed` comes back when it didn't run (its reason is told). */
+  const runTyped = async (typed: string, work: Promise<boolean>) => {
+    if (await work) return;
+    if (!drafts.get(draftKey).trim()) {
+      drafts.set(draftKey, typed);
+      undo.reset(typed);
+    } else toast({ title: "The command didn't run", description: typed.length > 80 ? `${typed.slice(0, 80)}…` : typed, status: "error", action: { label: "Copy it", onClick: () => void copyText(typed, "the command") } });
   };
 
   const sendNow = async (followUp: boolean) => {
@@ -289,17 +294,13 @@ export function Composer({ agentKey, mobile = false, className, autoFocus = fals
     // what was typed (paste tokens still unexpanded), so a pasted log or path that starts with "/" is text.
     const escaped = text.startsWith(" /");
     if (isSlashDraft(text) && images.length === 0 && uploads.length === 0) {
-      const okRun = await run(runSlash(slashCtx, body));
-      if (okRun) {
-        setText("");
-        undo.reset("");
-        paste.sent(prepared.carried);
-      }
+      takeSent(prepared.carried);
+      void runTyped(full, toastWhile(`Running ${body.split(/\s/, 1)[0]}…`, runSlash(slashCtx, body)));
       return;
     }
     if (quick) {
       // Run in the session through omp's own composer: never a message, so never a steer or a follow-up.
-      const blocked = disabledReason ?? (agent?.parked ? "Resume the agent first: commands run in its live session." : null);
+      const blocked = block?.why ?? (agent?.parked ? "Resume the agent first: commands run in its live session." : null);
       if (blocked || quickBlocked) {
         toast(blocked ? { title: "Can't run it", description: blocked, status: "error" } : { title: quickBlocked?.title ?? "", description: quickBlocked?.hint, status: "error" });
         return;
@@ -307,17 +308,16 @@ export function Composer({ agentKey, mobile = false, className, autoFocus = fals
       // What omp records follows the prefix, paste tokens expanded: the row the Running strip waits for.
       const sent = quickCommand(body) ?? quick;
       const runId = usePendingRuns.getState().add(agentKey, { ...sent, before: runRowsOf(getTranscript(agentKey).items, sent) });
-      const res = await run(hostCall(hostId, "agent.shell", { agentId, text: body }, { failure: sent.python ? "Python not run" : "Command not run" }));
-      if (!res.ok) {
-        usePendingRuns.getState().remove(agentKey, runId);
-        return;
-      }
-      usePendingRuns.getState().sent(agentKey, runId);
-      // Only what was sent: anything typed while it started stays in the draft.
-      takeSent();
-      paste.sent(prepared.carried);
-      setPopup(null);
-      if (!res.value.settled) toast({ title: "Still running", description: "Its output joins the transcript when omp finishes it.", status: "running", duration: 3200 });
+      takeSent(prepared.carried);
+      const work = async () => {
+        const res = await hostCall(hostId, "agent.shell", { agentId, text: body }, { failure: sent.python ? "Python not run" : "Command not run" });
+        if (res.ok) {
+          usePendingRuns.getState().sent(agentKey, runId);
+          if (!res.value.settled) toast({ title: "Still running", description: "Its output joins the transcript when omp finishes it.", status: "running", duration: 3200 });
+        } else usePendingRuns.getState().remove(agentKey, runId);
+        return res.ok;
+      };
+      void runTyped(full, inLane(agentKey, work));
       return;
     }
     if (disabledReason) {
@@ -351,48 +351,27 @@ export function Composer({ agentKey, mobile = false, className, autoFocus = fals
     const prompt = withUploadRefs(typed, refs);
     // Every upload was removed while the send waited, and nothing else was in it.
     if (!prompt.trim() && images.length === 0) return;
-    // Read after the wait: the agent may have started or ended a turn meanwhile.
-    const at = live.current;
-    const delivery = followUp ? "followUp" : at.working && at.caps && !at.caps.steer && at.caps.followUp ? "followUp" : "auto";
-    const sentImages = images;
-    const imgs: ImageInput[] = sentImages.map(({ mime, data }) => ({ mime, data }));
-    // Into a working agent this queues (steer or follow-up): show it in the strip right away.
-    const queuedKind = !at.working || !prompt.trim() ? null : delivery === "followUp" ? "follow" : "steer";
-    const pendingId = queuedKind
-      ? usePendingQueue.getState().add(agentKey, { text: prompt, kind: queuedKind, before: userRowsWithText(getTranscript(agentKey).items, prompt) })
-      : null;
-    // What the person corrected in dictated text, as the box holds it now (learned once the prompt is delivered).
+    // What the person corrected in dictated text, as the box holds it now.
     const lesson = lessonFor(draftKey, text);
-    const res = await run(hostCall(hostId, "agent.prompt", { agentId, text: prompt, images: imgs, delivery }, { failure: "Prompt not delivered" }));
-    if (pendingId !== null) {
-      if (res.ok) usePendingQueue.getState().sent(agentKey, pendingId);
-      else usePendingQueue.getState().remove(agentKey, pendingId);
-    }
-    if (res.ok) {
-      // the host resumes a parked agent with this prompt; the view follows it to its new id
-      if (agent?.parked) markResuming(agentKey, true);
-      // Only what was sent: anything typed or attached while sending stays in the draft.
-      takeSent();
+    void sendMessage(agentKey, { text: prompt, images, followUp }).then((delivered) => {
+      if (!delivered) return;
       // Its corrections of dictated words join the person's words, its identifiers the dictation vocabulary of this
       // device (Rambler's "typed lately").
       lesson();
       rememberTerms(prompt);
-      setImages((cur) => cur.filter((i) => !sentImages.includes(i)));
-      // Sent: off the draft, their files stay on the host for the agent.
-      detachDraftUploads(draftKey, sentUploads);
-      releaseUploads(sentUploads);
-      paste.sent(prepared.carried);
-      setPopup(null);
-      if (delivery === "followUp") steerDone.current?.();
-    }
+    });
+    // The outbox has it: the box is free for the next one. Anything typed or attached while the files uploaded stays.
+    takeSent(prepared.carried);
+    setImages((cur) => cur.filter((i) => !images.includes(i)));
+    // Off the draft, their files stay on the host for the agent.
+    detachDraftUploads(draftKey, sentUploads);
+    releaseUploads(sentUploads);
+    if (followUp) steerDone.current?.();
   };
-  // One send at a time: Enter again before the last one was delivered would send the prompt twice (the draft is
-  // cleared only then). While it waits for its uploads, say so.
+  // One send at a time: Enter again before the draft is cleared would send it twice. While it waits for its uploads, say so.
   const send = sendOnce(sendRunning, sendNow, () => {
     if (uploadWait.current) toast({ title: "Sending once the files are uploaded", status: "idle", duration: 2600 });
   });
-
-  const abort = () => void run(hostCall(hostId, "agent.abort", { agentId }, { failure: "Stop failed" }));
 
   const addFiles = async (files: Iterable<File>) => {
     const split = splitAttachments(files);
@@ -453,7 +432,7 @@ export function Composer({ agentKey, mobile = false, className, autoFocus = fals
       if (working && caps?.abort !== false) {
         e.preventDefault();
         e.stopPropagation();
-        abort();
+        void stopTurn(agentKey);
       }
       return;
     }
@@ -493,12 +472,10 @@ export function Composer({ agentKey, mobile = false, className, autoFocus = fals
     ? disabledReason
     : agent?.parked
       ? "Message it to resume the session"
-      : agent?.replies
-        ? agent.replies.ask.options.length === 0
-          ? "Answer its question…"
-          : mobile
-            ? "Tap a reply above, or write your own…"
-            : `Pick a reply above (${agent.replies.ask.options.length === 1 ? "1" : `1–${Math.min(agent.replies.ask.options.length, 9)}`}), or write your own…`
+      : agent?.replies?.ask.options.length
+        ? mobile
+          ? "Tap a reply above, or write your own…"
+          : `Pick a reply above (${agent.replies.ask.options.length === 1 ? "1" : `1–${Math.min(agent.replies.ask.options.length, 9)}`}), or write your own…`
         : agent?.needs
         ? "Answer above, or steer…"
         : working
@@ -574,11 +551,7 @@ export function Composer({ agentKey, mobile = false, className, autoFocus = fals
 
       <QueueStrip
         agentKey={agentKey}
-        queue={queue}
-        working={working}
         canPull={caps?.bridge === true}
-        busy={sending}
-        run={run}
         onCopy={(t) => setText(t)}
         onPulled={(t) => {
           setText((cur) => (cur.trim() ? `${t}\n\n${cur}` : t));
@@ -762,6 +735,13 @@ export function Composer({ agentKey, mobile = false, className, autoFocus = fals
                     {disabledReason}
                   </span>
                 )
+              ) : waits ? (
+                inline ? null : (
+                  <span className="flex min-w-0 items-center gap-1.5 text-2xs font-semibold text-mute" title={`${waits} What you send goes out by itself after that.`}>
+                    <Clock className="size-3 shrink-0" />
+                    <span className="min-w-0 truncate">{waits} · what you send waits</span>
+                  </span>
+                )
               ) : (
                 !mobile && (
                   <span className="flex min-w-0 items-center gap-2 truncate text-[11px] font-semibold text-mute-2">
@@ -809,13 +789,13 @@ export function Composer({ agentKey, mobile = false, className, autoFocus = fals
               )}
               <span className="ml-auto flex shrink-0 items-center gap-1.5">
                 {working && hasContent && !disabledReason && caps?.followUp && !followMode && !quick && (
-                  <IconButton label="Queue follow-up (Alt+Enter)" size={mobile ? "md" : "sm"} variant="secondary" onClick={() => void send(true)} disabled={sending || waitingUploads}>
+                  <IconButton label="Queue follow-up (Alt+Enter)" size={mobile ? "md" : "sm"} variant="secondary" onClick={() => void send(true)} disabled={waitingUploads}>
                     <ListPlus />
                   </IconButton>
                 )}
                 {working && (!hasContent || mobile) && caps?.abort !== false && (
-                  <IconButton label="Stop turn (Esc)" size={mobile ? "lg" : "sm"} variant="danger" onClick={abort} disabled={sending}>
-                    <Square className="fill-current" />
+                  <IconButton label={stopping ? "Stopping…" : "Stop turn (Esc)"} size={mobile ? "lg" : "sm"} variant="danger" onClick={() => void stopTurn(agentKey)} disabled={stopping}>
+                    {stopping ? <Spinner size={14} /> : <Square className="fill-current" />}
                   </IconButton>
                 )}
                 {(hasContent || !working) && !inline && (
@@ -830,9 +810,9 @@ export function Composer({ agentKey, mobile = false, className, autoFocus = fals
                     size={mobile ? "lg" : "sm"}
                     variant="primary"
                     onClick={() => void send(followMode)}
-                    disabled={!hasContent || sending || waitingUploads || (!!disabledReason && !text.trim().startsWith("/"))}
+                    disabled={!hasContent || waitingUploads || (!!disabledReason && !text.trim().startsWith("/"))}
                   >
-                    {sending || waitingUploads ? <Spinner size={14} /> : followMode ? <ListPlus /> : quick ? <SquareTerminal /> : working ? <CornerDownRight /> : <ArrowUp />}
+                    {waitingUploads ? <Spinner size={14} /> : followMode ? <ListPlus /> : quick ? <SquareTerminal /> : working ? <CornerDownRight /> : <ArrowUp />}
                   </IconButton>
                 )}
               </span>

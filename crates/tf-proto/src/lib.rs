@@ -49,6 +49,7 @@ pub mod browser;
 pub mod app;
 pub mod chats;
 pub mod cleanup;
+pub mod clientsettings;
 pub mod close;
 pub mod dictation;
 pub mod find;
@@ -64,6 +65,7 @@ pub mod mesh;
 pub mod methods;
 pub mod model;
 pub mod moves;
+pub mod notes;
 pub mod notify;
 pub mod plugins;
 pub mod prfeedback;
@@ -95,6 +97,7 @@ pub use browser::*;
 pub use app::*;
 pub use chats::*;
 pub use cleanup::*;
+pub use clientsettings::*;
 pub use close::*;
 pub use dictation::*;
 pub use find::*;
@@ -110,6 +113,7 @@ pub use mesh::*;
 pub use methods::*;
 pub use moves::*;
 pub use model::*;
+pub use notes::*;
 pub use notify::*;
 pub use plugins::*;
 pub use prfeedback::*;
@@ -159,6 +163,7 @@ wire_struct! {
     /// `auth_flow_gone` (an `auth.*` flow that finished long ago or never existed),
     /// `budget_exceeded` (`recording.start`: the recordings use their space), `no_remote` /
     /// `cli_missing` / `not_signed_in` / `rate_limited` (the `forge.*` references, §3.45),
+    /// `exists` / `gone` / `too_large` (saved app settings, §3.50),
     /// `internal`.
     pub struct ApiError {
         pub code: String,

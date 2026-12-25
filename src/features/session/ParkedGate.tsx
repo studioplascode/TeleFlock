@@ -1,6 +1,5 @@
 import { MoonStar, Play, SquareTerminal } from "lucide-react";
-import type { ReactNode } from "react";
-import { useAgent, useResuming, useSession } from "@/core";
+import { useAgent, useResuming } from "@/core";
 import { Button, EmptyState, Shimmer, Spinner, cn, useIsMobile } from "@/design";
 import { openTerminal, resumeParked } from "@/features/board/agentActions";
 import { ACTIONS } from "@/features/shell/vocab";
@@ -47,43 +46,42 @@ export function ParkedNotice({ agentKey, terminal = true, className }: { agentKe
 }
 
 /**
- * LinkGate for a parked agent. With the read-only transcript the host sent at `session.open`, the
- * session shows as usual under a "closed" strip (none for an ended card: the header's auto-resume
- * strip says what happened and offers Continue); without one (older host, or `parked` error), the
- * notice. Either way the composer works: sending resumes the agent with that prompt, and the view
- * follows it to its new id.
+ * A parked agent whose transcript the host can't send (an older one, or the file is gone): the notice, and a composer that
+ * works, as sending resumes the agent with that prompt. The view follows it to its new id.
  */
-export function ParkedGate({ agentKey, children }: { agentKey: string; children: ReactNode }) {
-  const session = useSession(agentKey);
+export function ParkedWithComposer({ agentKey }: { agentKey: string }) {
+  const mobile = useIsMobile();
+  return (
+    <>
+      <ParkedNotice agentKey={agentKey} className="min-h-0 flex-1" />
+      <div className="mx-auto w-full" style={{ maxWidth: TRANSCRIPT_MAX_WIDTH }}>
+        <Composer agentKey={agentKey} mobile={mobile} />
+      </div>
+    </>
+  );
+}
+
+/**
+ * Above the read-only transcript of a parked agent: closed, and the way back. Nothing for an ended card: the header's
+ * auto-resume strip says what happened and offers Continue.
+ */
+export function ParkedStrip({ agentKey }: { agentKey: string }) {
   const resuming = useResuming(agentKey);
   const ended = useAgent(agentKey)?.parked?.ended;
   const mobile = useIsMobile();
-  if (session.status === "error") {
-    return (
-      <>
-        <ParkedNotice agentKey={agentKey} className="min-h-0 flex-1" />
-        <div className="mx-auto w-full" style={{ maxWidth: TRANSCRIPT_MAX_WIDTH }}>
-          <Composer agentKey={agentKey} mobile={mobile} />
-        </div>
-      </>
-    );
-  }
-  if (ended && !resuming) return <>{children}</>;
+  if (ended && !resuming) return null;
   return (
-    <>
-      <div
-        role="status"
-        className={cn("mx-auto flex w-full items-center gap-3 rounded-tile bg-ink/[0.035] shadow-hairline", mobile ? "mt-6 px-3 py-2" : "px-4 py-2.5")}
-        style={{ maxWidth: TRANSCRIPT_MAX_WIDTH }}
-      >
-        {resuming ? <Spinner size={16} label="Resuming" /> : <MoonStar className="size-4 shrink-0 text-mute" aria-hidden />}
-        <div className="min-w-0 flex-1">
-          <div className="text-sm font-bold text-ink">{resuming ? <Shimmer>Resuming in a new pane…</Shimmer> : "Done and closed"}</div>
-          {!mobile && <div className="truncate text-2xs text-mute" title={WHY}>Read-only transcript · send a message or press Resume to pick it up again</div>}
-        </div>
-        <ResumeButton agentKey={agentKey} size="sm" />
+    <div
+      role="status"
+      className={cn("mx-auto flex w-full items-center gap-3 rounded-tile bg-ink/[0.035] shadow-hairline", mobile ? "mt-6 px-3 py-2" : "px-4 py-2.5")}
+      style={{ maxWidth: TRANSCRIPT_MAX_WIDTH }}
+    >
+      {resuming ? <Spinner size={16} label="Resuming" /> : <MoonStar className="size-4 shrink-0 text-mute" aria-hidden />}
+      <div className="min-w-0 flex-1">
+        <div className="text-sm font-bold text-ink">{resuming ? <Shimmer>Resuming in a new pane…</Shimmer> : "Done and closed"}</div>
+        {!mobile && <div className="truncate text-2xs text-mute" title={WHY}>Read-only transcript · send a message or press Resume to pick it up again</div>}
       </div>
-      {children}
-    </>
+      <ResumeButton agentKey={agentKey} size="sm" />
+    </div>
   );
 }

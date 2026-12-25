@@ -5,6 +5,7 @@ import {
   MAX_CUSTOM_THEMES,
   type ThemeData,
   TRIAL_MS,
+  adoptThemes,
   choosePreset,
   endTrial,
   keepTrial,
@@ -71,6 +72,21 @@ describe("theme state", () => {
     expect(removeCustom(kept, MINE.id)).toMatchObject({ active: "default", activeCss: undefined, custom: [] });
     const onTrial = tryCustom(choosePreset(withThemes(MINE), "nord"), MINE.id, 0) as ThemeData;
     expect(shownThemeId(removeCustom(onTrial, MINE.id))).toBe("nord");
+  });
+
+  test("the theme kept on another device applies at once, without a trial; one running here goes on and ends there", () => {
+    const taken = adoptThemes(choosePreset(INITIAL_THEME, "nord"), { custom: [MINE], gone: [], active: { id: MINE.id, css: MINE.css } });
+    expect(taken).toMatchObject({ active: MINE.id, activeCss: MINE.css, trial: null, custom: [MINE] });
+    const other = theme("custom-other", ":root { --color-ink: #fff; }");
+    const trying = adoptThemes(tryCustom(withThemes(other), other.id, 0) as ThemeData, { custom: [], gone: [], active: { id: "dracula" } });
+    expect(shownThemeId(trying)).toBe(other.id);
+    expect(shownThemeId(endTrial(trying))).toBe("dracula");
+    expect(adoptThemes(taken, { custom: [], gone: [MINE.id] })).toMatchObject({ active: "default", custom: [] });
+  });
+
+  test("a theme of another device that this app can't show leaves the one in use", () => {
+    const d = choosePreset(withThemes(MINE), "nord");
+    for (const active of [{ id: "from-a-newer-app" }, { id: BROKEN.id, css: BROKEN.css }, { id: MINE.id }]) expect(adoptThemes(d, { custom: [BROKEN], gone: [], active })).toEqual(d);
   });
 
   test("reset keeps custom themes", () => {

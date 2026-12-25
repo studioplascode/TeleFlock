@@ -1,13 +1,13 @@
 import { create } from "zustand";
-import { draftKey, drafts, getTranscript, navigate, parseAgentKey } from "@/core";
+import { type DraftImage, draftKey, drafts, navigate, parseAgentKey } from "@/core";
 import { IMAGES_TOO_LARGE, imageChars, MAX_PROMPT_IMAGE_CHARS, readImages } from "@/core/clipboardImages";
 import type { TunnelInfo } from "@/core/gen";
 import { coreStore } from "@/core/store/store";
 import { toast } from "@/design";
 import { lessonFor } from "@/features/dictation/dictionaryLedger";
 import { rememberTerms } from "@/features/dictation/vocabulary";
-import { hostCall } from "@/features/session/api";
-import { usePendingQueue, userRowsWithText } from "@/features/session/composer/queue";
+import { sendMessage } from "@/features/session/composer/outbox";
+import { agentWorks } from "@/features/session/composer/queue";
 import { composeMessage, sendBlocker } from "./message";
 import { hostConfirms } from "./owner";
 import type { Box } from "./region";
@@ -60,7 +60,7 @@ export function messageOf(sheet: SendSheet, note: string): string {
 }
 
 /** The image the sheet sends: the crop of the capture (all of it without one), as the composer's images are encoded (`readImages`). */
-async function imageOf(shot: Shot, crop: Box | null): Promise<{ mime: string; data: string }> {
+async function imageOf(shot: Shot, crop: Box | null): Promise<DraftImage> {
   let blob: Blob = new Blob([Uint8Array.from(atob(shot.data), (c) => c.charCodeAt(0))], { type: shot.mime });
   if (crop) {
     const bmp = await createImageBitmap(blob);
@@ -77,16 +77,16 @@ async function imageOf(shot: Shot, crop: Box | null): Promise<{ mime: string; da
   const stamp = new Date(shot.at).toISOString().replace(/[:.]/g, "-");
   const [img] = await readImages([new File([blob], `preview-${stamp}.png`, { type: blob.type })]);
   if (!img) throw new Error("the capture couldn't be read");
-  return { mime: img.mime, data: img.data };
+  return img;
 }
 
 /**
- * Sends the sheet's capture and note to its agent: `agent.prompt` with the image inline (as the
- * composer sends images) and the message the sheet shows; `queue` waits for the agent's turn to end
- * (a follow-up), else it steers a working agent and prompts an idle one. The note learns the
- * person's corrections and its terms (as the composer's text does), the sheet closes, a toast
- * offers the session. Right before, the host confirms the agent's dev server still answers where
- * the preview went (`hostConfirms`): else nothing goes. False when it wasn't sent (the reason was said).
+ * Sends the sheet's capture and note to its agent, as the composer sends a message with an image;
+ * `queue` waits for the agent's turn to end (a follow-up), else it steers a working agent and
+ * prompts an idle one. Right before, the host confirms the agent's dev server still answers where
+ * the preview went (`hostConfirms`): else nothing goes. Then the sheet closes; once the message is
+ * on the host a toast offers the session, and the note's corrections and terms are learned (as the
+ * composer's text). False when it wasn't sent (the reason was said).
  */
 export async function sendSeen(note: string, queue: boolean): Promise<boolean> {
   const { sheet, sending } = useSendSheet.getState();
@@ -98,13 +98,11 @@ export async function sendSeen(note: string, queue: boolean): Promise<boolean> {
   }
   const { agentKey } = sheet;
   const { hostId, agentId } = parseAgentKey(agentKey);
-  const state = coreStore.getState();
-  const agent = state.agents[agentKey];
-  const name = agent?.name ?? "the agent";
+  const name = coreStore.getState().agents[agentKey]?.name ?? "the agent";
   useSendSheet.setState({ sending: true });
   try {
     const crop = sheet.shot ? effectiveCrop(sheet.crop, sheet.shot.image) : null;
-    let images: { mime: string; data: string }[] = [];
+    let images: DraftImage[] = [];
     if (sheet.shot) {
       try {
         images = [await imageOf(sheet.shot, crop)];
@@ -122,34 +120,25 @@ export async function sendSeen(note: string, queue: boolean): Promise<boolean> {
       toast({ title: `Not sent to ${name}`, description: unconfirmed, status: "error" });
       return false;
     }
-    const text = messageOf(sheet, note);
-    const working = agent?.column === "running" || agent?.live.streaming === true || agent?.live.tool != null;
-    const caps = state.sessions[agentKey]?.meta?.caps;
-    const delivery = queue ? "followUp" : working && caps && !caps.steer && caps.followUp ? "followUp" : "auto";
-    // Into a working agent this queues: its Queued strip shows it at once, as the composer's do.
-    const kind = working ? (delivery === "followUp" ? "follow" : "steer") : null;
-    const pending = kind ? usePendingQueue.getState().add(agentKey, { text, kind, before: userRowsWithText(getTranscript(agentKey).items, text) }) : null;
+    const working = agentWorks(coreStore.getState(), agentKey);
     const draftKey = noteDraftKey(agentKey);
     // What the person corrected in dictated words joins their words once it is delivered.
     const lesson = lessonFor(draftKey, note);
-    const res = await hostCall(hostId, "agent.prompt", { agentId, text, images, delivery }, { failure: `Not sent to ${name}` });
-    if (pending !== null) {
-      if (res.ok) usePendingQueue.getState().sent(agentKey, pending);
-      else usePendingQueue.getState().remove(agentKey, pending);
-    }
-    if (!res.ok) return false;
-    lesson();
-    rememberTerms(note);
+    const what = images.length ? (note.trim() ? "Screenshot and note" : "Screenshot") : "Note";
+    void sendMessage(agentKey, { text: messageOf(sheet, note), images, followUp: queue }).then((delivered) => {
+      if (!delivered) return;
+      lesson();
+      rememberTerms(note);
+      toast({
+        title: `${what} sent to ${name}`,
+        description: !working ? "It starts a turn with it." : queue ? "Queued: it reads it when this turn ends." : "It lands in the current turn.",
+        status: "done",
+        duration: 4200,
+        action: { label: "Open session", onClick: () => navigate({ name: "agent", hostId, agentId }) },
+      });
+    });
     drafts.set(draftKey, "");
     closeSendSheet();
-    const what = images.length ? (note.trim() ? "Screenshot and note" : "Screenshot") : "Note";
-    toast({
-      title: `${what} sent to ${name}`,
-      description: !working ? "It starts a turn with it." : delivery === "followUp" ? "Queued: it reads it when this turn ends." : "It lands in the current turn.",
-      status: "done",
-      duration: 4200,
-      action: { label: "Open session", onClick: () => navigate({ name: "agent", hostId, agentId }) },
-    });
     return true;
   } finally {
     useSendSheet.setState({ sending: false });

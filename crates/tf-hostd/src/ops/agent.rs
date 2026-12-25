@@ -22,13 +22,14 @@ use tf_proto::term::Split;
 use tf_proto::{ApiError, Empty, HostMethod};
 
 use crate::agentcfg::{AgentOmp, Store};
-use crate::bridge::BridgeError;
+use crate::bridge::{self, BridgeError, Compacting};
 use crate::chats::ChatRoot;
 use crate::clients::ClientHandle;
 use crate::inject::{self, When};
 use crate::omp::{MetaOverlay, OmpSession};
 use crate::ops::{herdr_err, to_value, Ctx};
 use crate::restart::follow;
+use crate::sends::Unsent;
 use crate::state::build;
 use crate::state::parked::{self, PARK_GRACE};
 use crate::state::persist::{ParkedRecord, ParkedWorktree};
@@ -42,7 +43,7 @@ pub async fn handle(ctx: &Ctx, req: HostMethod, client: &ClientHandle) -> Result
     match req {
         M::SessionOpen(p) => match parked_record(ctx, &p.agent_id) {
             Some(rec) => to_value(parked_snapshot(ctx, rec, p.limit).await?),
-            None => to_value(session_open(ctx, p, client)?),
+            None => to_value(session_open(ctx, p, client).await?),
         },
         M::SessionClose(p) => {
             session_close(ctx, &p.agent_id, client);
@@ -82,11 +83,11 @@ pub async fn handle(ctx: &Ctx, req: HostMethod, client: &ClientHandle) -> Result
         M::SubagentDigestGet(p) => to_value(super::subagent_digest::get(ctx, p).await?),
         M::SessionVocabulary(p) => to_value(super::vocabulary::get(ctx, p).await?),
 
-        M::AgentPrompt(p) => unit(prompt_or_restart(ctx, p, client).await),
+        M::AgentPrompt(p) => unit(crate::sends::prompt(ctx, p, client).await),
         M::AgentAbort(p) => unit(abort(ctx, &p.agent_id).await),
         M::AgentUndoMessage(p) => to_value(super::undo::undo(ctx, p, client).await?),
         M::AgentAnswer(p) if tf_proto::is_reply_request(&p.request_id) => unit(crate::replies::answer(ctx, p, client).await),
-        // PR feedback's own requests (`prfb:…`: its notifications, an agent's Needs-you card).
+        // What PR feedback's notifications offer (`prfb:…`).
         M::AgentAnswer(p) if crate::prfeedback::owns(&p.request_id) => unit(crate::prfeedback::answer(ctx, p, client).await),
         M::AgentAnswer(p) => unit(answer(ctx, p).await),
         M::AgentSetModel(p) => unit(set_model(ctx, p).await),
@@ -96,13 +97,14 @@ pub async fn handle(ctx: &Ctx, req: HostMethod, client: &ClientHandle) -> Result
         M::AgentSetFast(p) => unit(set_fast(ctx, p).await),
         M::AgentSetPlan(p) => unit(set_plan(ctx, p).await),
         M::AgentGoal(p) => unit(goal(ctx, p).await),
-        M::AgentCompact(p) => unit(compact(ctx, p).await),
+        M::AgentCompact(p) => to_value(compact(ctx, p).await?),
+        M::AgentCompactCancel(p) => unit(compact_cancel(ctx, &p.agent_id).await),
         M::AgentRename(p) => unit(rename(ctx, p).await),
         M::AgentFork(p) => unit(fork(ctx, p).await),
         M::AgentBranch(p) => unit(branch(ctx, p).await),
         M::AgentNavigate(p) => unit(navigate(ctx, p).await),
         M::AgentNewSession(p) => unit(new_session(ctx, &p.agent_id).await),
-        M::AgentHandoff(p) => unit(handoff(ctx, p).await),
+        M::AgentHandoff(p) => to_value(handoff(ctx, p).await?),
         M::AgentExport(p) => to_value(export(ctx, &p.agent_id).await?),
         M::AgentBtw(p) => to_value(btw(ctx, p).await?),
         M::AgentBtwCancel(p) => unit(btw_cancel(ctx, p).await),
@@ -134,6 +136,7 @@ pub async fn handle(ctx: &Ctx, req: HostMethod, client: &ClientHandle) -> Result
         M::AgentSecrets(p) => to_value(super::secrets::list(ctx, &p.agent_id).await?),
         M::AgentSecretDelete(p) => to_value(super::secrets::delete(ctx, p).await?),
         M::AgentFollowUpsDone(p) => unit(crate::replies::follow_ups_done(ctx, p)),
+        M::AgentSetNote(p) => unit(crate::state::agent_notes::set(ctx, p, client)),
         other => Err(ApiError::new("unknown_method", format!("`{}` is not an agent method", other.name()))),
     }
 }
@@ -154,7 +157,7 @@ fn agent(ctx: &Ctx, agent_id: &str) -> Result<Agent, ApiError> {
 
 /// The parked record of an agent that is parked on the board right now (a record whose pane is
 /// still closing does not count).
-fn parked_record(ctx: &Ctx, agent_id: &str) -> Option<ParkedRecord> {
+pub(crate) fn parked_record(ctx: &Ctx, agent_id: &str) -> Option<ParkedRecord> {
     ctx.state.agent(agent_id).filter(|a| a.parked.is_some())?;
     ctx.state.parked(agent_id)
 }
@@ -184,6 +187,19 @@ fn guest(ctx: &Ctx, agent_id: &str) -> Result<Arc<OmpSession>, ApiError> {
         Some(s) => Err(ApiError::new("not_connected", s.link().1.unwrap_or_else(|| "reconnecting to the session".into()))
             .retryable()),
         None => Err(not_shared()),
+    }
+}
+
+/// How long what needs the agent's session waits while that is being loaded (the app gives a
+/// request 30 s).
+const LOAD_WAIT: Duration = Duration::from_secs(20);
+
+/// Waits while the agent's session is loaded before its link stands (its bridge just connected):
+/// what comes meanwhile would go another way, or nowhere.
+async fn linked(ctx: &Ctx, agent_id: &str) {
+    let session = ctx.state.omp_session_of(agent_id).and_then(|sid| ctx.omp.session(&sid));
+    if let Some(s) = session.filter(|s| s.link().0 != LinkState::Live) {
+        s.loaded(LOAD_WAIT).await;
     }
 }
 
@@ -256,9 +272,14 @@ pub fn push_meta_overlay(ctx: &Ctx, session_id: &str) {
 
 // ───────────────────────────── session.* ─────────────────────────────
 
-fn session_open(ctx: &Ctx, p: SessionOpenParams, client: &ClientHandle) -> Result<SessionSnapshot, ApiError> {
+/// A session that is being loaded for the first time (its bridge just connected, tf-hostd just
+/// started) is waited for: without a row in the answer the app would drop those it shows from before.
+async fn session_open(ctx: &Ctx, p: SessionOpenParams, client: &ClientHandle) -> Result<SessionSnapshot, ApiError> {
     let sid = session_id(ctx, &p.agent_id)?;
     let s = ctx.omp.session(&sid).ok_or_else(not_shared)?;
+    if s.is_empty() {
+        s.loaded(LOAD_WAIT).await;
+    }
     push_meta_overlay(ctx, &sid);
     crate::agent_chat::open(ctx, &p.agent_id, &sid);
     // How many secrets the session has (`SessionMeta::secrets`): its presence says this host keeps them.
@@ -399,19 +420,21 @@ async fn before_prompt(ctx: &Ctx, p: PromptParams, client: &ClientHandle) -> Res
     crate::limit_resume::intervened(ctx, &p.agent_id, "prompted");
     crate::restart::intervened(ctx, &p.agent_id);
     crate::ops::mcp::reload::drop_held(ctx, &p.agent_id, "prompted");
-    if parked_record(ctx, &p.agent_id).is_some() {
+    if let Some(rec) = parked_record(ctx, &p.agent_id) {
         // Prompting a parked agent resumes it; the launch path submits the prompt once linked.
         info!(agent = %p.agent_id, device = %client.info().device, "prompt resumes a parked agent");
         let text = Some(p.text).filter(|t| !t.trim().is_empty());
         resume_parked(ctx, &p.agent_id, None, text, p.images).await?;
+        ctx.sends.handing(p.send_id.as_deref(), rec.session_id.as_deref()).await;
         return Ok(None);
     }
     Ok(Some(p))
 }
 
-/// Hands a prompt to a live omp agent: its data path (a steer or a follow-up while it works), else
-/// herdr. `agent.prompt` once no resume or restart comes first.
+/// Hands a prompt to a live omp agent ([`hand_over`]). `agent.prompt` once no resume or restart
+/// comes first.
 pub(crate) async fn deliver(ctx: &Ctx, p: PromptParams, client: &ClientHandle) -> Result<(), ApiError> {
+    linked(ctx, &p.agent_id).await;
     let a = omp_agent(ctx, &p.agent_id)?;
     // Its omp is being replaced: nothing would take the message (§3.9, `crate::restart::fresh`).
     if ctx.state.restarting(&p.agent_id) {
@@ -420,8 +443,20 @@ pub(crate) async fn deliver(ctx: &Ctx, p: PromptParams, client: &ClientHandle) -
     if a.state == HerdrState::Blocked && a.needs.as_ref().is_some_and(|n| n.answerable) {
         return Err(ApiError::new("agent_blocked", "the agent is waiting for an answer").with_hint("Answer the pending question first"));
     }
-    let streaming = a.state == HerdrState::Working;
     info!(agent = %p.agent_id, device = %client.info().device, delivery = ?p.delivery, "prompt");
+    let send = p.send_id.clone();
+    ctx.sends.handing(send.as_deref(), ctx.state.omp_session_of(&p.agent_id).as_deref()).await;
+    let sent = hand_over(ctx, &a, p, client).await;
+    ctx.sends.handed(send.as_deref(), &sent).await;
+    sent.map_err(ApiError::from)
+}
+
+/// Sends a prompt on its way: the agent's data path (a steer or a follow-up while it works), else
+/// herdr. One that goes out once (`sendId`, `crate::sends`) waits for omp's word as long as its
+/// bridge stands: a starved omp takes it late, and must not get it twice.
+async fn hand_over(ctx: &Ctx, a: &Agent, p: PromptParams, client: &ClientHandle) -> Result<(), Unsent> {
+    let wait = if p.send_id.is_some() { bridge::UNTIL_GONE } else { bridge::TUI };
+    let streaming = a.state == HerdrState::Working;
     // Every device shares one collab guest; tell the replica who sent this prompt.
     let session = ctx.state.omp_session_of(&p.agent_id).and_then(|sid| ctx.omp.session(&sid));
     if let Some(s) = &session {
@@ -434,20 +469,23 @@ pub(crate) async fn deliver(ctx: &Ctx, p: PromptParams, client: &ClientHandle) -
     if p.delivery == Delivery::FollowUp
         && let Some(s) = session.as_ref().filter(|s| s.follow_up_prompts())
     {
-        s.prompt_queued(&p.text, image_contents(p.images), Delivery::FollowUp).await?;
+        s.prompt_queued(&p.text, image_contents(p.images), Delivery::FollowUp, wait).await?;
         ctx.state.mark_dirty();
         return Ok(());
     }
     if p.delivery == Delivery::FollowUp && streaming {
         // The v1 paths take text only.
         if !p.images.is_empty() {
-            return Err(ApiError::new("unsupported", "follow-ups cannot carry images; send it as a steer or after the turn"));
+            return Err(ApiError::new("unsupported", "follow-ups cannot carry images; send it as a steer or after the turn").into());
         }
         // Listed before it goes out, as `prompt_queued` does.
         let listed = session.as_ref().is_some_and(|s| s.expect_queued(&p.text, true));
         let sent = match bridge_sid(ctx, &p.agent_id) {
-            Some(sid) => ctx.bridge.follow_up(&sid, &p.text).await.map(drop).map_err(bridge_err),
-            None => inject::follow_up(ctx, &p.agent_id, &p.text).await,
+            Some(sid) => ctx.bridge.follow_up(&sid, &p.text, wait).await.map(drop).map_err(Unsent::from),
+            // Typed: herdr may have done it although it did not answer in time.
+            None => inject::follow_up(ctx, &p.agent_id, &p.text)
+                .await
+                .map_err(|error| Unsent { may_have: matches!(error.code.as_str(), "timeout" | "herdr_error"), error }),
         };
         if let (Err(_), true, Some(s)) = (&sent, listed, &session) {
             s.forget_queued(&p.text);
@@ -479,21 +517,21 @@ pub(crate) async fn deliver(ctx: &Ctx, p: PromptParams, client: &ClientHandle) -
             let delivery = if p.delivery == Delivery::FollowUp { Delivery::Auto } else { p.delivery };
             // omp queues a prompt sent mid-turn as a steer: listed until its row lands, as omp's
             // queue (what the bridge reads) may not hold it yet.
-            s.prompt_queued(&p.text, images, delivery).await?;
+            s.prompt_queued(&p.text, images, delivery, wait).await?;
             ctx.state.mark_dirty();
             Ok(())
         }
         Err(e) if e.code == "not_connected" => {
             // Not shared: submit through herdr (Enter while streaming steers).
             if !p.images.is_empty() {
-                return Err(e);
+                return Err(e.into());
             }
             if let Some(sid) = bridge_sid(ctx, &p.agent_id) {
-                return ctx.bridge.follow_up(&sid, &p.text).await.map(|_| ()).map_err(bridge_err);
+                return Ok(ctx.bridge.follow_up(&sid, &p.text, wait).await.map(drop)?);
             }
-            ctx.herdr.agent_prompt(&a.pane_id, &p.text, None).await.map(|_| ()).map_err(herdr_err)
+            Ok(ctx.herdr.agent_prompt(&a.pane_id, &p.text, None).await.map(drop)?)
         }
-        Err(e) => Err(e),
+        Err(e) => Err(e.into()),
     }
 }
 
@@ -519,6 +557,7 @@ async fn abort(ctx: &Ctx, agent_id: &str) -> Result<(), ApiError> {
 }
 
 async fn answer(ctx: &Ctx, p: AnswerParams) -> Result<(), ApiError> {
+    linked(ctx, &p.agent_id).await;
     let a = omp_agent(ctx, &p.agent_id)?;
     let needs = a.needs.clone();
     let sid = session_id(ctx, &p.agent_id)?;
@@ -738,18 +777,63 @@ fn one_line(s: &str) -> String {
     s.split_whitespace().collect::<Vec<_>>().join(" ")
 }
 
-async fn compact(ctx: &Ctx, p: CompactParams) -> Result<(), ApiError> {
+/// Has omp compact the session: answered once omp is at it, which it can be for minutes
+/// (`OmpInfo.compaction`), or with its reason not to begin.
+async fn compact(ctx: &Ctx, p: CompactParams) -> Result<CompactStarted, ApiError> {
+    not_compacting(ctx, &p.agent_id)?;
     if let Some(sid) = bridge_sid(ctx, &p.agent_id) {
-        ctx.bridge.compact(&sid, p.instructions.as_deref()).await.map_err(bridge_err)?;
-    } else {
-        omp_agent(ctx, &p.agent_id)?;
-        let cmd = match p.instructions.as_deref().map(one_line).filter(|s| !s.is_empty()) {
-            Some(focus) => format!("/compact {focus}"),
-            None => "/compact".into(),
-        };
-        inject::slash(ctx, &p.agent_id, &cmd, When::IdleOnly).await?;
+        let taken = ctx.bridge.compact(&sid, p.instructions.as_deref()).await.map_err(bridge_err)?;
+        return Ok(compaction_taken(ctx, sid, taken));
     }
-    Ok(())
+    slash_with(ctx, &p, "/compact").await
+}
+
+fn not_compacting(ctx: &Ctx, agent_id: &str) -> Result<(), ApiError> {
+    match omp_agent(ctx, agent_id)?.omp.and_then(|o| o.compaction) {
+        Some(_) => Err(ApiError::new("busy", "omp is compacting this session already").retryable()),
+        None => Ok(()),
+    }
+}
+
+/// `command` typed into the terminal of an omp without a bridge, with what to focus on.
+async fn slash_with(ctx: &Ctx, p: &CompactParams, command: &str) -> Result<CompactStarted, ApiError> {
+    let focus = p.instructions.as_deref().map(one_line).filter(|s| !s.is_empty());
+    let line = focus.map_or_else(|| command.to_owned(), |focus| format!("{command} {focus}"));
+    inject::slash(ctx, &p.agent_id, &line, When::IdleOnly).await?;
+    Ok(CompactStarted { running: Some(true), unseen: Some(true) })
+}
+
+/// The answer once omp took a compaction on. How it ends reaches the transcript with the session's
+/// live feed; from a bridge before 2.12.0 only with its late answer, which goes there from here.
+fn compaction_taken(ctx: &Ctx, sid: String, taken: Compacting) -> CompactStarted {
+    let running = !matches!(taken, Compacting::Done);
+    let unseen = matches!(taken, Compacting::Unseen);
+    if let Compacting::RunningUntil(answer) = taken {
+        let omp = ctx.omp.clone();
+        tokio::spawn(async move {
+            if let Ok(answer) = answer.await
+                && let Some(end) = bridge::compaction_end(answer)
+            {
+                omp.compaction_over(&sid, &end).await;
+            }
+        });
+    }
+    CompactStarted { running: running.then_some(true), unseen: unseen.then_some(true) }
+}
+
+/// omp's Esc while it compacts (`OmpInfo.compaction.cancel`): the session stays as it was.
+async fn compact_cancel(ctx: &Ctx, agent_id: &str) -> Result<(), ApiError> {
+    let run = omp_agent(ctx, agent_id)?.omp.and_then(|o| o.compaction).ok_or_else(|| ApiError::new("not_found", "omp is not compacting this session any more"))?;
+    if !run.cancel {
+        return Err(ApiError::new("unsupported", "Only stopping the agent stops this one: its omp runs an older TeleFlock bridge")
+            .with_hint("Restart the agent to update its bridge"));
+    }
+    match bridge_sid(ctx, agent_id).and_then(|sid| ctx.bridge.by_session(&sid)) {
+        Some(b) if b.caps.compaction => ctx.bridge.compact_cancel(&b.session_id).await.map_err(bridge_err),
+        // omp's abort takes the compaction along; the turn stopped when somebody asked for it.
+        Some(b) => ctx.bridge.abort(&b.session_id).await.map_err(bridge_err),
+        None => guest(ctx, agent_id)?.abort().await,
+    }
 }
 
 async fn rename(ctx: &Ctx, p: RenameParams) -> Result<(), ApiError> {
@@ -818,16 +902,14 @@ async fn new_session(ctx: &Ctx, agent_id: &str) -> Result<(), ApiError> {
     Ok(())
 }
 
-async fn handoff(ctx: &Ctx, p: CompactParams) -> Result<(), ApiError> {
+/// omp's `/handoff`, a compaction that writes a handoff summary ([`compact`]).
+async fn handoff(ctx: &Ctx, p: CompactParams) -> Result<CompactStarted, ApiError> {
+    not_compacting(ctx, &p.agent_id)?;
     if let Some(sid) = bridge_sid(ctx, &p.agent_id) {
-        return ctx.bridge.handoff(&sid, p.instructions.as_deref()).await.map_err(bridge_err);
+        let taken = ctx.bridge.handoff(&sid, p.instructions.as_deref()).await.map_err(bridge_err)?;
+        return Ok(compaction_taken(ctx, sid, taken));
     }
-    omp_agent(ctx, &p.agent_id)?;
-    let cmd = match p.instructions.as_deref().map(one_line).filter(|s| !s.is_empty()) {
-        Some(focus) => format!("/handoff {focus}"),
-        None => "/handoff".into(),
-    };
-    inject::slash(ctx, &p.agent_id, &cmd, When::IdleOnly).await
+    slash_with(ctx, &p, "/handoff").await
 }
 
 async fn export(ctx: &Ctx, agent_id: &str) -> Result<ExportResult, ApiError> {
@@ -1853,7 +1935,7 @@ async fn after_launch(ctx: &Arc<Ctx>, agent_id: &str, plan: bool, command: Optio
         return Ok(());
     }
     if live {
-        guest(ctx, agent_id)?.prompt(&text.unwrap_or_default(), image_contents(images), Delivery::Auto).await?;
+        guest(ctx, agent_id)?.prompt(&text.unwrap_or_default(), image_contents(images), Delivery::Auto, bridge::TUI).await?;
         return Ok(());
     }
     if let Some(text) = &text {
@@ -2697,7 +2779,7 @@ mod tests {
         let info = tf_proto::ClientInfo { app: "teleflock-android".into(), version: "0.10.0".into(), platform: "android".into(), device: "phone".into(), features: None };
         let client = ClientHandle::new("c1".into(), info);
 
-        let prompt = PromptParams { agent_id: "term_after".into(), text: "and then deploy".into(), images: vec![], delivery: Delivery::FollowUp };
+        let prompt = PromptParams { agent_id: "term_after".into(), text: "and then deploy".into(), images: vec![], delivery: Delivery::FollowUp, send_id: None };
         let sent = tokio::spawn({
             let ctx = ctx.clone();
             async move { deliver(&ctx, prompt, &client).await }

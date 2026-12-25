@@ -5,6 +5,7 @@ import { Button, contextLabel, contextPct, Dialog, DialogContent, Field, formatC
 import { SessionRolesDialog } from "@/features/agentRoles/SessionRolesDialog";
 import { AiMark, SuggestButton } from "@/features/workspace/shared/ai";
 import { hostCall, usePending } from "../api";
+import { compactSession } from "../compaction";
 import { useSessionUi } from "../state";
 import { ContextXray } from "../xray/ContextXray";
 import { SecretSendContent } from "../secrets/SecretSendDialog";
@@ -237,19 +238,12 @@ function RenameContent({ agentKey, close }: { agentKey: string; close: () => voi
 }
 
 function CompactContent({ agentKey, handoff, close }: { agentKey: string; handoff: boolean; close: () => void }) {
-  const { hostId, agentId } = parseAgentKey(agentKey);
   const { meta } = useSession(agentKey);
   const focusKey = draftKey(handoff ? "dialog.handoff.focus" : "dialog.compact.focus", agentKey);
   const [focus, setFocus] = useDraft(focusKey);
   const [busy, run] = usePending();
   const submit = async () => {
-    const instructions = focus.trim() || undefined;
-    const res = await run(
-      handoff
-        ? hostCall(hostId, "agent.handoff", { agentId, instructions }, { success: "Handoff started" })
-        : hostCall(hostId, "agent.compact", { agentId, instructions }, { success: "Compacting…" }),
-    );
-    if (!res.ok) return;
+    if (!(await run(compactSession(agentKey, { handoff, instructions: focus })))) return;
     drafts.clear(focusKey);
     close();
   };

@@ -137,8 +137,9 @@ export function BottomSheet({ open, onOpenChange, title, description, footer, ch
                   onPointerUp={() => (press.current = null)}
                   onPointerCancel={() => (press.current = null)}
                   onScrollCapture={(e) => {
+                    // Only what scrolls up and down: code or a table that scrolls sideways keeps its own pans.
                     const el = e.target as HTMLElement;
-                    el.style.touchAction = el.scrollTop > 0 ? "pan-y" : "pan-down";
+                    if (el.classList.contains("overflow-y-auto")) el.style.touchAction = el.scrollTop > 0 ? "pan-y" : "pan-down";
                   }}
                 >
                   {children}

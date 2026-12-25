@@ -1,4 +1,4 @@
-import { ArrowLeft, ArrowRight, Check, Ellipsis, EyeOff, GripVertical, Maximize2, Pin, PinOff, Plus, Reply, Replace, SquareTerminal, Square } from "lucide-react";
+import { ArrowLeft, ArrowRight, Check, Ellipsis, EyeOff, GripVertical, Maximize2, Pin, PinOff, Plus, Reply, Replace, SquareTerminal, Square, StickyNote } from "lucide-react";
 import { type DragEvent, lazy, Suspense, useEffect, useState } from "react";
 import { parseAgentKey, useAgent, useCore, useHostStale, useHosts, useSuccessor } from "@/core";
 import { isChat } from "@/core/chats";
@@ -17,16 +17,18 @@ import {
   useNow,
   useWindowVisible,
 } from "@/design";
-import { archiveWithUndo, openAgent, openTerminal, stopAgent } from "@/features/board/agentActions";
+import { archiveWithUndo, openAgent, openTerminal } from "@/features/board/agentActions";
 import { HostTag } from "@/features/board/AgentCard";
 import { AgentOrb, useQuiet } from "@/features/board/LiveBits";
-import { retryOf } from "@/features/board/retry";
 import { RepoTag } from "@/features/board/RepoTag";
 import { SessionPane } from "@/features/session/SessionPane";
 import { useSessionUi } from "@/features/session/state";
+import { AgentWord, stopTurn } from "@/features/session/stop";
 import { COLUMN_STATUS } from "@/features/shell/status";
 import { ACTIONS, type AgentStateId, agentStateId, agentStateWord, stateTime } from "@/features/shell/vocab";
 import { RadarChip } from "@/features/radar/RadarChip";
+import { AgentNote } from "@/features/notes/AgentNote";
+import { useNoteFromMenu, useTakesNote } from "@/features/notes/editor";
 import { AgentPicker } from "./AgentPicker";
 import { isPinned, useWall } from "./store";
 
@@ -61,6 +63,8 @@ function TileTime({ hostId, state, since, stale }: { hostId: string; state: Agen
 
 function TileMenu({ index, agentKey, pinned, size, onReply }: { index: number; agentKey: string; pinned: boolean; size: number; onReply: () => void }) {
   const agent = useAgent(agentKey);
+  const takesNote = useTakesNote(agentKey);
+  const note = useNoteFromMenu(agentKey);
   if (!agent) return null;
   const wall = useWall.getState;
   return (
@@ -70,7 +74,7 @@ function TileMenu({ index, agentKey, pinned, size, onReply }: { index: number; a
           <Ellipsis />
         </IconButton>
       </DropdownMenuTrigger>
-      <DropdownMenuContent align="end">
+      <DropdownMenuContent align="end" onCloseAutoFocus={note.onCloseAutoFocus}>
         <DropdownMenuLabel>
           Tile {index + 1} · {agent.name}
         </DropdownMenuLabel>
@@ -80,13 +84,18 @@ function TileMenu({ index, agentKey, pinned, size, onReply }: { index: number; a
           </DropdownMenuItem>
         )}
         {agent.column === "running" && (
-          <DropdownMenuItem icon={<Square />} onSelect={() => void stopAgent(agentKey)}>
+          <DropdownMenuItem icon={<Square />} onSelect={() => void stopTurn(agentKey)}>
             {ACTIONS.stopTurn.label}
           </DropdownMenuItem>
         )}
         {agent.column === "review" && (
           <DropdownMenuItem icon={<Check />} onSelect={() => void archiveWithUndo([agentKey])}>
             {ACTIONS.markDone.label}
+          </DropdownMenuItem>
+        )}
+        {takesNote && (
+          <DropdownMenuItem icon={<StickyNote />} onSelect={note.pick}>
+            {(agent.note ? ACTIONS.editNote : ACTIONS.addNote).label}
           </DropdownMenuItem>
         )}
         <DropdownMenuItem icon={<Maximize2 />} onSelect={() => openAgent(agentKey)}>
@@ -123,7 +132,7 @@ function TileHeader({ index, agentKey, pinned, size, onReply }: { index: number;
   const agent = useAgent(agentKey);
   const stale = useHostStale(agent?.hostId ?? "");
   const multiHost = useHosts((s) => s.profiles.length > 1);
-  const quiet = useQuiet(agent?.column === "running" && !stale && !retryOf(agent), agent?.live.lastEventAt);
+  const quiet = useQuiet(agent?.column === "running" && !stale, agent);
   if (!agent) return null;
   const state = agentStateId(agent);
   const status = state === "fresh" ? "idle" : COLUMN_STATUS[agent.column];
@@ -145,7 +154,7 @@ function TileHeader({ index, agentKey, pinned, size, onReply }: { index: number;
         </button>
       </AgentPicker>
       <span data-status={status} className={cn("shrink-0 rounded-full px-2 py-0.5 font-display text-[9.5px] font-bold tracking-[0.12em] uppercase", state === "needs" ? "st-bg" : state === "fresh" ? "bg-ink/6 text-mute" : "st-soft")}>
-        {agentStateWord(agent)}
+        <AgentWord agentKey={agentKey}>{agentStateWord(agent)}</AgentWord>
         {state === "running" && agent.live.tool && !stale && <span className="normal-case tracking-normal"> · {agent.live.tool.name}</span>}
       </span>
       <span className="flex min-w-0 flex-1 items-center gap-1.5 overflow-hidden">
@@ -260,6 +269,7 @@ export function WallTile({ index, agentKey, size, active, onActivate }: WallTile
       {agentKey ? (
         <>
           <TileHeader index={index} agentKey={agentKey} pinned={pinned} size={size} onReply={reply} />
+          <AgentNote agentKey={agentKey} variant="tile" className="mx-2 mt-2 shrink-0" />
           <div className="flex min-h-0 flex-1 flex-col">
             {!visible ? (
               <div className="grid flex-1 place-items-center text-xs text-mute-2">Paused while the window is hidden</div>

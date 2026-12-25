@@ -184,7 +184,7 @@ impl AgentTools {
                 if let Some(what) = prepared.action() {
                     log(caller, ActivityKind::Denied, format!("Refused: {what}"), format!("{} · {} is off on this host", prepared.tool(), group.doing()));
                 }
-                let e = ApiError::new("off", format!("{} is turned off for agents on this host (TeleFlock → Settings → Agent tools).", group.doing()))
+                let e = ApiError::new("off", format!("{} is turned off for agents on this host (TeleFlock → Settings → Agents).", group.doing()))
                     .with_hint("Tell the user what you wanted to do, or do it another way; do not try again");
                 return Err(error_value(&e));
             }
@@ -243,6 +243,7 @@ fn notify(caller: &Caller, title: String, body: String) {
         body,
         request_id: None,
         actions: vec![],
+        waits: None,
     });
 }
 

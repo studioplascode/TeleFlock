@@ -7,3 +7,6 @@ declare const __APP_VERSION__: string | undefined;
  * gates treat as unknown, i.e. supported.
  */
 export const DEMO_VERSION: string = typeof __APP_VERSION__ === "string" ? __APP_VERSION__ : "dev";
+
+/** The tf-hostd studio-pc plays: one from before 0.7.0, which answers what came later with `unknown_method`. */
+export const STUDIO_VERSION: string = typeof __APP_VERSION__ === "string" ? "0.6.1" : "dev";

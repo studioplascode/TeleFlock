@@ -29,7 +29,7 @@ export const HEADER_BUTTON =
  */
 export const HEADER_ROW_TOUCH = "[@media(hover:none)]:h-[33px]";
 
-const PRE = "overflow-x-auto px-3 py-2.5 font-mono text-[12px] leading-[1.6] text-ink-2 max-md:px-2.5 max-md:py-2 max-md:text-[11.5px] max-md:leading-[1.55]";
+const PRE = "overflow-x-auto overscroll-x-contain px-3 py-2.5 font-mono text-[12px] leading-[1.6] text-ink-2 max-md:px-2.5 max-md:py-2 max-md:text-[11.5px] max-md:leading-[1.55]";
 
 /**
  * `note`: a line under the header (why a diagram or formula is shown as source). `title`: what the

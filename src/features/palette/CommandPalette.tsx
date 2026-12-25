@@ -25,6 +25,7 @@ import {
   Sparkles,
   Square,
   SquareTerminal,
+  StickyNote,
   Undo2,
   Zap,
 } from "lucide-react";
@@ -49,19 +50,26 @@ import {
   agentKey,
   core,
   getAgentViews,
+  getHostStates,
   getWorkspacesSnapshot,
   navigate,
   useHosts,
   useRoute,
   useSettings,
   useUi,
+  type AgentView,
   type Route,
 } from "@/core";
-import type { MotionPref, ThinkingLevel } from "@/core/gen";
-import { archiveWithUndo, openAnswerHud, openTerminal, setArchived, setMuted, stopAgent } from "@/features/board/agentActions";
+import type { AgentNote, MotionPref, ThinkingLevel } from "@/core/gen";
+import { noteFound, noteLine } from "@/core/notes";
+import { archiveWithUndo, openAnswerHud, openTerminal, setArchived, setMuted } from "@/features/board/agentActions";
 import { openQueueAll } from "@/features/board/QueueAllDialog";
 import { openChat } from "@/features/dispatch/openChat";
 import { connect } from "@/features/hosts/ConnStatusCard";
+import { openNote } from "@/features/notes/editor";
+import type { SettingsDevice } from "@/features/settings/catalog";
+import { foundSettings, settingCommands } from "@/features/settings/commands";
+import { useSettingsDevice } from "@/features/settings/device";
 import { MOTION_COPY } from "@/features/settings/parts";
 import { openNewAgent } from "@/features/workspace/NewAgentDialog";
 import { toggleSplit } from "@/features/shell/keyboard";
@@ -72,7 +80,9 @@ import { paneDetail, paneName } from "@/features/terminal/panes";
 import { openWhatsNew } from "@/features/updates/releaseNotes";
 import { retryTurn } from "@/features/session/resume/actions";
 import { f5Offer } from "@/features/session/resume/words";
+import { stopTurn } from "@/features/session/stop";
 import { lastMessageOffer, undoLastMessage } from "@/features/session/takeback/actions";
+import { useHostQuery } from "@/features/workspace/shared/useHostQuery";
 import { rankItem } from "./fuzzy";
 import { type PaletteCommand, useContributed, useRecents } from "./registry";
 import { hostCall, type PalettePage, sessionCommands } from "./sessionCommands";
@@ -88,6 +98,12 @@ interface Entry {
   icon: ReactNode;
   hint?: string;
   shortcut?: string;
+  /** The user's note on the agent this opens: found by its words, never by scattered letters. */
+  note?: AgentNote;
+  /** One of many alike, listed only for a query that matches this. */
+  only?: RegExp;
+  /** A place in Settings: listed only for a query, when the search of Settings finds it (`foundSettings`). */
+  setting?: string;
   /** Runs and closes, or opens a sub-page. */
   run?: () => void | Promise<unknown>;
   page?: PalettePage;
@@ -96,9 +112,24 @@ interface Entry {
 const GROUP_ORDER = ["Recent", "This session", "Actions", "Views", "Agents", "Workspaces", "Shells", "Hosts", "Contributed"];
 const THINKING: readonly ThinkingLevel[] = ["off", "minimal", "low", "medium", "high", "xhigh", "max", "auto"];
 const MAX_RESULTS = 60;
+/** A note with the query's words ranks as a keyword that holds them (`fuzzy.ts`). */
+const NOTE_RANK = 450;
+
+function noteEntry(a: AgentView, id: string, group: string): Entry {
+  const { label, description } = a.note ? ACTIONS.editNote : ACTIONS.addNote;
+  return {
+    id,
+    title: `${label.replace("…", "")} ${a.note ? "on" : "to"} ${a.name}…`,
+    group,
+    keywords: ["note", "sticky", "remark", "memo", a.name],
+    icon: <StickyNote />,
+    hint: a.note ? noteLine(a.note) : description,
+    run: () => openNote([a.key]),
+  };
+}
 
 /** Build the full entry list once per open (agents/workspaces are a snapshot taken on open). */
-function useEntries(): Entry[] {
+function useEntries(device: SettingsDevice): Entry[] {
   const ui = useUi();
   const route = useRoute();
   const { profiles, status, setFilter } = useHosts();
@@ -107,6 +138,7 @@ function useEntries(): Entry[] {
   const contributed = useContributed((s) => s.sources);
   const [agents] = useState(getAgentViews);
   const [workspaces] = useState(getWorkspacesSnapshot);
+  const [noteHosts] = useState(() => new Set(Object.entries(getHostStates()).flatMap(([id, h]) => (h.info.agentNotes ? [id] : []))));
 
   const ctxKey = route.name === "agent" ? agentKey(route.hostId, route.agentId) : ui.selectedKey;
   const ctxAgent = ctxKey ? agents.find((a) => a.key === ctxKey) : undefined;
@@ -125,7 +157,7 @@ function useEntries(): Entry[] {
       entries.push({ id: "session:answer", title: `${ACTIONS.answer.label} ${name}`, group: "This session", keywords: ["answer", "question", "reply", "approve"], icon: <MessageSquareReply />, hint: ACTIONS.answer.description, run: () => openAnswerHud(ctxAgent.key) });
     }
     if (ctxAgent.column === "running") {
-      entries.push({ id: "session:stop", title: ACTIONS.stopTurn.label, group: "This session", keywords: ["stop", "interrupt", "cancel", "esc", name], icon: <Square />, hint: ACTIONS.stopTurn.description, run: () => stopAgent(ctxAgent.key) });
+      entries.push({ id: "session:stop", title: ACTIONS.stopTurn.label, group: "This session", keywords: ["stop", "interrupt", "cancel", "esc", name], icon: <Square />, hint: ACTIONS.stopTurn.description, run: () => stopTurn(ctxAgent.key) });
     }
     // omp's F5: resume a stopped turn, or restart a request the provider sends nothing on.
     const f5 = f5Offer(ctxAgent, Date.now());
@@ -136,6 +168,7 @@ function useEntries(): Entry[] {
     if (lastMessageOffer(ctxAgent)) {
       entries.push({ id: "session:undo-message", title: ACTIONS.undoMessage.label, group: "This session", keywords: ["undo", "message", "take back", "remove", "delete", "unsend", name], icon: <Undo2 />, hint: ACTIONS.undoMessage.description, run: () => undoLastMessage(ctxAgent.key) });
     }
+    if (noteHosts.has(ctxAgent.hostId)) entries.push(noteEntry(ctxAgent, "session:note", "This session"));
     const muted = (settings.mutedAgents ?? []).includes(ctxAgent.key);
     const muteDef = muted ? ACTIONS.unmute : ACTIONS.mute;
     entries.push({ id: "session:mute", title: muteDef.label, group: "This session", keywords: ["mute", "unmute", "silence", "quiet", "notifications", name], icon: muted ? <Bell /> : <BellOff />, hint: muteDef.description, run: () => setMuted([ctxAgent.key], !muted) });
@@ -262,9 +295,11 @@ function useEntries(): Entry[] {
       group: "Agents",
       keywords: [a.title, a.repo ?? "", a.branch ?? "", a.kind, hostName(a.hostId), a.column],
       icon: <StatusOrb status={COLUMN_STATUS[a.column]} size={9} label={null} />,
-      hint: [a.title, a.repo && a.branch ? `${a.repo} · ${a.branch}` : a.repo].filter(Boolean).join(" — "),
+      hint: [a.note && `“${noteLine(a.note, 60)}”`, a.title, a.repo && a.branch ? `${a.repo} · ${a.branch}` : a.repo].filter(Boolean).join(" — "),
+      note: a.note,
       run: () => navigate({ name: "agent", hostId: a.hostId, agentId: a.id }),
     });
+    if (noteHosts.has(a.hostId) && a !== ctxAgent) entries.push({ ...noteEntry(a, `note:${a.key}`, "Notes"), only: /\bnotes?\b/i });
   }
 
   for (const { hostId, ws } of workspaces) {
@@ -322,6 +357,7 @@ function useEntries(): Entry[] {
       entries.push({ id: `c:${c.id}`, title: c.title, group: c.group ?? "Contributed", keywords: c.keywords ?? [], icon: c.icon ?? <Sparkles />, hint: c.hint, shortcut: c.shortcut, run: c.run });
     }
   }
+  entries.push(...settingCommands(device));
   return entries;
 }
 
@@ -329,7 +365,7 @@ function useEntries(): Entry[] {
  * Rank and group entries for a query, each group with its best score (the fuzzy scale of
  * `fuzzy.ts`). Empty query: recents first, then every group in order.
  */
-function arrange(entries: Entry[], query: string, recents: string[]): [string, Entry[], number][] {
+function arrange(entries: Entry[], query: string, recents: string[], device: SettingsDevice): [string, Entry[], number][] {
   const q = query.trim();
   if (!q) {
     const byId = new Map(entries.map((e) => [e.id, e]));
@@ -337,7 +373,7 @@ function arrange(entries: Entry[], query: string, recents: string[]): [string, E
     const groups = new Map<string, Entry[]>();
     if (recent.length) groups.set("Recent", recent);
     for (const e of entries) {
-      if (recent.includes(e)) continue;
+      if (e.only || e.setting || recent.includes(e)) continue;
       const list = groups.get(e.group) ?? [];
       list.push(e);
       groups.set(e.group, list);
@@ -349,9 +385,13 @@ function arrange(entries: Entry[], query: string, recents: string[]): [string, E
     return [...groups.entries()].sort((a, b) => rank(a[0]) - rank(b[0])).map(([g, list]) => [g, list, 0]);
   }
   const scored: { e: Entry; s: number }[] = [];
+  const settings = foundSettings(q, device);
   for (const e of entries) {
-    const s = rankItem(q, e.title, e.keywords);
-    if (s === null) continue;
+    if ((e.only && !e.only.test(q)) || (e.setting && !settings.has(e.setting))) continue;
+    const found = Math.max(rankItem(q, e.title, e.keywords) ?? 0, noteFound(e.note, q) ? NOTE_RANK : 0);
+    // A setting comes after whatever can be done or opened here that has the words, and before what only has the letters.
+    const s = e.setting ? Math.min(Math.max(found, NOTE_RANK), SECTION_RANK) : found;
+    if (s === 0) continue;
     // recently used entries float up a little
     const r = recents.indexOf(e.id);
     scored.push({ e, s: s + (r >= 0 ? 60 - r * 6 : 0) });
@@ -368,28 +408,23 @@ function arrange(entries: Entry[], query: string, recents: string[]): [string, E
 }
 
 function ModelPage({ hostId, agentId, query, done }: { hostId: string; agentId: string; query: string; done: () => void }) {
-  const [models, setModels] = useState<{ value: string; label: string; hint: string }[] | null>(null);
-  useEffect(() => {
-    let live = true;
-    core
-      .host(hostId)
-      .call("host.models", {})
-      .then(
-        (c) => live && setModels(c.models.map((m) => ({ value: `${m.provider}/${m.id}`, label: m.label ?? m.id, hint: m.provider }))),
-        () => live && setModels([]),
-      );
-    return () => {
-      live = false;
-    };
-  }, [hostId]);
-  if (!models) {
-    return (
+  const catalog = useHostQuery(hostId, "host.models", {}, { keep: true });
+  if (!catalog.data) {
+    return catalog.error ? (
+      <CommandGroup heading="Models">
+        <CommandItem value="retry" icon={<RotateCw />} onSelect={catalog.reload}>
+          Couldn't load the models: retry
+          <span className="ml-2 text-xs font-medium text-mute-2">{catalog.error.message}</span>
+        </CommandItem>
+      </CommandGroup>
+    ) : (
       <div className="flex items-center justify-center gap-2 py-8 text-sm text-mute">
         <Spinner /> Loading models…
       </div>
     );
   }
-  const ranked = models
+  const ranked = catalog.data.models
+    .map((m) => ({ value: `${m.provider}/${m.id}`, label: m.label ?? m.id, hint: m.provider }))
     .map((m) => ({ m, s: rankItem(query, m.label, [m.value, m.hint]) }))
     .filter((x) => x.s !== null)
     .sort((a, b) => (b.s ?? 0) - (a.s ?? 0));
@@ -402,7 +437,7 @@ function ModelPage({ hostId, agentId, query, done }: { hostId: string; agentId: 
           icon={<Bot />}
           onSelect={() => {
             done();
-            void hostCall(`Switched to ${m.label}`, core.host(hostId).call("agent.setModel", { agentId, model: m.value }));
+            void hostCall(`Switching to ${m.label}`, `Switched to ${m.label}`, () => core.host(hostId).call("agent.setModel", { agentId, model: m.value }));
           }}
         >
           {m.label} <span className="ml-1 text-xs text-mute-2">{m.hint}</span>
@@ -422,7 +457,7 @@ function ThinkingPage({ hostId, agentId, query, done }: { hostId: string; agentI
           icon={<Sparkles />}
           onSelect={() => {
             done();
-            void hostCall(`Thinking: ${level}`, core.host(hostId).call("agent.setThinking", { agentId, level }));
+            void hostCall(`Setting thinking to ${level}`, `Thinking: ${level}`, () => core.host(hostId).call("agent.setThinking", { agentId, level }));
           }}
         >
           {level}
@@ -448,12 +483,12 @@ export function CommandPalette() {
 }
 
 function PaletteBody({ close }: { close: () => void }) {
-  const entries = useEntries();
+  const device = useSettingsDevice();
+  const entries = useEntries(device);
   const recents = useRecents((s) => s.ids);
   const pushRecent = useRecents((s) => s.push);
   const [query, setQuery] = useState("");
   const [page, setPage] = useState<PalettePage | null>(null);
-  const [busy, setBusy] = useState(false);
   const listRef = useRef<HTMLDivElement>(null);
   const sessionHosts = usePaletteSessions(page ? "" : query);
 
@@ -489,7 +524,7 @@ function PaletteBody({ close }: { close: () => void }) {
         : "Pick a thinking level…"
     : "Search agents, sessions, workspaces, shells, hosts, or run a command…";
 
-  const groups = page ? [] : arrange(entries, query, recents);
+  const groups = page ? [] : arrange(entries, query, recents, device);
   // The Sessions group goes above the groups whose best command matched only weakly.
   const sessionsAt = groups.findIndex(([, , best]) => best < SECTION_RANK);
   const sessionsGroup = (
@@ -538,14 +573,11 @@ function PaletteBody({ close }: { close: () => void }) {
           <CommandGroup heading={page.title}>
             <CommandItem
               value="submit"
-              icon={busy ? <Spinner size={14} /> : <CornerDownLeft />}
-              disabled={busy || (!page.allowEmpty && !query.trim())}
+              icon={<CornerDownLeft />}
+              disabled={!page.allowEmpty && !query.trim()}
               onSelect={() => {
-                setBusy(true);
-                page.run(query.trim()).finally(() => {
-                  setBusy(false);
-                  close();
-                });
+                close();
+                void page.run(query.trim());
               }}
             >
               {query.trim() ? `${page.submitLabel}: “${query.trim()}”` : page.allowEmpty ? page.submitLabel : `Type to ${page.submitLabel.toLowerCase()}`}

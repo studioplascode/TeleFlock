@@ -71,6 +71,7 @@ pub async fn handle(ctx: &Ctx, req: HostMethod, client: &ClientHandle) -> Result
         HostMethod::HostAgentToolsSet(p) => to_value(crate::agent_tools::set_config(&p)?),
         HostMethod::HostAgentMesh(_) => to_value(crate::mesh::view(ctx).await?),
         HostMethod::HostRepliesSet(p) => to_value(crate::replies::set_enabled(ctx, p)?),
+        HostMethod::HostClientSettings(_) | HostMethod::HostClientSettingsPut(_) | HostMethod::HostClientSettingsForget(_) => crate::client_settings::handle(req).await,
         HostMethod::HostHerdrRestart(_) | HostMethod::HostHerdrLoad(_) | HostMethod::HostHerdrConfig(_) => {
             crate::herdr_health::handle(ctx, req).await
         }
@@ -1376,6 +1377,10 @@ pub async fn probe_info(ctx: &Ctx) -> HostInfo {
         radar: None,
         // Kept by the state store (`set_info`): the MCP sign-ins TeleFlock completed (`ops::mcp`).
         mcp_sign_ins: Vec::new(),
+        // This daemon keeps notes on agents (`agent.setNote`, §3.5 "Notes").
+        agent_notes: Some(true),
+        // Kept by the state store (`set_info`): the app settings saved here (`crate::client_settings`).
+        client_settings: None,
     }
 }
 

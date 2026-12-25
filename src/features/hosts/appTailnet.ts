@@ -28,7 +28,7 @@ export function hostConnLine(status: ConnStatus | undefined): string {
   return `${APP_TAILNET}: ${doing}${latency}`;
 }
 
-/** Where a connection error of Tailscale in TeleFlock is fixed: Settings → Tailscale, or the host's own settings. */
+/** Where a connection error of Tailscale in TeleFlock is fixed: Settings → Connections, or the host's own settings. */
 export type TailnetFixAction = "tailscale" | "editHost";
 
 export interface TailnetFix {
@@ -40,16 +40,16 @@ export interface TailnetFix {
 
 /** Said when the app core's error came without a hint (it gives one for everything but an unavailable node). */
 const FALLBACK: Record<string, string> = {
-  "transport.tailnetNotReady": "Check Tailscale in TeleFlock under Settings → Tailscale.",
+  "transport.tailnetNotReady": "Check Tailscale in TeleFlock under Settings → Connections.",
   "transport.tailnetUnknownHost": "Use the host's MagicDNS name or Tailscale IP as `tailscale status` shows it. The host must be in the tailnet TeleFlock is signed in to, or shared with it.",
   "transport.tailnetDial": "Check that the host is online in the tailnet (`tailscale status`) and that the tailnet policy lets this device reach it.",
-  "transport.tailnetUnavailable": "Tailscale in TeleFlock can't run on this device right now. Sign it out under Settings → Tailscale to connect through the Tailscale app instead.",
+  "transport.tailnetUnavailable": "Tailscale in TeleFlock can't run on this device right now. Sign it out under Settings → Connections to connect through the Tailscale app instead.",
 };
 
 /**
  * The fix for a connection error of Tailscale in TeleFlock, or null for any other error. Not signed in, a
  * key that expired, a device waiting for approval and a node that can't run are fixed in Settings →
- * Tailscale; a name the tailnet doesn't know in the host's settings. A tailnet that is still connecting or
+ * Connections; a name the tailnet doesn't know in the host's settings. A tailnet that is still connecting or
  * a host it couldn't reach is retried (`retryable`), so no button.
  */
 export function tailnetFix(err: ApiError | undefined): TailnetFix | null {

@@ -310,11 +310,18 @@ const healer = new SessionHealer({
   refs: sessionRefs,
   heardAt: sessionHeardAt,
   state: () => coreStore.getState(),
-  reopen: (key) => void loadSession(key, { keepOnError: true }),
+  reopen: (key) => void loadSession(key),
 });
 
-/** `session.open` → reset. A failed open shows its error, unless `keepOnError` (a self-heal, a reconnect): a transcript on show stays as it was. */
-async function loadSession(key: string, opts: { keepOnError?: boolean } = {}): Promise<void> {
+/** Between two tries of a `session.open` the host was too slow or too busy for. */
+const REOPEN_AFTER_MS = 3000;
+
+/**
+ * `session.open` → reset. A failed open leaves a transcript on show as it was, whoever asked. Without one, a host that
+ * was too slow, too busy or gone for now is asked again while the session stays open ("Loading…" stays, and a host that
+ * reconnects opens it by itself); anything else shows as the error.
+ */
+async function loadSession(key: string): Promise<void> {
   const { hostId, agentId } = parseAgentKey(key);
   const load = Symbol(key);
   sessionLoads.set(key, load);
@@ -325,11 +332,19 @@ async function loadSession(key: string, opts: { keepOnError?: boolean } = {}): P
     pushInternal({ type: "session", hostId, agentId, ev: { k: "reset", snapshot } });
   } catch (err) {
     if (!sessionRefs.has(key) || sessionLoads.get(key) !== load) return;
-    if (opts.keepOnError && coreStore.getState().sessions[key]?.status === "live") {
+    if (coreStore.getState().sessions[key]?.status === "live") {
       console.warn(`[core] re-opening ${key} failed; its transcript stays as it was`, err);
       return;
     }
-    pushInternal({ type: "$sessionError", hostId, agentId, error: toApiError(err).toJSON() });
+    const error = toApiError(err);
+    if (error.retryable || error.code === "timeout" || error.code === "not_connected") {
+      setTimeout(() => {
+        const waiting = (sessionRefs.get(key) ?? 0) > 0 && !sessionLoads.has(key) && coreStore.getState().sessions[key]?.status === "loading";
+        if (waiting && coreStore.getState().status[hostId]?.phase === "online") void loadSession(key);
+      }, REOPEN_AFTER_MS);
+      return;
+    }
+    pushInternal({ type: "$sessionError", hostId, agentId, error: error.toJSON() });
   } finally {
     if (sessionLoads.get(key) === load) sessionLoads.delete(key);
   }
@@ -387,7 +402,7 @@ function reopenSessions(hostId: string | null): void {
     if (n <= 0) continue;
     if (hostId !== null && parseAgentKey(key).hostId !== hostId) continue;
     // The connection can drop again before the answer: the next one re-opens it, the core retries meanwhile.
-    void loadSession(key, { keepOnError: true });
+    void loadSession(key);
   }
 }
 

@@ -1232,6 +1232,7 @@ impl Automations {
                 body,
                 request_id: None,
                 actions: vec![],
+                waits: None,
             });
         }
         run

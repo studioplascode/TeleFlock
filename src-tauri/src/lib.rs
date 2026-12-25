@@ -115,7 +115,7 @@ fn setup(app: &mut App<Wry>) -> Result<(), Box<dyn std::error::Error>> {
 
     let handle = app.handle().clone();
     let shell = Arc::new(Shell::default());
-    let platform = Arc::new(TauriPlatform::new(handle.clone(), Arc::clone(&shell)));
+    let platform = Arc::new(TauriPlatform::new(handle.clone(), Arc::clone(&shell))?);
     let data_dir = app.path().app_data_dir()?;
     std::fs::create_dir_all(&data_dir)?;
     let cfg = EngineConfig {
@@ -258,22 +258,9 @@ fn watch_motion(core: CoreState, tray: Arc<tray::Tray<Wry>>) {
 /// Process teardown: `RunEvent::Exit`, and the Windows updater right before it runs the
 /// installer and exits the process (no `RunEvent::Exit` then).
 fn before_exit(app: &AppHandle<Wry>) {
-    #[cfg(windows)]
-    if let Some(p) = app.try_state::<Arc<TauriPlatform>>()
-        && let Some(t) = p.shell.toasts.get()
-    {
-        t.clear_all();
-    }
-    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    #[cfg(desktop)]
     if let Some(p) = app.try_state::<Arc<TauriPlatform>>() {
-        #[cfg(target_os = "linux")]
-        if let Some(n) = p.shell.xdg.get() {
-            n.clear_all();
-        }
-        #[cfg(target_os = "macos")]
-        if let Some(n) = p.shell.mac.get() {
-            n.clear_all();
-        }
+        p.end_notifications();
     }
     if let Some(core) = app.try_state::<CoreState>() {
         tauri::async_runtime::block_on(core.engine.shutdown());
@@ -433,6 +420,7 @@ pub fn run() {
         core::core_call,
         core::core_term_input,
         core::core_events,
+        core::core_events_taken,
         drafts::drafts_listen,
         drafts::drafts_flushed,
         drafts::drafts_busy,
@@ -451,6 +439,7 @@ pub fn run() {
         core::core_call,
         core::core_term_input,
         core::core_events,
+        core::core_events_taken,
         drafts::drafts_listen,
         drafts::drafts_flushed,
         drafts::drafts_busy,

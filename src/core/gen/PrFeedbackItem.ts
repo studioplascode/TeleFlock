@@ -66,8 +66,8 @@ url: string,
  */
 at: number, 
 /**
- * It waits because auto-send stopped for its pull request (the round cap, or paused): while
- * its agent rests, the agent's card asks the user (Needs you).
+ * It waits for the user because auto-send stopped for its pull request (the round cap, or
+ * paused).
  */
 held?: boolean, 
 /**

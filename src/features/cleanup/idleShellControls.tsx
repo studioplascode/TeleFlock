@@ -1,52 +1,18 @@
-import { useState } from "react";
 import { core, toApiError } from "@/core";
-import type { IdleShell, IdleShellsSetParams } from "@/core/gen";
-import { Select, toast } from "@/design";
+import type { IdleShell } from "@/core/gen";
+import { toast } from "@/design";
 import { confirmAction } from "@/features/workspace/shared/overlays";
 import { tildify } from "@/features/workspace/shared/paths";
-import { andList, idleText, shellsText, spanText, thresholdChoices } from "./idleShells";
+import { andList, idleText, shellsText } from "./idleShells";
 
 /*
- * Changing a host's idle-shell settings and closing its idle shells, from the Cleanup page, the board notice
- * and Settings. Always through tf-hostd (`cleanup.idleShellsSet`, `cleanup.idleShellsClose`), which publishes
- * the outcome as `HostInfo.idleShells`.
+ * Closing a host's idle shells, from the Cleanup page and the board notice, through tf-hostd
+ * (`cleanup.idleShellsClose`), which publishes the outcome as `HostInfo.idleShells`.
  */
 
 function errorText(e: unknown): string {
   const err = toApiError(e);
   return err.hint ? `${err.message} — ${err.hint}` : err.message;
-}
-
-/** `cleanup.idleShellsSet` for one host; a failure is toasted. `saving` while it runs. */
-export function useIdleShellsSave(hostId: string): { saving: boolean; save(patch: IdleShellsSetParams): void } {
-  const [saving, setSaving] = useState(false);
-  const save = (patch: IdleShellsSetParams) => {
-    setSaving(true);
-    core
-      .host(hostId)
-      .call("cleanup.idleShellsSet", patch)
-      .then(
-        () => {},
-        (e: unknown) => toast({ title: "Couldn't change the idle shell setting", description: errorText(e), status: "error" }),
-      )
-      .finally(() => setSaving(false));
-  };
-  return { saving, save };
-}
-
-/** The threshold select: the presets plus the host's own value ("2 min" in a lab). */
-export function ThresholdSelect({ minutes, disabled, onChange, id, className }: { minutes: number; disabled?: boolean; onChange(minutes: number): void; id?: string; className?: string }) {
-  return (
-    <Select
-      id={id}
-      aria-label="Idle after"
-      className={className}
-      value={String(minutes)}
-      disabled={disabled}
-      onValueChange={(v) => onChange(Number(v))}
-      options={thresholdChoices(minutes).map((m) => ({ value: String(m), label: spanText(m) }))}
-    />
-  );
 }
 
 /**

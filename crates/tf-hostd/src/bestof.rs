@@ -1041,6 +1041,7 @@ fn announce(ctx: &Ctx, b: &BestOf) {
         body,
         request_id: None,
         actions: vec![],
+        waits: None,
     });
 }
 

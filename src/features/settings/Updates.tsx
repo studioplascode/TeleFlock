@@ -1,13 +1,12 @@
-import { Download, RefreshCw, RefreshCwOff, Sparkles } from "lucide-react";
+import { Download, RefreshCw, Sparkles } from "lucide-react";
 import { useEffect } from "react";
 import { Button, formatAge, Switch, toast, useNow } from "@/design";
 import { core, useSettings } from "@/core";
 import type { UpdateStatus } from "@/core/gen";
 import { errorMessage } from "@/features/shell/errors";
-import { haptic } from "@/features/shell/haptics";
 import { installLine, useUpdateStatus, watchUpdates } from "@/features/updates/updates";
 import { APP_VERSION, openWhatsNew } from "@/features/updates/releaseNotes";
-import { Row, Section } from "./parts";
+import { saveSettings, SettingRow } from "./parts";
 
 function statusLine(s: UpdateStatus, now: number): string {
   const checked = s.checkedAt === undefined ? "" : ` · checked ${formatAge(now - s.checkedAt)}`;
@@ -29,28 +28,20 @@ function statusLine(s: UpdateStatus, now: number): string {
   }
 }
 
-/** Settings → Updates: version, status, manual check / install, auto toggle (Tauri app only), and What's new (everywhere). */
-export function Updates({ index }: { index: number }) {
+/** Settings → Updates and help: version, status, manual check / install, auto toggle (Tauri app only), and What's new (everywhere). */
+export function UpdateRows() {
   const status = useUpdateStatus((s) => s.status);
   const autoUpdate = useSettings((s) => s.autoUpdate);
-  const saveSettings = useSettings((s) => s.update);
   const now = useNow(30_000);
   useEffect(watchUpdates, []);
   const whatsNew = (
-    <Row label="What's new" description={`The release notes of v${status?.current ?? APP_VERSION}, from TeleFlock's GitHub releases.`}>
+    <SettingRow id="whatsNew" about={`The release notes of v${status?.current ?? APP_VERSION}.`}>
       <Button size="sm" variant="secondary" icon={<Sparkles />} onClick={() => void openWhatsNew(status?.current ?? APP_VERSION)}>
         Show
       </Button>
-    </Row>
+    </SettingRow>
   );
-  if (core.backend !== "tauri") {
-    return (
-      <Section index={index} icon={<RefreshCw />} title="Updates" description="Release notes come from TeleFlock's GitHub releases.">
-        {whatsNew}
-      </Section>
-    );
-  }
-  if (!status) return null;
+  if (core.backend !== "tauri" || !status) return whatsNew;
 
   const busy = status.phase === "checking" || status.phase === "downloading" || status.phase === "installing";
   const canInstall = status.phase === "available" || status.phase === "needsPermission" || status.phase === "ready";
@@ -58,10 +49,11 @@ export function Updates({ index }: { index: number }) {
     p.catch((err: unknown) => toast({ title: `Couldn't update: ${errorMessage(err)}`, status: "error" }));
 
   return (
-    <Section index={index} icon={status.supported ? <RefreshCw /> : <RefreshCwOff />} title="Updates" description="New versions come from TeleFlock's GitHub releases.">
-      <Row
+    <>
+      <SettingRow
+        id="update"
         label={`TeleFlock v${status.current}`}
-        description={
+        about={
           status.supported ? (
             <>
               <span className="tabular">{statusLine(status, now)}</span>
@@ -99,25 +91,20 @@ export function Updates({ index }: { index: number }) {
               Check for updates
             </Button>
           ))}
-      </Row>
-      <Row
-        label="Automatic updates"
-        description={
-          status.manual
-            ? "Check at launch, hourly and when TeleFlock comes back to the front. On macOS you install new versions yourself from the downloaded .dmg."
-            : "Check at launch, hourly and when TeleFlock comes back to the front. New versions download in the background and install once you're away from the window; a Linux .deb waits for you to click Install."
+      </SettingRow>
+      <SettingRow
+        id="autoUpdate"
+        help={
+          <p>
+            {status.manual
+              ? "New versions come from TeleFlock's GitHub releases. On macOS you install them yourself from the downloaded .dmg."
+              : "New versions come from TeleFlock's GitHub releases. They download in the background and install once you're away from the window; a Linux .deb waits for you to click Install."}
+          </p>
         }
       >
-        <Switch
-          checked={autoUpdate}
-          onCheckedChange={(on) => {
-            haptic("tick");
-            saveSettings({ autoUpdate: on }).catch((err: unknown) => toast({ title: `Couldn't save settings: ${errorMessage(err)}`, status: "error" }));
-          }}
-          label="Automatic updates"
-        />
-      </Row>
+        <Switch checked={autoUpdate} onCheckedChange={(on) => saveSettings({ autoUpdate: on })} label="Automatic updates" />
+      </SettingRow>
       {whatsNew}
-    </Section>
+    </>
   );
 }

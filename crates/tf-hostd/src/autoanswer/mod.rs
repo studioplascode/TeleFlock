@@ -536,6 +536,7 @@ async fn fire(ctx: Arc<Ctx>, f: Fire) {
                 body: clip(&format!("{label} — {why}"), 240),
                 request_id: None,
                 actions: vec![review],
+                waits: None,
             });
         }
         (Outcome::Answered, _) => {
@@ -555,6 +556,7 @@ async fn fire(ctx: Arc<Ctx>, f: Fire) {
                 body: clip(&format!("{picks} — {}", f.question), 240),
                 request_id: None,
                 actions: vec![review],
+                waits: None,
             });
         }
         (Outcome::Failed, Some(e)) => {
@@ -570,6 +572,8 @@ async fn fire(ctx: Arc<Ctx>, f: Fire) {
                 body: clip(&format!("{}: {}", f.question, e.message), 240),
                 request_id: None,
                 actions: vec![],
+                // The question is the user's again.
+                waits: Some(true),
             });
         }
         (Outcome::Retry, Some(e)) => {

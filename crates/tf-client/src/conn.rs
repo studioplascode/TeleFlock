@@ -102,6 +102,7 @@ fn idle_status() -> ConnStatus {
         host_key: None,
         app_tailnet: None,
         paused: None,
+        silent_since: None,
     }
 }
 
@@ -307,6 +308,16 @@ impl LinkSink for Sink {
     fn latency(&self, ms: u32) {
         let (Some(inner), Some(rt)) = (self.inner.upgrade(), self.rt.upgrade()) else { return };
         inner.update_status(&rt, |s| s.latency_ms = Some(ms));
+    }
+
+    fn silent(&self, since: Option<Millis>) {
+        let (Some(inner), Some(rt)) = (self.inner.upgrade(), self.rt.upgrade()) else { return };
+        inner.update_status(&rt, |s| {
+            if let (None, Some(at)) = (since, s.silent_since) {
+                log::info!("host {}: answers again after {:.1} s of silence", rt.id, (now_ms() - at) as f64 / 1000.0);
+            }
+            s.silent_since = since;
+        });
     }
 }
 
@@ -728,6 +739,47 @@ mod tests {
         assert!(!is_fatal(&ApiError::new("timeout", "x")));
         assert!(is_fatal(&ApiError::new("transport.hostKeyMismatch", "x")));
         assert!(!is_fatal(&ApiError::new("transport.timeout", "x").retryable()));
+    }
+
+    /// The status says since when a host is silent: one event when that starts, one when the host is
+    /// heard again or the connection ends.
+    #[tokio::test]
+    async fn silence_shows_in_the_status_until_it_ends() {
+        struct Nowhere;
+        impl crate::Platform for Nowhere {
+            fn notify(&self, _: Option<&HostProfile>, _: &Notification, _: crate::NotifyStyle) {}
+            fn open_external(&self, _: &str) -> Result<(), ApiError> {
+                Ok(())
+            }
+            fn set_badge(&self, _: crate::BadgeState) {}
+            fn device_name(&self) -> String {
+                "test".into()
+            }
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let cfg = crate::EngineConfig {
+            data_dir: dir.path().to_path_buf(),
+            platform_name: "linux".into(),
+            client_app: "teleflock-test".into(),
+            version: "0.0.0".into(),
+            hostd_bins_override: None,
+        };
+        let (engine, _rx) = crate::Engine::start(cfg, Arc::new(Nowhere)).await;
+        let (inner, mut rx) = (engine.inner(), engine.subscribe());
+        let (rt, _cmd) = HostRt::new("lab".into(), None);
+        let sink = Sink { inner: Arc::downgrade(inner), rt: Arc::downgrade(&rt), link_id: AtomicU64::new(0) };
+        let mut told = || {
+            let events = std::iter::from_fn(|| rx.try_recv().ok());
+            events.filter_map(|e| if let AppEvent::HostStatus { status, .. } = e { Some((status.phase, status.silent_since)) } else { None }).collect::<Vec<_>>()
+        };
+        inner.set_phase(&rt, ConnPhase::Online, None);
+        sink.silent(Some(7));
+        assert_eq!(told(), [(ConnPhase::Online, None), (ConnPhase::Online, Some(7))]);
+        sink.silent(None);
+        assert_eq!(told(), [(ConnPhase::Online, None)]);
+        sink.silent(Some(9));
+        inner.set_phase(&rt, ConnPhase::Reconnecting, None);
+        assert_eq!(told(), [(ConnPhase::Online, Some(9)), (ConnPhase::Reconnecting, None)]);
     }
 
     /// A WSL host's distro is held by one process across every attempt, held again when that

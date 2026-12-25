@@ -10,6 +10,7 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::Duration;
 
 use anyhow::Context as _;
+use tokio::time::Instant;
 use tokio_util::sync::CancellationToken;
 use tracing::{error, info, warn};
 
@@ -33,6 +34,8 @@ pub struct Daemon {
     pub tools: crate::ops::tools::Tools,
     /// Presence, notification routing and push channels (`<home>/notify.json`, `crate::notify`).
     pub notify: crate::notify::Notifier,
+    /// The messages delivered, or on their way (`<home>/sends.jsonl`, `crate::sends`).
+    pub sends: crate::sends::Sends,
     /// Host-to-host forwarding: offers, `tf-forward`'s endpoint, shims, ports, streams (§3.30).
     pub forward: crate::forward::Forwarder,
     pub shutdown: CancellationToken,
@@ -301,8 +304,8 @@ async fn async_main(paths: Paths, relay_port: u16, bound: crate::ipc::Bound) -> 
     crate::ops::usage::start(&paths, persist.clone(), shutdown.child_token());
     // Which account serves which model, from the agents' requests (§3.22 "Model access").
     crate::model_access::init(persist.clone(), shutdown.child_token());
-    // TeleFlock, the SSH server and Tailscale above the agents' work (§3.36): now and every 5 min.
-    crate::priority::start(&paths, shutdown.child_token());
+    // TeleFlock, the SSH server, Tailscale, herdr and omp above what the agents run (§3.35).
+    let priority = crate::priority::start(&paths, shutdown.child_token());
     // The session index (§3.27): built below the agents, from a few minutes after the start.
     crate::find::index::start(&paths, shutdown.child_token());
     let notify = crate::notify::Notifier::load(&paths.home, shutdown.child_token());
@@ -318,6 +321,7 @@ async fn async_main(paths: Paths, relay_port: u16, bound: crate::ipc::Bound) -> 
         persist: persist.clone(),
         tools,
         notify,
+        sends: crate::sends::Sends::load(&paths.home),
         forward,
         shutdown: shutdown.clone(),
         started_at: now_ms(),
@@ -353,6 +357,7 @@ async fn async_main(paths: Paths, relay_port: u16, bound: crate::ipc::Bound) -> 
     crate::herdr_health::start(&daemon);
     // Agents the ledger holds come back after a reboot with no app connected (§3.25).
     crate::restart::start(&daemon);
+    spawn_heartbeat(shutdown.clone());
     spawn_signal_handler(shutdown.clone());
 
     let mut conns = tokio::task::JoinSet::new();
@@ -383,10 +388,55 @@ async fn async_main(paths: Paths, relay_port: u16, bound: crate::ipc::Bound) -> 
     // The agent ledger's last write (after the cards above are saved): awaited, not left to the
     // workers' detached tails.
     crate::restart::flush_ledger(&daemon.paths.home, Duration::from_secs(3)).await;
+    // herdr's scope back to normal weights: nobody moves what the agents start out of it while no
+    // daemon runs (§3.35).
+    priority.stopped(Duration::from_secs(5)).await;
     daemon.omp.shutdown().await;
     daemon.forward.shutdown().await;
     daemon.persist.save_now();
     Ok(0)
+}
+
+/// The daemon's own heartbeat: one that comes late means the daemon did not get to run, and nothing
+/// it answered then was on time either.
+const HEARTBEAT: Duration = Duration::from_millis(500);
+/// Later than this is worth a line in the log, one every [`SAY_EVERY`] at most, with the worst.
+const LATE: Duration = Duration::from_secs(1);
+const SAY_EVERY: Duration = Duration::from_secs(60);
+
+#[derive(Default)]
+struct Lateness {
+    worst: Duration,
+    said: Option<Instant>,
+}
+
+impl Lateness {
+    /// A heartbeat came `late`, at `now`: the lateness to log now, if any.
+    fn beat(&mut self, late: Duration, now: Instant) -> Option<Duration> {
+        self.worst = self.worst.max(late);
+        if self.worst <= LATE || self.said.is_some_and(|at| now - at < SAY_EVERY) {
+            return None;
+        }
+        self.said = Some(now);
+        Some(std::mem::take(&mut self.worst))
+    }
+}
+
+fn spawn_heartbeat(shutdown: CancellationToken) {
+    tokio::spawn(async move {
+        let mut lateness = Lateness::default();
+        loop {
+            let due = Instant::now() + HEARTBEAT;
+            tokio::select! {
+                _ = tokio::time::sleep_until(due) => {}
+                _ = shutdown.cancelled() => return,
+            }
+            let now = Instant::now();
+            if let Some(late) = lateness.beat(now - due, now) {
+                info!(late_ms = late.as_millis() as u64, load1 = %crate::ops::host::load1(), "tf-hostd did not get to run in time (a busy host, or one that slept)");
+            }
+        }
+    });
 }
 
 fn spawn_signal_handler(shutdown: CancellationToken) {
@@ -418,6 +468,22 @@ fn spawn_signal_handler(shutdown: CancellationToken) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A daemon that does not get to run says so once a minute, with the worst of that minute.
+    #[test]
+    fn late_heartbeats_are_logged_once_a_minute_with_the_worst() {
+        let t0 = Instant::now();
+        let at = |s: u64| t0 + Duration::from_secs(s);
+        let ms = Duration::from_millis;
+        let mut l = Lateness::default();
+        assert_eq!(l.beat(ms(900), at(1)), None, "a second late is not worth a line");
+        assert_eq!(l.beat(ms(1500), at(2)), Some(ms(1500)), "the first one at once");
+        assert_eq!(l.beat(ms(7000), at(20)), None);
+        assert_eq!(l.beat(ms(3000), at(40)), None);
+        assert_eq!(l.beat(ms(10), at(62)), Some(ms(7000)), "the worst since, a minute later");
+        assert_eq!(l.beat(ms(10), at(200)), None, "nothing since");
+        assert_eq!(l.beat(ms(1100), at(201)), Some(ms(1100)));
+    }
 
     #[test]
     fn lock_is_exclusive() {

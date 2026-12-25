@@ -3,6 +3,8 @@ import { createJSONStorage, persist } from "zustand/middleware";
 import { deviceStorage } from "@/core/deviceStorage";
 import { hasErrors, inspectThemeCss, withThemeName } from "./css";
 import {
+  type AdoptedThemes,
+  adoptThemes,
   type CustomTheme,
   INITIAL_THEME,
   MAX_CUSTOM_THEMES,
@@ -24,8 +26,9 @@ import { presetById } from "./presets";
 /**
  * localStorage key. Themes are a per-device frontend preference like `tf.motion` and `tf.prefs`,
  * not app Settings: they must apply before the first paint (Settings arrive from the core
- * asynchronously), the Quick capture window reads them without starting the core, a devserver
- * shared by several browsers keeps one theme per browser, and nothing crosses the wire.
+ * asynchronously), the Quick capture window reads them without starting the core, and a devserver
+ * shared by several browsers keeps one theme per browser. Settings sync, where it is on, carries
+ * them to the person's other devices (`adopt`).
  */
 export const THEME_STORAGE_KEY = "tf.theme";
 
@@ -42,6 +45,8 @@ export interface ThemeStore extends ThemeData {
   /** Saves a custom theme's name and/or CSS; a changed theme that is on screen goes on trial with the new CSS. */
   update(id: string, patch: { name?: string; css?: string }): ThemeResult;
   remove(id: string): void;
+  /** Themes of another of the person's devices, at once (`adoptThemes`). */
+  adopt(themes: AdoptedThemes): void;
   /** Back to the default theme; custom themes stay. */
   reset(): void;
 }
@@ -101,6 +106,9 @@ export const useThemeStore = create<ThemeStore>()(
       },
       remove(id) {
         set(removeCustom(get(), id));
+      },
+      adopt(themes) {
+        set(adoptThemes(get(), themes));
       },
       reset() {
         set(resetTheme(get()));

@@ -1,4 +1,4 @@
-import { toast } from "@/design";
+import { announce } from "@/design";
 import { type Correction, fold, learnCorrections, type Taught, unlearnCorrections, weakenWord, wordsNow } from "./dictionary";
 import { type Dictated, type Lesson, lessonOf, type MadeIn, ramblerTeaches, type Terms, termsOf } from "./dictionaryLearn";
 import { type VocabTarget, vocabularyNow } from "./vocabulary";
@@ -144,7 +144,7 @@ export function lessonFor(box: string | undefined, sent: string): () => void {
       weakenWord(m.heard, m.written);
     }
     const { promoted, added } = learnCorrections([...lesson.learn, ...ramblerLessons(spent, lesson, terms)]);
-    if (promoted.length || added.length) announce(promoted, added);
+    if (promoted.length || added.length) tell(promoted, added);
   };
 }
 
@@ -167,9 +167,9 @@ function ramblerLessons(spent: readonly Stretch[], lesson: Lesson<LedgerMade>, t
 
 /**
  * One toast for what a send taught: the corrections that replace automatically from now on and Rambler's new words,
- * with Undo (a promotion goes back to guiding only, a new word goes).
+ * with Undo (a promotion goes back to guiding only, a new word goes). Not on phones: Your words in Settings lists them.
  */
-function announce(promoted: readonly Taught[], added: readonly Taught[]): void {
+function tell(promoted: readonly Taught[], added: readonly Taught[]): void {
   const all = [...promoted, ...added];
   const one = all.length === 1 ? all[0] : undefined;
   const list = (pairs: readonly Taught[]) => pairs.map((p) => `${p.heard} → ${p.written}`).join(" · ");
@@ -192,5 +192,5 @@ function announce(promoted: readonly Taught[], added: readonly Taught[]): void {
     title = `${all.length} changes to your words`;
     description = `From now on: ${list(promoted)}. Added from Rambler's fixes: ${list(added)}.`;
   }
-  toast({ title, description, status: "done", action: { label: "Undo", onClick: () => unlearnCorrections(all) }, duration: 8_000 });
+  announce({ title, description, status: "done", action: { label: "Undo", onClick: () => unlearnCorrections(all) }, duration: 8_000 });
 }

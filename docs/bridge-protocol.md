@@ -145,6 +145,7 @@ type CtlState = {
   leafId?: string;
   queue: {steering: string[]; followUp: string[]};
   planReview?: PlanReviewInfo;           // open review, if any
+  compaction?: {since: number; mode?: string; auto?: true; background?: true}; // omp compacts the session now ("Bridge 2.12.0")
   attached: boolean;                     // command context captured (see "TUI mechanics")
 };
 type PlanReviewInfo = {
@@ -174,19 +175,20 @@ type TreeInfo = {                        // = tf_proto::TreeInfo
 | `setFast` | `on` | `CtlState` | `/fast on\|off`. Without the TUI: `pi.setServiceTier(family, "priority"\|undefined)`. Fails `unsupported` if the tier doesn't stick. | | 30 s |
 | `setPlan` | `on` | `CtlState` | Walks `/plan` (off → on → paused → off) until the mode matches | ✓ | 30 s |
 | `goal` | `op`: `set\|pause\|resume\|drop\|budget`, `objective?`, `budget?` | `{}` | `/goal set <objective>` (then `/goal budget N`), `/goal pause\|resume\|drop`, `/goal budget <N\|off>` | ✓ | 30 s |
-| `compact` | `instructions?` | `{}` | `ctx.compact`. Fails `nothing_to_compact` when omp writes no compaction entry. | | 600 s |
+| `compact` | `instructions?` | `{running?}` | `ctx.compact`, answered once omp is at it (`running: true`) or with its reason not to begin (`nothing_to_compact`), [Bridge 2.12.0](#bridge-2120). Before 2.12.0: `{}` or a failure once omp is done. | | 30 s; before 2.12.0 none (hostd answers its app after 2 s) |
+| `compactCancel` (2.12.0) | – | `{}` | omp's Esc while it compacts; `not_found`: it doesn't | | 10 s |
 | `rename` | `title` | `{title}` | `pi.setSessionName` | | 10 s |
 | `followUp` | `text` | `{steering, followUp}` | TUI: `/queue <text>` (visible "After yield" chip, restored on Esc; starts at once when idle). Otherwise `sendUserMessage(deliverAs: followUp)`. | | 30 s |
-| `navigateTree` | `entryId`, `summarize?` (false) | `{leafId}` | `cmdCtx.navigateTree` | ✓ | 30 s (600 s with summarize) |
-| `branch` | `entryId` (a user message; it and everything after are dropped) | `{sessionId, sessionFile}` | `cmdCtx.branch`, then `hello{reason:"switch"}` | ✓ | 30 s |
-| `fork` | `entryId?`, `placement`: `inPlace\|pane` | `{sessionId, sessionFile}` | Optional `navigateTree(entryId)`, then `/fork` or `/fork pane`. Needs the agent idle. | ✓ | 30 s |
-| `newSession` | – | `{sessionId, sessionFile}` | `cmdCtx.newSession` | ✓ | 30 s |
+| `navigateTree` | `entryId`, `summarize?` (false) | `{leafId}` | `cmdCtx.navigateTree` (omp first waits for the running turn's tools to stop) | ✓ | 600 s |
+| `branch` | `entryId` (a user message; it and everything after are dropped) | `{sessionId, sessionFile}` | `cmdCtx.branch`, then `hello{reason:"switch"}` | ✓ | 600 s |
+| `fork` | `entryId?`, `placement`: `inPlace\|pane` | `{sessionId, sessionFile}` | Optional `navigateTree(entryId)`, then `/fork` or `/fork pane`, answered when omp is done with it. Needs the agent idle. | ✓ | 600 s |
+| `newSession` | – | `{sessionId, sessionFile}` | `cmdCtx.newSession` | ✓ | 600 s |
 | `resolvePlanReview` | `reviewId`, `choice`, `feedback?` (required for `refine`), `role?` (approvals only; a `tiers[].role`) | `{}` | `ctx.resolvePlanReview` | | 10 s |
 | `btw` | `question`, `btwId?` (follow up on that conversation) | `{btwId, turn}` once omp started the turn; the answer arrives as `btw_delta` events | omp's own `/btw` (see "Side questions") | | 30 s |
 | `btwCancel` | `btwId` | `{}` once omp marked the turn cancelled (its final `btw_delta` carries `error: "cancelled"`) | omp's Esc on the `/btw` panel | | 10 s |
 | `getBtwHistory` | – | `{threads:[{btwId, at, turns:[{question, answer, status, error?, at}]}]}`, oldest first; `status` `running\|complete\|cancelled\|error\|interrupted` | the session's BTW history files, overlaid with live turns | | 10 s |
-| `export` | `path?` (default `<artifacts dir>/teleflock-export-<sessionId>-<ms>.html`; no whitespace) | `{path}` | `/export <path>`, then waits up to 15 s for the file | ✓ | 30 s |
-| `handoff` | `focus?` | `{settled}` | `/handoff [focus]`. Needs the agent idle. | ✓ | 600 s |
+| `export` | `path?` (default `<artifacts dir>/teleflock-export-<sessionId>-<ms>.html`; no whitespace) | `{path}` | `/export <path>`; once omp is done with it, up to 15 s for the file to show | ✓ | 600 s |
+| `handoff` | `focus?` | `{running?}`; before 2.12.0 `{settled}` | `/handoff [focus]`, answered as `compact` is. Needs the agent idle. | ✓ | 30 s |
 | `slash` | `command` (single line, starts with `/`), `idleOnly?` (2.10.0) | `{settled}` | Any slash command through the composer. omp runs builtins (e.g. hostd's `/collab ws://127.0.0.1:<port>` for `agent.connect`) at once even while the agent streams. `idleOnly: true`: `busy` instead, before anything is typed, while a turn runs or a message is queued ("Bridge 2.10.0"). | ✓ | 30 s |
 | `abort` | – | `{}` | `ctx.abort()` | | 10 s |
 | `getTree` | – | `TreeInfo` | `sessionManager.getEntries()` | | 10 s |
@@ -206,10 +208,10 @@ Data-plane ops (`liveSubscribe`, `liveUnsubscribe`, `prompt`, `uiResponse`, `age
 | `invalid_params` | missing or ill-typed param, unknown level, choice or placement | `invalid_params` |
 | `not_found` | unknown model, entry id, plan review, btw conversation, or no running btw | `not_found` |
 | `unsupported` | not in the TUI, no ephemeral turns, fast tier unavailable, plan mode refused, a btw that only omp's TUI can cancel, `agentCmd` without omp's agent lifecycle manager | `unsupported` |
-| `busy` | needs idle, plan mode is waiting for a terminal confirmation, another `/btw` is still answering (omp runs one at a time), or omp is compacting while the command context is still to be captured | `busy` (retryable) |
+| `busy` | needs idle, plan mode is waiting for a terminal confirmation, another `/btw` is still answering (omp runs one at a time), omp is compacting while the command context is still to be captured, or is compacting at all (2.12.0: `compact`, `handoff`, `fork`, `slash {idleOnly}`) | `busy` (retryable) |
 | `auth_required` | model has no credentials | `auth_required` |
 | `nothing_to_compact` | the session is too small or already compacted | `omp_error` (message kept) |
-| `cancelled` | an extension hook cancelled the navigation, branch or new session | `omp_error` |
+| `cancelled` | an extension hook cancelled the navigation, branch or new session; somebody the compaction (2.12.0) | `omp_error` |
 | `conflict` | the message can't be taken back (2.11.0 `undoMessage`; the message says why) | `conflict` |
 | `not_ready` | request arrived before `session_start` | `not_connected` (retryable) |
 | `unknown_op` | older extension | `unsupported` + update hint |
@@ -235,7 +237,7 @@ Everything here is announced by [`hello.caps`](#hello); a bridge without `caps` 
 
 - Frames: `{"t":"live","seq":N,"f":<frame>}` and `{"t":"resync","seq":N,…}`. `seq` starts at 1 on each connection and grows by one per live / resync frame. It is assigned when the frame is written, so it is contiguous on the wire; a gap is a bug (re-subscribe).
 - `f` is an omp collab host→guest frame (`crates/tf-collab/src/frame.rs` `HostFrame`), so hostd feeds it to its `Replica` unchanged:
-  - `{"t":"event","event":{…}}`: the session's agent events, the set and shape omp's collab host mirrors (`agent_start`, `agent_end`, `turn_start`, `turn_end`, `message_start`, `message_update`, `message_end`, `tool_execution_start`, `tool_execution_update`, `tool_execution_end`, `notice`, `auto_compaction_start` / `_end`, `auto_retry_start` / `_end`, `thinking_level_changed`). `message_update` carries the cumulative `message`. Payloads that repeat other frames are left out: `assistantMessageEvent.partial` / `.message` (= `message`), `agent_end.messages`, `turn_end.message` / `.toolResults` (= the turn's `message_end` frames).
+  - `{"t":"event","event":{…}}`: the session's agent events, the set and shape omp's collab host mirrors (`agent_start`, `agent_end`, `turn_start`, `turn_end`, `message_start`, `message_update`, `message_end`, `tool_execution_start`, `tool_execution_update`, `tool_execution_end`, `notice`, `auto_compaction_start` / `_end`, `manual_compaction_start` / `_end` (2.12.0), `auto_retry_start` / `_end`, `thinking_level_changed`). `message_update` carries the cumulative `message`. Payloads that repeat other frames are left out: `assistantMessageEvent.partial` / `.message` (= `message`), `agent_end.messages`, `turn_end.message` / `.toolResults` (= the turn's `message_end` frames), and (2.12.0) a compaction's summary (= its `compaction` entry; a shake or a spotlight, which write none, keep theirs).
   - `{"t":"state","state":{isStreaming, isAborting, queuedMessageCount, sessionName?, cwd, model, thinkingLevel, contextUsage: {tokens, contextWindow, percent}, participants: []}}`: collab's `#buildState`, debounced 100 ms and sent only when it changed (checked after state-changing events, after every request and every second). `model` holds `id, name, api, provider, baseUrl, reasoning, input, contextWindow, maxTokens` (no provider headers).
   - `{"t":"bus","channel":"task:subagent:progress"|"task:subagent:lifecycle","data":…}`: the task bus at every depth (see [Subagents](#subagents)).
   - `{"t":"agents","agents":[AgentSnapshot…]}`: collab's roster plus `sessionFile` (absolute path, or `null`) on every agent, main included. Debounced 100 ms after an agent-registry change, sent only when it changed.
@@ -253,7 +255,7 @@ Everything here is announced by [`hello.caps`](#hello); a bridge without `caps` 
 Taken synchronously when it is written (between two omp events). hostd applies the session file through `lastEntryId`, then `live.frames` in order, then the `live` frames with a higher `seq`. Live frames that reach hostd after it sent `liveSubscribe` but before the resync were written for the subscription it replaced: hostd drops them.
 - `lastEntryId`: the newest entry already in the session file (`getEntries()` order; `title_change` entries are skipped, omp writes those asynchronously). `null` only while omp has never written the session to disk (it materializes a fresh session with its first assistant message; the extension remembers per session id that it saw the file, checked at every resync and every second); `frames` then starts with that session's entries as collab `entry` frames (`message`, `custom_message`, `compaction`, `branch_summary`, `model_change`, `thinking_level_change`). A session omp wrote keeps naming its last entry even while its file is not at `sessionFile`: omp's `moveTo` renames the file before it points the session at the new path. hostd then finds the file gone and subscribes again after a pause, until a resync names the file where it is.
 - An entry can still be on its way to the file when a resync is taken (omp queues a message's persistence before it emits `message_end` and writes it after the event), while its event is already behind the resync's seq: hostd gets it from its file tail.
-- `frames` order: [`entry`…] → `state` → `agents` → in-flight `event`s (`auto_compaction_start` / `auto_retry_start` while running; the streaming assistant message as one `message_update` with omp's live `streamMessage`, which can be ahead of the last update sent; per running tool its `tool_execution_start`, then its latest `tool_execution_update`) → per subagent (least recently active first) its latest lifecycle, then its latest progress `bus` frame → one `ui-request` per pending dialog, oldest first.
+- `frames` order: [`entry`…] → `state` → `agents` → in-flight `event`s (`auto_compaction_start` / `manual_compaction_start` / `auto_retry_start` while running; the streaming assistant message as one `message_update` with omp's live `streamMessage`, which can be ahead of the last update sent; per running tool its `tool_execution_start`, then its latest `tool_execution_update`) → per subagent (least recently active first) its latest lifecycle, then its latest progress `bus` frame → one `ui-request` per pending dialog, oldest first.
 - `streaming`: the AgentSession's `isStreaming`.
 - `leafId`: where the conversation ends. hostd ≥ 0.10.1 shows the branch that ends there and leaves out what the session file holds of others. The `entry` frames of a session omp never wrote are that branch's alone (bridge ≥ 2.11.0).
 
@@ -659,8 +661,8 @@ Agents use TeleFlock on their own host through seven tools the bridge registers 
 
 - **Flags.** `hello.caps.agentTools: true` when the tools are registered. hostd ≥ 0.9.8 says `welcome.caps.agentTools: 1` (the version of its methods); the bridge sends `call`s only to a hostd that says so. Against an older hostd a tool answers that the host needs TeleFlock 0.9.8.
 - **`call`** (bridge → hostd): `{"t":"call","id":<n>,"method":<tool without the prefix>,"params":{…},"agent":{"kind":"main","id"} | {"kind":"sub","id","name"},"approve":"once"|"session"|"deny"}`. The owner copy sends the calls of every session in its process; `agent` names the subagent that called. `approve` is a frame field, so a model's parameters can never carry it.
-- **`ret`** (hostd → bridge): `{"t":"ret","id","ok":true,"result":{"text","details"}}` or `{"t":"ret","id","ok":false,"error":{"code","message","hint"?,"ask"?}}`. `text` is written for the model; `details` carries the same facts as JSON. Before `hello`, hostd answers `not_ready`; without its call server, `unsupported`.
-- **Policy and approval.** hostd decides: per host, each group (read, dispatch, automations, notify) is `allow`, `ask` or `off` (default: reads allow, the rest ask; Settings → Agent tools, `host.agentTools` / `host.agentToolsSet`). A call that must ask returns `approval_required` with `ask.question`, worded by hostd. The bridge asks the user with the main session's select (raced against TeleFlock, so the terminal or any app can answer): **Allow once**, **Allow for this session**, **Deny**. Then it sends the call again with `approve`. A dismissed question denies. Nobody to ask (no UI, no app subscribed) answers `unanswered`. "Allow for this session" lasts for that agent, that group and that omp session, until hostd restarts. `off` refuses without asking.
+- **`ret`** (hostd → bridge): `{"t":"ret","id","ok":true,"result":{"text","details"}}` or `{"t":"ret","id","ok":false,"error":{"code","message","hint"?,"ask"?}}`. `text` is written for the model; `details` carries the same facts as JSON. `agents` also tells the user's note on an agent (hosts ≥ 0.10.2), as theirs: "the user's note: …", `userNote` in `details`. Before `hello`, hostd answers `not_ready`; without its call server, `unsupported`.
+- **Policy and approval.** hostd decides: per host, each group (read, dispatch, automations, notify) is `allow`, `ask` or `off` (default: reads allow, the rest ask; Settings → Agents, `host.agentTools` / `host.agentToolsSet`). A call that must ask returns `approval_required` with `ask.question`, worded by hostd. The bridge asks the user with the main session's select (raced against TeleFlock, so the terminal or any app can answer): **Allow once**, **Allow for this session**, **Deny**. Then it sends the call again with `approve`. A dismissed question denies. Nobody to ask (no UI, no app subscribed) answers `unanswered`. "Allow for this session" lasts for that agent, that group and that omp session, until hostd restarts. `off` refuses without asking.
 - **Results.** A refusal (`denied`, `off`, `unanswered`) is the tool's text, so the model reads why. Other failures fail the tool call with message and hint. Every action and every refusal goes into the calling agent's activity feed (by subagent X when a subagent called). A dispatch and every automation change also notify the user's devices.
 - **Time limits.** The bridge gives up after 315 s for dispatch and automation, 30 s for notify and 105 s for the rest; hostd's own budgets are 15 s shorter. Calls in flight fail with `not_connected` when the connection closes. An aborted tool call ends at once. hostd serves at most 32 calls at a time (`busy`).
 - **Tests:** `bun test host/teleflock-bridge/tools.test.ts`; `cargo test -p tf-hostd --lib agent_tools`; `cargo test -p tf-proto --lib agenttools`; `probe.ts --calls` (answer with `ret <json>`).
@@ -770,6 +772,27 @@ Tests: `request.test.ts`; lab `scripts/lab/f5/` (real omp: a request refused, st
 - `hello.caps.undoMessage: true`: the session's omp has what this takes. hostd (≥ 0.10.1) offers it as `OmpInfo.undo` (architecture §3.5 "Undo the last message").
 
 Tests: `undo.test.ts`; lab `scripts/lab/undo/` (real omp: what the model reads next after each kind of undo, and after omp starts again).
+
+## Bridge 2.12.0
+
+TeleFlock 0.10.2. hostd keeps serving older bridges; what they can't say about a compaction, and what hostd makes of it, is below.
+
+### Compactions (`caps.compaction`)
+
+omp sums a session up for as long as the model takes, minutes on a long one. No request waits for that.
+
+- **`state.compaction`** `{since, mode?, auto?, background?}` stands in `hello.state` and `state` events for as long as omp compacts the main session, whoever began it: an app, `/compact` or `/handoff` in the terminal, omp itself (`auto`: the context is full, or the session rested). `since` is when it began (epoch ms; for one that ran before the bridge listened, when the bridge found it), `mode` omp's own word: the mode asked for (`/compact <mode>`) or the method omp chose. `background`: the turns go on beside it, as with a handoff. It is sent at once when it begins and ends, and read from the session itself on every state (`AgentSession.isCompacting`, `isBackgroundCompacting`), so a missed event can't leave it standing.
+- **`compact {instructions?}`** and **`handoff {focus?}`** → `{running?}`. The answer comes with omp's reason not to begin (`nothing_to_compact`, `omp_error`: no model, no credentials), with `{}` when it is done already, else after 1.5 s with `running: true`. How it goes on is state, how it ends an event. `busy` while omp compacts already. `slash` answers `/compact …` and `/handoff …` the same way: `{settled: false}` means omp is at it.
+- **`compactCancel`** → `{}`: `AgentSession.abortCompaction()`, what omp's Esc does while it compacts. The session stays as it was, and a turn beside a handoff goes on. `not_found` once it is over.
+- **`manual_compaction_start {mode?}`** and **`manual_compaction_end {result?, aborted?, skipped?, errorMessage?}`** are on the live feed as omp tells them (omp ≥ 19.0.1), the end without the summary, which the session's `compaction` entry has. A shake or a spotlight writes no entry: its `result` keeps `summary` and `details.method`. A `resync` replays the start of one that runs.
+- **Flag.** `hello.caps.compaction: true`: the session's omp has all of this. hostd (≥ 0.10.2) shows it as `OmpInfo.compaction` and offers Cancel (architecture §3.5 "Compacting").
+- **Older bridges** answer `compact` when omp is done, and say nothing before. hostd takes no answer within 2 s for omp being at it, answers its app, shows a compaction of its own accord and keeps the request open: the late answer is how it ended. Cancel is `abort` there. One begun in the terminal stays unseen, and so does a handoff. A tf-hostd that starts anew meanwhile no longer knows of it.
+
+### Commands that take their time (no flag)
+
+`fork` and `export` answer when omp is done with the command. They failed after 20 s and 30 s, while omp went on copying or writing a large session.
+
+Tests: `compaction.test.ts`, `composer.test.ts`; hostd `cargo test -p tf-hostd --lib -- ops::compaction_tests`; lab `scripts/lab/compact/` (real omp, a mock model that takes 20 s over a summary).
 
 ## Present mode (`TF_OMP_SHELLVIZ_IN`, bridge ≥ 2.8.0)
 

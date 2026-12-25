@@ -2,4 +2,10 @@
 import type { Delivery } from "./Delivery";
 import type { ImageInput } from "./ImageInput";
 
-export type PromptParams = { agentId: string, text: string, images: Array<ImageInput>, delivery: Delivery, };
+export type PromptParams = { agentId: string, text: string, images: Array<ImageInput>, delivery: Delivery, 
+/**
+ * This message's own id, made by the app (hosts ≥ 0.10.2). The host delivers an id once: asked
+ * again (the answer was lost with the connection, or took longer than the app waits), it answers
+ * as the first time, or once that one is through. So an app may repeat a prompt until it knows.
+ */
+sendId?: string, };

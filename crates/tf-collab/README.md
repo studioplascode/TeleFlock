@@ -130,6 +130,10 @@ pub struct Replica;
 impl Replica {
     pub fn new(agent_id: impl Into<String>) -> Replica;
     pub fn apply(&mut self, ev: &GuestEvent, now: Millis) -> Update;
+    // A large session's snapshot takes seconds to apply. tf-hostd applies it to a copy, off its lock, while this replica
+    // goes on, then puts the copy in its place: as if the snapshot had been applied here at that moment.
+    pub fn reload_copy(&self) -> Replica;                            // without its rows
+    pub fn take_over(&mut self, copy: Replica, out: &mut Update) -> Replica;  // `out`: what applying the snapshot gave; returns the replaced one
     pub fn snapshot(&self, limit: usize) -> SessionSnapshot;        // newest `limit` rows; cursor = oldest row id
     pub fn history(&self, cursor: Option<&str>, limit: usize) -> Option<HistoryPage>;  // None: no row `cursor`
     pub fn item(&self, id: &str) -> Option<&TranscriptItem>;

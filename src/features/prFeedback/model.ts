@@ -3,12 +3,12 @@ import type { Agent, PrFeedbackAside, PrFeedbackInfo, PrFeedbackItem, PrFeedback
 /*
  * PR feedback finds its agent, the pure parts (tf-hostd `prfeedback/`, architecture §3.46; app §6.36):
  * what a host's `HostInfo.prFeedback` holds for one agent, the chips' words (the host's own, so a
- * notification and a chip say the same), the auto-send line and the Inbox's groups. An issue an agent
+ * notification and a chip say the same), the auto-send line and what waits per agent. An issue an agent
  * was started from brings its later comments the same way (`issue`): `💬 @you · 23:31` for what the
  * host's gh (glab) account wrote, `💬 posted by ana · 23:32` for another agent's post with it.
  */
 
-/** The request ids of PR feedback's notifications (`prfb:<id>`) and Needs-you cards (`prfb:agent:<id>:<tag>`). */
+/** The request ids of PR feedback's notifications (`prfb:<id>`). */
 export const PR_FEEDBACK_REQUEST = "prfb:";
 
 /** An issue's comments that come this soon after one another are one batch (tf-hostd's `BATCH_MS`): one chip. */
@@ -187,19 +187,19 @@ export function reviveLabel(items: readonly PrFeedbackItem[]): string {
   return items.length > 0 && items.every((i) => i.issue) ? "Revive & send" : "Revive & address";
 }
 
-/** The comments an Inbox row lists: its Send, Dismiss and Full text take exactly these. */
-export const INBOX_ROWS = 6;
+/** The comments a waiting group lists: its Send, Dismiss and Full text take exactly these. */
+export const GROUP_ROWS = 6;
 
-/** The Inbox row's Send for the comments it lists (`listed`, of `total` waiting): `Send`, `Send all 3`, `Send these 6`. */
-export function inboxSendLabel(listed: readonly PrFeedbackItem[], total: number, parked: boolean): string {
+/** A waiting group's Send for the comments it lists (`listed`, of `total` waiting): `Send`, `Send all 3`, `Send these 6`. */
+export function groupSendLabel(listed: readonly PrFeedbackItem[], total: number, parked: boolean): string {
   if (parked) return reviveLabel(listed);
   if (listed.length === 1) return "Send";
   return listed.length < total ? `Send these ${listed.length}` : `Send all ${listed.length}`;
 }
 
 /**
- * What the Inbox asks before it sends comments that need the user's check (from outside the repository, an
- * unlisted bot, another agent's post): none when every one is trusted.
+ * What a waiting group asks before it sends comments that need the user's check (from outside the repository,
+ * an unlisted bot, another agent's post): none when every one is trusted.
  */
 export function untrustedConfirm(items: readonly PrFeedbackItem[], agentName: string): { title: string; body: string } | undefined {
   const n = items.filter((i) => !i.trusted).length;
@@ -224,53 +224,59 @@ export function autoLine(pull: PrFeedbackPull): string | undefined {
   return `Auto-send on ${ref} · ${pull.rounds} of ${pull.maxRounds} rounds`;
 }
 
-/** The agent's card asks the user because auto-send stopped (its Needs-you card is PR feedback's). */
-export function asksForFeedback(agent: Pick<Agent, "needs"> | undefined): boolean {
-  return agent?.needs?.requestId?.startsWith(`${PR_FEEDBACK_REQUEST}agent:`) === true;
-}
-
-/** On the agent's Needs-you card when it asks (tf-hostd's `needs`): its trusted feedback, never an outsider's nor what waits hidden. */
-export function onCard(item: Pick<PrFeedbackItem, "trusted" | "ownPost">): boolean {
-  return item.trusted === true && !item.ownPost;
-}
-
-export interface InboxGroup {
+/** What waits for the user of one agent's feedback: a row of the Inbox, the card's 💬 list. */
+export interface WaitingGroup {
   hostId: string;
   agentId: string;
   agentName: string;
   /** Parked or Done: Send revives it (Revive & address, an issue's comments Revive & send). */
   parked: boolean;
   items: PrFeedbackItem[];
+  /** Why auto-send left them to the user: `Auto-send stopped after 3 rounds on #42`, a line per pull request (issue). */
+  stopped: string[];
   /** What was put aside for it because too many waited. */
   aside?: PrFeedbackAside;
 }
 
-/**
- * The Inbox's "PR feedback": per agent, what waits for it, longest waiting first; nor agents a host no
- * longer has (`agentOf`). What its card already asks about in Needs you (`asksForFeedback`, `onCard`)
- * shows there instead, and what only looks like the agent's own post waits hidden in its strip.
- */
+/** What of an agent's feedback waits for the user; none when nothing does (what only looks like its own post waits hidden in its strip). */
+export function waitingOf(
+  hostId: string,
+  agentId: string,
+  agent: Pick<Agent, "parked" | "archived" | "name">,
+  feedback: { items: readonly PrFeedbackItem[]; pulls: readonly PrFeedbackPull[]; aside?: PrFeedbackAside },
+): WaitingGroup | undefined {
+  const items = feedback.items.filter((i) => i.agentId === agentId && waitsForYou(i));
+  if (!items.length) return undefined;
+  const { aside } = feedback;
+  return {
+    hostId,
+    agentId,
+    agentName: agent.name || items[0]!.agentName,
+    parked: Boolean(agent.parked || agent.archived),
+    items,
+    stopped: feedback.pulls.flatMap((p) => (p.agentId === agentId && items.some((i) => i.held && onPull(i, p)) ? (autoLine(p) ?? []) : [])),
+    ...(aside ? { aside } : {}),
+  };
+}
+
+/** The Inbox's "PR feedback": what waits per agent, longest waiting first; nothing of agents a host no longer has (`agentOf`). */
 export function inboxGroups(
   hosts: readonly { hostId: string; info?: PrFeedbackInfo }[],
-  agentOf: (hostId: string, agentId: string) => Pick<Agent, "needs" | "parked" | "archived" | "name"> | undefined,
-): InboxGroup[] {
-  const out: InboxGroup[] = [];
-  for (const h of hosts) {
-    const by = new Map<string, PrFeedbackItem[]>();
-    for (const i of h.info?.items ?? []) if (waitsForYou(i)) by.set(i.agentId, [...(by.get(i.agentId) ?? []), i]);
-    for (const [agentId, all] of by) {
-      const agent = agentOf(h.hostId, agentId);
-      if (!agent) continue;
-      const items = asksForFeedback(agent) ? all.filter((i) => !onCard(i)) : all;
-      if (!items.length) continue;
-      const aside = h.info?.aside?.find((a) => a.agentId === agentId);
-      out.push({ hostId: h.hostId, agentId, agentName: agent.name || items[0]!.agentName, parked: Boolean(agent.parked || agent.archived), items, ...(aside ? { aside } : {}) });
+  agentOf: (hostId: string, agentId: string) => Pick<Agent, "parked" | "archived" | "name"> | undefined,
+): WaitingGroup[] {
+  const out: WaitingGroup[] = [];
+  for (const { hostId, info } of hosts) {
+    if (!info) continue;
+    for (const agentId of new Set(info.items.map((i) => i.agentId))) {
+      const agent = agentOf(hostId, agentId);
+      const g = agent && waitingOf(hostId, agentId, agent, { items: info.items, pulls: info.pulls, aside: info.aside?.find((a) => a.agentId === agentId) });
+      if (g) out.push(g);
     }
   }
   return out.sort((a, b) => a.items[0]!.at - b.items[0]!.at);
 }
 
-/** Where an Inbox row's comments are: `#42`, `issue #412`, `#42, issue #412`. */
+/** Where a group's comments are: `#42`, `issue #412`, `#42, issue #412`. */
 export function whereLine(items: readonly PrFeedbackItem[]): string {
   return [...new Set(items.map((i) => (i.issue ? `issue ${pullRef(i)}` : pullRef(i))))].join(", ");
 }

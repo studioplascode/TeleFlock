@@ -507,7 +507,7 @@ pub(crate) async fn ready(inner: &Arc<Inner>, mut report: impl FnMut(Waiting<'_>
             TailnetState::NeedsLogin => {
                 return Err(not_ready(
                     if s.expired { "This device's sign-in to Tailscale in TeleFlock expired" } else { "Tailscale in TeleFlock isn't signed in" },
-                    format!("Sign in again under Settings → Tailscale. To stop it expiring, turn off key expiry for {device} in the Tailscale admin console."),
+                    format!("Sign in again under Settings → Connections. To stop it expiring, turn off key expiry for {device} in the Tailscale admin console."),
                     false,
                 ));
             }
@@ -1088,7 +1088,7 @@ pub(crate) mod tests {
         let e = ready(&inner, |_| {}).await.map(drop).unwrap_err();
         assert_eq!(e.code, NOT_READY);
         assert!(!e.retryable && e.message.contains("expired"), "{e:?}");
-        assert!(e.hint.as_deref().is_some_and(|h| h.contains("Settings → Tailscale")));
+        assert!(e.hint.as_deref().is_some_and(|h| h.contains("Settings → Connections")));
         fake.set(|s| {
             s.state = NodeState::NeedsMachineAuth;
             s.expired = false;

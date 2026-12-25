@@ -7,7 +7,7 @@ import { BentoStrip, FirstStepsTile, HostsTile, LiveTerminalTile, StatsTile } fr
 import { BoardToolbar, useRepoNames } from "./BoardToolbar";
 import { useBoard } from "./boardStore";
 import { useFirstStepsView } from "./firstSteps";
-import { Kanban, type LaneKeys, applyMoves, arrangementOf } from "./Kanban";
+import { Kanban, type LaneKeys, arrangementOf } from "./Kanban";
 import { LANES } from "./lanes";
 import { RepoBoard, useChatsInView } from "./RepoBoard";
 import { BoardNotices } from "./Notices";
@@ -43,7 +43,6 @@ export function BoardView() {
   const repo = useBoard((s) => s.repo);
   const q = useBoard((s) => s.q);
   const groupBy = useBoard((s) => s.groupBy);
-  const moves = useBoard((s) => s.moves);
   const sort = useBoard((s) => s.sort);
   const selectedKey = useUi((s) => s.selectedKey);
   const searchRef = useRef<HTMLInputElement>(null);
@@ -61,14 +60,13 @@ export function BoardView() {
   const review = useColumnKeys("review", filter);
   const done = useColumnKeys("done", filter);
   const lanes = useMemo<LaneKeys>(() => ({ running, needs, review, done }), [running, needs, review, done]);
-  const view = useMemo(() => applyMoves(lanes, moves), [lanes, moves]);
 
   const repos = useRepoNames(hostId);
   const shownRepos = repo ? repos.filter((r) => r === repo) : repos;
   // chats have no repository: Repo grouping shows them in one Chats column (none while a repo is picked)
   const chats = useChatsInView(hostId) && !repo;
   const repoOrder = useRepoOrder(shownRepos, chats, hostId, q);
-  const statusOrder = useMemo(() => LANES.map((l) => view[l.column]), [view]);
+  const statusOrder = useMemo(() => LANES.map((l) => lanes[l.column]), [lanes]);
   const groups = groupBy === "repo" ? repoOrder : statusOrder;
   useBoardKeys(groups, searchRef);
   useBoardCommands(review, searchRef);
@@ -103,7 +101,7 @@ export function BoardView() {
         </div>
       )}
       {groupBy === "repo" ? (
-        <RepoBoard repos={shownRepos} chats={chats} filter={{ hostId, q, sort }} selectedKey={selectedKey} arrangement={arrangementOf(view)} />
+        <RepoBoard repos={shownRepos} chats={chats} filter={{ hostId, q, sort }} selectedKey={selectedKey} arrangement={arrangementOf(lanes)} />
       ) : (
         <Kanban lanes={lanes} selectedKey={selectedKey} />
       )}

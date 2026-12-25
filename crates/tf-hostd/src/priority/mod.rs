@@ -1,8 +1,8 @@
-//! Keeping the host responsive while agents load it (architecture §3.36, `HostInfo.priority`).
+//! Keeping the host responsive while agents load it (architecture §3.35, `HostInfo.priority`).
 //!
 //! Agents' builds and test runs can take every core and the disk. tf-hostd runs TeleFlock's own
-//! processes, the SSH server and Tailscale above them, so the app's connection, new logins and the
-//! tailnet keep answering:
+//! processes, the SSH server, Tailscale, herdr's server and the agents' omp above them, so the
+//! app's connection, new logins, the tailnet and the agents themselves keep answering:
 //!
 //! - **Linux with systemd and cgroup v2 CPU control.** Tasks in different cgroups do not compete
 //!   by nice value, only by their units' weights. tf-hostd raises `CPUWeight` and `IOWeight`
@@ -10,7 +10,9 @@
 //!   boot), on its own transient scope (`teleflock-hostd-*.scope`, made by `attach`), the SSH
 //!   server's unit (the sshd listener's: `ssh.service`, `sshd.service`) and Tailscale's
 //!   (`tailscaled.service`). Root sets system units; another user only its own manager's units
-//!   (tf-hostd's scope there). A weight already higher stays.
+//!   (tf-hostd's scope there). A weight already higher stays. herdr's server and omp share a scope
+//!   with everything the agents run: [`agents`] moves that into another one and keeps the two apart,
+//!   then raises theirs the same way.
 //! - **Elsewhere** (no systemd, cgroup v1, no CPU controller, a unit tf-hostd may not set): nice
 //!   [`NICE`] on every thread (Linux keeps nice per thread), and on the autogroup where the task
 //!   sits in the root CPU group with autogroups on (there autogroups compete, not threads).
@@ -21,13 +23,16 @@
 //! - `tf-hostd attach` (the app's connection) raises itself where it may ([`raise_attach`]: nice as
 //!   root, the class on Windows). It runs in the login's session scope, which tf-hostd leaves alone:
 //!   that scope holds whatever the login runs, and with CPU control it competes as one group anyway.
+//! - **Memory** ([`memory`], Linux): what tf-hostd, herdr and omp use is the last to be evicted when
+//!   the agents' work needs more.
 //!
-//! The agents' work never rides on it:
+//! What the agents run never rides on it:
 //! - Children inherit nice. The herdr servers TeleFlock starts and the commands other hosts forward
 //!   here drop a raised nice before exec (`tf_herdr::durable::drop_raised_nice`), in a session of
 //!   their own (`setsid`: a new autogroup starts at nice 0).
-//! - Children share their parent's cgroup. herdr servers run in a scope of their own already;
-//!   forwarded commands are moved into one ([`work`]) while tf-hostd's own unit is raised.
+//! - Children share their parent's cgroup. What herdr and omp start is moved out of their scope
+//!   within a second ([`agents`]); forwarded commands are moved into one of their own ([`work`])
+//!   while tf-hostd's own unit is raised.
 //!   tf-hostd raises its unit only after a probe moved a throwaway process into a new scope the same
 //!   way (redone hourly, and at once after a move failed), and not while a herdr server shares its
 //!   cgroup (herdr started directly when its scope failed): then it renices its own threads, which
@@ -35,16 +40,19 @@
 //! - `tf-forward` relays (`forward/cli.rs`, the caller's end) run inside panes as part of an
 //!   agent's command: that is the agent's work, so they keep the agent's priority.
 //!
-//! Only the real home (`~/.teleflock`, like the boot service) touches the SSH server and
-//! Tailscale; another home (labs) raises only itself, unless [`SERVICES_VAR`] names stand-in
-//! units (`ssh=<unit>,tailscale=<unit>`; `none` leaves both alone in any home). Tests use a
-//! recording [`System`].
+//! Only the real home (`~/.teleflock`, like the boot service) touches the SSH server, Tailscale, the
+//! herdr servers' scopes and the slices; another home (labs) raises only itself, unless
+//! [`SERVICES_VAR`] names stand-in units (`ssh=<unit>,tailscale=<unit>`; `none` leaves both alone in
+//! any home) and [`agents::AGENTS_VAR`] is `1`. Tests use a recording [`System`].
 //!
 //! Checked at start and every [`EVERY`] (a restarted process comes back at normal priority, a
-//! service may start later); the log notes changes only. Nothing is lowered again when tf-hostd
-//! stops: its own scope goes with it, and the services' runtime settings with the next boot.
+//! service may start later); the log notes changes only. When tf-hostd stops, the herdr servers'
+//! scopes and the slices go back to what they had ([`Worker::stopped`]): its own scope goes with it,
+//! and the services' runtime settings with the next boot.
 
+pub mod agents;
 pub mod low;
+pub mod memory;
 pub mod system;
 #[cfg(unix)]
 pub mod work;
@@ -64,6 +72,7 @@ use crate::ops::Ctx;
 use crate::paths::Paths;
 use crate::util::now_ms;
 
+use agents::Kept;
 pub use system::{Fail, Replaced, System};
 
 /// The nice value TeleFlock, the SSH server and Tailscale get where nice values compete.
@@ -74,6 +83,8 @@ pub const WEIGHT: u64 = 1000;
 pub const EVERY: Duration = Duration::from_secs(5 * 60);
 /// How long a probe that moved a process into a new scope counts.
 const PROBE_FRESH: Duration = Duration::from_secs(60 * 60);
+/// How often tf-hostd compares what it holds in RAM with what it may lock ([`memory::Lock`]).
+const LOCK_EVERY: Duration = Duration::from_secs(10);
 /// Names the units that stand for the SSH server and Tailscale (`ssh=<unit>,tailscale=<unit>`),
 /// or `none`. Unset: the real home finds the real ones, other homes leave them alone.
 pub const SERVICES_VAR: &str = "TF_HOSTD_PRIORITY_SERVICES";
@@ -260,18 +271,64 @@ pub struct State {
     own: Option<(Unit, Replaced)>,
     /// When a probe last moved a process into a new scope.
     probed_ok_at: Option<Instant>,
+    /// tf-hostd's own unit while it has a memory floor.
+    floor: Option<Unit>,
+    /// The slices above are this home's to change ([`memory::keep`]).
+    slices: bool,
+    lock: memory::Lock,
 }
 
-/// tf-hostd's own unit when tf-hostd may raise it: the transient scope `attach` made for it, with
-/// weights, owned by a manager it may change (the system's as root, else its own user's).
-fn own_unit(f: &Facts) -> Option<&Unit> {
-    let unit = f.own.unit.as_ref()?;
-    let ours = unit.name.starts_with("teleflock-hostd-") && unit.name.ends_with(".scope");
+impl State {
+    fn new(slices: bool) -> State {
+        State { slices, ..State::default() }
+    }
+
+    /// Runs `f` on the runtime's blocking threads; should it panic, this starts over as new.
+    async fn blocking<T: Send + 'static>(
+        &mut self,
+        sys: &Arc<dyn System>,
+        f: impl FnOnce(&dyn System, &mut State) -> T + Send + 'static,
+    ) -> Result<T, tokio::task::JoinError> {
+        let new = State::new(self.slices);
+        let (mut state, sys) = (std::mem::replace(self, new), sys.clone());
+        let done = tokio::task::spawn_blocking(move || {
+            let r = f(sys.as_ref(), &mut state);
+            (state, r)
+        });
+        let (state, r) = done.await?;
+        *self = state;
+        Ok(r)
+    }
+
+    /// tf-hostd's own memory floor goes with its raised weights (`own`: its unit while it has them).
+    fn keep_memory(&mut self, sys: &dyn System, own: Option<&Unit>) {
+        let memory = sys.memory();
+        self.lock.bound(memory.total);
+        let own = own.filter(|_| memory.floors);
+        if let Some(unit) = self.floor.take_if(|unit| Some(&*unit) != own) {
+            memory::keep(sys, &unit, None, self.slices);
+        }
+        if let Some(unit) = own {
+            memory::keep(sys, unit, Some(memory::own_floor(memory.total)), self.slices);
+            self.floor = Some(unit.clone());
+        }
+    }
+}
+
+/// `p`'s unit, when weights decide for it and tf-hostd may set them: its manager is one tf-hostd may
+/// change (the system's as root, else its own user's).
+fn weighable(p: &Proc, privileged: bool) -> Option<&Unit> {
+    let unit = p.unit.as_ref()?;
     let may = match unit.manager {
-        Manager::System => f.privileged,
+        Manager::System => privileged,
         Manager::User => true,
     };
-    (ours && may && f.own.weights).then_some(unit)
+    (may && p.weights).then_some(unit)
+}
+
+/// tf-hostd's own unit when tf-hostd may raise it: the transient scope `attach` made for it.
+fn own_unit(f: &Facts) -> Option<&Unit> {
+    weighable(&f.own, f.privileged).filter(|unit| unit.name.starts_with("teleflock-hostd-") && unit.name.ends_with(".scope"))
 }
 
 /// A unit that holds a service alone: a system `.service`. Not a scope: a login session's, init's,
@@ -405,12 +462,23 @@ pub fn check(sys: &dyn System, services: &Services, state: &mut State, now: Inst
     };
     let plan = plan(&facts, scope_ok, state.own.as_ref().map(|(u, _)| u));
     let outcome = apply(sys, &plan, state);
+    state.keep_memory(sys, outcome.own_unit.as_ref());
     (facts, plan, outcome)
 }
 
 /// `HostInfo.priority` for an outcome.
 pub fn status(o: &Outcome, os: Os, at: Millis) -> PriorityStatus {
     PriorityStatus { raised: o.raised.iter().map(|t| t.label().to_string()).collect(), note: note(o, os), checked_at: at }
+}
+
+/// `status` for one herdr session: its herdr server and omp, as [`agents`] keeps them.
+fn with_agents(mut status: PriorityStatus, kept: Option<Kept>) -> PriorityStatus {
+    match kept {
+        Some(Kept::Raised) => status.raised.extend(["herdr".to_string(), "omp".to_string()]),
+        Some(Kept::Not(why)) => status.note = Some(status.note.map_or(why.clone(), |note| format!("{note}; {why}"))),
+        None => {}
+    }
+    status
 }
 
 fn note(o: &Outcome, os: Os) -> Option<String> {
@@ -495,25 +563,36 @@ static MOVE_FAILED: AtomicBool = AtomicBool::new(false);
 /// Checks again before [`EVERY`] is up.
 static RECHECK: LazyLock<Notify> = LazyLock::new(Notify::new);
 
-/// Daemon start: checks now and every [`EVERY`], and publishes `HostInfo.priority`.
-pub fn start(paths: &Paths, shutdown: CancellationToken) {
-    let services = Services::from_env(paths.is_default_home(), std::env::var(SERVICES_VAR).ok().as_deref());
+/// What [`start`] left running, for the daemon's shutdown.
+pub struct Worker(Vec<tokio::task::JoinHandle<()>>);
+
+impl Worker {
+    /// Once the daemon shuts down: waits until the herdr servers' scopes and the slices have back
+    /// what they had, `within` at most.
+    pub async fn stopped(self, within: Duration) {
+        let _ = tokio::time::timeout(within, futures::future::join_all(self.0)).await;
+    }
+}
+
+/// Daemon start: checks now and every [`EVERY`], splits the herdr servers' scopes ([`agents`]), and
+/// publishes `HostInfo.priority`.
+pub fn start(paths: &Paths, shutdown: CancellationToken) -> Worker {
+    let real_home = paths.is_default_home();
+    let services = Services::from_env(real_home, std::env::var(SERVICES_VAR).ok().as_deref());
     let sys = system::real();
-    tokio::spawn(async move {
-        let mut state = State::default();
+    let split = Os::current() == Os::Linux && agents::switched_on(real_home, std::env::var(agents::AGENTS_VAR).ok().as_deref());
+    let agents = split.then(|| agents::start(sys.clone(), real_home, shutdown.clone()));
+    let checks = tokio::spawn(async move {
+        let mut state = State::new(real_home);
         let mut logged: Option<String> = None;
+        let mut lock = tokio::time::interval_at(tokio::time::Instant::now() + LOCK_EVERY, LOCK_EVERY);
+        lock.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
         loop {
-            let (services, sys) = (services.clone(), sys.clone());
-            let mut st = std::mem::take(&mut state);
+            let services = services.clone();
             let move_failed = MOVE_FAILED.swap(false, Ordering::Relaxed);
-            let done = tokio::task::spawn_blocking(move || {
-                let r = check(sys.as_ref(), &services, &mut st, Instant::now(), move_failed);
-                (st, r)
-            })
-            .await;
-            match done {
-                Ok((st, (facts, plan, outcome))) => {
-                    state = st;
+            let checked = state.blocking(&sys, move |sys, state| check(sys, &services, state, Instant::now(), move_failed));
+            match checked.await {
+                Ok((facts, plan, outcome)) => {
                     *RAISED_UNIT.lock().unwrap_or_else(|p| p.into_inner()) = outcome.own_unit.as_ref().map(|u| u.manager);
                     let status = status(&outcome, facts.os, now_ms());
                     let line = summary(&plan, &outcome, &status);
@@ -527,30 +606,49 @@ pub fn start(paths: &Paths, shutdown: CancellationToken) {
                 }
                 Err(e) => warn!("process priority check failed: {e}"),
             }
-            tokio::select! {
-                _ = shutdown.cancelled() => return,
-                _ = tokio::time::sleep(EVERY) => {}
-                _ = RECHECK.notified() => {}
+            let next = tokio::time::Instant::now() + EVERY;
+            loop {
+                tokio::select! {
+                    _ = shutdown.cancelled() => {
+                        let _ = state.blocking(&sys, |sys, state| state.keep_memory(sys, None)).await;
+                        return;
+                    }
+                    _ = tokio::time::sleep_until(next) => break,
+                    _ = RECHECK.notified() => break,
+                    _ = lock.tick() => {
+                        let _ = state.blocking(&sys, |sys, state| state.lock.look(sys)).await;
+                    }
+                }
             }
         }
     });
+    Worker(agents.into_iter().chain([checks]).collect())
 }
 
-/// Publishes the status into this herdr session's `HostInfo.priority` now and on every change.
+/// Publishes the status into this herdr session's `HostInfo.priority` now and on every change, and
+/// has its herdr server's scope split where this home's are.
 pub fn follow(ctx: &Arc<Ctx>) {
-    let mut rx = STATUS.subscribe();
-    ctx.state.set_priority(rx.borrow_and_update().clone());
+    agents::serve(ctx);
+    let (mut status, mut kept) = (STATUS.subscribe(), agents::subscribe());
+    publish(ctx, &mut status, &mut kept);
     let ctx = ctx.clone();
     tokio::spawn(async move {
         loop {
             tokio::select! {
                 _ = ctx.cancel.cancelled() => return,
-                changed = rx.changed() => if changed.is_err() { return },
+                changed = status.changed() => if changed.is_err() { return },
+                changed = kept.changed() => if changed.is_err() { return },
             }
-            let status = rx.borrow_and_update().clone();
-            ctx.state.set_priority(status);
+            publish(&ctx, &mut status, &mut kept);
         }
     });
+}
+
+fn publish(ctx: &Ctx, status: &mut watch::Receiver<Option<PriorityStatus>>, kept: &mut watch::Receiver<BTreeMap<String, Kept>>) {
+    // Both count as seen, also before the first check.
+    let agents = kept.borrow_and_update().get(&ctx.herdr_session).cloned();
+    let status = status.borrow_and_update().clone();
+    ctx.state.set_priority(status.map(|s| with_agents(s, agents)));
 }
 
 /// `tf-hostd attach`, before it starts any thread: the app's connection runs above the agents where

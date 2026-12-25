@@ -148,7 +148,7 @@ interface Question {
 function qualifying(sim: AgentSim): Question | null {
   const a = sim.agent;
   const n = a.needs;
-  if (a.kind !== "omp" || a.parked || !n || n.kind !== "ask" || !n.answerable || !n.requestId || isReply(n.requestId)) return null;
+  if (a.kind !== "omp" || a.parked || !n || n.kind !== "ask" || !n.answerable || !n.requestId) return null;
   const rec = n.options.filter((o) => o.recommended).slice(0, n.multi ? undefined : 1);
   if (!rec.length) return null;
   const choices = n.step?.choices ?? [];
@@ -164,12 +164,9 @@ function qualifying(sim: AgentSim): Question | null {
 function declinable(sim: AgentSim): Question | null {
   const a = sim.agent;
   const n = a.needs;
-  if (a.kind !== "omp" || a.parked || !n || !n.answerable || !n.requestId || isReply(n.requestId) || n.kind === "planReview" || n.kind === "blocked" || n.kind === "error") return null;
+  if (a.kind !== "omp" || a.parked || !n || !n.answerable || !n.requestId || n.kind === "planReview" || n.kind === "blocked" || n.kind === "error") return null;
   return { requestId: n.requestId, question: n.question, picks: [], labels: [], earlier: false, decline: true };
 }
-
-/** A suggested reply (`reply:<turn>`, §3.42): the agent is not waiting on it, so decide for me neither answers nor declines it. */
-const isReply = (requestId: string) => requestId.startsWith("reply:");
 
 /** `20 min`, `1 h 30 min`, `45 s` (tf-hostd's `wait_text`). */
 function waitText(ms: number): string {
@@ -328,9 +325,26 @@ export class DemoAutoAnswer {
     return !this.awayHolds(now) && this.host.apps();
   }
 
-  /** forge: push's question 12:40 from its pick (the host default), flags' waiting for no app connected; three decisions to review. */
+  /**
+   * forge: push's question 12:40 from its pick (the host default), flags' waiting for no app connected; three decisions to
+   * review; an Away window that ended this morning, with what Before you go foresaw.
+   */
   seed(): void {
     const now = this.host.now();
+    if (this.host.supportsAway()) {
+      this.away = {
+        id: "away-seed",
+        since: now - 11 * 3_600_000,
+        until: now - 3 * 3_600_000,
+        endedAt: now - 3 * 3_600_000,
+        by: "Work laptop",
+        plan: [
+          { kind: "prompt", agentId: "limits", label: "limits · approval “Delete the build cache?”", fixed: true },
+          { kind: "limit", label: "Claude: 5-hour limit around 02:40", fixed: false },
+        ],
+      };
+      this.host.setAway(this.awayInfo() ?? {});
+    }
     const push = this.host.sims.get("push");
     const asked = now - 440_000;
     if (push?.agent.needs) {

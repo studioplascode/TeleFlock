@@ -698,6 +698,8 @@ pub(super) fn announce(
         body,
         request_id: Some(format!("{}{id}", super::PREFIX)),
         actions,
+        // Comments that wait to be sent are news, also where auto-send stopped.
+        waits: None,
     });
 }
 

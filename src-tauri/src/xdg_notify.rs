@@ -4,8 +4,8 @@
 //!
 //! * One connection both sends and receives (some servers, dunst among them, send a notification's
 //!   signals only to the connection that posted it), a match rule on the server's signals and one
-//!   listener thread. Calls (`Notify`, `CloseNotification`) run in order on a worker thread, so
-//!   the engine's tokio tasks never wait on D-Bus.
+//!   listener thread. Calls (`Notify`, `CloseNotification`) wait for the server's answer; the shell
+//!   makes them on its notification thread (`platform.rs`).
 //! * One live notification per agent: the same tag re-posts with the old server id as
 //!   `replaces_id`. A retract closes the notification only while the tag still shows it.
 //! * Body click = the `default` action (the shell brings the window forward). Buttons are
@@ -18,8 +18,7 @@
 
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, Mutex, MutexGuard, Weak, mpsc};
-use std::time::Duration;
+use std::sync::{Arc, Mutex, MutexGuard, Weak};
 
 use zbus::blocking::{Connection, MessageIterator};
 use zbus::zvariant::Value;
@@ -38,8 +37,6 @@ const ACTION_REPLY: &str = "inline-reply";
 const ACTION_PREFIX: &str = "a:";
 const SOUND_NAME: &str = "message-new-instant";
 const REPLY_PLACEHOLDER: &str = "Reply to the agent";
-/// How long quitting waits for the notifications to be closed.
-const CLEAR_WAIT: Duration = Duration::from_secs(2);
 
 fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
     m.lock().unwrap_or_else(|e| e.into_inner())
@@ -304,12 +301,6 @@ impl Tags {
 // Notifier
 // ---------------------------------------------------------------------------------------------
 
-enum Cmd {
-    Show(Box<Presentation>),
-    Retract { tag: String, notification_id: String },
-    Clear(mpsc::Sender<()>),
-}
-
 struct Inner {
     conn: Connection,
     caps: Caps,
@@ -319,7 +310,7 @@ struct Inner {
 }
 
 pub struct Notifier {
-    tx: mpsc::Sender<Cmd>,
+    inner: Arc<Inner>,
 }
 
 impl Notifier {
@@ -354,33 +345,29 @@ impl Notifier {
 
         let inner = Arc::new(Inner { conn, caps, identity, tags: Mutex::default(), sink });
         listen(Arc::downgrade(&inner))?;
-        let (tx, rx) = mpsc::channel();
-        std::thread::Builder::new()
-            .name("xdg-notify".into())
-            .spawn(move || {
-                while let Ok(cmd) = rx.recv() {
-                    run(&inner, cmd);
-                }
-            })
-            .ok()?;
-        Some(Self { tx })
+        Some(Self { inner })
     }
 
     pub fn show(&self, p: &Presentation) {
-        let _ = self.tx.send(Cmd::Show(Box::new(p.clone())));
+        if let Err(e) = post(&self.inner, p) {
+            log::warn!("desktop notification failed: {e}");
+        }
     }
 
     /// Closes the notification of `notification_id` posted under `tag`; no-op when a newer one
     /// replaced it or it is gone.
     pub fn retract(&self, tag: &str, notification_id: &str) {
-        let _ = self.tx.send(Cmd::Retract { tag: tag.to_owned(), notification_id: notification_id.to_owned() });
+        let id = lock(&self.inner.tags).take_if_current(tag, notification_id);
+        if let Some(id) = id {
+            close(&self.inner, id);
+        }
     }
 
     /// Closes every notification of this process (on quit: their buttons need the process).
     pub fn clear_all(&self) {
-        let (ack, done) = mpsc::channel();
-        if self.tx.send(Cmd::Clear(ack)).is_ok() {
-            let _ = done.recv_timeout(CLEAR_WAIT);
+        let ids = lock(&self.inner.tags).drain();
+        for id in ids {
+            close(&self.inner, id);
         }
     }
 }
@@ -391,29 +378,6 @@ where
     R: for<'d> zbus::zvariant::DynamicDeserialize<'d>,
 {
     conn.call_method(Some(DEST), PATH, Some(DEST), method, body)?.body().deserialize()
-}
-
-fn run(inner: &Inner, cmd: Cmd) {
-    match cmd {
-        Cmd::Show(p) => {
-            if let Err(e) = post(inner, &p) {
-                log::warn!("desktop notification failed: {e}");
-            }
-        }
-        Cmd::Retract { tag, notification_id } => {
-            let id = lock(&inner.tags).take_if_current(&tag, &notification_id);
-            if let Some(id) = id {
-                close(inner, id);
-            }
-        }
-        Cmd::Clear(ack) => {
-            let ids = lock(&inner.tags).drain();
-            for id in ids {
-                close(inner, id);
-            }
-            let _ = ack.send(());
-        }
-    }
 }
 
 fn post(inner: &Inner, p: &Presentation) -> zbus::Result<()> {
@@ -492,7 +456,7 @@ mod tests {
     use std::io::{BufRead, BufReader};
     use std::process::{Child, Command, Stdio};
     use std::sync::atomic::{AtomicU32, Ordering};
-    use std::time::Instant;
+    use std::time::{Duration, Instant};
 
     use super::*;
     use crate::present::Button;

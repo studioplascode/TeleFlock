@@ -141,7 +141,6 @@ export const ACTIONS = {
   browserDetach: { label: "Stop letting it use my browser", description: "Detach it: it can't drive your browser any more; its tabs stay until you close them" },
   review: { label: "Review", description: "Diff, then commit, push, pull request and merge" },
   answer: { label: "Answer…", shortcut: "A", description: "Answer its question or approval" },
-  dismissReply: { label: "Dismiss", description: "Back to Review without a reply: nothing is sent, and you can still answer in its session" },
   answerNext: { label: "Answer next", shortcut: "Ctrl J", description: "Everything waiting on you, oldest first" },
   markDone: { label: "Mark done", description: "Move it to Done; its pane closes once idle (see Settings) and the session resumes when needed" },
   markDoneRemove: { label: "Mark done & remove worktree…", description: "Also deletes the checkout folder (asks first)" },
@@ -166,6 +165,8 @@ export const ACTIONS = {
   focusMode: { label: "Focus mode", shortcut: "F", description: "Just the transcript and the composer" },
   rename: { label: "Rename…", slash: "/rename", description: "Give the session a name" },
   renameAgain: { label: "Name it again", description: "Let omp's tiny model rename it from what it's doing now (Undo restores both names)" },
+  addNote: { label: "Add note…", description: "A few words of your own on its card, on every device" },
+  editNote: { label: "Edit note…", description: "Change your note on its card, or remove it" },
 
   // ── reading the transcript (steps to the start of a message, from where it is read) ──
   olderAgentMessage: { label: "Agent's previous message", shortcut: "Alt ↑" },
@@ -202,7 +203,7 @@ export const VIEWS = {
   hosts: { label: "Hosts", shortcut: "Ctrl 5", description: "Connections, health and setup", icon: Server },
   forward: { label: "Forwarding", description: "Let one host's agents and shells use another host: run commands there, call its tools, reach its ports", icon: Cable },
   browser: { label: "Browser", description: "Your own browser, signed in as you: browse, and let an agent use it", icon: Globe },
-  settings: { label: "Settings", shortcut: "Ctrl 6", description: "Notifications, motion, hints and AI naming", icon: Settings2 },
+  settings: { label: "Settings", shortcut: "Ctrl 6", description: "How TeleFlock works on this device and on each host", icon: Settings2 },
   dispatch: { label: "Dispatch", shortcut: "D", description: "Send tasks to a repository like messages", icon: Send },
   automations: { label: "Automations", shortcut: "Ctrl 7", description: "Agents a host starts on a schedule", icon: Clock3 },
   omp: { label: "omp settings", shortcut: "Ctrl 8", description: "omp's models, roles, tools and every other setting, per host", icon: SlidersHorizontal },

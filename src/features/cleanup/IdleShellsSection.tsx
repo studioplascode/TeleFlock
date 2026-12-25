@@ -2,10 +2,11 @@ import { Terminal, X } from "lucide-react";
 import { useEffect, useRef, useState } from "react";
 import { useCore, useHosts } from "@/core";
 import type { IdleShell } from "@/core/gen";
-import { Button, Spinner, Switch, Tile, cn, useNow } from "@/design";
+import { Button, Spinner, Tile, cn, useNow } from "@/design";
+import { openSetting } from "@/features/settings/links";
 import { tildify } from "@/features/workspace/shared/paths";
 import { closedText, idleText, ruleText, spanText } from "./idleShells";
-import { ThresholdSelect, closeIdleShells, useIdleShellsSave } from "./idleShellControls";
+import { closeIdleShells } from "./idleShellControls";
 import { useIdleShellsPrefs } from "./idleShellsStore";
 
 /** One idle shell: where it is, how long it has been idle, what ran in it last, and its own Close. */
@@ -64,8 +65,8 @@ function bringIntoView(el: HTMLElement | null): void {
 }
 
 /**
- * Cleanup page: one host's idle shells (`HostInfo.idleShells`), whether tf-hostd closes them by itself and
- * after how long, each with its own Close, and Close all. Nothing for a host before 0.9.0 (no `idleShells`).
+ * Cleanup page: one host's idle shells (`HostInfo.idleShells`), whether tf-hostd closes them by itself (changed in
+ * Settings), each with its own Close, and Close all. Nothing for a host before 0.9.0 (no `idleShells`).
  */
 export function IdleShellsSection({ hostId }: { hostId: string }) {
   const idle = useCore((s) => s.hosts[hostId]?.state.info.idleShells);
@@ -75,7 +76,6 @@ export function IdleShellsSection({ hostId }: { hostId: string }) {
   const focus = useIdleShellsPrefs((s) => s.focus === hostId);
   const setFocus = useIdleShellsPrefs((s) => s.setFocus);
   const now = useNow(60_000);
-  const { saving, save } = useIdleShellsSave(hostId);
   // `host\npane` of the shells being closed (the page can switch hosts meanwhile)
   const [closing, setClosing] = useState<ReadonlySet<string>>(new Set());
   const ref = useRef<HTMLElement>(null);
@@ -112,19 +112,12 @@ export function IdleShellsSection({ hostId }: { hostId: string }) {
       </div>
       <Tile className="flex flex-col gap-3 p-4 max-md:p-3.5">
         <p className="text-xs text-mute">
-          {ruleText(idle.minutes)}. {idle.auto ? "TeleFlock closes them by itself." : "TeleFlock leaves them open until you close them."}
+          {ruleText(idle.minutes)}. {idle.auto ? "TeleFlock closes them by itself." : "TeleFlock leaves them open until you close them."}{" "}
+          <button type="button" onClick={() => openSetting("idleShells", hostId)} className="relative rounded-xs font-bold text-accent-hi touch-hit-tight focus-ring hover:underline">
+            Change this
+          </button>
         </p>
         {idle.notice && <p className="rounded-md bg-warn/8 px-3 py-2 text-xs font-semibold text-warn shadow-[inset_0_0_0_1px_color-mix(in_srgb,var(--color-warn)_35%,transparent)]">{idle.notice}</p>}
-        <div className="flex flex-wrap items-center gap-x-6 gap-y-2">
-          <label className="flex items-center gap-2.5 text-sm font-semibold text-ink">
-            <Switch checked={idle.auto} disabled={!online || saving} onCheckedChange={(auto) => save({ auto })} />
-            Close idle shells automatically
-          </label>
-          <span className="flex items-center gap-2 text-xs text-mute">
-            Idle after
-            <ThresholdSelect minutes={idle.minutes} disabled={!online || saving} onChange={(minutes) => save({ minutes })} className="h-8 min-w-24 text-xs" />
-          </span>
-        </div>
         {n > 0 ? (
           <ul className="flex flex-col divide-y divide-line rounded-md well">
             {shells.map((s) => (

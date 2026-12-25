@@ -157,7 +157,7 @@ export function DisplayMath({ tex }: { tex: string }) {
     );
   return (
     <span className="group/code relative my-2.5 block max-md:my-2">
-      <span className="block min-h-[2.4em] overflow-x-auto overflow-y-hidden py-1 text-center">{body}</span>
+      <span className="block min-h-[2.4em] scroll-fade-x overflow-x-auto overflow-y-hidden overscroll-x-contain py-1 text-center">{body}</span>
       <button type="button" onClick={copy} data-find-skip className={cn(HEADER_BUTTON, "absolute top-0 right-0")} aria-label="Copy formula source">
         {copied ? <Check className="size-3 text-done" /> : <Copy className="size-3" />}
         {copied ? "Copied" : "Copy"}

@@ -7,6 +7,7 @@ import {
   keptOf,
   learnCorrections,
   learnPair,
+  mergeShared,
   parseWords,
   rambleWordsOf,
   replacerOf,
@@ -15,6 +16,7 @@ import {
   serializeWords,
   setLearning,
   setWordsIo,
+  sharedKey,
   vocabularyWordsOf,
   weakenPair,
   type WordEntry,
@@ -275,6 +277,21 @@ describe("on this device", () => {
     expect(parseWords(stored.get("tf.dictation.words") ?? null).entries.map((e) => (e as WordEntry).written)).toEqual(["Real"]);
     demo = false;
     expect(wordsNow().entries.map((e) => (e as WordEntry).written)).toEqual(["Real"]);
+  });
+
+  test("the words of another device join these: what each was used for here stays, and a full list keeps its own", () => {
+    use();
+    stored.set("tf.dictation.words", serializeWords({ learn: true, entries: [word("Rambler", "Rambla", { learned: 1, used: 7, at: 5 }), word("Komet", undefined, { manual: true })] }));
+    const gone = sharedKey(word("Komet", undefined));
+    mergeShared([{ kind: "word", written: "Rambler", heard: "Rambla", learned: 2, reverted: 0 }, { kind: "word", written: "NX809J", learned: 0, reverted: 0, manual: true }, { kind: "word", written: "one two three four five six" }, "nonsense"], [gone]);
+    expect(wordsNow().entries).toHaveLength(2);
+    expect(wordsNow().entries).toMatchObject([{ written: "NX809J", manual: true, used: 0 }, word("Rambler", "Rambla", { learned: 2, used: 7, at: 5 })]);
+
+    use();
+    stored.set("tf.dictation.words", serializeWords({ learn: true, entries: Array.from({ length: WORDS_MAX }, (_, i) => word(`Term${i}`, `term ${i}`, { learned: 1 })) }));
+    const before = wordsNow().entries;
+    mergeShared([{ kind: "word", written: "NX809J", learned: 0, reverted: 0, manual: true }], []);
+    expect(wordsNow().entries).toEqual(before);
   });
 
   test("with learning off nothing is learned, and the words keep working", () => {

@@ -8,7 +8,8 @@ Embeds `tf_client::Engine` (AppCore) and wires it to the webview and the OS.
 |---|---|---|
 | `invoke("core_call", …)` | `{ hostId: string \| null, method: string, params?: unknown }` | method result; rejects with a tf-proto `ApiError`. `app.update*` are answered by the shell (below), everything else by the engine |
 | `invoke("core_term_input", …)` | `{ hostId, termId, data: string }` | `void` (fast path, never waits for the host) |
-| `invoke("core_events", …)` | `{ channel: Channel<AppEvent[]> }` | `void`. Replays current state first (Profiles, Settings, Tunnels, HostStatus + HostSnapshot per host), then streams live events, in order, in batches (a live event with whatever queued behind it; one webview eval per batch). Call once per page load; a reload drops older subscriptions. |
+| `invoke("core_events", …)` | `{ channel: Channel<AppEvent[]>, overdue: Channel<number> }` | `void`. Replays current state first (Profiles, Settings, Tunnels, HostStatus + HostSnapshot per host), then streams live events, in order, in batches (a live event with whatever queued behind it; one webview eval per batch). At most 2 batches are on their way until the page says it took them (`core_events_taken`). `overdue`: nothing was taken for 10 s; how many batches went out. A page that lacks one calls `core_events` again with new channels, which replaces the subscription; else call once per page load. |
+| `invoke("core_events_taken", …)` | `{ channel: number, taken: number }` | `void`: how many batches of the subscription with channel id `channel` the page has taken so far |
 | `invoke("doc_stage", …)` | `{ html: string }` | `string`: the URL to frame the document from (`tfdoc://localhost/<token>`; Windows, Android `http://tfdoc.localhost/<token>`). Rejects (message string) for a document over 96 MiB. See "Presented documents" |
 | `invoke("doc_release", …)` | `{ url: string }` | `void`; an unknown URL is no error |
 | `invoke("doc_open", …)` | `{ name: string, base64: string }` | `void` once the file is written and handed to the OS; rejects with a message string (Android: `"unsupported"`) |
@@ -197,7 +198,7 @@ install; `unsupportedReason` says why and Settings shows it.
   `needsPermission` the shell retries when the app comes back to the front (`MainActivity.onResume`); a dismissed system prompt
   falls back to `available`.
 - UI: `src/features/updates/updates.tsx` (`useAutoUpdate`, mounted in `App`: progress toast,
-  macOS availability toast) and Settings → Updates (`src/features/settings/Updates.tsx`; "checked
+  macOS availability toast) and Settings → Updates and help (`src/features/settings/Updates.tsx`; "checked
   …" includes automatic checks).
 
 Release assets, keys and publishing: `docs/build.md` §11.
@@ -276,8 +277,8 @@ drops its own buttons there.
 
 ### What's new after an update (frontend: `src/features/updates/{releaseNotes.ts,WhatsNew.tsx}`)
 
-The shell does not take part. On every platform (desktop, Android, browser, devserver, demo) the
-webview compares its own version (`__APP_VERSION__`) with the last one this device showed
+The shell does not take part. On every platform (desktop, browser, devserver, demo; not on phones, where
+nothing of the app's own opens by itself) the webview compares its own version (`__APP_VERSION__`) with the last one this device showed
 (`localStorage` `tf.whatsNew`: `{ seen, failedStarts }`) and, when newer, reads the release notes
 itself from `GET https://api.github.com/repos/studioplascode/TeleFlock/releases?per_page=30`
 (the endpoint `release.rs` uses; hence `https://api.github.com` in `connect-src` of both CSPs in
@@ -322,8 +323,8 @@ while its tag still shows it; the whole set is cleared on quit (their buttons ne
   through the single-instance plugin: no new crate, no libdbus, no package dependency; the
   server is part of every desktop (GNOME Shell, KDE, xfce4-notifyd, dunst, mako). One session-bus
   connection both sends and receives (dunst sends a notification's signals only to the connection
-  that posted it), one listener thread for the signals, one worker thread for the calls, so tokio
-  never waits on D-Bus. The probe (`GetServerInformation`) runs on a thread of its own at startup:
+  that posted it), one listener thread for the signals; the shell makes the calls on its
+  notification thread (`platform.rs`). The probe (`GetServerInformation`) has its own at startup:
   until a server answers, `supports_notifications()` is false (inbox and tray only; the Settings
   test says unsupported). One live notification per agent: the same tag posts again with the old
   server id as `replaces_id`. `GetCapabilities` decides the shape: buttons (`a:<id>` actions) only

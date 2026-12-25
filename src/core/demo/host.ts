@@ -78,6 +78,7 @@ import { DemoCleanup } from "./cleanup";
 import { DemoIdleShells } from "./idleShells";
 import { CHATS, chatLabel, chatSeed, chatTargetRefused, DemoChats } from "./chats";
 import { DemoNotify } from "./notify";
+import { DemoClientSettings, savedClientSettings } from "./clientSettings";
 import { demoFirstPrompt, demoLaunchCommand } from "./dispatchAuto";
 import {
   AGENTS,
@@ -120,6 +121,7 @@ import { DemoParking } from "./parking";
 import { DemoResume } from "./resume";
 import { DemoRefusal } from "./refusal";
 import { DemoReplies } from "./replies";
+import { seedNotes, setNote } from "./notes";
 import { DemoAgentTools } from "./agentTools";
 import { DemoBrowserAgents } from "./browserAgents";
 import { DemoAgentChat } from "./agentChat";
@@ -142,7 +144,7 @@ import { demoInsight } from "./insight";
 import { demoDigest, demoSubagentDigest } from "./digest";
 import { demoVocabulary } from "./vocabulary";
 import { type DemoPr, demoPrView, greenTurn, rebaseTarget, rebaseTurn } from "./fixes";
-import { DEMO_VERSION } from "./version";
+import { DEMO_VERSION, STUDIO_VERSION } from "./version";
 
 export type HostVariant = "forge" | "studio";
 
@@ -431,7 +433,7 @@ export class DemoHost implements SimHost {
   });
   /** TeleFlock's agent tools (`./agentTools`): the host's policy per group; studio-pc plays a tf-hostd before 0.9.8. */
   private readonly agentTools = new DemoAgentTools(() => this.variant === "forge");
-  /** Suggested replies and follow-ups (`./replies`): `retries` in Needs you, `purge` in Review; studio-pc plays a tf-hostd before 0.10.0. */
+  /** Suggested replies and follow-ups (`./replies`): `retries` and `purge`; studio-pc plays a tf-hostd before 0.10.0. */
   private readonly replies = new DemoReplies({
     supported: () => this.variant === "forge",
     now: () => this.now(),
@@ -504,6 +506,8 @@ export class DemoHost implements SimHost {
   private prFeedback?: DemoPrFeedback;
   /** The collision radar (`radar.*`, `HostInfo.radar`, `./radar`); studio-pc plays a tf-hostd before 0.10.0. */
   private radar?: DemoRadar;
+  /** The app settings kept for the user's devices (`host.clientSettings*`, `./clientSettings`); studio-pc plays a tf-hostd before 0.10.2. */
+  private readonly clientSettings?: DemoClientSettings;
   /** `upload.*` (files for prompts, terminal pastes): offsets only, nothing stored. */
   private uploads?: DemoUploads;
   /** Background jobs and daemon services (`jobs.*`, `services.*`, `./jobs`). */
@@ -650,6 +654,17 @@ export class DemoHost implements SimHost {
       this.rev += 1;
       this.env.emit({ type: "hostPatch", hostId: this.id, rev: this.rev, ops: [{ op: "info", info: { ...this.info, setup: this.setup } }] });
     });
+    if (variant === "forge")
+      this.clientSettings = new DemoClientSettings(
+        () => this.now(),
+        (clientSettings) => {
+          this.info = { ...this.info, clientSettings };
+          if (!this.online) return;
+          this.rev += 1;
+          this.env.emit({ type: "hostPatch", hostId: this.id, rev: this.rev, ops: [{ op: "info", info: { ...this.info, setup: this.setup } }] });
+        },
+        savedClientSettings(this.now()),
+      );
     this.herdr = new DemoHerdr(variant, env.clock, () => [...this.sims.values()].filter((s) => s.omp).length, (herdrHealth) => {
       this.info = { ...this.info, herdrHealth };
       // herdr runs again: ended cards get their tickets (hostd's ledger worker)
@@ -665,7 +680,7 @@ export class DemoHost implements SimHost {
       os: "linux",
       arch: "x86_64",
       home: HOME,
-      hostdVersion: DEMO_VERSION,
+      hostdVersion: variant === "forge" ? DEMO_VERSION : STUDIO_VERSION,
       // forge's installed herdr is newer than the server it runs (`herdrHealth.update`)
       herdr: { version: variant === "forge" ? "0.9.6" : "0.9.0", path: "/usr/local/bin/herdr", ok: true },
       omp: { version: "18.12.3", path: `${HOME}/.local/bin/omp`, ok: true },
@@ -678,11 +693,14 @@ export class DemoHost implements SimHost {
       autoAnswer: this.decide.hostDefault(),
       ...(variant === "forge" ? { away: this.decide.awayInfo() } : {}),
       ...(this.chats ? { chats: CHATS } : {}),
-      // forge's tf-hostd (root, systemd) runs itself, sshd and tailscaled above the agents (§3.36);
-      // studio-pc plays a tf-hostd before 0.9.5, which does not report it.
-      ...(variant === "forge" ? { priority: { raised: ["TeleFlock", "SSH server", "Tailscale"], checkedAt: now - 2 * 60_000 } } : {}),
+      // forge's tf-hostd (root, systemd) runs itself, sshd, tailscaled, herdr and omp above what the
+      // agents run (§3.35); studio-pc plays a tf-hostd before 0.9.5, which does not report it.
+      ...(variant === "forge" ? { priority: { raised: ["TeleFlock", "SSH server", "Tailscale", "herdr", "omp"], checkedAt: now - 2 * 60_000 } } : {}),
       // forge plays a current tf-hostd: it runs a fan-out's best of (hosts ≥ 0.10.0).
       ...(variant === "forge" ? { bestOf: true } : {}),
+      // … and keeps notes on agents (hosts ≥ 0.10.2, `./notes`).
+      ...(variant === "forge" ? { agentNotes: true } : {}),
+      ...(this.clientSettings ? { clientSettings: this.clientSettings.info() } : {}),
       ...(variant === "forge" ? { prFeedback: this.prFeedbackSim().info() } : {}),
     };
     // forge has room (its Cleanup page still shows what its idle worktrees' build output holds); `?demo&disk=low` runs it
@@ -783,6 +801,7 @@ export class DemoHost implements SimHost {
       // before parking, which parks the done chat
       if (this.chats) this.seedChats(this.chats);
       this.parking.seed();
+      seedNotes((id) => this.sims.get(id)?.agent, now);
       this.prFeedbackSim().seed();
       this.resumes.seed();
       this.refusals.seed();
@@ -1082,7 +1101,7 @@ export class DemoHost implements SimHost {
       attempt: extra.attempt ?? 0,
       latencyMs: phase === "online" ? 38 + this.rng.int(0, 30) : undefined,
       lastOnlineAt: phase === "online" ? undefined : prevOnline ? now : this.status.lastOnlineAt,
-      hostdVersion: DEMO_VERSION,
+      hostdVersion: this.info.hostdVersion,
       ...extra,
     };
     this.env.emit({ type: "hostStatus", hostId: this.id, status: this.status });
@@ -1390,9 +1409,9 @@ export class DemoHost implements SimHost {
     if (needs.length) this.noNeedsSince = now;
     if (running.length < 2) {
       // an agent whose pull request is merged is finished: it keeps showing "Delete worktree"; a chat is the user's own conversation;
-      // a question in its last message (suggested replies) waits for the user, so nobody else messages it, nor right after a Dismiss
+      // one whose last message offers replies keeps them for the user: nobody else messages it
       const idle = sims
-        .filter((s) => (s.agent.state === "done" || s.agent.state === "idle") && !s.agent.chat && !s.agent.replies && !this.replies.holds(s) && s.caps.prompt && s.agent.turns > 0 && now - s.agent.stateSince > 20_000 && this.prs.get(s.agent.workspaceId)?.state !== "MERGED" && !this.resumes.holds(s))
+        .filter((s) => (s.agent.state === "done" || s.agent.state === "idle") && !s.agent.chat && !s.agent.replies && s.caps.prompt && s.agent.turns > 0 && now - s.agent.stateSince > 20_000 && this.prs.get(s.agent.workspaceId)?.state !== "MERGED" && !this.resumes.holds(s))
         .sort((a, b) => Number(a.agent.archived) - Number(b.agent.archived) || a.agent.stateSince - b.agent.stateSince)[0];
       if (idle) idle.startTurn(DIRECTOR_PROMPTS[this.promptIdx++ % DIRECTOR_PROMPTS.length] as string, { author: OTHER_DEVICE });
     }
@@ -1503,6 +1522,14 @@ export class DemoHost implements SimHost {
       return this.prFeedbackSim().call(method, p);
     }
     if (method === "agent.answer" && String(p.requestId).startsWith("prfb:")) return this.prFeedbackSim().answer(p);
+    // and too: a parked agent takes a note like any other
+    if (method === "agent.setNote") {
+      if (this.variant !== "forge") throw apiError("unknown_method", `unknown method \`${method}\``);
+      const { agent } = this.sim(p.agentId);
+      setNote(agent, this.str(p, "text"), this.now(), this.env.device?.() || "this device");
+      this.agentChanged(agent.id);
+      return {};
+    }
     const parked = this.parking.call(method, p);
     if (parked !== undefined) return parked;
     const resumed = this.resumes.call(method, p);
@@ -1556,6 +1583,10 @@ export class DemoHost implements SimHost {
     }
     if (method === "session.agentChat") return this.agentChat.page(this.ompSim(p.agentId), p);
     if (method === "host.agentMesh") return this.agentChat.meshPage();
+    if (method.startsWith("host.clientSettings")) {
+      if (!this.clientSettings) throw apiError("unknown_method", `unknown method \`${method}\``);
+      return this.clientSettings.call(method, p);
+    }
     if (method === "session.digest") {
       // studio-pc plays a tf-hostd before 0.9.1: Name it again names its agents from their latest task
       if (this.variant !== "forge") throw apiError("unknown_method", `unknown method \`${method}\``);
@@ -1722,7 +1753,15 @@ export class DemoHost implements SimHost {
       case "agent.goal":
         return this.goal(p);
       case "agent.compact":
-        this.ompSim(p.agentId).compact(typeof p.instructions === "string" ? p.instructions : undefined);
+      case "agent.handoff": {
+        // tf-hostd ≥ 0.10.2 answers once omp is at it, an older one once omp is done.
+        const shown = this.variant === "forge";
+        const over = this.ompSim(p.agentId).compact(typeof p.instructions === "string" ? p.instructions : undefined, method === "agent.handoff", shown);
+        return shown ? { running: true } : over;
+      }
+      case "agent.compactCancel":
+        if (this.variant !== "forge") throw apiError("unknown_method", `unknown method \`${method}\``);
+        if (!this.ompSim(p.agentId).cancelCompaction()) throw apiError("not_found", "omp is not compacting this session any more");
         return {};
       case "agent.rename": {
         const sim = this.ompSim(p.agentId);
@@ -1743,12 +1782,6 @@ export class DemoHost implements SimHost {
         if (sim.busy) throw apiError("busy", "The agent is working", { hint: "Stop it first", retryable: true });
         sim.newSession();
         sim.note("mode", "New session");
-        return {};
-      }
-      case "agent.handoff": {
-        const sim = this.ompSim(p.agentId);
-        sim.compact(typeof p.instructions === "string" ? p.instructions : "Handoff summary");
-        sim.note("mode", "Handed off to a fresh session with the summary");
         return {};
       }
       case "agent.export":
@@ -2050,7 +2083,7 @@ export class DemoHost implements SimHost {
       .filter((i): i is { mime: string; data: string } => typeof i?.mime === "string" && typeof i?.data === "string")
       .slice(0, 8)
       .map((i) => ({ mime: i.mime, data: i.data }));
-    if (sim.agent.state === "working") {
+    if (sim.busy && sim.agent.state !== "blocked") {
       if (delivery === "followUp") sim.followUp(text, images);
       else sim.steer(text, undefined, images);
     } else if (onto && this.askFix(sim)) sim.startTurn(text, { steps: rebaseTurn(onto), images });
@@ -2112,7 +2145,7 @@ export class DemoHost implements SimHost {
           ["Can a card be in two lanes?", "No. A card's lane is derived from its agent state, so dropping it only requests a state change."],
           ["Which animation library is used for the flight?", "None: a WAAPI `animate()` on the card's FLIP delta, 220 ms, skipped under reduced motion."],
           ["Does keyboard move announce to screen readers?", "Yes, through the `aria-live` region in `BoardView.tsx`: \"Moved <title> to <lane>\"."],
-          ["Where is the lane order stored?", "`localStorage` key `tf.board.lanes.<host>`, one entry per host."],
+          ["Where is the lane order stored?", '`localStorage` key `tf.board.lanes.<host>`, one entry per host:\n\n```json\n{ "version": 2, "lanes": { "running": ["forge::kanban", "forge::pool"], "review": ["forge::reconnect"] } }\n```'],
         ];
         asked.forEach(([question, answer], i) => {
           const t = this.now() - (5 + i) * 3_600_000;
@@ -2235,7 +2268,7 @@ export class DemoHost implements SimHost {
         if (arg && sim.precise) sim.startTurn(arg);
         break;
       case "compact":
-        sim.compact(arg || undefined);
+        void sim.compact(arg || undefined, false, this.variant === "forge");
         break;
       case "rename":
         sim.agent.title = arg;

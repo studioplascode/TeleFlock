@@ -1,8 +1,8 @@
 import { ArrowLeft, ArrowRight, AppWindow, Globe, Hand, Lock, LockKeyhole, LockKeyholeOpen, Maximize2, Minimize2, MoreHorizontal, PanelRightOpen, Plus, RotateCcw, RotateCw, Settings2, Square, Undo2, X, ZoomIn, ZoomOut } from "lucide-react";
 import { type FormEvent, useEffect, useRef, useState } from "react";
-import { navigate } from "@/core";
 import type { BrowserAttachment } from "@/core/gen";
 import { Button, cn, DropdownMenu, DropdownMenuContent, DropdownMenuItem, DropdownMenuLabel, DropdownMenuSeparator, DropdownMenuTrigger, IconButton, Tooltip } from "@/design";
+import { openSetting } from "@/features/settings/links";
 import { handBack, lendTab, lockTab, startBrowser, stopBrowser, takeOver } from "./actions";
 import { browserController, useBrowserUi } from "./controller";
 import { ExtensionsMenu, PinnedExtensions } from "./Extensions";
@@ -113,7 +113,7 @@ export function Toolbar({ tab, owner, drives, headed, compact, attachments, shar
               Open in its own window
             </DropdownMenuItem>
           )}
-          <DropdownMenuItem icon={<Settings2 />} onSelect={() => navigate({ name: "settings" })}>
+          <DropdownMenuItem icon={<Settings2 />} onSelect={() => openSetting("teleflockBrowser")}>
             Browser settings
           </DropdownMenuItem>
           <DropdownMenuItem icon={<Square />} danger onSelect={() => void stopBrowser()}>

@@ -29,7 +29,7 @@ export function pickRangeTo(s: Picks, key: string, order: readonly string[], add
 /** What a bulk action needs to know of a selected agent (`Agent` fits). */
 export type BulkAgent = F5Facts & { key: string };
 
-export type BulkId = "markDone" | "reopen" | "resume" | "stop" | "mute" | "unmute";
+export type BulkId = "markDone" | "reopen" | "resume" | "stop" | "note" | "mute" | "unmute";
 
 export interface BulkAction {
   id: BulkId;
@@ -42,10 +42,10 @@ export interface BulkAction {
 /**
  * The bulk actions over a multi-selection, the same on the board's SelectionBar and the sidebar's right-click menu, each
  * only while some selected agent takes it: Mark done the agents in Review, Reopen those in Done, Resume those whose failed
- * or stopped turn omp can resume (`f5Offer`), Stop the running ones' turns; Mute takes them all (Unmute once all are
- * muted). No bulk action ends an agent that runs or waits on the user.
+ * or stopped turn omp can resume (`f5Offer`), Stop the running ones' turns; one note for those in `notable` (their hosts
+ * keep notes); Mute takes them all (Unmute once all are muted). No bulk action ends an agent that runs or waits on the user.
  */
-export function bulkActions(agents: readonly BulkAgent[], muted: readonly string[], now: number): BulkAction[] {
+export function bulkActions(agents: readonly BulkAgent[], muted: readonly string[], now: number, notable: readonly string[]): BulkAction[] {
   const out: BulkAction[] = [];
   const add = (id: BulkId, keys: string[], label: (n: number) => string) => {
     if (keys.length > 0) out.push({ id, label: label(keys.length), keys });
@@ -55,6 +55,7 @@ export function bulkActions(agents: readonly BulkAgent[], muted: readonly string
   add("reopen", where((a) => a.column === "done"), (n) => `Reopen ${n}`);
   add("resume", where((a) => f5Offer(a, now) === "resume"), (n) => `Resume ${n}`);
   add("stop", where((a) => a.column === "running"), (n) => `Stop ${n}`);
+  add("note", where((a) => notable.includes(a.key)), (n) => `Note for ${n}`);
   const all = agents.map((a) => a.key);
   const allMuted = all.length > 0 && all.every((k) => muted.includes(k));
   add(allMuted ? "unmute" : "mute", all, (n) => `${allMuted ? "Unmute" : "Mute"} ${n}`);

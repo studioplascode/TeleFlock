@@ -16,9 +16,6 @@ use crate::bridge::{BridgeCaps, BridgeSession, PlanReviewInfo};
 use crate::omp::{BoardMeta, LinkStatus, OmpView};
 use crate::util::{clip, new_id};
 
-/// Quiet notification threshold (no events while working).
-pub const QUIET_MS: Millis = 120_000;
-
 pub fn herdr_state(s: AgentStatus) -> HerdrState {
     match s {
         AgentStatus::Working => HerdrState::Working,
@@ -123,10 +120,16 @@ pub fn build_agent(i: &AgentInputs<'_>) -> Agent {
     let state = herdr_state(a.agent_status);
     let provider = provider_wait(state, i.omp, i.bridge);
     let needs = needs_for(i, state, provider);
+    let compaction = compaction(i);
+    // omp at work with no turn herdr could show. Done stays Done: omp compacts a session that rests
+    // by itself, which is nothing to bring a card back for.
+    let compacting = compaction.is_some() && !i.archived;
     let col_state = match provider {
         _ if i.blocked_grace => HerdrState::Working,
         Some(ProviderWait::Retrying) => HerdrState::Working,
+        Some(ProviderWait::Failed) if compacting => HerdrState::Working,
         Some(ProviderWait::Failed) => HerdrState::Idle,
+        None if compacting && state != HerdrState::Blocked => HerdrState::Working,
         None => state,
     };
     let col = column(col_state, needs.is_some(), i.archived);
@@ -144,17 +147,29 @@ pub fn build_agent(i: &AgentInputs<'_>) -> Agent {
         .or_else(|| a.terminal_title_stripped.as_deref().map(strip_spinner).filter(|t| !t.is_empty()))
         .unwrap_or_else(|| name.clone());
 
-    let omp = is_omp(a).then(|| omp_info(i, meta));
     let mut live = match i.omp {
         Some(v) => v.live.clone(),
-        None => Liveness { last_event_at: None, streaming: false, thinking: false, tool: None, tps: None, tps_split: None, line: None },
+        None => Liveness { last_event_at: None, streaming: false, thinking: false, thinking_since: None, tool: None, tps: None, tps_split: None, line: None },
     };
+    // The bridge knows when the request in flight was sent, its last attempt: the model thinks since
+    // then, or since the end of what the reply showed last.
+    if live.thinking && let (Some(v), Some(r)) = (i.omp, ctl.and_then(|c| c.request.as_ref())) {
+        let sent = attempt_started_at(r);
+        live.thinking_since = if v.awaiting_reply { Some(sent) } else { live.thinking_since.map(|t| t.max(sent)) };
+    }
+    let omp = is_omp(a).then(|| omp_info(i, meta, compaction));
     if live.last_event_at.is_none() || i.omp.is_none() {
         live.last_event_at = max_opt(live.last_event_at, i.pane_activity);
     }
     // omp tells its listeners nothing of a reply without anything to show yet (hidden thinking): what
     // the provider sends meanwhile keeps the agent from reading as quiet.
     live.last_event_at = max_opt(live.last_event_at, ctl.and_then(|c| c.request.as_ref()).and_then(|r| r.last_frame_at));
+    // Nothing else runs while omp compacts, and nothing comes of it until it is done: no silence to
+    // wonder about. Beside a background one (a handoff) the agent's turn goes on.
+    if let Some(c) = omp.as_ref().and_then(|o| o.compaction.as_ref()).filter(|c| !c.background || !i.omp.is_some_and(|v| v.turn_active)) {
+        let line = if c.mode.as_deref() == Some("handoff") { "Handing off…" } else { "Compacting…" };
+        live = Liveness { last_event_at: None, streaming: false, thinking: false, thinking_since: None, tool: None, line: Some(line.into()), ..live };
+    }
     let diff = meta.and_then(|m| m.diff.clone());
     Agent {
         id: agent_id(a),
@@ -188,6 +203,8 @@ pub fn build_agent(i: &AgentInputs<'_>) -> Agent {
         // Filled by the state store from what the agent's turns left (`crate::replies`).
         replies: None,
         follow_ups: None,
+        // Put on by the state store's rebuild (`super::agent_notes`).
+        note: None,
     }
 }
 
@@ -196,6 +213,25 @@ fn agent_browser(i: &AgentInputs<'_>) -> Option<tf_proto::AgentBrowser> {
     let request = i.bridge.and_then(|b| b.browser_request.as_ref()).map(|r| tf_proto::BrowserAsk { id: r.id.clone(), reason: r.reason.clone(), at: r.at });
     let attached = i.browser_lent.cloned();
     (request.is_some() || attached.is_some()).then_some(tf_proto::AgentBrowser { request, attached })
+}
+
+/// When the request's current attempt went out: its first one, or the retry after the last refusal.
+fn attempt_started_at(r: &tf_proto::RequestTrace) -> Millis {
+    r.retries.last().map_or(r.started_at, |last| last.at + last.delay_ms)
+}
+
+/// omp compacting the session now (§3.5 "Compacting"), as the session's bridge says (≥ 2.12.0). An
+/// older one doesn't: there it is the compaction tf-hostd asked it for
+/// ([`crate::bridge::BridgeHandle::compact`]), else what the session's own events tell, which leave
+/// out one begun in the terminal.
+fn compaction(i: &AgentInputs<'_>) -> Option<tf_proto::CompactionRun> {
+    let told = i.bridge.and_then(|b| b.state.compaction.clone());
+    let exact = i.bridge.is_some_and(|b| b.caps.compaction);
+    let run = if exact { told } else { told.or_else(|| i.omp.and_then(|v| v.compaction.clone())) }?;
+    // Without that bridge only omp's abort stops one, and the agent's turn with it. One somebody
+    // asked for stopped the turn itself when it began.
+    let abort = !run.auto && !run.background && link_of(i).state == tf_proto::model::LinkState::Live;
+    Some(tf_proto::CompactionRun { cancel: exact || abort, ..run })
 }
 
 fn max_opt(a: Option<Millis>, b: Option<Millis>) -> Option<Millis> {
@@ -274,7 +310,7 @@ pub fn link_of(i: &AgentInputs<'_>) -> LinkStatus {
     }
 }
 
-fn omp_info(i: &AgentInputs<'_>, meta: Option<&BoardMeta>) -> OmpInfo {
+fn omp_info(i: &AgentInputs<'_>, meta: Option<&BoardMeta>, compaction: Option<tf_proto::CompactionRun>) -> OmpInfo {
     let ctl = i.bridge.map(|b| &b.state);
     let link = link_of(i);
     // The session meta carries the bridge's queue merged with the prompts we queued.
@@ -284,6 +320,8 @@ fn omp_info(i: &AgentInputs<'_>, meta: Option<&BoardMeta>) -> OmpInfo {
         (None, Some(m)) => m.queue.clone(),
         (None, None) => tf_proto::model::QueueInfo { steering: vec![], follow_up: vec![], after_reload: None },
     };
+    // omp at a compaction is as busy as in a turn: nobody may restart it meanwhile.
+    let turn_started_at = i.turn_started_at.or(compaction.as_ref().map(|c| c.since));
     OmpInfo {
         session_id: i.omp_session_id.clone().or_else(|| meta.and_then(|m| m.session_id.clone())),
         session_file: i
@@ -319,11 +357,12 @@ fn omp_info(i: &AgentInputs<'_>, meta: Option<&BoardMeta>) -> OmpInfo {
         // omp's F5 (§3.22): a turn to run again, and a request in flight it can restart. A bridge that
         // reports the request in flight says when there is none.
         retryable: i.omp.map(|v| v.retryable),
-        request_restart: i.bridge.is_some_and(|b| b.caps.restart_request && (!b.caps.request_trace || b.state.request.is_some())).then_some(true),
+        request_restart: i.bridge.is_some_and(|b| b.caps.restart_request && if b.caps.request_trace { b.state.request.is_some() } else { compaction.is_none() }).then_some(true),
         request: ctl.and_then(|c| c.request.clone()),
+        compaction,
         undo: i.omp.and_then(|v| v.undo.clone()).filter(|_| i.bridge.is_some_and(|b| b.caps.undo_message) && queue.steering.is_empty() && queue.follow_up.is_empty()),
         queue,
-        turn_started_at: i.turn_started_at,
+        turn_started_at,
         last_turn_ended_at: i.last_turn_ended_at,
         // Filled by the state store from omp's recap journal (`crate::recaps`).
         recap: None,
@@ -769,8 +808,7 @@ pub fn workspace_cwd(w: &WorkspaceInfo, ws_tabs: &[&TabInfo], panes: &[PaneInfo]
 // ───────────────────────────── notifications ─────────────────────────────
 
 pub fn needs_notification(agent: &Agent, at: Millis) -> Option<Notification> {
-    // A suggested reply (§3.42) waits in Needs you quietly: its turn finished, and said so.
-    let n = agent.needs.as_ref().filter(|n| !n.request_id.as_deref().is_some_and(tf_proto::is_reply_request))?;
+    let n = agent.needs.as_ref()?;
     // Notifications are plain text: omp's `inline code` marks (the cfg approval's setting path) go.
     let mut body = if n.question.is_empty() { n.title.clone() } else { clip(&n.question.replace('`', ""), 200) };
     if let Some(note) = crate::autoanswer::needs_note(agent, at) {
@@ -802,6 +840,7 @@ pub fn needs_notification(agent: &Agent, at: Millis) -> Option<Notification> {
         body,
         request_id: n.request_id.clone(),
         actions,
+        waits: None,
     })
 }
 
@@ -816,22 +855,11 @@ pub fn finished_notification(agent: &Agent, at: Millis) -> Notification {
         body: clip(&body, 200),
         request_id: None,
         actions: vec![],
+        waits: None,
     }
 }
 
-pub fn quiet_notification(agent: &Agent, at: Millis, silent_ms: Millis) -> Notification {
-    Notification {
-        id: new_id("n"),
-        at,
-        kind: NotifyKind::Quiet,
-        agent_id: agent.id.clone(),
-        title: format!("{} has been quiet", agent.name),
-        body: format!("No activity for {} s while working.", silent_ms / 1000),
-        request_id: None,
-        actions: vec![],
-    }
-}
-
+/// Whether the agent stands still on it only shows in time: `crate::notify` says so (`waits`).
 pub fn error_notification(agent_id: &str, agent_name: &str, text: &str, at: Millis) -> Notification {
     Notification {
         id: new_id("n"),
@@ -842,6 +870,7 @@ pub fn error_notification(agent_id: &str, agent_name: &str, text: &str, at: Mill
         body: clip(text, 200),
         request_id: None,
         actions: vec![],
+        waits: None,
     }
 }
 
@@ -866,6 +895,7 @@ pub fn refusal_notification(agent_id: &str, agent_name: &str, refusal: &Refusal,
         body: clip(refusal.explanation.as_deref().unwrap_or(text), 200),
         request_id: None,
         actions: vec![],
+        waits: None,
     }
 }
 
@@ -896,6 +926,7 @@ pub fn presented_notification(agent_id: &str, agent_name: &str, a: &PresentedArt
         body: if a.version > 1 { format!("{what} · version {}", a.version) } else { what.to_owned() },
         request_id: None,
         actions: vec![NotifyAction::open_presented(&a.name)],
+        waits: None,
     }
 }
 
@@ -1159,6 +1190,90 @@ mod tests {
         assert_eq!(last(&b), Some(2_000), "omp's own event is newer");
     }
 
+    /// The model thinks unseen since the request's last attempt went out, which the bridge's trace
+    /// knows best; once parts of the reply are in, since the last one ended.
+    #[test]
+    fn the_model_thinks_since_the_requests_last_attempt() {
+        let mut a = herdr_agent(AgentStatus::Working);
+        a.agent = Some("omp".into());
+        let mut view = omp_view(tf_proto::model::LinkState::Live, false, false, false);
+        (view.live.thinking, view.live.thinking_since, view.awaiting_reply) = (true, Some(9_000), true);
+        let mut b = bridged(None);
+        let since = |view: &OmpView, b: &BridgeSession| {
+            let mut i = inputs(&a);
+            (i.omp, i.bridge) = (Some(view), Some(b));
+            build_agent(&i).live.thinking_since
+        };
+        assert_eq!(since(&view, &b), Some(9_000), "an older bridge: when the turn began");
+        b.state.request = Some(request_trace(None));
+        assert_eq!(since(&view, &b), Some(10_000));
+        let refused = tf_proto::RequestRetry { at: 12_000, delay_ms: 3_000, attempt: 1, max_attempts: Some(10), status: Some(529), reason: None };
+        b.state.request.as_mut().unwrap().retries = vec![refused];
+        assert_eq!(since(&view, &b), Some(15_000));
+        (view.live.thinking_since, view.awaiting_reply) = (Some(30_000), false);
+        assert_eq!(since(&view, &b), Some(30_000));
+    }
+
+    fn compaction_run(auto: bool, mode: Option<&str>) -> tf_proto::CompactionRun {
+        tf_proto::CompactionRun { since: 4_000, mode: mode.map(str::to_owned), auto, background: mode == Some("handoff"), cancel: false }
+    }
+
+    /// omp compacts the session of an agent that rests: the card works for as long, silent as that
+    /// is, and nobody takes the agent for idle (a restart onto a newer omp). Done stays Done.
+    #[test]
+    fn an_agent_whose_session_is_compacted_works() {
+        let mut a = herdr_agent(AgentStatus::Idle);
+        a.agent = Some("omp".into());
+        let mut view = omp_view(tf_proto::model::LinkState::Live, false, false, false);
+        let mut b = bridged(None);
+        b.caps.compaction = true;
+        b.state.compaction = Some(compaction_run(true, None));
+        let mut i = inputs(&a);
+        (i.omp, i.bridge) = (Some(&view), Some(&b));
+        let agent = build_agent(&i);
+        assert_eq!((agent.column, agent.live.line.as_deref(), agent.live.last_event_at), (Column::Running, Some("Compacting…"), None));
+        assert_eq!(agent.omp.unwrap().turn_started_at, Some(4_000));
+        i.archived = true;
+        assert_eq!(build_agent(&i).column, Column::Done);
+
+        // A handoff is written beside the turn: the card shows the turn, between turns the handoff.
+        b.state.compaction = Some(compaction_run(false, Some("handoff")));
+        view.turn_active = true;
+        let line = |view: &OmpView| {
+            let mut i = inputs(&a);
+            (i.omp, i.bridge) = (Some(view), Some(&b));
+            build_agent(&i).live.line
+        };
+        assert_eq!(line(&view), view.live.line);
+        view.turn_active = false;
+        assert_eq!(line(&view).as_deref(), Some("Handing off…"));
+    }
+
+    /// Cancel is offered where it stops the compaction and nothing else. Without a bridge ≥ 2.12.0
+    /// that is omp's abort, which ends the turn with it.
+    #[test]
+    fn a_compaction_is_cancelled_where_that_stops_it_alone() {
+        let mut a = herdr_agent(AgentStatus::Idle);
+        a.agent = Some("omp".into());
+        let mut b = bridged(None);
+        let mut view = omp_view(tf_proto::model::LinkState::Live, false, false, false);
+        let cancel = |view: &OmpView, b: &BridgeSession| {
+            let mut i = inputs(&a);
+            (i.omp, i.bridge) = (Some(view), Some(b));
+            build_agent(&i).omp.unwrap().compaction.map(|c| c.cancel)
+        };
+        assert_eq!(cancel(&view, &b), None);
+        view.compaction = Some(compaction_run(true, None));
+        assert_eq!(cancel(&view, &b), Some(false), "omp's own upkeep, seen in its events");
+        view.compaction = Some(compaction_run(false, None));
+        assert_eq!(cancel(&view, &b), Some(true), "somebody asked for it");
+        // That bridge says all there is to say: the events trail it.
+        b.caps.compaction = true;
+        assert_eq!(cancel(&view, &b), None);
+        b.state.compaction = Some(compaction_run(true, None));
+        assert_eq!(cancel(&view, &b), Some(true));
+    }
+
     #[test]
     fn needs_notification_has_three_actions() {
         let a = herdr_agent(AgentStatus::Blocked);
@@ -1238,11 +1353,13 @@ mod tests {
                 subagents: None,
                 diff: None,
             },
-            live: Liveness { last_event_at: Some(2_000), streaming: false, thinking: false, tool: None, tps: None, tps_split: None, line: None },
+            live: Liveness { last_event_at: Some(2_000), streaming: false, thinking: false, thinking_since: None, tool: None, tps: None, tps_split: None, line: None },
             needs: asking.then_some(ask),
             streaming: false,
             first_prompt: None,
             turn_active: retrying,
+            awaiting_reply: false,
+            compaction: None,
             last_turn_row_at: None,
             retry: retrying.then_some(wait),
             tail_error: failed.then(|| "429 rate_limit_error".to_string()),

@@ -149,6 +149,7 @@ mod tests {
             body: "rm -rf build".into(),
             request_id: Some("r1".into()),
             actions,
+            waits: None,
         }
     }
 

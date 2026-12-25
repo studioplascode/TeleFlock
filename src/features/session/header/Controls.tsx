@@ -24,6 +24,7 @@ import {
   Square,
   SquarePlus,
   SquareTerminal,
+  StickyNote,
   Target,
   Timer,
   Trash2,
@@ -36,6 +37,7 @@ import { type ButtonHTMLAttributes, type ReactNode, useState } from "react";
 import { draftKey, parseAgentKey, useAgent, useDraft, useSession, useUi } from "@/core";
 import { isChat } from "@/core/chats";
 import type { ModelInfo, SessionMeta, ThinkingLevel } from "@/core/gen";
+import { noteLine } from "@/core/notes";
 import { openTerminal } from "@/features/board/agentActions";
 import { useRenameAgain } from "@/features/board/renameAgain";
 import { useBrowserLendItem } from "@/features/browser/agentMenu";
@@ -44,6 +46,7 @@ import { useCanDecide } from "@/features/autoAnswer/hooks";
 import { deleteChatAgent } from "@/features/chats/actions";
 import { useCanMove } from "@/features/move/hosts";
 import { openMoveDialog } from "@/features/move/store";
+import { openNote, useTakesNote } from "@/features/notes/editor";
 import { fuzzyScore } from "@/features/palette/fuzzy";
 import { GLOSSARY } from "@/features/shell/glossary";
 import { haptic } from "@/features/shell/haptics";
@@ -77,11 +80,13 @@ import {
   Shimmer,
   Spinner,
   toast,
+  toastWhile,
   Tooltip,
 } from "@/design";
 import { hostCall, useMute, usePending } from "../api";
 import { THINKING_LEVELS } from "../composer/slash";
 import { useSessionUi } from "../state";
+import { stopTurn } from "../stop";
 import { useModels, useSessionRoles } from "./useModels";
 import { openFind } from "../find/store";
 import { openBoard } from "../irc/boardUi";
@@ -165,26 +170,24 @@ function ModelList({ agentKey, onDone, mobile = false }: { agentKey: string; onD
   const { meta } = useSession(agentKey);
   const { catalog, error, loading } = useModels(hostId);
   const roles = useSessionRoles(hostId, agentId, catalog?.roles);
-  const [busy, run] = usePending();
   const [query, setQuery, clearQuery] = useDraft(draftKey("search.model", hostId));
   const [sel, setSel] = useState("");
   const current = meta?.model ? `${meta.model.provider}/${meta.model.id}` : "";
   const recents = readRecents(hostId);
 
-  /** `provider/id[:level]` (role bindings carry a level). */
-  const pick = async (selector: string) => {
-    const [model = selector, level] = selector.split(":");
-    const thinking = THINKING_LEVELS.find((l) => l === level);
-    const res = await run(hostCall(hostId, "agent.setModel", { agentId, model, thinking }, { success: `Model → ${selector}`, failure: "Model change failed" }));
-    if (res.ok) {
-      pushRecent(hostId, model);
-      clearQuery();
-      onDone();
-    }
-  };
-
   const models = catalog?.models ?? [];
   const info = (id: string): ModelInfo | undefined => models.find((m) => `${m.provider}/${m.id}` === id);
+
+  /** `provider/id[:level]` (role bindings carry a level). The chip shows it at once; the list is done. */
+  const pick = (selector: string) => {
+    const [model = selector, level] = selector.split(":");
+    const thinking = THINKING_LEVELS.find((l) => l === level);
+    const known = info(model);
+    const shown = known && { model: { provider: known.provider, id: known.id, label: known.label }, ...(thinking ? { thinking } : {}) };
+    void hostCall(hostId, "agent.setModel", { agentId, model, thinking }, { failure: "Model change failed", now: shown && { meta: shown, agent: { omp: shown } } }).then((r) => r.ok && pushRecent(hostId, model));
+    clearQuery();
+    onDone();
+  };
   const modelRow = (group: string, m: ModelInfo): ModelRow => {
     const id = `${m.provider}/${m.id}`;
     return { value: `${group}|${id}`, selector: id, title: m.label ?? m.id, sub: id, ctx: m.contextWindow };
@@ -265,8 +268,7 @@ function ModelList({ agentKey, onDone, mobile = false }: { agentKey: string; onD
                 <CommandItem
                   key={r.value}
                   value={r.value}
-                  onSelect={() => void pick(r.selector)}
-                  disabled={busy}
+                  onSelect={() => pick(r.selector)}
                   aria-current={isCurrent || undefined}
                   className={cn(mobile && "min-h-12", isCurrent && "bg-accent/10 text-ink shadow-[inset_0_0_0_1px_color-mix(in_srgb,var(--color-accent)_30%,transparent)]")}
                   icon={r.role ? <Sparkles /> : isCurrent ? <Check className="text-accent-hi" /> : <span className="size-4" />}
@@ -337,11 +339,10 @@ function useThinking(agentKey: string) {
   const { meta } = useSession(agentKey);
   const enabled = meta?.caps.thinking === true;
   const { catalog } = useModels(hostId, enabled);
-  const [busy, run] = usePending();
   const model = catalog?.models.find((m) => m.provider === meta?.model?.provider && m.id === meta?.model?.id);
   const levels = model && model.thinking.length > 0 ? model.thinking : THINKING_LEVELS;
-  const set = (level: ThinkingLevel) => void run(hostCall(hostId, "agent.setThinking", { agentId, level }, { success: `Thinking → ${level}` }));
-  return { levels, set, busy, enabled, current: meta?.thinking };
+  const set = (level: ThinkingLevel) => void hostCall(hostId, "agent.setThinking", { agentId, level }, { failure: "Thinking level not changed", now: { meta: { thinking: level }, agent: { omp: { thinking: level } } } });
+  return { levels, set, enabled, current: meta?.thinking };
 }
 
 export function ThinkingPicker({ agentKey }: { agentKey: string }) {
@@ -349,8 +350,8 @@ export function ThinkingPicker({ agentKey }: { agentKey: string }) {
   return (
     <DropdownMenu>
       <DropdownMenuTrigger asChild>
-        <ControlChip disabled={!t.enabled || t.busy} aria-label="Thinking level" title="Thinking level (/effort)">
-          {t.busy ? <Spinner size={12} /> : <Brain className="size-3.5 text-omp-blue" />}
+        <ControlChip disabled={!t.enabled} aria-label="Thinking level" title="Thinking level (/effort)">
+          <Brain className="size-3.5 text-omp-blue" />
           {t.current ?? "thinking"}
           <ChevronDown className="size-3 text-mute" />
         </ControlChip>
@@ -386,7 +387,7 @@ export function ModelThinkingChip({ agentKey }: { agentKey: string }) {
         aria-haspopup="dialog"
         onClick={() => setOpen(true)}
       >
-        {t.busy ? <Spinner size={12} /> : <Sparkles className="size-3.5 text-accent-hi" />}
+        <Sparkles className="size-3.5 text-accent-hi" />
         <span className="max-w-[92px] truncate">{modelLabel(meta)}</span>
         {t.current && <span className="text-mute">· {t.current}</span>}
         <ChevronDown className="size-3 text-mute" />
@@ -410,7 +411,7 @@ export function ModelThinkingChip({ agentKey }: { agentKey: string }) {
                 size="sm"
                 value={(t.current ?? "") as ThinkingLevel}
                 onValueChange={(l) => l !== t.current && t.set(l)}
-                options={t.levels.map((l) => ({ value: l, label: l, disabled: t.busy }))}
+                options={t.levels.map((l) => ({ value: l, label: l }))}
               />
             </div>
             {t.current && LEVEL_HINT[t.current] && (
@@ -470,11 +471,14 @@ export function PlanToggle({ agentKey, compact = false }: { agentKey: string; co
         on={on}
         aria-pressed={on}
         aria-label={`Plan mode ${state}`}
-        disabled={!meta?.caps.plan || busy}
-        onClick={() => void run(hostCall(hostId, "agent.setPlan", { agentId, on: !on }, { success: on ? "Plan mode off" : "Plan mode on" }))}
+        disabled={!meta?.caps.plan}
+        onClick={() => {
+          const next = on ? "normal" : "plan";
+          void hostCall(hostId, "agent.setPlan", { agentId, on: !on }, { failure: "Plan mode not changed", now: { meta: { mode: next }, agent: { omp: { mode: next } } } });
+        }}
         className={cn(compact === "icon" && iconChip)}
       >
-        {busy ? <Spinner size={12} /> : <ListChecks className={cn("size-3.5", !compact && "max-md:hidden")} />}
+        <ListChecks className={cn("size-3.5", !compact && "max-md:hidden")} />
         {!compact && "Plan"}
         {compact !== "icon" && <StateTag on={mode === "plan"}>{state}</StateTag>}
       </ControlChip>
@@ -485,7 +489,6 @@ export function PlanToggle({ agentKey, compact = false }: { agentKey: string; co
 export function FastToggle({ agentKey, compact = false }: { agentKey: string; compact?: ChipCompact }) {
   const { hostId, agentId } = parseAgentKey(agentKey);
   const { meta } = useSession(agentKey);
-  const [busy, run] = usePending();
   const on = meta?.fast === true;
   return (
     <Tooltip content={`${GLOSSARY.fast.text} Click to turn it ${on ? "off" : "on"}.`} shortcut="/fast">
@@ -493,11 +496,11 @@ export function FastToggle({ agentKey, compact = false }: { agentKey: string; co
         on={on}
         aria-pressed={on}
         aria-label={`Fast mode ${on ? "on" : "off"}`}
-        disabled={!meta?.caps.fast || busy}
-        onClick={() => void run(hostCall(hostId, "agent.setFast", { agentId, on: !on }, { success: on ? "Fast off" : "Fast on" }))}
+        disabled={!meta?.caps.fast}
+        onClick={() => void hostCall(hostId, "agent.setFast", { agentId, on: !on }, { failure: "Fast mode not changed", now: { meta: { fast: !on }, agent: { omp: { fast: !on } } } })}
         className={cn(compact === "icon" && iconChip)}
       >
-        {busy ? <Spinner size={12} /> : <Zap className={cn("size-3.5", !compact && "max-md:hidden", on && "fill-current text-warn")} />}
+        <Zap className={cn("size-3.5", !compact && "max-md:hidden", on && "fill-current text-warn")} />
         {!compact && "Fast"}
         {compact !== "icon" && <StateTag on={on}>{on ? "on" : "off"}</StateTag>}
       </ControlChip>
@@ -578,6 +581,7 @@ export function ActionsMenu({ agentKey, trigger }: { agentKey: string; trigger?:
   const canMove = useCanMove(agentKey);
   const canDecide = useCanDecide(agentKey);
   const renameAgain = useRenameAgain(agentKey);
+  const takesNote = useTakesNote(agentKey);
   const browser = useBrowserLendItem(agent);
   const mobile = useIsMobile();
   const hasChat = useHasAgentChat(agentKey);
@@ -596,7 +600,7 @@ export function ActionsMenu({ agentKey, trigger }: { agentKey: string; trigger?:
           key: "connect",
           icon: <PlugZap />,
           def: { label: "Connect session", description: "Join it so TeleFlock can show it live" },
-          run: () => void hostCall(hostId, "agent.connect", { agentId }, { success: "Connecting to session…" }),
+          run: () => void toastWhile("Connecting to the session…", hostCall(hostId, "agent.connect", { agentId })),
         },
       ],
     });
@@ -612,25 +616,26 @@ export function ActionsMenu({ agentKey, trigger }: { agentKey: string; trigger?:
         icon: <GitFork />,
         def: ACTIONS.forkInPlace,
         disabled: !caps?.fork,
-        run: () => void hostCall(hostId, "agent.fork", { agentId, placement: "inPlace" }, { success: "Forked in place" }),
+        run: () => void toastWhile("Forking…", hostCall(hostId, "agent.fork", { agentId, placement: "inPlace" }, { success: "Forked in place" })),
       },
       {
         key: "forkNewPane",
         icon: <Columns2 />,
         def: ACTIONS.forkNewPane,
         disabled: !caps?.fork,
-        run: () => void hostCall(hostId, "agent.fork", { agentId, placement: "pane" }, { success: "Forked into a new pane" }),
+        run: () => void toastWhile("Forking into a new pane…", hostCall(hostId, "agent.fork", { agentId, placement: "pane" }, { success: "Forked into a new pane" })),
       },
       { key: "rename", icon: <Pencil />, def: ACTIONS.rename, run: () => open("rename") },
       ...(renameAgain.available
         ? [{ key: "renameAgain", icon: <Sparkles />, def: renameAgain.busy ? { ...ACTIONS.renameAgain, label: "Naming…" } : ACTIONS.renameAgain, disabled: renameAgain.busy, run: renameAgain.run }]
         : []),
+      ...(takesNote ? [{ key: "note", icon: <StickyNote />, def: agent?.note ? { ...ACTIONS.editNote, description: noteLine(agent.note) } : ACTIONS.addNote, run: () => openNote([agentKey]) }] : []),
       {
         key: "exportHtml",
         icon: <Download />,
         def: ACTIONS.exportHtml,
         disabled: !caps?.export,
-        run: () => void hostCall(hostId, "agent.export", { agentId }).then((r) => r.ok && toast({ title: "Session exported", description: r.value.path, status: "done" })),
+        run: () => void toastWhile("Exporting the session…", hostCall(hostId, "agent.export", { agentId })).then((r) => r.ok && toast({ title: "Session exported", description: r.value.path, status: "done" })),
       },
       { key: "newSession", icon: <SquarePlus />, def: ACTIONS.newSession, run: () => open("newSession") },
       ...(chat ? [] : [{ key: "move", icon: <ArrowRightLeft />, def: ACTIONS.moveHost, disabled: !canMove, run: () => openMoveDialog(agentKey) }]),
@@ -663,14 +668,14 @@ export function ActionsMenu({ agentKey, trigger }: { agentKey: string; trigger?:
         icon: <Square />,
         def: ACTIONS.stopTurn,
         disabled: caps?.abort === false || !working,
-        run: () => void hostCall(hostId, "agent.abort", { agentId }, { success: "Turn stopped" }),
+        run: () => void stopTurn(agentKey),
       },
     ],
   });
   groups.push({
     label: "End session",
     items: [
-      { key: "exitOmp", icon: <Power />, def: ACTIONS.exitOmp, run: () => void hostCall(hostId, "agent.stop", { agentId, mode: "exit" }, { success: "omp exited" }) },
+      { key: "exitOmp", icon: <Power />, def: ACTIONS.exitOmp, run: () => void toastWhile("Ending omp…", hostCall(hostId, "agent.stop", { agentId, mode: "exit" }, { success: "omp exited" })) },
       { key: "closePane", icon: <X />, def: ACTIONS.closePane, danger: true, run: () => setConfirmClose(true) },
       ...(chat ? [{ key: "deleteChat", icon: <Trash2 />, def: ACTIONS.deleteChat, danger: true, run: () => void deleteChatAgent(agentKey) }] : []),
     ],
@@ -699,7 +704,7 @@ export function ActionsMenu({ agentKey, trigger }: { agentKey: string; trigger?:
               icon={<X />}
               onClick={() => {
                 setConfirmClose(false);
-                void hostCall(hostId, "agent.stop", { agentId, mode: "closePane" }, { success: "Pane closed" });
+                void toastWhile("Closing the pane…", hostCall(hostId, "agent.stop", { agentId, mode: "closePane" }, { success: "Pane closed" }));
               }}
             >
               Close pane

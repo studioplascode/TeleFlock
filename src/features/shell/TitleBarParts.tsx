@@ -25,7 +25,7 @@ import { connAction, connect, disconnect } from "@/features/hosts/ConnStatusCard
 import { hostAccent } from "@/features/hosts/kinds";
 import { useHealthHistory } from "./healthHistory";
 import { useFlockCounts, useGlobalMood, useGlobalPulse } from "./liveness";
-import { connSummary, hostsHealth, PHASE_LABEL, PHASE_STATUS } from "./status";
+import { connSummary, hostsHealth, orbPhase, PHASE_LABEL, PHASE_STATUS } from "./status";
 import { ACTIONS } from "./vocab";
 
 /** CPU sparkline and RAM bar for an online host, under its row in the host menu. */
@@ -117,9 +117,9 @@ export function HostPill() {
   const { openDialog } = useUi();
   const current = filter === "all" ? undefined : profiles.find((p) => p.id === filter);
   // "All hosts": the worst phase wins the orb, and it is never green while a host is down.
-  const all = hostsHealth(profiles.map((p) => status[p.id]?.phase ?? "idle"));
+  const all = hostsHealth(profiles.map((p) => orbPhase(status[p.id])));
   const online = all.online;
-  const orb: Status = current ? PHASE_STATUS[status[current.id]?.phase ?? "idle"] : all.orb;
+  const orb: Status = current ? PHASE_STATUS[orbPhase(status[current.id])] : all.orb;
   const label = current ? current.name : profiles.length === 1 ? (profiles[0]?.name ?? "No host") : "All hosts";
   const detail = current ? connSummary(status[current.id]) : profiles.length === 1 && profiles[0] ? connSummary(status[profiles[0].id]) : `${online}/${all.total} online`;
 
@@ -152,7 +152,7 @@ export function HostPill() {
           return (
             <DropdownMenuItem
               key={p.id}
-              icon={<StatusOrb status={PHASE_STATUS[phase]} size={9} label={null} />}
+              icon={<StatusOrb status={PHASE_STATUS[orbPhase(s)]} size={9} label={null} />}
               title={action ? `${action.label} ${p.name} · ${connSummary(s)}` : `${p.name} · ${filter === p.id ? "show all hosts" : "show only this host"}`}
               onSelect={() => (action ? action.run() : setFilter(filter === p.id ? "all" : p.id))}
             >

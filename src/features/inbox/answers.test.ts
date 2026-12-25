@@ -1,6 +1,6 @@
 import { describe, expect, test } from "bun:test";
 import type { AskStep } from "@/core/gen";
-import { answersText, CONFIRM_OPTIONS, dismissAsks, formControls, needsOptions, optionAnswer, otherAnswer, skipOffered, stepLabel } from "./answers";
+import { answersText, askGoesOn, CONFIRM_OPTIONS, dismissAsks, formControls, needsOptions, optionAnswer, otherAnswer, skipOffered, stepLabel } from "./answers";
 
 describe("answer payloads", () => {
   test("Other sends its text without choices (the host ignores text next to choices)", () => {
@@ -70,6 +70,14 @@ describe("ask form controls", () => {
     expect(lone).toMatchObject({ form: false, decline: true });
     expect(dismissAsks(lone)).toBe(false);
     expect(dismissAsks(undefined)).toBe(false);
+  });
+
+  test("a form goes on with its next question after an answer, a skip or Back; its last answer, a dismiss and a chat end it", () => {
+    for (const a of [{ choices: ["Yes"] }, { text: "use staging" }, { skip: true }, { back: true }]) expect(askGoesOn(step(), a)).toBe(true);
+    for (const a of [{ cancel: true }, { finish: true }, { decline: true }, { chat: true }]) expect(askGoesOn(step(), a)).toBe(false);
+    expect(askGoesOn(step({ index: 4 }), { choices: ["Yes"] })).toBe(false);
+    expect(askGoesOn(step({ index: 4 }), { back: true })).toBe(true);
+    expect(askGoesOn(undefined, { choices: ["Yes"] })).toBe(false);
   });
 
   test("labels", () => {

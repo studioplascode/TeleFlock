@@ -27,6 +27,8 @@ Entry points: sidebar icon row (Wall), the palette (Views › Wall; while open: 
 - **Answering:** a waiting question or approval shows as the compact ask card at the bottom of its tile (number
   keys stay with the full session: nine tiles can't share them). Clicking a tile makes it the active one, which
   also gets the composer (one composer on the wall, not nine); ⋯ → Reply focuses it.
+- **Notes:** the user's note on the tile's agent (architecture §6.41) is one line under the header, all of it on
+  hover; a click, or ⋯ → Add note… / Edit note…, writes it right there.
 - **Following agents:** a parked agent resumed under a new id keeps its tile (`onAgentMoved` while the wall is
   open, `useSuccessor` per tile for resumes that happened while it wasn't); agents whose session was deleted
   leave it (`onAgentsPruned`, replayed on mount).

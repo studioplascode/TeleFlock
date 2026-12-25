@@ -1,4 +1,4 @@
-import { ClipboardList, Copy, LayoutTemplate, Pencil, Plus, Trash2 } from "lucide-react";
+import { ClipboardList, Copy, Pencil, Plus, Trash2 } from "lucide-react";
 import { AnimatePresence, motion } from "motion/react";
 import { useState } from "react";
 import { Badge, Button, Chip, Field, IconButton, Input, Select, spring, Switch, Textarea, toast } from "@/design";
@@ -7,7 +7,7 @@ import type { AgentTemplate, ThinkingLevel } from "@/core/gen";
 import { errorHint, errorMessage } from "@/features/shell/errors";
 import { haptic } from "@/features/shell/haptics";
 import { closeSheet, openSheet } from "@/features/shell/sheets";
-import { Section, THINKING, useModels } from "./parts";
+import { Section, SettingRow, THINKING, useModels } from "./parts";
 
 const NONE = "__none";
 
@@ -85,8 +85,8 @@ function TemplateForm({ initial, draftKey, onSave }: { initial: AgentTemplate; d
   );
 }
 
-/** Saved agent presets for the new-agent, new-worktree and fan-out flows. */
-export function Templates({ index }: { index: number }) {
+/** Settings → New agents: saved agent presets for the new-agent, new-worktree and fan-out flows. */
+export function Templates() {
   const templates = useSettings((s) => s.templates);
   const saveTemplate = useSettings((s) => s.saveTemplate);
   const removeTemplate = useSettings((s) => s.removeTemplate);
@@ -135,19 +135,14 @@ export function Templates({ index }: { index: number }) {
   };
 
   return (
-    <Section
-      index={index}
-      icon={<LayoutTemplate />}
-      title="Templates"
-      description="Agent presets you can pick when starting an agent, a worktree or a fan-out."
-      action={
+    <Section>
+      <SettingRow id="templates" help={<p>Pick one when you start an agent, a worktree or a fan-out.</p>}>
         <Button size="sm" variant="secondary" icon={<Plus />} onClick={() => edit(null)}>
           New
         </Button>
-      }
-    >
+      </SettingRow>
       {templates.length === 0 ? (
-        <p className="py-2 text-sm text-mute-2">No templates yet. Save a model, thinking level and prompt you use often.</p>
+        <p className="py-3 text-xs text-mute-2">None yet.</p>
       ) : (
         <ul className="flex flex-col divide-y divide-line">
           <AnimatePresence initial={false}>

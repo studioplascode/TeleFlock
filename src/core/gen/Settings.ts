@@ -26,7 +26,13 @@ motionSaver?: boolean, notifyNeeds: boolean, notifyFinished: boolean, notifyErro
  * OS notifications when an agent presents a document (`presented`, hosts ≥ 0.9.1).
  * Absent: on.
  */
-notifyPresented?: boolean, notifySound: boolean, 
+notifyPresented?: boolean, 
+/**
+ * Phones: `notify_finished` and `notify_presented` were switched off once, when TeleFlock
+ * began to alert a phone only for what needs the user (apps ≥ 0.10.2). What the user
+ * switches since then stays. Absent: not yet, or not a phone.
+ */
+phoneAlertsSet?: boolean, notifySound: boolean, 
 /**
  * `HH:MM` local time; notifications are silent between start and end.
  */

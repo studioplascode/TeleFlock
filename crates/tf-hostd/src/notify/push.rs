@@ -54,6 +54,8 @@ pub struct Message {
     pub request_id: Option<String>,
     /// Labels of the notification's answers (empty when private).
     pub actions: Vec<String>,
+    /// The user has to act on it (`Notification::waits_for_user`).
+    pub waits: bool,
     pub reason: Reason,
 }
 
@@ -76,6 +78,7 @@ impl Message {
             at: n.at,
             request_id: n.request_id.clone(),
             actions: if private { Vec::new() } else { n.actions.iter().map(|a| a.label.clone()).collect() },
+            waits: n.waits_for_user(),
             reason,
         }
     }
@@ -105,9 +108,8 @@ fn private_text(kind: NotifyKind, agent: Option<&str>) -> (String, String) {
         NotifyKind::Needs => (format!("{who} needs you"), "Open TeleFlock to answer.".into()),
         NotifyKind::Finished => (format!("{who} finished"), "Ready for review.".into()),
         NotifyKind::Error => (format!("{who} hit an error"), "Open TeleFlock for details.".into()),
-        NotifyKind::Quiet => (format!("{who} has been quiet"), "No activity while working.".into()),
         NotifyKind::Presented => (format!("{who} presented a document"), "Open TeleFlock to view it.".into()),
-        NotifyKind::Info => ("TeleFlock".into(), "Something happened on your host.".into()),
+        NotifyKind::Info | NotifyKind::Quiet => ("TeleFlock".into(), "Something happened on your host.".into()),
     }
 }
 
@@ -137,13 +139,13 @@ fn json_request(method: &'static str, url: String, mut headers: Vec<(String, Str
     Request { method, url, headers, body: serde_json::to_vec(body).unwrap_or_default() }
 }
 
-fn priority(kind: NotifyKind) -> (u8, i8) {
+fn priority(m: &Message) -> (u8, i8) {
     // (ntfy 1–5, Pushover -2–2)
-    match kind {
+    match m.kind {
         NotifyKind::Needs => (4, 1),
-        NotifyKind::Error => (4, 0),
-        NotifyKind::Finished | NotifyKind::Quiet | NotifyKind::Presented => (3, 0),
-        NotifyKind::Info => (2, -1),
+        _ if m.waits => (4, 0),
+        NotifyKind::Error | NotifyKind::Finished | NotifyKind::Presented => (3, 0),
+        NotifyKind::Info | NotifyKind::Quiet => (2, -1),
     }
 }
 
@@ -158,15 +160,14 @@ pub fn ntfy_publish(ch: &StoredChannel, origin: &Origin, m: &Message) -> Result<
         NotifyKind::Needs => "bell",
         NotifyKind::Finished => "white_check_mark",
         NotifyKind::Error => "warning",
-        NotifyKind::Quiet => "hourglass",
         NotifyKind::Presented => "page_facing_up",
-        NotifyKind::Info => "information_source",
+        NotifyKind::Info | NotifyKind::Quiet => "information_source",
     };
     let mut body = json!({
         "topic": topic.topic,
         "title": clip(&m.title, 250),
         "message": clip(if m.body.is_empty() { &m.title } else { &m.body }, 4000),
-        "priority": priority(m.kind).0,
+        "priority": priority(m).0,
         "tags": [emoji, origin.host],
     });
     if m.reason != Reason::Test {
@@ -197,7 +198,7 @@ pub fn pushover(ch: &StoredChannel, origin: &Origin, m: &Message) -> Result<Requ
         "user": user,
         "title": clip(&m.title, 250),
         "message": clip(&format!("{text}\n— {}", origin.host), 1024),
-        "priority": priority(m.kind).1,
+        "priority": priority(m).1,
         "timestamp": m.at / 1000,
     });
     Ok(json_request("POST", "https://api.pushover.net/1/messages.json".into(), Vec::new(), &body))
@@ -223,6 +224,7 @@ fn notification_json(origin: &Origin, m: &Message) -> Value {
         "agentId": m.agent_id,
         "title": m.title,
         "body": m.body,
+        "waits": m.waits,
         "reason": m.reason.as_str(),
     });
     if let Some(r) = &m.request_id {
@@ -278,10 +280,9 @@ pub fn summary(items: &[Message], dropped: usize) -> Message {
     let rank = |k: NotifyKind| match k {
         NotifyKind::Needs => 0,
         NotifyKind::Error => 1,
-        NotifyKind::Quiet => 2,
-        NotifyKind::Finished => 3,
-        NotifyKind::Presented => 4,
-        NotifyKind::Info => 5,
+        NotifyKind::Finished => 2,
+        NotifyKind::Presented => 3,
+        NotifyKind::Info | NotifyKind::Quiet => 4,
     };
     let kind = items.iter().map(|m| m.kind).min_by_key(|k| rank(*k)).unwrap_or(NotifyKind::Info);
     let total = items.len() + dropped;
@@ -299,6 +300,7 @@ pub fn summary(items: &[Message], dropped: usize) -> Message {
         at: last.map(|m| m.at).unwrap_or_default(),
         request_id: None,
         actions: Vec::new(),
+        waits: items.iter().any(|m| m.waits),
         reason: last.map(|m| m.reason).unwrap_or(Reason::Offline),
     }
 }
@@ -463,6 +465,7 @@ mod tests {
             body: "rm -rf build".into(),
             request_id: Some("r1".into()),
             actions: vec![NotifyAction { id: "Allow".into(), label: "Allow".into(), answer: Some(Answer { choices: vec!["Allow".into()], text: None, cancel: false, chat: false, back: false, skip: false, finish: false, decline: false }) }],
+            waits: None,
         }
     }
 

@@ -15,8 +15,9 @@ export {
   loadOlder,
   flushCoreEvents,
 } from "./client";
+export { showAtOnce } from "./atOnce";
 export { agentKey, parseAgentKey } from "./keys";
-export { markResuming, onAgentMoved, onAgentsPruned, resumeAgent, useResuming, whenAgent } from "./agentLifecycle";
+export { isResuming, markResuming, onAgentMoved, onAgentsPruned, resumeAgent, useResuming, whenAgent } from "./agentLifecycle";
 export type { PrunedGone } from "./agentLifecycle";
 export { linkProps, openLink, safeHref } from "./links";
 export type { LinkProps } from "./links";
@@ -54,6 +55,7 @@ export {
   useColumnKeys,
   useCore,
   useHostIds,
+  useHostSilence,
   useHostStale,
   useHostState,
   useHostStates,
@@ -107,8 +109,8 @@ export {
   useTodaySpend,
 } from "./usage";
 export type { Calendar, HostUsage, TodayInput, TodaySpend, UsageRange } from "./usage";
-export { navigate, useRoute, getRoute, parentRoute, parseHash, routeToHash } from "./nav";
-export type { Route, RouteName } from "./nav";
+export { navigate, useRoute, getRoute, parentRoute, parseHash, routeToHash, SETTINGS_PAGES } from "./nav";
+export type { Route, RouteName, SettingsPage } from "./nav";
 export { useUi } from "./ui";
 export type { UiDialog, SplitState, UiState } from "./ui";
 export { usePrefs } from "./prefs";

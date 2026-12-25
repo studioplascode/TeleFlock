@@ -58,7 +58,9 @@ const ANDROID = typeof navigator !== "undefined" && /Android/i.test(navigator.us
 const DEFAULT_SETTINGS: Settings = {
   motion: "system",
   notifyNeeds: true,
-  notifyFinished: true,
+  // a phone alerts only for what needs the user, as the app moves one there (tf-client `quiet_phone`)
+  notifyFinished: !ANDROID,
+  ...(ANDROID && { notifyPresented: false, phoneAlertsSet: true }),
   notifyErrors: true,
   notifySound: false,
   keepPosted: false,
@@ -301,7 +303,7 @@ export class DemoEngine {
         this.emit({
           type: "notify",
           hostId: host?.id ?? "demo",
-          notification: { id: `test-${this.clock.now()}`, at: this.clock.now(), kind: "info", agentId: "", title: "TeleFlock notifications work", body: "This is a test notification from the demo backend.", actions: [] },
+          notification: { id: `test-${this.clock.now()}`, at: this.clock.now(), kind: "info", agentId: "", title: "TeleFlock notifications work", body: "This is a test notification from the demo backend.", actions: [], waits: true },
         });
         return {};
       }

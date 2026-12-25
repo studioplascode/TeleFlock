@@ -61,6 +61,7 @@ import { ParkedNotice } from "@/features/session/ParkedGate";
 import { haptic } from "@/features/shell/haptics";
 import { MobileHeader } from "@/features/shell/MobileHeader";
 import { COLUMN_STATUS, PHASE_LABEL, phaseBusy } from "@/features/shell/status";
+import { useGoingAway } from "@/features/workspace/workspaceActions";
 import { encodeKey, type NamedKey } from "./keys";
 import type { TermPhase } from "./session";
 import { TabActions } from "./TabActions";
@@ -126,14 +127,17 @@ const PANE_LIST_KEY = "tf.terminal.paneList";
  * Full terminal screen: pane tabs, send-keys, mode, takeover, previews; desktop + mobile layouts.
  * Desktop lists every running pane of the host beside the terminal; the bare route attaches the
  * pane used last on the host (else herdr's focused one) with that list open. On phones the bare
- * route (no pane or agent) is the Terminal tab's "Attach to…" chooser, or the new shell picked
- * there (`?shell=<nonce>`, see `openNewShell`).
+ * route (no pane or agent) is the Terminal tab's "Attach to…" chooser. A new shell asked for elsewhere
+ * (a workspace's menu, the chooser) is the bare route with `?shell=<nonce>` (`openNewShell`).
  */
 export function TerminalView(props: TerminalViewProps) {
   const isMobile = useIsMobile();
-  const shell = useShellRequest(props.hostId);
-  if (isMobile && !props.paneId && !props.agentId) return shell ? <TerminalScreen {...props} shell={shell} /> : <TerminalChooser />;
-  return <TerminalScreen {...props} />;
+  const asked = useShellRequest(props.hostId);
+  const bare = !props.paneId && !props.agentId;
+  const shell = (bare && asked) || undefined;
+  if (isMobile && bare && !shell) return <TerminalChooser />;
+  // Each new shell is a screen of its own: nothing picked in the one before carries over.
+  return <TerminalScreen key={shell?.nonce} {...props} shell={shell} />;
 }
 
 function TerminalScreen({ hostId, paneId, agentId, shell }: TerminalViewProps & { shell?: ShellRequest }) {
@@ -156,6 +160,8 @@ function TerminalScreen({ hostId, paneId, agentId, shell }: TerminalViewProps & 
       return !open;
     });
   }, []);
+  // Back at a new shell from before (its entry in the history): the pane it got, never another shell.
+  const [madeBefore] = useState(shell?.paneId);
   const initial: Selection | null = paneId
     ? { kind: "pane", paneId }
     : agentId
@@ -163,7 +169,9 @@ function TerminalScreen({ hostId, paneId, agentId, shell }: TerminalViewProps & 
         ? { kind: "pane", paneId: agent.paneId }
         : { kind: "agent", agentId }
       : shell
-        ? { kind: "shell", workspaceId: shell.workspaceId, cwd: shell.cwd, split: "tab", nonce: shell.nonce }
+        ? madeBefore
+          ? { kind: "pane", paneId: madeBefore }
+          : { kind: "shell", workspaceId: shell.workspaceId, cwd: shell.cwd, split: shell.split, nonce: shell.nonce }
         : null;
   const selection = sel.key === propsKey ? sel.sel : initial;
   const select = useCallback((s: Selection) => setSel({ key: propsKey, sel: s }), [propsKey]);
@@ -212,6 +220,12 @@ function TerminalScreen({ hostId, paneId, agentId, shell }: TerminalViewProps & 
   }, [selKey, shellHome]);
   const highlighted = effective?.kind === "pane" ? effective.paneId : opened?.paneId;
   const currentEntry = panes.find((e) => e.pane.id === highlighted);
+  // The pane a new shell got: what a remount (another mode, coming back) attaches to.
+  const shellPane = effective?.kind === "shell" ? opened?.paneId : undefined;
+  const askedPane = effective?.kind === "shell" && effective.nonce === shell?.nonce ? shellPane : undefined;
+  useEffect(() => {
+    if (shell && askedPane && shell.paneId !== askedPane) useLastTerminal.getState().setShell({ ...shell, paneId: askedPane });
+  }, [shell, askedPane]);
   const urls = useLocalhostUrls(hostId, opened?.termId);
 
   const newShell = useCallback(
@@ -241,10 +255,14 @@ function TerminalScreen({ hostId, paneId, agentId, shell }: TerminalViewProps & 
   }, []);
   const setFont = useCallback((px: number) => void useSettings.getState().update({ terminalFontSize: clampFontSize(px) }), []);
   const font = clampFontSize(fontSize || DEFAULT_FONT_SIZE);
-  const changeMode = useCallback((m: TermMode) => {
-    haptic("select");
-    setMode(m);
-  }, []);
+  const changeMode = useCallback(
+    (m: TermMode) => {
+      haptic("select");
+      if (shellPane) select({ kind: "pane", paneId: shellPane });
+      setMode(m);
+    },
+    [shellPane, select],
+  );
   const toggleMode = useCallback(() => changeMode(mode === "control" ? "observe" : "control"), [changeMode, mode]);
   const takeOver = useCallback(() => {
     haptic("heavy");
@@ -302,6 +320,8 @@ function TerminalScreen({ hostId, paneId, agentId, shell }: TerminalViewProps & 
 
   const online = !conn || conn.phase === "online";
   const live = phase.k === "live" && online;
+  // What is typed while it opens is kept for it.
+  const takesKeys = live || (phase.k === "opening" && online);
   const busy = phase.k === "error" && phase.error.code === "busy";
   // Take over only means something when another client holds (or just took) the input lease.
   const needsTakeover = online && mode === "control" && (busy || (phase.k === "closed" && phase.takenOver));
@@ -569,7 +589,7 @@ function TerminalScreen({ hostId, paneId, agentId, shell }: TerminalViewProps & 
       </GlowBorder>
 
       <footer className="@container flex min-h-8 shrink-0 items-center gap-3">
-        {mode === "control" && <SendKeysBar onSend={send} disabled={!live} />}
+        {mode === "control" && <SendKeysBar onSend={send} disabled={!takesKeys} />}
         <div className="ml-auto flex shrink-0 items-center gap-3 text-2xs text-mute-2 @max-[1040px]:hidden" aria-label="Terminal shortcuts">
           <span className="flex items-center gap-1">
             <Kbd>Ctrl Shift M</Kbd> mode
@@ -746,6 +766,9 @@ function PaneTab({
   const agent = useAgent(agentKey(hostId, entry.pane.agentId ?? ""));
   const status = agent ? COLUMN_STATUS[agent.column] : "idle";
   const label = agent?.name ?? paneName(entry.pane);
+  const paneGoing = useGoingAway(hostId, entry.pane.id);
+  const tabGoing = useGoingAway(hostId, entry.tabId);
+  const closing = paneGoing || tabGoing;
   return (
     <>
       {divider && <span aria-hidden className="mx-1 h-4 w-px shrink-0 bg-line-2" />}
@@ -775,11 +798,18 @@ function PaneTab({
             "relative inline-flex shrink-0 items-center gap-2 rounded-sm px-3 text-xs font-bold whitespace-nowrap transition-colors focus-ring",
             compact ? "h-9 max-w-44" : "h-8 max-w-56",
             active ? "text-ink" : "text-mute hover:bg-ink/5 hover:text-ink",
+            closing && "opacity-55",
           )}
         >
           {active && <motion.span layoutId={`term-tab-${hostId}`} transition={spring.snappy} aria-hidden className="absolute inset-0 rounded-sm bg-tile-4 shadow-d1" />}
           <span className="relative">
-            {agent ? <StatusOrb status={status} activity={agent.column === "running" ? "busy" : "calm"} size={7} label={null} /> : <SquareTerminal className="size-3.5 text-mute-2" />}
+            {closing ? (
+              <Spinner size={12} label="Closing" />
+            ) : agent ? (
+              <StatusOrb status={status} activity={agent.column === "running" ? "busy" : "calm"} size={7} label={null} />
+            ) : (
+              <SquareTerminal className="size-3.5 text-mute-2" />
+            )}
           </span>
           <span className="relative truncate">{label}</span>
           {!compact && <span className="relative font-mono text-2xs font-semibold text-mute-2">{entry.pane.id}</span>}

@@ -5,26 +5,49 @@ import { useShallow } from "zustand/react/shallow";
 import { core, draftKey, drafts, parseAgentKey, toApiError, useAgent, useCore, useDraft, useHosts } from "@/core";
 import { isChat } from "@/core/chats";
 import type { Delivery } from "@/core/gen";
-import { Button, cn, EmptyState, Kbd, Textarea, toast, Tooltip, useIsMobile } from "@/design";
+import { Button, cn, EmptyState, Kbd, Spinner, Textarea, toast, toastWhile, Tooltip, useIsMobile } from "@/design";
 import { isMac } from "@/design/lib/platform";
 import { useMultiHost } from "@/features/hosts/HostBadge";
 import { haptic } from "@/features/shell/haptics";
 import { ResponsiveDialog } from "@/features/workspace/shared/ResponsiveDialog";
 import { HostTag } from "./AgentCard";
 import { useBoard } from "./boardStore";
-import { type QueueResult, type QueueScope, queueBlock, queueSummary, runningKeys, type SendState, settleSend } from "./queueAll";
+import { answeredBy, type QueueScope, type QueueSend, type QueueSends, queueBlock, queueSummary, runningKeys, sendingTo, settleSend, stillOut } from "./queueAll";
 import { RepoTag } from "./RepoTag";
 
 const DRAFT_KEY = draftKey("board.queueAll");
 const NONE: string[] = [];
 const MOD = isMac ? "⌘" : "Ctrl";
 
-/** Whether the dialog is open; `gen` gives every open a fresh body (rows and picks start over). */
-const useQueueAllDialog = create<{ open: boolean; gen: number }>(() => ({ open: false, gen: 0 }));
+/** Whether the dialog is open; `gen` gives every open a fresh body (rows and picks start over). `sends`: how each agent's send went. */
+const useQueueAllDialog = create<{ open: boolean; gen: number; sends: QueueSends }>(() => ({ open: false, gen: 0, sends: {} }));
+
+/** Settles once every send so far is answered. Never rejects. */
+let allAnswered: Promise<unknown> = Promise.resolve();
 
 /** "Queue a message for all running agents": Running lane header, phone Running section, palette. */
 export function openQueueAll(): void {
-  useQueueAllDialog.setState((s) => ({ open: true, gen: s.gen + 1 }));
+  useQueueAllDialog.setState((s) => ({ open: true, gen: s.gen + 1, sends: stillOut(s.sends) }));
+}
+
+/** Sends still out go on without the dialog: a toast says so until the last one is answered, or the dialog shows them again. */
+function closeQueueAll(): void {
+  useQueueAllDialog.setState({ open: false });
+  const out = Object.keys(stillOut(useQueueAllDialog.getState().sends)).length;
+  if (out === 0) return;
+  const reopened = new Promise<void>((resolve) => {
+    const stop = useQueueAllDialog.subscribe((s) => {
+      if (!s.open) return;
+      stop();
+      resolve();
+    });
+  });
+  void toastWhile(`Sending to ${out === 1 ? "1 agent" : `${out} agents`}…`, Promise.race([allAnswered, reopened]));
+}
+
+/** A send's id: random, from what every context has (`randomUUID` needs a secure one). */
+function newSendId(): string {
+  return Array.from(crypto.getRandomValues(new Uint8Array(16)), (b) => b.toString(16).padStart(2, "0")).join("");
 }
 
 /** The board's filters, which pick the recipients (the host filter is the title-bar pill). */
@@ -71,28 +94,22 @@ export function QueueAllDialog() {
   const gen = useQueueAllDialog((s) => s.gen);
   // the body stays while the dialog animates out
   if (gen === 0) return null;
-  return <QueueAllBody key={gen} gen={gen} open={open} onClose={() => useQueueAllDialog.setState({ open: false })} />;
+  return <QueueAllBody key={gen} gen={gen} open={open} />;
 }
 
-/** One agent, through its own host. Never rejects: a failure is its outcome. */
-async function promptOne(key: string, name: string, text: string, delivery: Delivery): Promise<QueueResult> {
+/** One agent, through its own host; its row tells the outcome. Never rejects. Resolves to why it failed. */
+async function promptOne(key: string, send: QueueSend): Promise<string | undefined> {
   const { hostId, agentId } = parseAgentKey(key);
-  try {
-    await core.host(hostId).call("agent.prompt", { agentId, text, images: [], delivery });
-    return { key, name };
-  } catch (e) {
-    const err = toApiError(e);
-    return { key, name, error: [err.message, err.hint].filter(Boolean).join(" — ") };
-  }
+  const failed = await core
+    .host(hostId)
+    .call("agent.prompt", { agentId, text: send.text, images: [], delivery: send.delivery, sendId: send.id })
+    .then(() => undefined, toApiError);
+  const sends = answeredBy(useQueueAllDialog.getState().sends, key, send.id, failed);
+  useQueueAllDialog.setState({ sends });
+  return failed && [failed.message, failed.hint].filter(Boolean).join(" — ");
 }
 
-/** The last Send: per agent, null when it went through, else why not. */
-interface Outcome {
-  delivery: Delivery;
-  byKey: Record<string, string | null>;
-}
-
-function QueueAllBody({ gen, open, onClose }: { gen: number; open: boolean; onClose(): void }) {
+function QueueAllBody({ gen, open }: { gen: number; open: boolean }) {
   const mobile = useIsMobile();
   const multiHost = useMultiHost();
   const scope = useScope();
@@ -109,22 +126,35 @@ function QueueAllBody({ gen, open, onClose }: { gen: number; open: boolean; onCl
   const names = useCore(useShallow((s) => rows.map((k) => s.agents[k]?.name ?? parseAgentKey(k).agentId)));
   /** Picks are everything that can take it, less what was unticked: an agent that becomes able to joins ticked. */
   const [unpicked, setUnpicked] = useState<ReadonlySet<string>>(() => new Set());
-  const [sending, setSending] = useState<Delivery | null>(null);
-  const [outcome, setOutcome] = useState<Outcome | null>(null);
+  const sends = useQueueAllDialog((s) => s.sends);
 
-  const able = rows.filter((_, i) => blocks[i] === null);
+  // One still being sent to waits for its answer; the others can get this message or another meanwhile.
+  const able = rows.filter((k, i) => blocks[i] === null && sends[k]?.state !== "sending");
   const picked = able.filter((k) => !unpicked.has(k));
   const message = text.trim();
-  const canSend = message !== "" && picked.length > 0 && sending === null;
+  const canSend = message !== "" && picked.length > 0;
   const scopeText = [filterName, scope.repo].filter(Boolean).join(" · ");
 
   const send = async (delivery: Delivery) => {
     if (!canSend) return;
-    const sent: SendState = { gen, draft: text };
-    setSending(delivery);
-    setOutcome(null);
+    const out = sendingTo(useQueueAllDialog.getState().sends, picked, message, delivery, newSendId);
+    useQueueAllDialog.setState({ sends: out });
+    /** What the dialog does with an answer, as it is by then: a slow send must not close one opened again meanwhile, nor clear a draft edited since. */
+    const settle = () => {
+      const now = useQueueAllDialog.getState();
+      return settleSend({ gen, draft: text }, { gen: now.gen, draft: drafts.get(DRAFT_KEY), sends: now.sends });
+    };
     // every agent at once, each through its own host
-    const results = await Promise.all(picked.map((k) => promptOne(k, names[rows.indexOf(k)] ?? k, message, delivery)));
+    const answers = Promise.all(
+      picked.map(async (key) => {
+        const error = await promptOne(key, out[key] as QueueSend);
+        // a retry of the same text goes to the ones that failed (still ticked, with why)
+        if (error === undefined && settle() !== "leave") setUnpicked((s) => new Set([...s, key]));
+        return { key, name: names[rows.indexOf(key)] ?? key, error };
+      }),
+    );
+    allAnswered = Promise.allSettled([allAnswered, answers]).then(() => undefined);
+    const results = await answers;
     const { title, failed } = queueSummary(results, delivery);
     toast({
       title,
@@ -147,19 +177,9 @@ function QueueAllBody({ gen, open, onClose }: { gen: number; open: boolean; onCl
       duration: failed.length > 0 ? 10_000 : 3200,
     });
     haptic(failed.length > 0 ? "warning" : "success");
-    // Judged against the dialog as it is now: a slow send must not clear or close a dialog opened
-    // again meanwhile, nor a draft edited since.
-    const settle = settleSend(sent, { gen: useQueueAllDialog.getState().gen, draft: drafts.get(DRAFT_KEY) }, failed.length);
-    if (settle === "elsewhere") return;
-    setSending(null);
-    if (settle === "done") {
-      clearText();
-      onClose();
-      return;
-    }
-    setOutcome({ delivery, byKey: Object.fromEntries(results.map((r) => [r.key, r.error ?? null])) });
-    // a retry of the same text goes to the ones that failed (still ticked, with why)
-    if (settle === "retry") setUnpicked(new Set([...unpicked, ...results.filter((r) => r.error === undefined).map((r) => r.key)]));
+    if (settle() !== "close") return;
+    clearText();
+    closeQueueAll();
   };
 
   const toggle = (key: string, on: boolean) => {
@@ -179,11 +199,11 @@ function QueueAllBody({ gen, open, onClose }: { gen: number; open: boolean; onCl
         </span>
       )}
       <Tooltip content="Steer now: it reaches each agent during its current turn">
-        <Button icon={<CornerDownRight />} loading={sending === "auto"} disabled={!canSend} onClick={() => void send("auto")} className={mobile ? "flex-1" : undefined}>
+        <Button icon={<CornerDownRight />} disabled={!canSend} onClick={() => void send("auto")} className={mobile ? "flex-1" : undefined}>
           Steer now
         </Button>
       </Tooltip>
-      <Button variant="primary" icon={<ListPlus />} loading={sending === "followUp"} disabled={!canSend} onClick={() => void send("followUp")} className={mobile ? "flex-1" : undefined}>
+      <Button variant="primary" icon={<ListPlus />} disabled={!canSend} onClick={() => void send("followUp")} className={mobile ? "flex-1" : undefined}>
         {picked.length > 0 ? `Queue for ${picked.length}` : "Queue"}
       </Button>
     </div>
@@ -192,7 +212,7 @@ function QueueAllBody({ gen, open, onClose }: { gen: number; open: boolean; onCl
   return (
     <ResponsiveDialog
       open={open}
-      onOpenChange={(o) => !o && onClose()}
+      onOpenChange={(o) => !o && closeQueueAll()}
       title="Queue a message for running agents"
       description="It waits in each agent's queue until its current turn ends, then goes in as its next prompt."
       icon={<ListPlus />}
@@ -217,7 +237,6 @@ function QueueAllBody({ gen, open, onClose }: { gen: number; open: boolean; onCl
           autoFocus
           rows={3}
           maxHeight={mobile ? 160 : 220}
-          readOnly={sending !== null}
         />
         <section aria-label="Recipients" className="flex min-w-0 flex-col gap-2">
           <div className="flex min-w-0 items-center gap-2.5 px-1">
@@ -229,7 +248,7 @@ function QueueAllBody({ gen, open, onClose }: { gen: number; open: boolean; onCl
               ref={(el) => {
                 if (el) el.indeterminate = picked.length > 0 && !allPicked;
               }}
-              disabled={able.length === 0 || sending !== null}
+              disabled={able.length === 0}
               onChange={() => setUnpicked(allPicked ? new Set(able) : new Set())}
             />
             <h3 className="text-sm font-bold text-ink">To</h3>
@@ -251,10 +270,9 @@ function QueueAllBody({ gen, open, onClose }: { gen: number; open: boolean; onCl
                   key={k}
                   agentKey={k}
                   blocked={blocks[i] ?? null}
-                  picked={!unpicked.has(k) && blocks[i] === null}
-                  disabled={sending !== null}
+                  picked={picked.includes(k)}
                   multiHost={multiHost}
-                  outcome={outcome && k in outcome.byKey ? { delivery: outcome.delivery, error: outcome.byKey[k] ?? null } : undefined}
+                  send={sends[k]}
                   onToggle={(on) => toggle(k, on)}
                 />
               ))}
@@ -270,19 +288,17 @@ function RecipientRow({
   agentKey,
   blocked,
   picked,
-  disabled,
   multiHost,
-  outcome,
+  send,
   onToggle,
 }: {
   agentKey: string;
   /** Why it can't take the message (listed, unticked); null when it can. */
   blocked: string | null;
   picked: boolean;
-  disabled: boolean;
   multiHost: boolean;
-  /** How the last Send went for it, when it was sent to. */
-  outcome?: { delivery: Delivery; error: string | null };
+  /** How the last send to it goes, or went. */
+  send?: QueueSend;
   onToggle(on: boolean): void;
 }) {
   const id = useId();
@@ -292,10 +308,15 @@ function RecipientRow({
   // its turn ended while the dialog was open: a queued message starts it at once
   const idle = blocked === null && agent.column !== "running";
   const line = blocked ?? (idle ? "Its turn ended: it starts on this right away" : agent.title);
+  const steer = send?.delivery === "auto";
   return (
     <li className={cn("rounded-lg px-3 py-2 transition-colors", picked ? "bg-accent/10 shadow-[inset_0_0_0_1px_color-mix(in_srgb,var(--color-accent)_40%,transparent)]" : "bg-ink/[0.03] shadow-hairline")}>
       <div className="flex items-start gap-3">
-        <input id={id} type="checkbox" className="mt-0.5 size-4 shrink-0 accent-accent" checked={picked} disabled={blocked !== null || disabled} onChange={(e) => onToggle(e.target.checked)} />
+        {send?.state === "sending" ? (
+          <Spinner size={16} label={steer ? "Sending" : "Queueing"} className="mt-0.5" />
+        ) : (
+          <input id={id} type="checkbox" className="mt-0.5 size-4 shrink-0 accent-accent" checked={picked} disabled={blocked !== null} onChange={(e) => onToggle(e.target.checked)} />
+        )}
         <div className="min-w-0 flex-1">
           <div className="flex min-w-0 items-center gap-1.5">
             <label htmlFor={id} className={cn("min-w-[4ch] shrink truncate text-sm font-bold", blocked === null ? "cursor-pointer text-ink" : "text-ink-2")}>
@@ -303,20 +324,24 @@ function RecipientRow({
             </label>
             {multiHost && <HostTag hostId={agent.hostId} />}
             <RepoTag hostId={agent.hostId} repo={agent.repo} branch={agent.branch} cwd={agent.cwd} chat={isChat(agent)} />
-            {outcome?.error === null ? (
+            {send?.state === "sending" ? (
+              <span className="ml-auto shrink-0 text-2xs font-bold text-ink-2">{steer ? "Sending…" : "Queueing…"}</span>
+            ) : send?.state === "sent" ? (
               <span data-status="done" className="ml-auto flex shrink-0 items-center gap-0.5 text-2xs font-bold st-text">
                 <Check className="size-3" aria-hidden />
-                {outcome.delivery === "followUp" ? "Queued" : "Sent"}
+                {steer ? "Sent" : "Queued"}
               </span>
             ) : (
               queued > 0 && <span className="ml-auto shrink-0 text-2xs font-semibold text-mute-2 tabular">{queued} queued</span>
             )}
           </div>
           {line && <p className={cn("mt-0.5 truncate text-xs", blocked !== null ? "text-mute-2" : "text-mute")} title={line}>{line}</p>}
-          {outcome?.error && (
+          {send?.state === "failed" && (
             <p className="mt-1 text-xs text-error-ink">
-              <span className="font-bold">Not {outcome.delivery === "followUp" ? "queued" : "sent"}: </span>
-              {outcome.error}
+              <span className="font-bold">
+                {send.unsure ? "Maybe not" : "Not"} {steer ? "sent" : "queued"}:{" "}
+              </span>
+              {send.error}
             </p>
           )}
         </div>

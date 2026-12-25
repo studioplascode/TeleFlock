@@ -1,6 +1,6 @@
 import { ExternalLink, Sparkles } from "lucide-react";
 import { useEffect, useState } from "react";
-import { Button, cn, Dialog, DialogContent, Spinner, useIsMobile } from "@/design";
+import { Button, cn, Dialog, DialogContent, onPhone, Spinner, useIsMobile } from "@/design";
 import { openLink, useHosts, useUi } from "@/core";
 import { Markdown } from "@/features/session/markdown/Markdown";
 import { lastTypedAt, startTypingTracker } from "./typing";
@@ -23,14 +23,15 @@ const IDLE_POLL_MS = 1000;
  * Mount once (App, every platform). Starts the once-per-launch check that decides whether the
  * running version's release notes are due, as soon as the app core has loaded its hosts: a real
  * (non-demo) host is what tells an install that predates the version record from a fresh one.
- * Never blocks anything: the request runs in the background.
+ * Never blocks anything: the request runs in the background. Not on phones, where nothing of the
+ * app's own pops up: Settings → Updates shows the notes there.
  */
 export function useWhatsNewCheck(): void {
   const loaded = useHosts((h) => h.loaded);
   const existing = useHosts((h) => h.profiles.some((p) => p.kind !== "demo"));
   useEffect(() => startTypingTracker(), []);
   useEffect(() => {
-    if (loaded) void checkWhatsNew(existing);
+    if (loaded && !onPhone()) void checkWhatsNew(existing);
   }, [loaded, existing]);
 }
 

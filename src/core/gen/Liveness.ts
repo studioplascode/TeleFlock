@@ -16,9 +16,16 @@ lastEventAt?: number,
  */
 streaming: boolean, 
 /**
- * Thinking tokens are streaming (or waiting for the first token of a turn).
+ * Thinking tokens are streaming, or the model sends nothing: before the first token of a
+ * reply, or between two parts of it.
  */
-thinking: boolean, tool?: ActiveTool, 
+thinking: boolean, 
+/**
+ * While `thinking`: since when the model is at it (host time), measured like
+ * `ThinkingItem.durationMs`: from when omp sent the request, or from the end of the reply's
+ * part before. Absent where the host can't tell, and from hosts before 0.10.2.
+ */
+thinkingSince?: number, tool?: ActiveTool, 
 /**
  * Rolling output tokens per second over every spender (main + subagents + advisor);
  * absent while none of them produces output.

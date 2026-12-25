@@ -5,6 +5,7 @@ import { App } from "@/app/App";
 import { startCore, startDrafts, startDraftSweep } from "@/core";
 import { applyInitialMotionAttribute, startTheme } from "@/design";
 import { resumeInterruptedNaming } from "@/features/dispatch/store";
+import { startOutbox } from "@/features/session/composer/outbox";
 import { installFieldUndo } from "@/features/shell/fieldUndo";
 import { guardStrayFileDrops } from "@/features/shell/fileDrops";
 // Browser recordings attached to composer drafts come back after a restart (before drafts load).
@@ -17,6 +18,8 @@ startCore();
 // This page writes the drafts (Quick capture only reads them) and answers the shell's flush requests.
 startDrafts();
 startDraftSweep();
+// Messages an earlier run couldn't send are offered again (never sent by themselves).
+startOutbox();
 // Dispatch entries a reload caught mid-"Naming…" go out without waiting for Dispatch to be opened.
 resumeInterruptedNaming();
 // A file dropped outside a drop zone never replaces the app (the webview would open it).

@@ -1190,10 +1190,10 @@ impl Worker {
                         continue;
                     }
                     let contents: Vec<tf_collab::ImageContent> = images.into_iter().map(|i| tf_collab::ImageContent { kind: "image".into(), data: i.data, mime_type: i.mime }).collect();
-                    let sent = tokio::time::timeout(HAND_OVER_TIMEOUT, s.prompt(&text.unwrap_or_default(), contents, Delivery::Auto)).await;
+                    let sent = tokio::time::timeout(HAND_OVER_TIMEOUT, s.prompt(&text.unwrap_or_default(), contents, Delivery::Auto, crate::bridge::TUI)).await;
                     match sent {
                         Ok(Ok(())) => info!(agent = %id, name = %l.name, "agent ledger: its kept prompt was sent to the new session"),
-                        Ok(Err(e)) => warn!(agent = %id, name = %l.name, "sending its kept prompt to the new session: {e}; not repeated by itself"),
+                        Ok(Err(e)) => warn!(agent = %id, name = %l.name, "sending its kept prompt to the new session: {}; not repeated by itself", e.error),
                         Err(_) => warn!(agent = %id, name = %l.name, "sending its kept prompt to the new session: no answer; not repeated by itself"),
                     }
                 }
@@ -1828,6 +1828,7 @@ impl Worker {
                 body: if auto { "TeleFlock brings it back in a moment.".into() } else { "Continue brings it back.".into() },
                 request_id: None,
                 actions: Vec::new(),
+                waits: Some(!auto),
             });
         }
     }
@@ -2439,9 +2440,10 @@ async fn start_fresh(
     // The card stays (and its claim is released): see above.
     drop(claim);
     let name = &rec.name;
-    // The issues the card's agent started from go on with the new one (a new omp session: no
-    // resume of it finds them).
+    // The issues the card's agent started from and the user's note on it go on with the new one (a
+    // new omp session: no resume of it finds them).
     crate::prfeedback::hand_over(ctx, agent_id, &new_id, name);
+    ctx.state.note_starts_over(rec, &new_id);
     info!(agent = %new_id, was = %agent_id, %name, prompts = e.prompts.len(), images = e.images.len(), "started again as a new agent (its first turn ended before omp saved the session)");
     let detail = if e.first_prompt().is_none() && e.images.is_empty() {
         "Its first turn ended before omp saved the session and no prompt was recorded; it starts again empty"
@@ -2733,14 +2735,14 @@ async fn note(ctx: &Ctx, a: &Agent, sid: &str, text: &str, follows: bool, sent: 
         s.expect_prompt(text, DEVICE);
         *sent = true;
         if !follows {
-            return s.prompt(text, Vec::new(), Delivery::Auto).await;
+            return s.prompt(text, Vec::new(), Delivery::Auto, crate::bridge::TUI).await.map_err(ApiError::from);
         }
         if s.follow_up_prompts() {
-            return s.prompt_queued(text, Vec::new(), Delivery::FollowUp).await;
+            return s.prompt_queued(text, Vec::new(), Delivery::FollowUp, crate::bridge::TUI).await.map_err(ApiError::from);
         }
     }
     if ctx.bridge.by_session(sid).is_some() {
-        return match ctx.bridge.follow_up(sid, text).await {
+        return match ctx.bridge.follow_up(sid, text, crate::bridge::TUI).await {
             Ok(_) => {
                 *sent = true;
                 Ok(())

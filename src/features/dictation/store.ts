@@ -1,5 +1,5 @@
 import { create } from "zustand";
-import { core, navigate, onAppEvent, toApiError } from "@/core";
+import { core, onAppEvent, toApiError } from "@/core";
 import type { DictationEvent, DictationModel, DictationState } from "@/core/gen";
 
 /*
@@ -13,11 +13,9 @@ interface DictationStore {
   state: DictationState | null;
   /** Why this app core has no on-device dictation: `unsupported` (a build without the engine) or `unknown_method` (an app core from before 0.9.0). The Android app has it; where it can't run, `state.supported` is false with the reason. */
   missing: { code: string; message: string } | null;
-  /** Settings → Dictation was asked to come into view (a composer's "Open settings"); cleared once it did. */
-  focus: boolean;
 }
 
-export const useDictationModels = create<DictationStore>(() => ({ state: null, missing: null, focus: false }));
+export const useDictationModels = create<DictationStore>(() => ({ state: null, missing: null }));
 
 const listeners = new Map<string, (e: DictationEvent) => void>();
 let started = false;
@@ -57,12 +55,6 @@ export function onDictationSession(session: string, cb: (e: DictationEvent) => v
 export function chosenModel(state: DictationState | null): DictationModel | null {
   if (!state?.supported || !state.selected) return null;
   return state.models.find((m) => m.id === state.selected && m.phase === "installed") ?? null;
-}
-
-/** Opens Settings with the Dictation card in view. */
-export function openDictationSettings(): void {
-  useDictationModels.setState({ focus: true });
-  navigate({ name: "settings" });
 }
 
 /** A new session id: random, so tabs sharing a devserver never collide. */

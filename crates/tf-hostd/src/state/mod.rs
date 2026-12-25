@@ -7,6 +7,7 @@
 //! aggregated per 100 ms window. Archive, turns, activity, parked agents and usage persist in
 //! `state.json`; done agents park and prune per [`parked`].
 
+pub mod agent_notes;
 pub mod build;
 pub mod loads;
 pub mod parked;
@@ -70,7 +71,6 @@ struct Track {
     column: Option<Column>,
     needs_key: Option<String>,
     needs_since: Millis,
-    quiet_notified: bool,
     working_since: Option<Millis>,
     last_turn_ended_at: Option<Millis>,
     omp_session: Option<String>,
@@ -417,6 +417,7 @@ impl StateHandle {
         info.pr_feedback = m.published.info.pr_feedback.clone();
         info.radar = m.published.info.radar.clone();
         info.mcp_sign_ins = m.published.info.mcp_sign_ins.clone();
+        info.client_settings = m.published.info.client_settings.clone();
         keep_newer_pulls(&mut info, &m.published.info);
         if m.published.info != info {
             m.published.info = info.clone();
@@ -530,6 +531,16 @@ impl StateHandle {
         }
     }
 
+    /// Publishes which app settings this host keeps (`HostInfo.clientSettings`, `crate::client_settings`).
+    pub fn set_client_settings(&self, kept: Option<tf_proto::ClientSettingsInfo>) {
+        let mut m = self.lock();
+        if m.published.info.client_settings != kept {
+            m.published.info.client_settings = kept;
+            let info = m.published.info.clone();
+            broadcast_patch(&mut m, vec![StatePatch::Info { info }]);
+        }
+    }
+
     /// The context's first host facts (`start`; no client yet, nothing is broadcast): what the
     /// workers published before them carries over (`tools`, `herdrHealth`, `idleShells`,
     /// `decisions`, `priority`, `agentMesh`).
@@ -546,6 +557,7 @@ impl StateHandle {
         info.omp_recommendations = m.published.info.omp_recommendations.take();
         info.pr_feedback = m.published.info.pr_feedback.take();
         info.radar = m.published.info.radar.take();
+        info.client_settings = m.published.info.client_settings.take();
         keep_newer_pulls(&mut info, &m.published.info);
         m.published.info = info;
     }
@@ -606,6 +618,11 @@ impl StateHandle {
             .filter(|a| a.parked.is_none() && !a.pane_id.is_empty())
             .map(|a| loads::Root { agent_id: a.id.clone(), omp: a.omp.as_ref().and_then(|o| o.pid), shell: shells.get(&a.pane_id).copied() })
             .collect()
+    }
+
+    /// The omp process of every live agent on the board, where known (`crate::priority::agents`).
+    pub fn omp_pids(&self) -> Vec<u32> {
+        self.lock().published.agents.iter().filter(|a| a.parked.is_none()).filter_map(|a| a.omp.as_ref()?.pid).collect()
     }
 
     /// The agents' loads of the latest health tick (`host.health` answers with them).
@@ -823,8 +840,8 @@ impl StateHandle {
         let mut agent_by_pane = HashMap::new();
         let mut agents = Vec::with_capacity(m.mirror.agents.len());
         let mut unarchive = Vec::new();
-        // Agents with something to report (needs-you, a finished turn, quiet).
-        let mut transitions: Vec<(Agent, bool, bool)> = Vec::new();
+        // Agents with something to report: a finished turn, or (`true`) a question nobody was told of.
+        let mut transitions: Vec<(Agent, bool)> = Vec::new();
         let mut seen = HashSet::new();
         let mut new_turns: Vec<String> = Vec::new();
         let mut stopped_turns: HashSet<String> = HashSet::new();
@@ -879,7 +896,6 @@ impl StateHandle {
                 column: None,
                 needs_key: None,
                 needs_since: now,
-                quiet_notified: false,
                 working_since: (state == HerdrState::Working).then_some(now),
                 last_turn_ended_at: None,
                 omp_session: sid.clone(),
@@ -921,7 +937,6 @@ impl StateHandle {
             if track.state != state {
                 if state == HerdrState::Working && track.working_since.is_none() {
                     track.working_since = Some(now);
-                    track.quiet_notified = false;
                 }
                 if track.state == HerdrState::Working && state != HerdrState::Working && state != HerdrState::Blocked {
                     turn_ended = !linked && track.working_since.is_some_and(|w| now - w >= 1_500);
@@ -1035,7 +1050,7 @@ impl StateHandle {
                 o.dev_servers = sid.as_ref().and_then(|s| m.dev_servers.get(s)).cloned();
             }
             agent.auto_answer = store.auto_answer.get().and_then(|aa| aa.observe(&agent, now, apps));
-            // After decide for me looked: a suggested reply is never its question (§3.42).
+            // What its turns left: replies on offer and follow-ups. The card stays in its column (§3.42).
             if let (Some(r), Some(v)) = (store.replies.get(), view.as_ref()) {
                 r.attach(&mut agent, &v.session_id, v.last_turn_row_at);
             }
@@ -1050,19 +1065,6 @@ impl StateHandle {
             }
             if model.is_some() {
                 track.model = model;
-            }
-            let silent = agent.live.last_event_at.map(|t| now - t).unwrap_or(0);
-            // Waiting for background jobs (omp's async wait) is silent by design, not stuck.
-            let quiet = state == HerdrState::Working
-                && silent > build::QUIET_MS
-                && !track.quiet_notified
-                && !crate::ops::jobs::waiting(&agent)
-                // omp waits to retry a provider error: the card says so, quiet would be wrong.
-                && agent.omp.as_ref().is_none_or(|o| o.retry.is_none())
-                // It waits for the user (a prompt in its terminal while herdr says `working`): not quiet.
-                && agent.column != Column::Needs;
-            if quiet {
-                track.quiet_notified = true;
             }
             // Notify on entering Needs, and once more when a terminal-only `blocked`
             // turns into an answerable request (herdr's status can beat the collab frame).
@@ -1081,8 +1083,8 @@ impl StateHandle {
                 track.needs_notified = None;
             }
             track.column = Some(agent.column);
-            if needs_note || quiet || turn_ended {
-                transitions.push((agent.clone(), quiet, needs_note));
+            if needs_note || turn_ended {
+                transitions.push((agent.clone(), needs_note));
             }
             agents.push(agent);
         }
@@ -1107,8 +1109,7 @@ impl StateHandle {
         }
         recaps::attach(&mut agents, &m.recaps, &last_rows);
         crate::recovery::attach(&store.session, &mut agents);
-        // PR feedback held back by auto-send's round cap asks the user (Needs you, §3.46).
-        crate::prfeedback::attach(&store.session, &mut agents);
+        agent_notes::attach(self, m, &mut agents);
 
         // Persist turns, first-seen, auto-unarchive.
         if !new_turns.is_empty() || !unarchive.is_empty() || seen.iter().any(|id| !persisted.first_seen.contains_key(id)) {
@@ -1183,7 +1184,7 @@ impl StateHandle {
         m.built_once = true;
         let mut notes = Vec::new();
         let mut acts: Vec<(String, String, ActivityKind, String, Option<String>)> = Vec::new();
-        for (agent, quiet, needs_note) in transitions {
+        for (agent, needs_note) in transitions {
             if first {
                 continue;
             }
@@ -1206,10 +1207,6 @@ impl StateHandle {
                     notes.push(build::finished_notification(&agent, now));
                     acts.push((agent.id.clone(), agent.name.clone(), ActivityKind::Finished, agent.title.clone(), agent.live.line.clone()));
                 }
-            }
-            if quiet {
-                let silent = agent.live.last_event_at.map(|t| now - t).unwrap_or(0);
-                notes.push(build::quiet_notification(&agent, now, silent));
             }
         }
         for (id, name) in started {
@@ -1440,6 +1437,9 @@ fn initial_info(session: &str, relay_port: u16, relay: bool) -> HostInfo {
         radar: None,
         // `set_mcp_sign_ins`, by `ops::mcp` (those of the daemon so far: a context made later shows them too).
         mcp_sign_ins: crate::ops::mcp::sign_ins(),
+        agent_notes: None,
+        // `set_client_settings`, by `crate::client_settings`.
+        client_settings: None,
     }
 }
 
@@ -2384,6 +2384,32 @@ mod tests {
             [("a-new".into(), "a-new hit an error".into()), ("a-old".into(), "a-old hit an error".into()), ("a-old".into(), "a-old: Refused · cyber".into())],
             "one notification per failure, none for the refusal on the new bridge"
         );
+    }
+
+    /// An agent that works without a sign of life for minutes raises nothing: it mostly waits for a
+    /// command, a job or a subagent, and nobody has to do anything about it.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_silent_working_agent_raises_nothing() {
+        use tf_proto::ClientInfo;
+
+        let dir = tempfile::tempdir().unwrap();
+        let persist = Persist::load(dir.path().join("state.json"));
+        let cancel = tokio_util::sync::CancellationToken::new();
+        cancel.cancel();
+        let bridge = BridgeHandle::bind(crate::bridge::BridgeEndpoint::Unix(dir.path().join("bridge.sock")), "s".into()).unwrap();
+        let omp = OmpHandle::start(0, persist.clone(), cancel, bridge.clone()).await;
+        let h = StateHandle::new("lab", persist, omp, bridge);
+        let app = ClientHandle::new("c1".into(), ClientInfo { app: "teleflock-desktop".into(), version: "0.10.1".into(), platform: "linux".into(), device: "Desk".into(), features: None });
+        h.attach_client(&app);
+        let agent = AgentInfo { pane_id: "w1:p1".into(), terminal_id: "ana".into(), agent: Some("omp".into()), agent_status: tf_herdr::AgentStatus::Working, ..Default::default() };
+        h.rebuild_with(Some(tf_herdr::Snapshot { agents: vec![agent], ..Default::default() }));
+        h.lock().mirror.activity.insert("w1:p1".into(), now_ms() - 10 * 60_000);
+        h.rebuild();
+        assert!(h.agent("ana").unwrap().live.last_event_at.is_some_and(|t| now_ms() - t >= 10 * 60_000), "the board knows how long");
+        let mut lines = Vec::new();
+        app.take_batch(&mut lines);
+        assert!(!lines.iter().any(|l| l.contains("\"notify\"")), "{lines:?}");
     }
 
     /// A live `present` call of an agent (or of one of its subagents: the same signal, from the

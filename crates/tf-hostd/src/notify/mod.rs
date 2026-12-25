@@ -4,15 +4,19 @@
 //!   `presence` report what their user is doing (`active`, `idle`, `away`, phone or desktop).
 //! * **Routing.** The state store hands each notification to [`Notifier::post`] instead of
 //!   broadcasting it: every app still gets it (the in-app list stays complete), but presence apps
-//!   are told whether to alert (`notify.alert`): the device in use, else the phones ([`route`]).
-//!   Older apps alert by themselves, as before. A kind older apps cannot parse (`presented`) goes
-//!   only to apps that negotiated `notifyKinds`.
+//!   are told whether to alert (`notify.alert`): the device in use, else the phones ([`route`]),
+//!   never one whose settings switch it off (`Presence::alerts`: a phone's leave only what waits
+//!   for the user). Older apps alert by themselves, as before. A kind older apps cannot parse
+//!   (`presented`) goes only to apps that negotiated `notifyKinds`.
+//! * **What waits for the user** (`Notification::waits_for_user`): a question, an agent that
+//!   stopped and won't go on by itself. An agent's error says so only once it didn't pass by itself
+//!   ([`Notifier::watch_error`]): omp tries the provider again, auto-resume goes on after a limit.
 //! * **Presented documents.** An agent presenting a document live notifies once per version; a
 //!   newer version of a document whose notification is still unread, soon after it, updates that
 //!   notification in place (same id, no new alert) instead of posting another.
-//! * **Escalation.** A needs-you, error or stall notification that nobody read within the policy's
-//!   delay, and whose cause is still there (the request pending, the agent still erred or quiet),
-//!   alerts the escalation devices (`notifyAlert`) and the push channels that want unseen ones.
+//! * **Escalation.** A notification that waits for the user, that nobody read within the policy's
+//!   delay and whose cause is still there (the request pending, the agent still stopped), alerts the
+//!   escalation devices (`notifyAlert`) and the push channels that want unseen ones.
 //! * **Retraction.** An app that marks notifications read (`notifyRead`) stops their escalation;
 //!   the other apps are told (`notifyDone`) and retract them, ntfy clears its copy, a webhook gets
 //!   a `done` event. Answered requests leave host state, which every app already follows.
@@ -37,6 +41,7 @@ use tokio::time::Instant;
 use tokio_util::sync::CancellationToken;
 use tracing::{debug, info, warn};
 
+use tf_proto::autoresume::AutoResumeStatus;
 use tf_proto::host::ServerMsg;
 use tf_proto::{
     Agent, ApiError, Column, Millis, NotifyConfig, NotifyKind, NotifyPolicy, NotifyTestParams, NotifyTestResult, Notification, Presence,
@@ -60,8 +65,12 @@ const BACKLOG_CAP: usize = 20;
 const TEST_EVERY: Duration = Duration::from_secs(3);
 /// How often a pushed notification's cause is checked (answered elsewhere → retracted).
 const WATCH_EVERY: Duration = Duration::from_secs(5);
-/// Pushed notifications are followed this long at most.
+/// Pushed notifications and agents' errors are followed this long at most.
 const WATCH_FOR: Duration = Duration::from_secs(24 * 3600);
+/// An agent that stands still this long after an error, with nothing to bring it on, waits for the
+/// user: omp starts its own retry at once, an auto-resume ticket takes a look at the accounts'
+/// usage first.
+const ERROR_SETTLES: Duration = Duration::from_secs(30);
 /// A newer version of a presented document within this long of its still unread notification
 /// updates that notification instead of posting another.
 const PRESENTED_MERGE_MS: Millis = 5 * 60_000;
@@ -167,7 +176,11 @@ pub fn still_relevant(agent: Option<&Agent>, n: &Notification) -> bool {
         return agent.is_some() && crate::prfeedback::still_waits(r);
     }
     let Some(a) = agent else { return false };
-    if a.archived || a.parked.is_some() {
+    if let Some(p) = &a.parked {
+        // One that ended by itself waits for Continue; any other parked one is done.
+        return !a.archived && p.ended.is_some() && n.waits == Some(true);
+    }
+    if a.archived {
         return false;
     }
     match n.kind {
@@ -176,10 +189,15 @@ pub fn still_relevant(agent: Option<&Agent>, n: &Notification) -> bool {
             None => a.column == Column::Needs,
         },
         NotifyKind::Error => a.column != Column::Running,
-        NotifyKind::Quiet => a.column == Column::Running,
         NotifyKind::Finished => matches!(a.column, Column::Review | Column::Done),
-        NotifyKind::Info | NotifyKind::Presented => true,
+        NotifyKind::Info | NotifyKind::Presented | NotifyKind::Quiet => true,
     }
+}
+
+/// Something brings a stopped agent on without the user: omp's own retry, or auto-resume (that
+/// still means to).
+fn goes_on(a: &Agent) -> bool {
+    a.omp.as_ref().is_some_and(|o| o.retry.is_some()) || a.auto_resume.as_ref().is_some_and(|r| r.root && r.status != AutoResumeStatus::Manual)
 }
 
 impl Notifier {
@@ -248,7 +266,7 @@ impl Notifier {
 
     /// Routes a notification of `session` to its apps (`sinks`: the store's clients, which all got
     /// the snapshot already). Called with the store's lock held: sends and spawns, never waits.
-    pub fn post(&self, state: &StateHandle, session: &str, sinks: &[ClientHandle], n: Notification, agent_name: Option<String>) {
+    pub fn post(&self, state: &StateHandle, session: &str, sinks: &[ClientHandle], mut n: Notification, agent_name: Option<String>) {
         // An app older than the kind would drop the message, and the device it was to alert with it.
         let capable: Vec<ClientHandle>;
         let sinks = if n.kind.known_to_every_app() {
@@ -260,8 +278,114 @@ impl Notifier {
         if n.kind == NotifyKind::Presented && self.merge_presented(session, sinks, &n) {
             return;
         }
-        let escalatable = route::escalates(n.kind);
+        let may_pass = n.kind == NotifyKind::Error && n.waits.is_none() && !n.agent_id.is_empty();
+        if may_pass {
+            n.waits = Some(false);
+        }
+        let (id, escalatable) = (n.id.clone(), n.waits_for_user());
         self.post_with(state, session, sinks, n, agent_name, escalatable, false);
+        if may_pass {
+            let (me, st) = (self.clone(), state.clone());
+            tokio::spawn(async move { me.watch_error(&st, &id).await });
+        }
+    }
+
+    /// Follows an agent's error until the agent works again, or its notification was read or
+    /// replaced by a newer one of the agent; or until it stands still and nothing brings it on:
+    /// then the user is needed ([`needs_user`](Self::needs_user)).
+    async fn watch_error(&self, state: &StateHandle, id: &str) {
+        let until = Instant::now() + WATCH_FOR;
+        let mut wait = ERROR_SETTLES;
+        while Instant::now() < until {
+            tokio::select! {
+                _ = tokio::time::sleep(wait) => {}
+                _ = self.inner.cancel.cancelled() => return,
+            }
+            wait = WATCH_EVERY;
+            let n = {
+                let l = lock(&self.inner.ledger);
+                match l.entries.get(id) {
+                    Some(e) if e.read_by.is_none() && !e.resolved && !e.superseded => e.n.clone(),
+                    _ => return,
+                }
+            };
+            let agent = state.agent(&n.agent_id);
+            if !still_relevant(agent.as_ref(), &n) {
+                return;
+            }
+            if !agent.as_ref().is_some_and(goes_on) {
+                self.needs_user(state, id);
+                return;
+            }
+        }
+    }
+
+    /// The error of entry `id` didn't pass: it waits for the user from now on. The apps learn it
+    /// (the same notification again, `alert: false`), the devices the routing picks alert unless
+    /// they did, and it escalates and is pushed like a question.
+    fn needs_user(&self, state: &StateHandle, id: &str) {
+        let (session, n, alerted) = {
+            let mut l = lock(&self.inner.ledger);
+            let Some(e) = l.entries.get_mut(id) else { return };
+            e.n.waits = Some(true);
+            (e.session.clone(), e.n.clone(), e.alerted.clone())
+        };
+        let policy = self.policy();
+        let (told, targets, offline, decision) = {
+            let devices = lock(&self.inner.devices);
+            let open: Vec<&Device> = devices.values().filter(|d| d.session == session && !d.client.is_closed()).collect();
+            let cands: Vec<Candidate> = open.iter().map(|d| Candidate::new(d.client.id(), d.capable(), d.presence.as_ref(), &n)).collect();
+            let decision = route::route(&policy, true, &cands);
+            let told: Vec<ClientHandle> = open.iter().filter(|d| d.client.features().notify_kinds).map(|d| d.client.clone()).collect();
+            let fresh = |c: &ClientHandle| decision.alert.iter().any(|a| a == c.id()) && !alerted.iter().any(|a| a == c.id());
+            let targets: Vec<ClientHandle> = told.iter().filter(|c| fresh(c)).cloned().collect();
+            (told, targets, open.is_empty(), decision)
+        };
+        if let Some(line) = line_of(&ServerMsg::Notify { notification: n.clone(), alert: Some(false) }) {
+            for c in &told {
+                c.send_line(line.clone(), false);
+            }
+        }
+        self.alert_now(id, &targets);
+        info!(session, agent = %n.agent_id, id, alerted = targets.len(), "notify: the agent stands still: {}", n.title);
+        if decision.escalate_later {
+            self.arm_escalation(state, id, &policy);
+        }
+        self.push_new(state, id, offline);
+    }
+
+    /// Entry `id` alerts on `targets`, which only listed it so far.
+    fn alert_now(&self, id: &str, targets: &[ClientHandle]) {
+        if let Some(line) = line_of(&ServerMsg::NotifyAlert { id: id.to_string() }) {
+            for c in targets {
+                c.send_line(line.clone(), false);
+            }
+        }
+        if let Some(e) = lock(&self.inner.ledger).entries.get_mut(id) {
+            e.alerted.extend(targets.iter().map(|c| c.id().to_string()));
+        }
+    }
+
+    /// Entry `id` escalates after the policy's delay ([`escalate`](Self::escalate)).
+    fn arm_escalation(&self, state: &StateHandle, id: &str, policy: &NotifyPolicy) {
+        let (me, st, eid) = (self.clone(), state.clone(), id.to_string());
+        let after = Duration::from_secs(u64::from(policy.escalate_after_s));
+        tokio::spawn(async move {
+            tokio::select! {
+                _ = tokio::time::sleep(after) => me.escalate(&st, &eid),
+                _ = me.inner.cancel.cancelled() => {}
+            }
+        });
+    }
+
+    /// Pushes entry `id` to the channels that don't wait for it to go unseen (`offline`: no app is
+    /// connected, so nobody will see it).
+    fn push_new(&self, state: &StateHandle, id: &str, offline: bool) {
+        self.push_matching(state, id, |when| match when {
+            PushWhen::Always => Some(Reason::Always),
+            PushWhen::Offline | PushWhen::Unseen if offline => Some(Reason::Offline),
+            _ => None,
+        });
     }
 
     /// A presented document already notified about (`true`: nothing to post). The same snapshot
@@ -309,10 +433,8 @@ impl Notifier {
         let policy = self.policy();
         let decision = {
             let devices = lock(&self.inner.devices);
-            let cands: Vec<Candidate> = sinks
-                .iter()
-                .map(|c| Candidate { id: c.id(), capable: c.features().presence, presence: devices.get(c.id()).and_then(|d| d.presence.as_ref()) })
-                .collect();
+            let cands: Vec<Candidate> =
+                sinks.iter().map(|c| Candidate::new(c.id(), c.features().presence, devices.get(c.id()).and_then(|d| d.presence.as_ref()), &n)).collect();
             route::route(&policy, escalatable, &cands)
         };
         let line = |alert| line_of(&ServerMsg::Notify { notification: n.clone(), alert });
@@ -368,21 +490,9 @@ impl Notifier {
             }
         }
         if decision.escalate_later {
-            let (me, st, eid) = (self.clone(), state.clone(), id.clone());
-            let after = Duration::from_secs(u64::from(policy.escalate_after_s));
-            tokio::spawn(async move {
-                tokio::select! {
-                    _ = tokio::time::sleep(after) => me.escalate(&st, &eid),
-                    _ = me.inner.cancel.cancelled() => {}
-                }
-            });
+            self.arm_escalation(state, &id, &policy);
         }
-        let offline = sinks.is_empty();
-        self.push_matching(state, &id, |when| match when {
-            PushWhen::Always => Some(Reason::Always),
-            PushWhen::Offline | PushWhen::Unseen if offline => Some(Reason::Offline),
-            _ => None,
-        });
+        self.push_new(state, &id, sinks.is_empty());
         names
     }
 
@@ -406,20 +516,15 @@ impl Notifier {
         let (targets, names, any_app) = {
             let devices = lock(&self.inner.devices);
             let open: Vec<&Device> = devices.values().filter(|d| d.session == session && !d.client.is_closed()).collect();
-            let cands: Vec<Candidate> = open.iter().map(|d| Candidate { id: d.client.id(), capable: d.capable(), presence: d.presence.as_ref() }).collect();
+            let cands: Vec<Candidate> = open.iter().map(|d| Candidate::new(d.client.id(), d.capable(), d.presence.as_ref(), &n)).collect();
             let ids = route::escalation_targets(&policy, &cands, &alerted);
             let targets: Vec<ClientHandle> = open.iter().filter(|d| ids.iter().any(|i| i == d.client.id())).map(|d| d.client.clone()).collect();
             let names: Vec<String> = targets.iter().map(|c| c.info().device.clone()).collect();
             (targets, names, !open.is_empty())
         };
-        if let Some(line) = line_of(&ServerMsg::NotifyAlert { id: id.to_string() }) {
-            for c in &targets {
-                c.send_line(line.clone(), false);
-            }
-        }
+        self.alert_now(id, &targets);
         if let Some(e) = lock(&self.inner.ledger).entries.get_mut(id) {
             e.escalated = true;
-            e.alerted.extend(targets.iter().map(|c| c.id().to_string()));
         }
         info!(session, id, to = ?names, "notification unseen: escalated");
         self.push_matching(state, id, |when| match when {
@@ -515,7 +620,7 @@ impl Notifier {
             let Some(e) = l.entries.get_mut(id) else { return };
             let msgs: Vec<(String, Message)> = channels
                 .iter()
-                .filter(|c| (e.test || c.kinds.contains(&e.n.kind)) && !e.pushed.iter().any(|(ch, _)| *ch == c.id))
+                .filter(|c| (e.test || e.n.wanted(&c.kinds)) && !e.pushed.iter().any(|(ch, _)| *ch == c.id))
                 .filter_map(|c| why(c.when).map(|r| (c.id.clone(), Message::new(&e.n, e.agent_name.as_deref(), c.private, r))))
                 .collect();
             let Some((_, first)) = msgs.first() else { return };
@@ -784,6 +889,8 @@ impl Notifier {
                 body: "Routing works: this alert went to the device you are using.".into(),
                 request_id: None,
                 actions: Vec::new(),
+                // Routed as what the user must see: a phone takes it too.
+                waits: Some(true),
             };
             let sinks = self.clients_in(session);
             let alerted = self.post_with(state, session, &sinks, n, None, p.escalate, true);
@@ -807,6 +914,7 @@ impl Notifier {
             body: format!("Push notifications from {host} work."),
             request_id: None,
             actions: Vec::new(),
+            waits: None,
         };
         let m = Message::new(&n, None, false, Reason::Test);
         let origin = Origin { host, session: session.to_string() };

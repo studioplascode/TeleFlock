@@ -1,6 +1,6 @@
 import { describe, expect, test } from "bun:test";
 import type { PrFeedbackInfo, PrFeedbackItem, PrFeedbackPull } from "@/core/gen";
-import { BATCH_MAX_MS, goesLine, INBOX_ROWS, inboxSendLabel, sources, stripTitle as stripTitleOf, untrustedConfirm, waitsForYou } from "./model";
+import { BATCH_MAX_MS, goesLine, GROUP_ROWS, groupSendLabel, sources, stripTitle as stripTitleOf, untrustedConfirm, waitingOf, waitsForYou } from "./model";
 import {
   asideLine,
   autoLine,
@@ -12,7 +12,6 @@ import {
   inboxGroups,
   label,
   mineNote,
-  onCard,
   ownPostLine,
   pullRef,
   reviveLabel,
@@ -159,7 +158,6 @@ describe("whose a comment written with the host's account is", () => {
     expect(trustNote(theirs)).toBe("The agent ana posted it with your gh account: never sent by itself, and the agent gets it marked untrusted.");
     // Its own chip, apart from the user's own comments a moment later.
     expect(chipGroups([theirs, comment({ id: "y", at: at + 1000, trusted: true })]).map((g) => g.length)).toEqual([1, 1]);
-    expect(onCard(theirs)).toBe(false);
   });
 
   test("what only looks like the agent's own post waits hidden until the user opens it", () => {
@@ -170,7 +168,6 @@ describe("whose a comment written with the host's account is", () => {
     expect(ownPostLine([own, yours])).toBe("Looks like an agent's own post");
     expect(ownPostLine([own, { ...own, id: "o2" }])).toBe("2 look like an agent's own posts");
     expect(ownPostLine([yours])).toBeUndefined();
-    expect(onCard(own)).toBe(false);
   });
 
   test("hidden text taken out, and comments put aside, are said", () => {
@@ -183,16 +180,16 @@ describe("whose a comment written with the host's account is", () => {
   });
 });
 
-describe("the Inbox's PR feedback", () => {
+describe("what waits per agent: the Inbox's PR feedback and the card's 💬", () => {
   const info = (items: PrFeedbackItem[]): PrFeedbackInfo => ({ rev: 1, items, pulls: [] });
 
-  test("Send says it takes only the comments a row lists, and asks first when one of them is untrusted", () => {
+  test("Send says it takes only the comments listed, and asks first when one of them is untrusted", () => {
     const many = Array.from({ length: 9 }, (_, n) => item({ id: `c${n}`, at: n }));
-    const listed = many.slice(0, INBOX_ROWS);
-    expect(inboxSendLabel(listed, many.length, false)).toBe("Send these 6");
-    expect(inboxSendLabel(many.slice(0, 3), 3, false)).toBe("Send all 3");
-    expect(inboxSendLabel([many[0]!], 1, false)).toBe("Send");
-    expect(inboxSendLabel(listed, many.length, true)).toBe("Revive & address");
+    const listed = many.slice(0, GROUP_ROWS);
+    expect(groupSendLabel(listed, many.length, false)).toBe("Send these 6");
+    expect(groupSendLabel(many.slice(0, 3), 3, false)).toBe("Send all 3");
+    expect(groupSendLabel([many[0]!], 1, false)).toBe("Send");
+    expect(groupSendLabel(listed, many.length, true)).toBe("Revive & address");
     expect(untrustedConfirm(listed, "ana")).toBeUndefined();
     const ask = untrustedConfirm([item({ trusted: false }), item({ id: "w" }), item({ id: "p", trusted: false, postedBy: "bob" })], "ana");
     expect(ask?.title).toBe("Send 2 untrusted comments to ana?");
@@ -202,39 +199,28 @@ describe("the Inbox's PR feedback", () => {
     expect(untrustedConfirm([item({ trusted: false }), item({ id: "w" })], "ana")?.body.startsWith("1 of the 2 comments comes from")).toBe(true);
   });
 
-  test("an agent whose card asks keeps its outsiders' comments here (the card never sends them); hidden ones stay in the strip", () => {
-    const agents: Record<string, { name: string; needs?: { requestId?: string }; archived: boolean }> = {
-      "forge/a1": { name: "ana", archived: false, needs: { requestId: "prfb:agent:a1:9c1f04d2b7e35a60" } },
-      "forge/a2": { name: "bob", archived: false },
-    };
-    const groups = inboxGroups(
-      [
-        {
-          hostId: "forge",
-          info: {
-            ...info([
-              item({ id: "held", agentId: "a1", held: true, at: 10 }),
-              item({ id: "outsider", agentId: "a1", trusted: false, at: 20 }),
-              item({ id: "own", agentId: "a2", ownPost: true, at: 5 }),
-              item({ id: "b1", agentId: "a2", at: 30 }),
-            ]),
-            aside: [{ agentId: "a2", untrusted: 12, trusted: 0 }],
-          },
-        },
+  test("why auto-send left comments to the user is said; what only looks like the agent's own post stays in its strip", () => {
+    const feedback = {
+      items: [
+        item({ id: "held", held: true, at: 10 }),
+        item({ id: "outsider", trusted: false, at: 20 }),
+        item({ id: "own", ownPost: true, at: 5 }),
+        item({ id: "other", agentId: "a2", held: true, number: 7, at: 6 }),
       ],
-      (hostId, agentId) => agents[`${hostId}/${agentId}`] as never,
-    );
-    expect(groups.map((g) => [g.agentName, g.items.map((i) => i.id), g.aside?.untrusted])).toEqual([
-      ["ana", ["outsider"], undefined],
-      ["bob", ["b1"], 12],
-    ]);
+      pulls: [pull({ rounds: 3 }), pull({ number: 43, rounds: 3 }), pull({ agentId: "a2", number: 7, paused: true })],
+      aside: { agentId: "a1", untrusted: 12, trusted: 0 },
+    };
+    const ana = waitingOf("forge", "a1", { name: "ana", archived: false }, feedback);
+    expect(ana).toMatchObject({ agentName: "ana", parked: false, stopped: ["Auto-send stopped after 3 rounds on #42"], aside: { untrusted: 12 } });
+    expect(ana?.items.map((i) => i.id)).toEqual(["held", "outsider"]);
+    expect(waitingOf("forge", "a2", { name: "bob", archived: false }, feedback)?.stopped).toEqual(["Auto-send paused on #7"]);
+    expect(waitingOf("forge", "a3", { name: "cy", archived: false }, feedback)).toBeUndefined();
   });
 
-  test("groups per agent, longest waiting first, and leaves out agents whose card asks in Needs you", () => {
+  test("groups per agent, longest waiting first", () => {
     const agents: Record<string, { name: string; needs?: { requestId?: string }; parked?: object; archived: boolean }> = {
       "forge/a1": { name: "ana", archived: false },
       "forge/a2": { name: "bob", archived: false, parked: { at: 1 } },
-      "forge/a3": { name: "cy", archived: false, needs: { requestId: "prfb:agent:a3:9c1f04d2b7e35a60" } },
       "forge/a4": { name: "dee", archived: false, needs: { requestId: "q-17" } },
     };
     const groups = inboxGroups(
@@ -245,7 +231,6 @@ describe("the Inbox's PR feedback", () => {
             item({ id: "1", agentId: "a1", at: 300 }),
             item({ id: "2", agentId: "a2", at: 100 }),
             item({ id: "3", agentId: "a1", at: 400 }),
-            item({ id: "4", agentId: "a3", at: 50 }),
             item({ id: "5", agentId: "a4", at: 200 }),
             // An agent the host no longer has.
             item({ id: "6", agentId: "gone", at: 10 }),

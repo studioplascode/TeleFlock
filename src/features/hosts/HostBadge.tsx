@@ -2,7 +2,7 @@ import { Pencil, Server } from "lucide-react";
 import { type ReactNode, useEffect, useRef, useState } from "react";
 import { navigate, useCore, useHosts, useUi } from "@/core";
 import { Button, cn, Popover, PopoverContent, PopoverTrigger, StatusOrb } from "@/design";
-import { connSummary, PHASE_STATUS, phaseLabel } from "@/features/shell/status";
+import { connSummary, orbPhase, PHASE_STATUS, phaseLabel } from "@/features/shell/status";
 import { APP_TAILNET } from "./appTailnet";
 import { hostAccent, KIND_META, kindBadge, profileAddress } from "./kinds";
 
@@ -97,7 +97,7 @@ export function HostBadge({ hostId, className }: { hostId: string; className?: s
         >
           <span className="h-2.5 w-1 shrink-0 rounded-full" style={{ background: hostAccent(profile?.color) }} aria-hidden />
           <span className="truncate">{name}</span>
-          {!online && <StatusOrb status={PHASE_STATUS[phase]} size={6} label={null} />}
+          {orbPhase(status) !== "online" && <StatusOrb status={PHASE_STATUS[orbPhase(status)]} size={6} label={null} />}
         </button>
       </PopoverTrigger>
       <PopoverContent
@@ -118,7 +118,7 @@ export function HostBadge({ hostId, className }: { hostId: string; className?: s
           {detail(
             "State",
             <span className="inline-flex items-center gap-1.5">
-              <StatusOrb status={PHASE_STATUS[phase]} size={7} label={null} />
+              <StatusOrb status={PHASE_STATUS[orbPhase(status)]} size={7} label={null} />
               {phaseLabel(status)}
               {online && status?.latencyMs !== undefined && <span className="font-mono text-mute">· {connSummary(status)}</span>}
             </span>,

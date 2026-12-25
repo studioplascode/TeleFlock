@@ -96,6 +96,17 @@ struct Run {
 }
 
 impl Run {
+    /// Applies `ev`, the mirror following.
+    fn feed(&mut self, ev: GuestEvent, at: Millis) {
+        let up = self.replica.apply(&ev, at);
+        self.take(up);
+    }
+    fn take(&mut self, up: Update) {
+        for e in &up.events {
+            self.mirror.apply(e);
+        }
+        self.updates.push(up);
+    }
     fn signals(&self) -> Vec<&Signal> {
         self.updates.iter().flat_map(|u| &u.signals).collect()
     }
@@ -1357,10 +1368,9 @@ fn notes_of(r: &Run) -> Vec<(String, RowNote)> {
         .collect()
 }
 
-/// What a fresh replica builds from scenario `name`'s entries after `r` ran it live (tf-hostd
-/// restarted at the end): the snapshot the scenario ran on (or its latest resync), every entry
-/// frame after it, omp's latest state, and the notes the live run took, handed back first.
-fn rebuilt(name: &str, r: &Run) -> Replica {
+/// The session as omp would send it whole after `r` ran scenario `name` live: the snapshot the
+/// scenario ran on (or its latest resync), every entry frame after it, omp's latest state.
+fn final_snapshot(name: &str, r: &Run) -> (Millis, Snapshot) {
     let (mut at, mut snap) = snapshot_from(&load("00-join"), false).unwrap();
     let rows: Vec<Row> = load(name).into_iter().filter(|r| r.dir == "h2g").collect();
     let mut i = 0;
@@ -1381,6 +1391,13 @@ fn rebuilt(name: &str, r: &Run) -> Replica {
         i += 1;
     }
     snap.welcome.state = r.replica.state().clone();
+    (at, snap)
+}
+
+/// What a fresh replica builds from scenario `name`'s entries after `r` ran it live (tf-hostd
+/// restarted at the end), with the notes the live run took handed back first.
+fn rebuilt(name: &str, r: &Run) -> Replica {
+    let (at, snap) = final_snapshot(name, r);
     let mut fresh = Replica::new("agent");
     fresh.keep_notes(notes_of(r));
     fresh.apply(&GuestEvent::Snapshot(snap), at);
@@ -1392,33 +1409,35 @@ fn file_rows(rows: Vec<TranscriptItem>) -> Vec<TranscriptItem> {
     rows.into_iter().filter(|i| !matches!(i, TranscriptItem::Notice(_))).collect()
 }
 
+/// Scenarios that end idle, with every row in their entries.
+const COMPLETE: [&str; 18] = [
+    "01-prompt-text",
+    "01b-prompt-streaming-thinking",
+    "02-bash-tool",
+    "03-edit-tool",
+    "04-todo",
+    "05-ask-ui-response",
+    "05a-ask-wrong-label",
+    "06-abort",
+    "07-task-subagent",
+    "09-agent-cmd-chat",
+    "10-injected-switch-thinking",
+    "11-guest-slash-not-executed",
+    "12-relay-restart",
+    "15-tui-typed-prompt-mirrored",
+    "16-tool-approval",
+    "17-task-completion-probe",
+    "18-irc",
+    "18b-irc-incoming",
+];
+
 /// Every scenario's rows, built live and settled by their entries, equal what a fresh replica
 /// rebuilds from the same entries with the notes the live one took: field for field, so a client
 /// holding them by hash keeps them across a resync or a tf-hostd restart.
 #[test]
 fn rows_built_live_equal_rows_rebuilt_from_the_entries() {
-    let names = [
-        "01-prompt-text",
-        "01b-prompt-streaming-thinking",
-        "02-bash-tool",
-        "03-edit-tool",
-        "04-todo",
-        "05-ask-ui-response",
-        "05a-ask-wrong-label",
-        "06-abort",
-        "07-task-subagent",
-        "09-agent-cmd-chat",
-        "10-injected-switch-thinking",
-        "11-guest-slash-not-executed",
-        "12-relay-restart",
-        "15-tui-typed-prompt-mirrored",
-        "16-tool-approval",
-        "17-task-completion-probe",
-        "18-irc",
-        "18b-irc-incoming",
-    ];
     let mut thought = 0;
-    for name in names {
+    for name in COMPLETE {
         // The scenario's first prompt came from a TeleFlock device.
         let first_prompt = load(name).into_iter().find_map(|row| {
             let m = &row.frame["event"]["message"];
@@ -1472,6 +1491,134 @@ fn rows_built_live_equal_rows_rebuilt_from_the_entries() {
         }
     }
     assert!(thought > 0, "thinking durations came back through the notes");
+}
+
+/// `v` as JSON with the replica's own lifetime taken out of its ids, to compare two replicas.
+fn shown(r: &Replica, v: &impl serde::Serialize) -> String {
+    serde_json::to_string(v).unwrap().replace(&r.epoch, "EPOCH")
+}
+
+/// Everything two replicas show and keep is the same.
+fn assert_same(a: &Replica, b: &Replica, what: &str) {
+    let (x, y) = (a.snapshot(usize::MAX), b.snapshot(usize::MAX));
+    let ids = |r: &Replica, s: &SessionSnapshot| s.items.iter().map(|i| shown(r, &i.id())).collect::<Vec<_>>();
+    assert_eq!(ids(a, &x), ids(b, &y), "{what}: rows and their order");
+    for (i, j) in x.items.iter().zip(&y.items) {
+        assert_eq!(shown(a, i), shown(b, j), "{what}: row {}", i.id());
+    }
+    assert_eq!((&x.meta, &x.ui), (&y.meta, &y.ui), "{what}: meta and dialog");
+    assert_eq!(shown(a, &a.live_rows()), shown(b, &b.live_rows()), "{what}: live rows kept");
+    assert_eq!(a.notes(), b.notes(), "{what}: notes");
+    let waits = |r: &Replica| r.expected_authors.iter().map(|e| (e.text.clone(), e.what.clone())).collect::<Vec<_>>();
+    assert_eq!(waits(a), waits(b), "{what}: prompts waited for");
+    assert_eq!((a.is_streaming(), a.journal_offset()), (b.is_streaming(), b.journal_offset()), "{what}");
+}
+
+/// A reload through a copy ([`Replica::reload_copy`], [`Replica::take_over`]) is a reload in place:
+/// the same rows in the same order, meta and events; what the replica was told and saw live while
+/// the copy loaded is all there, the ids of what comes next go on, and a client that applied the
+/// events holds what the replica does.
+#[test]
+fn a_reload_through_a_copy_equals_one_in_place() {
+    use serde_json::json;
+    let event = |e: Value| GuestEvent::Frame(HostFrame::from_value(json!({ "t": "event", "event": e })));
+    let user = |text: &str, ts: Millis| json!({ "role": "user", "content": text, "timestamp": ts });
+    let notice = |text: &str| event(json!({ "type": "notice", "level": "warning", "message": text }));
+    for name in COMPLETE {
+        // Nothing comes while the copy loads: the very events of a reload in place.
+        let (mut here, mut aside) = (run(name), run(name));
+        let (at, mut snap) = final_snapshot(name, &here);
+        let load = GuestEvent::Snapshot(snap.clone());
+        let mut copy = aside.replica.reload_copy();
+        let mut out = copy.apply(&load, at + 1);
+        let rows = aside.rows();
+        let was = aside.replica.take_over(copy, &mut out);
+        assert_eq!(was.snapshot(usize::MAX).items, rows, "{name}: its rows until then are given back");
+        let in_place = here.replica.apply(&load, at + 1);
+        assert_eq!(shown(&aside.replica, &out.events), shown(&here.replica, &in_place.events), "{name}: events");
+        assert_same(&aside.replica, &here.replica, name);
+
+        // The session goes on in a turn: a thought, a reply, a steer, all in omp's next snapshot too.
+        let t = at + 10_000;
+        let reply = json!({ "role": "assistant", "content": [{ "type": "thinking", "thinking": "hm" }, { "type": "text", "text": "On it." }], "timestamp": t, "stopReason": "toolUse" });
+        let entry = |id: &str, message: &Value| json!({ "type": "message", "id": id, "parentId": null, "timestamp": "2030-03-17T17:46:40.000Z", "message": message });
+        snap.entries.extend([entry("x1", &reply), entry("x2", &user("told before", t + 900))]);
+        snap.welcome.state.is_streaming = true;
+        let load = GuestEvent::Snapshot(snap);
+        let mut ledger = super::ArtifactLedger::default();
+        let billed = json!({ "type": "message", "message": { "role": "assistant", "timestamp": t, "usage": { "output": 9, "cost": { "total": 0.25 } } } });
+        let calls = ledger.ingest("Helper.jsonl", format!("{billed}\n").as_bytes());
+        let before = |r: &mut Run| {
+            r.feed(event(json!({ "type": "agent_start" })), t - 100);
+            r.replica.expect_prompt("told before", "desk");
+            r.replica.expect_prompt("never sent", "desk");
+            for text in ["queued before", "taken back"] {
+                assert!(r.replica.expect_queued(text, false, t));
+            }
+        };
+        let meanwhile = |r: &mut Run| {
+            r.feed(event(json!({ "type": "message_update", "message": { "role": "assistant", "content": [{ "type": "thinking", "thinking": "h" }], "timestamp": t } })), t);
+            r.feed(event(json!({ "type": "message_end", "message": reply })), t + 700);
+            r.feed(event(json!({ "type": "message_start", "message": user("told before", t + 900) })), t + 900);
+            r.feed(notice("seen meanwhile"), t + 950);
+            assert!(r.replica.forget_queued("taken back"));
+            r.replica.expect_prompt("told meanwhile", "pixel");
+            assert!(r.replica.expect_queued("queued meanwhile", true, t + 960));
+            r.replica.apply_artifacts(&ledger, &calls, t + 970);
+        };
+        before(&mut here);
+        before(&mut aside);
+        let mut copy = aside.replica.reload_copy();
+        let mut out = copy.apply(&load, t + 1000);
+        meanwhile(&mut aside);
+        aside.replica.take_over(copy, &mut out);
+        aside.take(out);
+        meanwhile(&mut here);
+        here.feed(load, t + 1000);
+        assert_same(&aside.replica, &here.replica, &format!("{name}, going on meanwhile"));
+        aside.check_mirror();
+        let rows = aside.rows();
+        assert!(rows.iter().any(|i| matches!(i, TranscriptItem::Thinking(b) if b.at == t && b.duration_ms == Some(700))), "{name}: how long it thought");
+        assert!(rows.iter().any(|i| matches!(i, TranscriptItem::User(u) if u.at == t + 900 && u.steering && u.author.as_deref() == Some("desk"))), "{name}: the steer");
+        assert!(matches!(rows.last(), Some(TranscriptItem::Notice(n)) if n.text == "seen meanwhile"), "{name}");
+        let queue = &aside.replica.meta().queue;
+        assert_eq!((&queue.steering[..], &queue.follow_up[..]), (&["queued before".to_owned()][..], &["queued meanwhile".to_owned()][..]), "{name}");
+
+        // What was told lands afterwards, and new ids are no earlier ones.
+        for r in [&mut here, &mut aside] {
+            r.feed(event(json!({ "type": "message_start", "message": user("told meanwhile", t + 2000) })), t + 2000);
+            r.feed(event(json!({ "type": "message_start", "message": user("queued meanwhile", t + 2100) })), t + 2100);
+            r.feed(notice("seen after"), t + 2200);
+        }
+        assert_same(&aside.replica, &here.replica, &format!("{name}, afterwards"));
+        assert!(aside.rows().iter().any(|i| matches!(i, TranscriptItem::User(u) if u.text == "told meanwhile" && u.author.as_deref() == Some("pixel"))), "{name}");
+        assert!(aside.replica.meta().queue.follow_up.is_empty(), "{name}");
+    }
+}
+
+/// A multi-select answered while the copy loaded goes on through its rounds afterwards: the next one
+/// is answered by itself, not shown.
+#[test]
+fn an_answer_of_several_rounds_goes_on_across_a_reload_through_a_copy() {
+    use serde_json::json;
+    let round = |id: u64, checked: Vec<u32>| {
+        GuestEvent::Frame(HostFrame::from_value(json!({ "t": "ui-request", "request": { "kind": "select", "title": "Colors?", "options": ["Red", "Blue", "Next →"], "selectionMarker": "checkbox", "checkedIndices": checked, "reqId": id } })))
+    };
+    let (at, snap) = snapshot_from(&load("00-join"), false).unwrap();
+    let mut r = Replica::new("agent");
+    r.apply(&GuestEvent::Snapshot(snap.clone()), at);
+    r.apply(&round(7, vec![]), at);
+    let mut copy = r.reload_copy();
+    let mut out = copy.apply(&GuestEvent::Snapshot(snap), at + 1);
+    copy.apply(&round(7, vec![]), at + 1);
+    let both = Answer { choices: vec!["Red".into(), "Blue".into()], text: None, cancel: false, chat: false, back: false, skip: false, finish: false, decline: false };
+    let sent = r.answer("7", &both).unwrap();
+    assert_eq!(sent.iter().map(|x| (x.req_id, x.value.as_deref())).collect::<Vec<_>>(), [(7, Some("Red"))]);
+    r.take_over(copy, &mut out);
+    r.apply(&GuestEvent::Frame(HostFrame::from_value(json!({ "t": "ui-request-end", "reqId": 7 }))), at + 2);
+    let next = r.apply(&round(8, vec![0]), at + 3);
+    assert_eq!(next.replies.iter().map(|x| (x.req_id, x.value.as_deref())).collect::<Vec<_>>(), [(8, Some("Blue"))]);
+    assert!(r.ui().is_none(), "nothing to answer again");
 }
 
 /// A steer, its sender and a thought's duration are only seen live: the notes bring them back to
@@ -1545,7 +1692,7 @@ fn notes_and_recorded_calls_survive_a_rebuild() {
     let steered = user(&format!("u{}", t0 + 1500));
     assert!(steered.steering && steered.author.as_deref() == Some("pixel"), "{steered:?}");
     let Some(TranscriptItem::Thinking(th)) = live.item(&format!("a{}.0", t0 + 10)) else { panic!("thinking row") };
-    assert_eq!(th.duration_ms, Some(600), "measured while it streamed (t0+100 → t0+700)");
+    assert_eq!(th.duration_ms, Some(690), "from when the request went out (t0+10) to its end (t0+700), its first token came at t0+100");
     let tool = rows.iter().find_map(|i| if let TranscriptItem::Tool(t) = i { Some(t.clone()) } else { None }).unwrap();
     assert_eq!(tool.args, serde_json::json!({ "command": "ls", "env": { "A": "1" } }), "the recorded call, nulls and intent dropped");
     assert_eq!(tool.intent.as_deref(), Some("Listing files"));
@@ -1569,8 +1716,8 @@ fn notes_and_recorded_calls_survive_a_rebuild() {
     assert!(!u.steering && u.author.is_none());
     // Notes merge in any order; fields never go back.
     let mut note = RowNote { author: Some("pixel".into()), ..RowNote::default() };
-    assert!(note.merge(&RowNote { author: Some("laptop".into()), steering: true, thought_ms: Some(5) }));
-    assert_eq!(note, RowNote { author: Some("pixel".into()), steering: true, thought_ms: Some(5) });
+    assert!(note.merge(&RowNote { author: Some("laptop".into()), steering: true, thinking_ms: Some(5) }));
+    assert_eq!(note, RowNote { author: Some("pixel".into()), steering: true, thinking_ms: Some(5) });
     assert!(!note.merge(&RowNote::default()));
 }
 
@@ -1795,17 +1942,10 @@ fn run_events(events: &[Value]) -> Run {
     let base = load("00-join");
     let (at0, snap) = snapshot_from(&base, false).unwrap();
     let mut r = Run { replica: Replica::new("agent"), mirror: Mirror::default(), updates: Vec::new(), raw_h2g: 0, raw_update_bytes: 0, out_bytes: 0 };
-    let feed = |r: &mut Run, ev: GuestEvent, at: Millis| {
-        let up = r.replica.apply(&ev, at);
-        for e in &up.events {
-            r.mirror.apply(e);
-        }
-        r.updates.push(up);
-    };
-    feed(&mut r, GuestEvent::Snapshot(snap), at0);
+    r.feed(GuestEvent::Snapshot(snap), at0);
     for (i, ev) in events.iter().enumerate() {
         let frame = serde_json::json!({ "t": "event", "event": ev });
-        feed(&mut r, GuestEvent::Frame(HostFrame::from_value(frame)), at0 + 100 * (i as Millis + 1));
+        r.feed(GuestEvent::Frame(HostFrame::from_value(frame)), at0 + 100 * (i as Millis + 1));
     }
     r.check_mirror();
     r

@@ -4,7 +4,8 @@ import { core, toApiError } from "@/core";
 import { isAndroid, isTauri, toast } from "@/design";
 import { DeviceSession } from "@/features/dictation/deviceSession";
 import { ANDROID_ASKS_AGAIN, type AndroidMicPermission, androidMicBlock, type MicBlock, refusedBlock } from "@/features/dictation/micAccess";
-import { chosenModel, newSessionId, onDictationSession, openDictationSettings, startDictation, useDictationModels } from "@/features/dictation/store";
+import { chosenModel, newSessionId, onDictationSession, startDictation, useDictationModels } from "@/features/dictation/store";
+import { openSetting } from "@/features/settings/links";
 import { checkMicBlock, type MicBlocked, readMicAccess, useMicBlockNotice } from "@/features/dictation/useMicAccess";
 import { biasingOf, hotwordsOf, type Vocabulary } from "@/features/dictation/vocabulary";
 import { errorMessage } from "@/features/shell/errors";
@@ -288,7 +289,7 @@ function askForModel(): void {
     title: "Dictation needs a speech model",
     description: `${here}: download a speech model in Settings → Dictation. It listens on this device, offline.`,
     duration: 8000,
-    action: { label: "Open settings", onClick: openDictationSettings },
+    action: { label: "Open settings", onClick: () => openSetting("speechModels") },
   });
 }
 
@@ -442,7 +443,7 @@ function useDeviceDictation(onFinal: (text: string) => void, onEnd?: () => void,
 
   const openSettings = () => {
     setError(null);
-    openDictationSettings();
+    openSetting("speechModels");
   };
 
   return { supported: available, needsModel: !active, listening, interim, error: error?.message ?? null, openSettings: error?.settings ? openSettings : null, blocked: notice.blocked, toggle, active };

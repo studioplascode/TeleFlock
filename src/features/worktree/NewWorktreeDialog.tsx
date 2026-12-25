@@ -1,19 +1,20 @@
 import { AnimatePresence, motion } from "motion/react";
 import { ArrowLeft, ArrowRight, Cpu, FolderGit2, GitBranch, GitBranchPlus, Pencil, ShieldAlert, Sparkles, Split, TriangleAlert } from "lucide-react";
 import { type ReactNode, useEffect, useMemo, useState } from "react";
-import { core, draftKey, navigate, suggestAgentName, suggestBranch, useAiNaming, useAiSuggestion, useDraftState, useHostIds, useHostState, useHosts, usePrefs, useSettings, useUi } from "@/core";
+import { core, draftKey, drafts, navigate, suggestAgentName, suggestBranch, useAiNaming, useAiSuggestion, useDraftState, useHostIds, useHostState, useHosts, usePrefs, useSettings, useUi } from "@/core";
 import type { WorktreeCreateParams, WorktreeCreated } from "@/core/gen";
-import { Button, Chip, EmptyState, Input, Kbd, SegmentedControl, Shimmer, StatusOrb, cn, spring, toast, useIsMobile } from "@/design";
+import { Button, Chip, EmptyState, Input, Kbd, SegmentedControl, Shimmer, StatusOrb, cn, spring, toast, toastWhile, useIsMobile } from "@/design";
 import { hostTakesRoles } from "@/features/agentRoles/roles";
 import { hostDecides } from "@/features/autoAnswer/format";
 import { branchNamesTaken } from "@/features/dispatch/thread";
 import { ACTIONS } from "@/features/shell/vocab";
 import { AiMark, within } from "../workspace/shared/ai";
-import { AgentFields, agentNameError, autoAgentName, initialAgentDraft, toAgentSpec, useAgentDraft, useModelCatalog } from "../workspace/shared/AgentFields";
+import { type AgentDraft, AgentFields, agentNameError, autoAgentName, initialAgentDraft, toAgentSpec, useAgentDraft, useModelCatalog } from "../workspace/shared/AgentFields";
 import { CommandPreview, type PreviewLine } from "../workspace/shared/CommandPreview";
 import { agentLaunchLines, herdrArgv } from "../workspace/shared/commands";
 import { type HerdrFailure, classifyHerdrError } from "../workspace/shared/errors";
-import { LaunchSuccess, WorkingPanel } from "../workspace/shared/LaunchProgress";
+import { LaunchSuccess, LeaveActions, WorkingPanel } from "../workspace/shared/LaunchProgress";
+import { dropLaunch, nth, startLaunch, useLaunchBack, useLaunchForm, useNamesTaken, whyFailed } from "../workspace/shared/launches";
 import { agentNameFromBranch, basename, branchNameError, branchSlug, joinPath, shellQuote, tildify, uniqueAgentName } from "../workspace/shared/paths";
 import { ResponsiveDialog } from "../workspace/shared/ResponsiveDialog";
 import { useDialogSession } from "../workspace/shared/useDialogSession";
@@ -21,6 +22,7 @@ import { useHostQuery } from "../workspace/shared/useHostQuery";
 import { autoBranchName } from "./autoName";
 import { baseParam, fetchPreview, shownBase } from "./base";
 import { type BranchDraft, BranchStep } from "./BranchStep";
+import { createdOn } from "./createdOn";
 import { FolderBrowser, type FolderPick } from "./FolderBrowser";
 import { StepRail } from "./StepRail";
 
@@ -43,11 +45,24 @@ export function NewWorktreeDialog() {
   return <WorktreeWizard key={gen} open={open} initialHostId={payload.hostId} initialCwd={payload.cwd} onClose={close} />;
 }
 
-type Submit =
-  | { phase: "idle" }
-  | { phase: "working"; since: number }
-  | { phase: "failed"; failure: HerdrFailure }
-  | { phase: "done"; created: WorktreeCreated };
+/** The tiny model's names for one task (`key`: the task and what was asked for). */
+interface Named {
+  key: string;
+  branch: string | null;
+  agent: string | null;
+}
+
+/** The wizard as it was sent (the branch and agent fields stay in their drafts). */
+interface Sent {
+  repo: FolderPick;
+  trust: boolean;
+  agent: AgentDraft;
+  /** The names made from the task, as they were shown. */
+  inlineBranch: string | null;
+  named: Named | null;
+  /** The Create step's lines, as they were. */
+  summary: SummaryLines;
+}
 
 interface WizardProps {
   open: boolean;
@@ -63,18 +78,26 @@ function WorktreeWizard({ open, initialHostId, initialCwd, onClose }: WizardProp
   const statuses = useHosts((s) => s.status);
   const openDialog = useUi((s) => s.openDialog);
   const settings = useSettings();
-  const [hostId, setHostId] = useState<string | undefined>(initialHostId ?? hostIds[0]);
+  const back = useLaunchBack<Sent, WorktreeCreated>("newWorktree", (l) => (!initialHostId || l.hostId === initialHostId) && (!initialCwd || l.form.repo.path === initialCwd));
+  const [hostId, setHostId] = useState<string | undefined>(back?.hostId ?? initialHostId ?? hostIds[0]);
   const host = useHostState(hostId ?? "");
   const home = host?.info.home;
 
-  const [step, setStep] = useState(initialCwd ? 1 : 0);
+  const [step, setStep] = useState(back ? 3 : initialCwd ? 1 : 0);
   const [dir, setDir] = useState<1 | -1>(1);
-  const [repo, setRepo] = useState<FolderPick | null>(initialCwd ? { path: initialCwd } : null);
+  const [repo, setRepo] = useState<FolderPick | null>(back?.form.repo ?? (initialCwd ? { path: initialCwd } : null));
   // the branch and agent forms persist per host + repository until a worktree is created
-  const [branch, setBranch, clearBranch] = useDraftState<BranchDraft>(draftKey("worktree.branch", hostId ?? "", repo?.path ?? ""), NO_BRANCH);
-  const [agent, patchAgent, clearAgent] = useAgentDraft(draftKey("worktree.agent", hostId ?? "", repo?.path ?? ""), () => initialAgentDraft(settings));
-  const [trust, setTrust] = useState(false);
-  const [submit, setSubmit] = useState<Submit>({ phase: "idle" });
+  const at = (scope: string) => draftKey(scope, hostId ?? "", repo?.path ?? "");
+  const place = at("newWorktree");
+  const { n, slot, launch, another } = useLaunchForm(open, place, (i) => !!(drafts.get(nth(at("worktree.branch"), i)) || drafts.get(nth(at("worktree.agent"), i))), back);
+  const branchKey = nth(at("worktree.branch"), n);
+  const agentKey = nth(at("worktree.agent"), n);
+  const [branch, setBranch] = useDraftState<BranchDraft>(branchKey, NO_BRANCH);
+  const [agent, patchAgent] = useAgentDraft(agentKey, () => back?.form.agent ?? initialAgentDraft(settings));
+  const [trust, setTrust] = useState(back?.form.trust ?? false);
+  const busy = launch !== undefined && launch.phase !== "failed";
+  const failed = launch?.phase === "failed" ? launch : undefined;
+  const created = launch?.phase === "started" ? launch.result : undefined;
   /** Why the wizard bounced back to the Branch step (shown under the name until it changes). */
   const [branchNotice, setBranchNotice] = useState<string | null>(null);
 
@@ -88,7 +111,7 @@ function WorktreeWizard({ open, initialHostId, initialCwd, onClose }: WizardProp
   // repo name: the primary worktree root's basename (herdr's repo_name)
   const repoRoot = repo?.path ?? "";
   const repoName = basename(host?.workspaces.find((w) => w.repo?.root === repoRoot)?.repo?.root ?? repoRoot);
-  const takenNames = useMemo(() => host?.agents.map((a) => a.name) ?? [], [host?.agents]);
+  const takenNames = useNamesTaken(hostId ?? "", slot);
   // every name git already has, local or as a remote-tracking branch's local name
   const takenBranches = useMemo(() => new Set(branchNamesTaken(branches.data?.branches ?? [])), [branches.data]);
 
@@ -103,7 +126,7 @@ function WorktreeWizard({ open, initialHostId, initialCwd, onClose }: WizardProp
   const needBranch = autoName && !branch.name.trim();
   const needAgent = aiOn && agent.start && !agent.name.trim() && !!task;
   /** The auto-named branch as edited inline on the Create step (null = untouched; "" = cleared). */
-  const [inlineBranch, setInlineBranch] = useState<string | null>(null);
+  const [inlineBranch, setInlineBranch] = useState<string | null>(back?.form.inlineBranch ?? null);
   const taskKey = hostId && repo && task ? `${hostId}\n${repoRoot}\n${task}` : null;
   const branchAi = () => (hostId ? suggestBranch(hostId, task, { cwd: repoRoot }) : Promise.resolve(null));
   const agentAi = () => (hostId ? suggestAgentName(hostId, task, takenNames) : Promise.resolve(null));
@@ -111,7 +134,7 @@ function WorktreeWizard({ open, initialHostId, initialCwd, onClose }: WizardProp
   const agentPrefetch = useAiSuggestion(hostId, needAgent ? taskKey : null, agentAi, { debounceMs: 800 });
   const askBranch = aiOn && needBranch;
   const resolveKey = taskKey && (askBranch || needAgent) ? `${taskKey}\n${askBranch}\n${needAgent}` : null;
-  const [named, setNamed] = useState<{ key: string; branch: string | null; agent: string | null } | null>(null);
+  const [named, setNamed] = useState<Named | null>(back?.form.named ?? null);
   const fresh = named && named.key === resolveKey ? named : null;
   const naming = step === 3 && !!resolveKey && !fresh;
   useEffect(() => {
@@ -148,7 +171,6 @@ function WorktreeWizard({ open, initialHostId, initialCwd, onClose }: WizardProp
   ];
   const reachable = valid.findIndex((v) => !v);
   const maxReachable = reachable === -1 ? STEPS.length - 1 : reachable;
-  const busy = submit.phase === "working" || submit.phase === "done";
 
   const goTo = (target: number) => {
     if (busy) return;
@@ -168,10 +190,10 @@ function WorktreeWizard({ open, initialHostId, initialCwd, onClose }: WizardProp
     }
     setDir(i > step ? 1 : -1);
     setStep(i);
-    if (submit.phase === "failed") setSubmit({ phase: "idle" });
+    if (failed) dropLaunch(slot);
   };
 
-  const next = () => (step < STEPS.length - 1 ? goTo(step + 1) : void create());
+  const next = () => (step < STEPS.length - 1 ? goTo(step + 1) : create());
 
   // The Base select shows the host's default base when untouched (`origin/main`); see `base.tsx`.
   const baseRef = shownBase(branches.data, branch.base);
@@ -190,27 +212,62 @@ function WorktreeWizard({ open, initialHostId, initialCwd, onClose }: WizardProp
         }
       : null;
 
-  const create = async (override?: Partial<WorktreeCreateParams>) => {
-    if (!params || !hostId || busy || nameError) return;
+  const summary: SummaryLines = {
+    repo: tildify(repoRoot, home),
+    branch: effectiveBranch,
+    mode: branch.mode,
+    base: branch.mode === "new" ? baseRef : undefined,
+    path: tildify(params?.path ?? defaultPath, home),
+    agent: agent.start ? (naming && needAgent ? "Naming…" : agentName) : null,
+    agentAi: agent.start && !agent.name.trim() && autoAgent.ai,
+    model: agent.model === "default" ? "host default" : (catalog?.models.find((m) => `${m.provider}/${m.id}` === agent.model)?.label ?? agent.model),
+  };
+
+  const create = (override?: Partial<WorktreeCreateParams>) => {
+    // an existing branch has a name that is taken by definition
+    if (!params || !hostId || !repo || busy || (nameError && !override?.existing)) return;
     const p = { ...params, ...override };
-    setSubmit({ phase: "working", since: Date.now() });
-    try {
-      const created = await core.host(hostId).call("worktree.create", p);
-      clearBranch();
-      clearAgent();
-      setSubmit({ phase: "done", created });
-      if (!created.agent) {
-        onClose();
-        toast({
-          title: `Worktree ${created.branch} is ready`,
-          description: tildify(created.path, home),
-          status: "review",
-          action: { label: "Start an agent", onClick: () => openDialog({ kind: "newAgent", hostId, workspaceId: created.workspaceId }) },
-        });
-      }
-    } catch (e) {
-      setSubmit({ phase: "failed", failure: classifyHerdrError(e) });
-    }
+    const known = new Set(host?.workspaces.map((w) => w.id));
+    startLaunch<Sent, WorktreeCreated>({
+      place,
+      n,
+      dialog: { kind: "newWorktree", hostId, cwd: repo.path },
+      hostId,
+      label: p.agent ? "Creating worktree & starting agent" : "Creating worktree",
+      detail: `git worktree add ${summary.path}`,
+      what: p.branch,
+      failed: `Couldn't create ${p.branch}`,
+      names: p.agent?.name ? [p.agent.name] : [],
+      form: { repo, trust: p.trust, agent, inlineBranch: needBranch ? p.branch : null, named, summary: { ...summary, mode: p.existing ? "existing" : "new" } },
+      drafts: [branchKey, agentKey],
+      run: () => core.host(hostId).call("worktree.create", p),
+      agentOf: (r) => r.agent,
+      up: (r, a) =>
+        r.agent
+          ? { title: `${a?.name || p.agent?.name || "The agent"} started`, description: `${r.branch} · ${tildify(r.path, home)}` }
+          : {
+              title: `Worktree ${r.branch} is ready`,
+              description: tildify(r.path, home),
+              status: "review",
+              action: { label: "Start an agent", onClick: () => openDialog({ kind: "newAgent", hostId, workspaceId: r.workspaceId }) },
+            },
+      find: (h) => createdOn(h, p, known),
+    });
+  };
+  // A worktree without an agent has nothing more to show here: its toast offers to start one.
+  const over = open && created !== undefined && !created.agent;
+  useEffect(() => {
+    if (over) onClose();
+  }, [over, onClose]);
+
+  /** A blank wizard for the same repository, beside the worktree on its way. */
+  const startOver = () => {
+    another();
+    setInlineBranch(null);
+    setNamed(null);
+    setBranchNotice(null);
+    setDir(-1);
+    setStep(1);
   };
 
   // Ctrl/⌘+Enter anywhere advances / creates (otherwise the folder browser uses it to pick + continue).
@@ -265,46 +322,49 @@ function WorktreeWizard({ open, initialHostId, initialCwd, onClose }: WizardProp
     ),
   }));
 
-  const title = submit.phase === "done" && submit.created.agent ? "Worktree ready" : "New worktree";
-  const footer =
-    submit.phase === "done" ? undefined : (
-      <div className="flex w-full items-center gap-2">
-        {step > 0 && (
-          <Button variant="ghost" icon={<ArrowLeft />} onClick={() => goTo(step - 1)} disabled={busy}>
-            Back
-          </Button>
-        )}
-        {!mobile && <span className="flex-1" />}
-        {!mobile && (
-          <span className="hidden items-center gap-1 text-2xs text-mute-2 md:flex">
-            <Kbd>Ctrl</Kbd>
-            <Kbd>Enter</Kbd>
-          </span>
-        )}
-        {step < STEPS.length - 1 ? (
-          <Button variant="primary" trailing={<ArrowRight />} onClick={next} disabled={!valid[step]} className={mobile ? "flex-1" : undefined}>
-            {step === 0 && repo ? `Continue with ${basename(repo.path)}` : "Continue"}
-          </Button>
-        ) : (
-          <Button
-            variant={submit.phase === "failed" && submit.failure.kind !== "other" ? "secondary" : "primary"}
-            icon={<Sparkles />}
-            onClick={() => void create()}
-            loading={submit.phase === "working" || naming}
-            disabled={!params || !!nameError}
-            className={mobile ? "flex-1" : undefined}
-          >
-            {naming ? "Naming…" : submit.phase === "failed" ? "Try again" : agent.start ? "Create & start agent" : "Create worktree"}
-          </Button>
-        )}
-      </div>
-    );
+  const failure = failed && classifyHerdrError(failed.error);
+  const footer = busy ? (
+    <div className="flex w-full items-center gap-2">
+      <LeaveActions onLeave={onClose} another="Create another" onAnother={startOver} />
+    </div>
+  ) : (
+    <div className="flex w-full items-center gap-2">
+      {step > 0 && (
+        <Button variant="ghost" icon={<ArrowLeft />} onClick={() => goTo(step - 1)}>
+          Back
+        </Button>
+      )}
+      {!mobile && <span className="flex-1" />}
+      {!mobile && (
+        <span className="hidden items-center gap-1 text-2xs text-mute-2 md:flex">
+          <Kbd>Ctrl</Kbd>
+          <Kbd>Enter</Kbd>
+        </span>
+      )}
+      {step < STEPS.length - 1 ? (
+        <Button variant="primary" trailing={<ArrowRight />} onClick={next} disabled={!valid[step]} className={mobile ? "flex-1" : undefined}>
+          {step === 0 && repo ? `Continue with ${basename(repo.path)}` : "Continue"}
+        </Button>
+      ) : (
+        <Button
+          variant={failure && failure.kind !== "other" ? "secondary" : "primary"}
+          icon={<Sparkles />}
+          onClick={() => create()}
+          loading={naming}
+          disabled={!params || !!nameError}
+          className={mobile ? "flex-1" : undefined}
+        >
+          {naming ? "Naming…" : failed ? "Try again" : agent.start ? "Create & start agent" : "Create worktree"}
+        </Button>
+      )}
+    </div>
+  );
 
   return (
     <ResponsiveDialog
       open={open}
-      onOpenChange={(o) => !o && !busy && onClose()}
-      title={title}
+      onOpenChange={(o) => !o && onClose()}
+      title={created?.agent ? "Worktree ready" : "New worktree"}
       description={repo && step > 0 ? <span className="font-mono">{tildify(repo.path, home)}</span> : ACTIONS.newWorktree.description}
       icon={<GitBranchPlus />}
       width={760}
@@ -321,21 +381,25 @@ function WorktreeWizard({ open, initialHostId, initialCwd, onClose }: WizardProp
             description="Connect a host to create worktrees on it."
             action={<Button onClick={() => openDialog({ kind: "hostEditor" })}>Add a host</Button>}
           />
-        ) : submit.phase === "done" && submit.created.agent && hostId ? (
+        ) : created?.agent && hostId ? (
           <LaunchSuccess
+            open={open}
             hostId={hostId}
-            started={submit.created.agent}
+            started={created.agent}
             title={(name) => (name ? `${name} is starting` : "Starting agent…")}
             subtitle={
               <>
                 <span className="flex items-center justify-center gap-1.5 text-ink-2">
                   <GitBranch className="size-3.5 text-accent" />
-                  {submit.created.branch}
+                  {created.branch}
                 </span>
-                <span className="block truncate">{tildify(submit.created.path, home)}</span>
+                <span className="block truncate">{tildify(created.path, home)}</span>
               </>
             }
-            onClose={onClose}
+            onClose={() => {
+              dropLaunch(slot);
+              onClose();
+            }}
           />
         ) : (
           <>
@@ -463,17 +527,10 @@ function WorktreeWizard({ open, initialHostId, initialCwd, onClose }: WizardProp
                 {step === 3 && (
                   <div className="flex flex-col gap-4">
                     <Summary
-                      repo={tildify(repoRoot, home)}
-                      branch={effectiveBranch}
-                      mode={branch.mode}
-                      base={branch.mode === "new" ? baseRef : undefined}
-                      path={tildify(params?.path ?? defaultPath, home)}
-                      agent={agent.start ? (naming && needAgent ? "Naming…" : agentName) : null}
-                      agentAi={agent.start && !agent.name.trim() && autoAgent.ai}
-                      model={agent.model === "default" ? "host default" : (catalog?.models.find((m) => `${m.provider}/${m.id}` === agent.model)?.label ?? agent.model)}
+                      {...(busy ? launch.form.summary : summary)}
                       onEdit={goTo}
                       branchEdit={
-                        needBranch ? (
+                        needBranch && !busy ? (
                           naming && askBranch && inlineBranch === null ? (
                             <Shimmer className="flex h-8 items-center font-mono text-xs font-semibold">Naming…</Shimmer>
                           ) : (
@@ -496,26 +553,23 @@ function WorktreeWizard({ open, initialHostId, initialCwd, onClose }: WizardProp
                         ) : undefined
                       }
                     />
-                    {submit.phase === "working" ? (
-                      <WorkingPanel
-                        since={submit.since}
-                        label={agent.start ? "Creating worktree & starting agent" : "Creating worktree"}
-                        detail={`git worktree add ${tildify(params?.path ?? defaultPath, home)}`}
-                      />
+                    {busy ? (
+                      <WorkingPanel launch={launch} />
                     ) : (
                       <>
-                        {submit.phase === "failed" && (
+                        {failed && failure && (
                           <FailureCallout
-                            failure={submit.failure}
+                            failure={failure}
+                            lost={failed.unsure ? whyFailed(failed) : undefined}
                             home={home}
                             branch={effectiveBranch}
                             onTrust={() => {
                               setTrust(true);
-                              void create({ trust: true });
+                              create({ trust: true });
                             }}
                             onUseExisting={() => {
                               setBranch((b) => ({ ...b, mode: "existing", existing: effectiveBranch }));
-                              void create({ existing: true, base: undefined });
+                              create({ existing: true, base: undefined });
                             }}
                             onNewName={() => {
                               setBranch((b) => ({ ...b, mode: "new", name: `${effectiveBranch}-2`, base: b.mode === "existing" ? b.existing : b.base }));
@@ -536,7 +590,7 @@ function WorktreeWizard({ open, initialHostId, initialCwd, onClose }: WizardProp
                                 openDialog({ kind: "newAgent", hostId, workspaceId: ws.id });
                               } else {
                                 try {
-                                  const ref = await core.host(hostId).call("workspace.create", { cwd: path });
+                                  const ref = await toastWhile("Opening the existing checkout…", core.host(hostId).call("workspace.create", { cwd: path }));
                                   toast({
                                     title: "Opened the existing checkout",
                                     description: tildify(path, home),
@@ -551,7 +605,7 @@ function WorktreeWizard({ open, initialHostId, initialCwd, onClose }: WizardProp
                             onPickRepo={() => goTo(0)}
                           />
                         )}
-                        {submit.phase === "idle" && (
+                        {!failed && (
                           <ol className="grid grid-cols-1 gap-x-4 gap-y-2 md:grid-cols-2" aria-label="What happens">
                             {[
                               branch.mode === "new"
@@ -589,6 +643,18 @@ function WorktreeWizard({ open, initialHostId, initialCwd, onClose }: WizardProp
   );
 }
 
+interface SummaryLines {
+  repo: string;
+  branch: string;
+  mode: "new" | "existing";
+  base?: string;
+  path: string;
+  agent: string | null;
+  /** The agent name is the tiny model's (✨). */
+  agentAi?: boolean;
+  model: string;
+}
+
 function Summary({
   repo,
   branch,
@@ -600,16 +666,7 @@ function Summary({
   model,
   onEdit,
   branchEdit,
-}: {
-  repo: string;
-  branch: string;
-  mode: "new" | "existing";
-  base?: string;
-  path: string;
-  agent: string | null;
-  /** The agent name is the tiny model's (✨). */
-  agentAi?: boolean;
-  model: string;
+}: SummaryLines & {
   onEdit: (step: number) => void;
   /** Inline editor for an auto-named branch (replaces the jump-to-step row). */
   branchEdit?: ReactNode;
@@ -672,6 +729,8 @@ function Summary({
 
 interface FailureCalloutProps {
   failure: HerdrFailure;
+  /** The answer never came: what to say instead of a reason. */
+  lost?: { title: string; reason: string };
   home?: string;
   branch: string;
   onTrust: () => void;
@@ -683,7 +742,7 @@ interface FailureCalloutProps {
 }
 
 /** Actionable fixes for herdr's known worktree failures (`docs/research/herdr.md` §8). */
-function FailureCallout({ failure, home, branch, onTrust, onUseExisting, onNewName, onOtherPath, onOpenCheckout, onPickRepo }: FailureCalloutProps) {
+function FailureCallout({ failure, lost, home, branch, onTrust, onUseExisting, onNewName, onOtherPath, onOpenCheckout, onPickRepo }: FailureCalloutProps) {
   let title: string;
   let body: ReactNode;
   let actions: ReactNode;
@@ -772,9 +831,9 @@ function FailureCallout({ failure, home, branch, onTrust, onUseExisting, onNewNa
       );
       break;
     default:
-      tone = "error";
-      title = "Couldn't create the worktree";
-      body = (
+      tone = lost ? "warn" : "error";
+      title = lost?.title ?? "Couldn't create the worktree";
+      body = lost?.reason ?? (
         <>
           <span className="block font-mono text-2xs whitespace-pre-wrap">{failure.error.message}</span>
           {failure.error.hint && <span className="mt-1 block">{failure.error.hint}</span>}

@@ -6,8 +6,10 @@ import { decodeBase64 } from "./frames";
 /** Lifecycle of one attached terminal. */
 export type TermPhase =
   | { k: "idle" }
-  | { k: "opening"; takeover: boolean }
-  | { k: "live"; termId: string; paneId: string; title?: string }
+  /** `held`: keys typed meanwhile; they go in once it is attached. */
+  | { k: "opening"; takeover: boolean; held: number }
+  /** `silent`: nothing came back for what was typed or scrolled, not even the repaint asked for: the host isn't answering. */
+  | { k: "live"; termId: string; paneId: string; title?: string; silent?: boolean }
   | { k: "closed"; reason: string; takenOver: boolean }
   | { k: "error"; error: ApiError };
 
@@ -28,17 +30,31 @@ export interface TermSessionOpts {
   onPhase(phase: TermPhase): void;
   /** Every frame after it has been written (liveness). */
   onFrame(ev: FrameEvent): void;
+  /** What was typed before it attached won't go in: it never attached, or there was too much of it to keep. */
+  onUnsent?(why: "notAttached" | "tooMuch"): void;
   /** Defaults to the real `@/core` exports. */
   deps?: TermDeps;
 }
 
 const TAKEN_OVER_RE = /taken over|takeover/i;
+/** herdr's reasons for a pane that is no more (its shell exited, someone closed it). */
+export const PANE_OVER_RE = /exit|gone|closed/i;
 /**
  * No frame this long after attaching → nudge herdr with a resize, which forces a full repaint.
  * herdr only pushes a frame when the pane changes, so an idle pane re-attached at its current size
  * would otherwise stay blank until something prints.
  */
 export const FIRST_FRAME_NUDGE_MS = 250;
+/**
+ * No frame this long after something was typed → the same nudge: a pane that echoes nothing (a password prompt)
+ * answers it (herdr repaints within a few ms, also at the size the pane has), so only a host that isn't answering
+ * stays silent.
+ */
+export const QUIET_NUDGE_MS = 700;
+/** Nothing at all this long after something was typed or scrolled: `silent`. */
+export const SILENT_AFTER_MS = 1500;
+/** Characters typed (or pasted) before it attached that are kept. */
+export const HELD_MAX = 64 * 1024;
 
 /** Attachments of this window. Another one on the same pane is ours, not "another client". */
 const attached = new Set<TermSession>();
@@ -50,10 +66,16 @@ const attached = new Set<TermSession>();
 export class TermSession {
   private gen = 0;
   private termId: string | null = null;
+  /** The pane a new shell got: attaching again goes to that one, never to another new shell. */
+  private made: string | null = null;
   private unsub: (() => void) | null = null;
   private nudge: number | undefined;
   private gotFrame = false;
   private disposed = false;
+  /** Typed while it opens, in order; null once it was too much: none of it goes in then. */
+  private held: string[] | null = [];
+  /** Runs from the first key nothing came back for, until something does. */
+  private quiet: number | undefined;
   phase: TermPhase = { k: "idle" };
 
   private readonly d: TermDeps;
@@ -75,23 +97,25 @@ export class TermSession {
   async open(takeover: boolean): Promise<void> {
     const gen = ++this.gen;
     this.detach(true);
+    const t: TermTarget = this.made === null ? this.o.target : { kind: "pane", paneId: this.made };
     // Moving a pane between views of this window (split → full view, …) races the old view's
     // `term.close`: take the lease over from ourselves instead of reporting "in use".
     if (!takeover && this.o.mode === "control") {
-      const t = this.o.target;
       takeover = [...attached].some((a) => {
         if (a === this || a.o.mode !== "control" || a.o.hostId !== this.o.hostId || a.phase.k !== "live") return false;
         if (t.kind === "pane") return a.phase.paneId === t.paneId;
         return t.kind === "agent" && a.o.target.kind === "agent" && a.o.target.agentId === t.agentId;
       });
     }
-    this.setPhase({ k: "opening", takeover });
+    this.setPhase({ k: "opening", takeover, held: this.held?.length ?? 0 });
     const { cols, rows } = this.o.term;
     let opened;
     try {
-      opened = await this.d.core.host(this.o.hostId).call("term.open", { target: this.o.target, cols, rows, mode: this.o.mode, takeover });
+      opened = await this.d.core.host(this.o.hostId).call("term.open", { target: t, cols, rows, mode: this.o.mode, takeover });
     } catch (e) {
-      if (gen === this.gen && !this.disposed) this.setPhase({ k: "error", error: this.d.toApiError(e) });
+      if (gen !== this.gen || this.disposed) return;
+      this.setPhase({ k: "error", error: this.d.toApiError(e) });
+      this.dropHeld();
       return;
     }
     if (gen !== this.gen || this.disposed) {
@@ -100,14 +124,58 @@ export class TermSession {
       return;
     }
     this.termId = opened.termId;
+    if (t.kind === "shell") this.made = opened.paneId;
     this.gotFrame = false;
     this.unsub = this.d.termBus.subscribe(this.o.hostId, opened.termId, (ev) => this.onEvent(gen, ev));
     if (gen !== this.gen) return; // a replayed `closed` already ended it
     this.setPhase({ k: "live", termId: opened.termId, paneId: opened.paneId, title: opened.title });
     attached.add(this);
     this.nudge = window.setTimeout(() => {
-      if (gen === this.gen && !this.gotFrame) this.resize(this.o.term.cols, this.o.term.rows);
+      if (gen === this.gen && !this.gotFrame) this.repaint();
     }, FIRST_FRAME_NUDGE_MS);
+    const typed = this.held ?? [];
+    this.held = [];
+    for (const data of typed) this.input(data);
+  }
+
+  /** herdr repaints the whole pane when it is sized, also at the size it has. */
+  private repaint() {
+    this.resize(this.o.term.cols, this.o.term.rows);
+  }
+
+  /** Typed before it is attached: kept whole and in order or not at all, since half of it could be another command. */
+  private hold(data: string) {
+    if (this.phase.k !== "opening" || this.held === null) return;
+    this.held.push(data);
+    if (this.held.reduce((n, d) => n + d.length, 0) > HELD_MAX) {
+      this.held = null;
+      this.o.onUnsent?.("tooMuch");
+    }
+    this.setPhase({ ...this.phase, held: this.held?.length ?? 0 });
+  }
+
+  /** It didn't attach: what was typed for it is gone, which is said once. */
+  private dropHeld() {
+    const typed = this.held;
+    this.held = [];
+    if (typed && typed.length > 0) this.o.onUnsent?.("notAttached");
+  }
+
+  /** Something was typed or scrolled: the pane has a while to answer with a frame, to the repaint at the latest. */
+  private expectAnswer() {
+    this.quiet ??= window.setTimeout(() => {
+      this.quiet = window.setTimeout(() => {
+        if (this.phase.k === "live") this.setPhase({ ...this.phase, silent: true });
+      }, SILENT_AFTER_MS - QUIET_NUDGE_MS);
+      this.repaint();
+    }, QUIET_NUDGE_MS);
+  }
+
+  /** The pane sent something: whatever was typed, the host answers. */
+  private heard() {
+    clearTimeout(this.quiet);
+    this.quiet = undefined;
+    if (this.phase.k === "live" && this.phase.silent) this.setPhase({ ...this.phase, silent: false });
   }
 
   /**
@@ -122,6 +190,7 @@ export class TermSession {
 
   private onEvent(gen: number, ev: TermEvent) {
     if (gen !== this.gen) return;
+    this.heard();
     switch (ev.k) {
       case "frame":
         this.gotFrame = true;
@@ -139,12 +208,15 @@ export class TermSession {
       case "closed":
         this.gen++;
         this.detach(false);
+        if (PANE_OVER_RE.test(ev.reason)) this.made = null;
         this.setPhase({ k: "closed", reason: ev.reason, takenOver: TAKEN_OVER_RE.test(ev.reason) });
+        this.dropHeld();
         break;
       case "error":
         this.gen++;
         this.detach(true);
         this.setPhase({ k: "error", error: { code: "herdr_error", message: ev.message, retryable: true } });
+        this.dropHeld();
         break;
     }
   }
@@ -152,6 +224,8 @@ export class TermSession {
   /** Drop the subscription; `release` also sends `term.close` (not needed after `closed`). */
   private detach(release: boolean) {
     clearTimeout(this.nudge);
+    clearTimeout(this.quiet);
+    this.quiet = undefined;
     this.unsub?.();
     this.unsub = null;
     attached.delete(this);
@@ -163,15 +237,18 @@ export class TermSession {
   /** Host went away: the attachment is gone with it; keep the last screen, wait for reconnect. */
   hostLost() {
     this.gen++;
-    clearTimeout(this.nudge);
-    this.unsub?.();
-    this.unsub = null;
+    // nothing to release: the host let go of it with the connection
     this.termId = null;
-    attached.delete(this);
+    this.detach(false);
+    if (this.phase.k === "opening") this.setPhase({ ...this.phase, held: 0 });
+    this.dropHeld();
   }
 
   input(data: string) {
-    if (this.termId && this.o.mode === "control") this.d.core.termInput(this.o.hostId, this.termId, data);
+    if (this.o.mode !== "control") return;
+    if (!this.termId) return this.hold(data);
+    this.expectAnswer();
+    this.d.core.termInput(this.o.hostId, this.termId, data);
   }
 
   /** Control only: an observer never sizes the pane (hostd answers `unsupported`); it follows the driver's grid. */
@@ -183,12 +260,14 @@ export class TermSession {
   /** Host scrollback (herdr `terminal.scroll`); control only, like resize. */
   scroll(direction: ScrollDirection, lines: number) {
     if (!this.termId || lines <= 0 || this.o.mode !== "control") return;
+    this.expectAnswer();
     void this.d.core.host(this.o.hostId).call("term.scroll", { termId: this.termId, direction, lines }).catch(() => {});
   }
 
   dispose() {
     this.disposed = true;
     this.gen++;
+    this.held = null;
     this.detach(true);
   }
 }

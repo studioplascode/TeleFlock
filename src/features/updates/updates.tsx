@@ -1,6 +1,6 @@
 import { useEffect } from "react";
 import { create } from "zustand";
-import { dismissToast, isAndroid, toast } from "@/design";
+import { announce, dismissToast, isAndroid } from "@/design";
 import { core, onAppEvent } from "@/core";
 import type { UpdatePhase, UpdateStatus } from "@/core/gen";
 
@@ -57,7 +57,7 @@ let toastId: number | null = null;
 function syncToast(status: UpdateStatus | null): void {
   const show = status !== null && status.latest !== undefined && TOAST_PHASES[status.phase] === true;
   if (show && toastId === null) {
-    toastId = toast({ title: `Updating TeleFlock to v${status.latest}`, description: <ToastLine />, status: "running", duration: Number.POSITIVE_INFINITY });
+    toastId = announce({ title: `Updating TeleFlock to v${status.latest}`, description: <ToastLine />, status: "running", duration: Number.POSITIVE_INFINITY });
   } else if (!show && toastId !== null) {
     // Failures stay quiet (Settings → Updates shows them); just drop the progress toast.
     dismissToast(toastId);
@@ -72,7 +72,7 @@ const announced = new Set<string>();
 function announceManual(status: UpdateStatus | null): void {
   if (!status?.manual || status.phase !== "available" || status.latest === undefined || announced.has(status.latest)) return;
   announced.add(status.latest);
-  toast({
+  announce({
     title: `TeleFlock v${status.latest} is available`,
     description: "Download it and replace the app in Applications.",
     action: { label: "Download", onClick: () => void core.app("app.updateInstall", {}).catch(() => {}) },
@@ -87,7 +87,7 @@ const readyShown = new Set<string>();
 function announceReady(status: UpdateStatus | null): void {
   if (status?.phase !== "ready" || status.latest === undefined || readyShown.has(status.latest)) return;
   readyShown.add(status.latest);
-  toast({
+  announce({
     title: `TeleFlock v${status.latest} is ready`,
     description: status.needsPassword ? "Installing asks for your password." : "TeleFlock restarts to finish updating.",
     action: { label: status.needsPassword ? "Install" : "Restart now", onClick: () => void core.app("app.updateInstall", {}).catch(() => {}) },
@@ -97,8 +97,9 @@ function announceReady(status: UpdateStatus | null): void {
 
 /**
  * Mount once (App). Tauri backend only: shows a progress toast while an update downloads and
- * installs, and on macOS one "vX is available" toast per new version. The checks themselves run
- * in the shell (release builds, `settings.autoUpdate`), with or without a webview.
+ * installs, and on macOS one "vX is available" toast per new version; on phones Settings →
+ * Updates alone has them. The checks themselves run in the shell (release builds,
+ * `settings.autoUpdate`), with or without a webview.
  */
 export function useAutoUpdate(): void {
   useEffect(() => {

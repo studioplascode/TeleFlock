@@ -1,4 +1,4 @@
-import { ArchiveRestore, ArrowRightLeft, Bell, BellOff, CheckCheck, CheckSquare, ExternalLink, GitCompare, MessageSquare, MessageSquareReply, MoreHorizontal, Play, RotateCw, Sparkles, Square, SquareTerminal, Timer, TimerOff, Trash2, Undo2, X } from "lucide-react";
+import { ArchiveRestore, ArrowRightLeft, Bell, BellOff, CheckCheck, CheckSquare, ExternalLink, GitCompare, MessageSquare, MessageSquareReply, MoreHorizontal, Play, RotateCw, Sparkles, Square, SquareTerminal, StickyNote, Timer, TimerOff, Trash2, Undo2, X } from "lucide-react";
 import type { ReactNode } from "react";
 import { navigate, useAgent, useCore } from "@/core";
 import { isChat } from "@/core/chats";
@@ -19,10 +19,11 @@ import {
   IconButton,
 } from "@/design";
 import { ACTIONS, isFresh } from "@/features/shell/vocab";
-import { archiveWithUndo, canReview, deleteWorktree, markDoneAndRemove, openAgent, openAnswerHud, openTerminal, promptAgent, resumeParked, setArchived, setMuted, stopAgent, useMuted } from "./agentActions";
+import { archiveWithUndo, canReview, deleteWorktree, markDoneAndRemove, openAgent, openAnswerHud, openTerminal, promptAgent, resumeParked, setArchived, setMuted, useMuted } from "./agentActions";
 import { useRenameAgain } from "./renameAgain";
 import { cancelAutoResume, resumeNow, retryTurn } from "@/features/session/resume/actions";
 import { f5Offer, ticketActions } from "@/features/session/resume/words";
+import { stopTurn as stopAgentTurn } from "@/features/session/stop";
 import { lastMessageOffer, undoLastMessage } from "@/features/session/takeback/actions";
 import { useBoard } from "./boardStore";
 import { useCanMove } from "@/features/move/hosts";
@@ -31,6 +32,7 @@ import { shippedWords, useShippedPr } from "./worktreePr";
 import { openDecideDialog } from "@/features/autoAnswer/DecideDialog";
 import { useCanDecide } from "@/features/autoAnswer/hooks";
 import { deleteChatAgent } from "@/features/chats/actions";
+import { useNoteFromMenu, useTakesNote } from "@/features/notes/editor";
 
 /* ───────────── the card menu (⋯ button and right-click) ───────────── */
 
@@ -46,7 +48,8 @@ interface Item {
   run(): void;
 }
 
-function useItems(agentKey: string, lane: Column, mobile: boolean): Item[] {
+/** `note`: "Add note…" was picked (`useNoteFromMenu`, which the menu around the items holds). */
+function useItems(agentKey: string, lane: Column, mobile: boolean, note: () => void): Item[] {
   const agent = useAgent(agentKey);
   const muted = useMuted(agentKey);
   const picked = useBoard((s) => s.picked.includes(agentKey));
@@ -59,6 +62,7 @@ function useItems(agentKey: string, lane: Column, mobile: boolean): Item[] {
   const shipped = useShippedPr(agentKey, lane === "review" || lane === "done");
   const canMove = useCanMove(agentKey);
   const canDecide = useCanDecide(agentKey);
+  const takesNote = useTakesNote(agentKey);
   const rename = useRenameAgain(agentKey);
   if (!agent) return [];
   const { openSession, terminal, answer, review, markDone, markDoneRemove, deleteWorktree: deleteWt, reopen, resume, stopTurn, mute, unmute, select } = ACTIONS;
@@ -131,8 +135,9 @@ function useItems(agentKey: string, lane: Column, mobile: boolean): Item[] {
           <rect x="4" y="4" width="8" height="8" rx="1.5" fill="currentColor" />
         </svg>
       ),
-      run: () => void stopAgent(agentKey),
+      run: () => void stopAgentTurn(agentKey),
     });
+  if (takesNote) items.push({ id: "note", ...(agent.note ? ACTIONS.editNote : ACTIONS.addNote), icon: <StickyNote />, run: note });
   if (rename.available)
     items.push({ id: "renameAgain", ...ACTIONS.renameAgain, label: rename.busy ? "Naming…" : ACTIONS.renameAgain.label, icon: <Sparkles />, disabled: rename.busy, run: rename.run });
   items.push(
@@ -152,8 +157,8 @@ function useItems(agentKey: string, lane: Column, mobile: boolean): Item[] {
 }
 
 /** The actions, mounted only while a menu is open: a closed menu doesn't follow every agent update. */
-function DropdownItems({ agentKey, lane, mobile }: { agentKey: string; lane: Column; mobile: boolean }) {
-  const items = useItems(agentKey, lane, mobile);
+function DropdownItems({ agentKey, lane, mobile, note }: { agentKey: string; lane: Column; mobile: boolean; note: () => void }) {
+  const items = useItems(agentKey, lane, mobile, note);
   return items.map((it) => (
     <DropdownMenuItem key={it.id} icon={it.icon} shortcut={it.shortcut} danger={it.danger} disabled={it.disabled} title={it.description} onSelect={it.run}>
       {it.label}
@@ -161,8 +166,8 @@ function DropdownItems({ agentKey, lane, mobile }: { agentKey: string; lane: Col
   ));
 }
 
-function ContextItems({ agentKey, lane }: { agentKey: string; lane: Column }) {
-  const items = useItems(agentKey, lane, false);
+function ContextItems({ agentKey, lane, note }: { agentKey: string; lane: Column; note: () => void }) {
+  const items = useItems(agentKey, lane, false, note);
   return items.map((it) => (
     <ContextMenuItem key={it.id} icon={it.icon} shortcut={it.shortcut} danger={it.danger} disabled={it.disabled} title={it.description} onSelect={it.run}>
       {it.label}
@@ -173,6 +178,7 @@ function ContextItems({ agentKey, lane }: { agentKey: string; lane: Column }) {
 /** "⋯" button with the card's actions. */
 export function CardMenuButton({ agentKey, lane, mobile = false }: { agentKey: string; lane: Column; mobile?: boolean }) {
   const name = useCore((s) => s.agents[agentKey]?.name ?? "");
+  const note = useNoteFromMenu(agentKey);
   return (
     <DropdownMenu>
       <DropdownMenuTrigger asChild>
@@ -180,10 +186,10 @@ export function CardMenuButton({ agentKey, lane, mobile = false }: { agentKey: s
           <MoreHorizontal />
         </IconButton>
       </DropdownMenuTrigger>
-      <DropdownMenuContent align="end" onClick={(e) => e.stopPropagation()}>
+      <DropdownMenuContent align="end" onClick={(e) => e.stopPropagation()} onCloseAutoFocus={note.onCloseAutoFocus}>
         <DropdownMenuLabel>{name}</DropdownMenuLabel>
         <DropdownMenuSeparator />
-        <DropdownItems agentKey={agentKey} lane={lane} mobile={mobile} />
+        <DropdownItems agentKey={agentKey} lane={lane} mobile={mobile} note={note.pick} />
       </DropdownMenuContent>
     </DropdownMenu>
   );
@@ -192,13 +198,15 @@ export function CardMenuButton({ agentKey, lane, mobile = false }: { agentKey: s
 /** Right-click menu around a desktop card (same actions as the ⋯ button). */
 export function CardContextMenu({ agentKey, lane, children }: { agentKey: string; lane: Column; children: ReactNode }) {
   const name = useCore((s) => s.agents[agentKey]?.name ?? "");
+  const note = useNoteFromMenu(agentKey);
   return (
     <ContextMenu>
       <ContextMenuTrigger asChild>{children}</ContextMenuTrigger>
-      <ContextMenuContent>
+      {/* a click or press in the menu bubbles to the card around it, which would open or drag */}
+      <ContextMenuContent onClick={(e) => e.stopPropagation()} onPointerDown={(e) => e.stopPropagation()} onCloseAutoFocus={note.onCloseAutoFocus}>
         <ContextMenuLabel>{name}</ContextMenuLabel>
         <ContextMenuSeparator />
-        <ContextItems agentKey={agentKey} lane={lane} />
+        <ContextItems agentKey={agentKey} lane={lane} note={note.pick} />
       </ContextMenuContent>
     </ContextMenu>
   );

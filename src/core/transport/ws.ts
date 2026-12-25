@@ -65,6 +65,17 @@ const PLUGIN_METHODS: Record<string, true> = {
   "plugins.marketplaceUpdate": true,
 };
 const PLUGIN_TIMEOUT = 305_000;
+/** What omp does to a whole session, which the core gives 610 s (`link::timeout_for`): it answers when omp is done. */
+const SESSION_WORK_METHODS: Record<string, true> = {
+  "agent.compact": true,
+  "agent.handoff": true,
+  "agent.fork": true,
+  "agent.branch": true,
+  "agent.navigate": true,
+  "agent.newSession": true,
+  "agent.export": true,
+};
+const SESSION_WORK_TIMEOUT = 615_000;
 
 /**
  * `ai.complete` / `ai.wait`: the host holds the request for its own `timeoutMs` (default 20 s, clamped to 2–60 s:
@@ -188,7 +199,9 @@ export function createWsTransport(opts: WsTransportOptions): CoreTransport {
               ? LONG_TIMEOUT
               : Object.hasOwn(PLUGIN_METHODS, method)
                 ? PLUGIN_TIMEOUT
-                : (aiRequestTimeout(method, params) ?? opts.timeoutMs ?? 35_000);
+                : Object.hasOwn(SESSION_WORK_METHODS, method)
+                  ? SESSION_WORK_TIMEOUT
+                  : (aiRequestTimeout(method, params) ?? opts.timeoutMs ?? 35_000);
         const timer = setTimeout(() => {
           pending.delete(id);
           reject(apiError("timeout", `${method} timed out`, { retryable: true }));

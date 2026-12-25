@@ -1,68 +1,56 @@
-import { Select, SegmentedControl, Switch, isAndroid, isTauri, toast } from "@/design";
+import { Select, SegmentedControl, Switch, isAndroid, isTauri } from "@/design";
 import { useSettings } from "@/core";
-import type { DeviceKind, Settings } from "@/core/gen";
 import { autoDeviceKind, DEFAULT_IDLE_AFTER_MIN, DEVICE_KIND_LABEL, escalateLabel, IDLE_AFTER_MIN, idleChoice } from "@/features/notify/alerts";
-import { errorHint, errorMessage } from "@/features/shell/errors";
-import { haptic } from "@/features/shell/haptics";
-import { Row } from "./parts";
+import { saveSettings, SettingRow } from "./parts";
 
 type KindChoice = "auto" | "desktop" | "phone";
 
 /**
- * Device-level alert routing, inside Settings › Notifications: whether this device tells hosts it
- * is in use, what kind of device it is and when it counts as idle (`Settings.sharePresence`,
- * `deviceKind`, `idleAfterMin`). Hosts before 0.7.0 ignore all of it and alert every device.
+ * Whether this device tells hosts it is in use, what kind of device it is and when it counts as idle
+ * (`Settings.sharePresence`, `deviceKind`, `idleAfterMin`). Hosts before 0.7.0 ignore all of it and alert every device.
  */
 export function PresenceRows() {
-  const settings = useSettings();
-  const share = settings.sharePresence !== false;
-  const kind: KindChoice = settings.deviceKind === "desktop" || settings.deviceKind === "phone" ? settings.deviceKind : "auto";
-  const auto: DeviceKind = autoDeviceKind({ android: isAndroid, tauri: isTauri() });
-
-  const update = (patch: Partial<Settings>) => {
-    haptic("tick");
-    settings.update(patch).catch((err: unknown) => {
-      toast({ title: `Couldn't save settings: ${errorMessage(err)}`, description: errorHint(err), status: "error" });
-    });
-  };
-
+  const share = useSettings((s) => s.sharePresence !== false);
+  const chosen = useSettings((s) => s.deviceKind);
+  const idleAfter = useSettings((s) => s.idleAfterMin);
+  const kind: KindChoice = chosen === "desktop" || chosen === "phone" ? chosen : "auto";
+  const auto = autoDeviceKind({ android: isAndroid, tauri: isTauri() });
   return (
     <>
-      <Row
-        label="Alert the device I'm using"
-        description="Hosts alert the device you're using first and escalate to your phone when nobody saw it. Hosts before 0.7.0 alert every device."
+      <SettingRow id="tellHosts" help={<p>A host alerts the device you are using. When nobody looks at the alert, it goes on to your phones and push services; how soon is set on the host, under Alerts and push.</p>}>
+        <Switch checked={share} onCheckedChange={(sharePresence) => saveSettings({ sharePresence })} label="Tell hosts when I'm using this device" />
+      </SettingRow>
+      <SettingRow
+        id="deviceKind"
+        wide
+        help={
+          <p>
+            Auto means {DEVICE_KIND_LABEL[auto]} here{auto === "web" ? ", which counts as neither phone nor desktop" : ""}.
+          </p>
+        }
       >
-        <Switch checked={share} onCheckedChange={(sharePresence) => update({ sharePresence })} label="Alert the device I'm using" />
-      </Row>
-      {share && (
-        <>
-          <Row
-            label="This device is"
-            wide
-            description={`Decides which alerts escalate here. Auto means ${DEVICE_KIND_LABEL[auto]} on this device${auto === "web" ? " (a browser counts as neither phone nor desktop)" : ""}.`}
-          >
-            <SegmentedControl<KindChoice>
-              value={kind}
-              onValueChange={(v) => update({ deviceKind: v === "auto" ? undefined : v })}
-              options={[
-                { value: "auto", label: "Auto" },
-                { value: "desktop", label: "Desktop" },
-                { value: "phone", label: "Phone" },
-              ]}
-              aria-label="This device is"
-            />
-          </Row>
-          <Row label="Idle after" htmlFor="tf-idle-after" wide description="No input for this long and the device counts as not in use.">
-            <Select
-              id="tf-idle-after"
-              className="w-36"
-              value={String(idleChoice(settings.idleAfterMin))}
-              onValueChange={(v) => update({ idleAfterMin: Number(v) === DEFAULT_IDLE_AFTER_MIN ? undefined : Number(v) })}
-              options={IDLE_AFTER_MIN.map((m) => ({ value: String(m), label: escalateLabel(m * 60) }))}
-            />
-          </Row>
-        </>
-      )}
+        <SegmentedControl<KindChoice>
+          size="sm"
+          value={kind}
+          onValueChange={(v) => saveSettings({ deviceKind: v === "auto" ? undefined : v })}
+          options={[
+            { value: "auto", label: "Auto", disabled: !share },
+            { value: "desktop", label: "Desktop", disabled: !share },
+            { value: "phone", label: "Phone", disabled: !share },
+          ]}
+          aria-label="This device counts as"
+        />
+      </SettingRow>
+      <SettingRow id="idleAfter" htmlFor="tf-idle-after" wide>
+        <Select
+          id="tf-idle-after"
+          className="w-36"
+          value={String(idleChoice(idleAfter))}
+          disabled={!share}
+          onValueChange={(v) => saveSettings({ idleAfterMin: Number(v) === DEFAULT_IDLE_AFTER_MIN ? undefined : Number(v) })}
+          options={IDLE_AFTER_MIN.map((m) => ({ value: String(m), label: escalateLabel(m * 60) }))}
+        />
+      </SettingRow>
     </>
   );
 }

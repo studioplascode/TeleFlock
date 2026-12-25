@@ -23,6 +23,7 @@ import {
   Square,
   SquareTerminal,
   SquareX,
+  StickyNote,
   Undo2,
   X,
 } from "lucide-react";
@@ -79,6 +80,7 @@ import { type BulkId, bulkActions } from "@/features/board/selection";
 import { typing } from "@/features/board/useBoardKeys";
 import { useRenameAgain } from "@/features/board/renameAgain";
 import { useBrowserLendItem } from "@/features/browser/agentMenu";
+import { openNote, takesNote, useTakesNote } from "@/features/notes/editor";
 import { usePullsNav } from "@/features/pulls/SetRow";
 import { PeekLayer } from "@/features/peek/PeekLayer";
 import { usePeekRow } from "@/features/peek/store";
@@ -237,6 +239,7 @@ function FoldedName({ fold, paneLabel }: { fold: Fold; paneLabel: string }) {
 function AgentMenuItems({ a, open }: { a: AgentView; open: () => void }) {
   const { setSplit } = useUi();
   const rename = useRenameAgain(a.key);
+  const canNote = useTakesNote(a.key);
   const browser = useBrowserLendItem(a);
   // omp's F5 without opening the session: its stopped turn, or a request that sends nothing
   const f5 = f5Offer(a, Date.now());
@@ -275,6 +278,11 @@ function AgentMenuItems({ a, open }: { a: AgentView; open: () => void }) {
           {browser.label}
         </ContextMenuItem>
       )}
+      {canNote && (
+        <ContextMenuItem icon={<StickyNote />} title={ACTIONS.addNote.description} onSelect={() => openNote([a.key])}>
+          {(a.note ? ACTIONS.editNote : ACTIONS.addNote).label}
+        </ContextMenuItem>
+      )}
       {rename.available && (
         <ContextMenuItem icon={<Sparkles />} disabled={rename.busy} title={ACTIONS.renameAgain.description} onSelect={rename.run}>
           {rename.busy ? "Naming…" : ACTIONS.renameAgain.label}
@@ -305,6 +313,7 @@ const BULK_ITEM: Record<BulkId, { icon: ReactNode; description: string; clears: 
   reopen: { icon: <ArchiveRestore />, description: ACTIONS.reopen.description, clears: true },
   resume: { icon: <RotateCw />, description: ACTIONS.resumeTurn.description, clears: false },
   stop: { icon: <Square />, description: ACTIONS.stopTurn.description, clears: false },
+  note: { icon: <StickyNote />, description: ACTIONS.addNote.description, clears: false },
   mute: { icon: <BellOff />, description: ACTIONS.mute.description, clears: false },
   unmute: { icon: <Bell />, description: ACTIONS.unmute.description, clears: false },
 };
@@ -319,9 +328,10 @@ function BulkMenuItems() {
   const shown = new Set(visibleAgentKeys());
   const keys = picked.filter((k) => shown.has(k));
   const agents = useCore(useShallow((s) => keys.map((k) => s.agents[k])));
+  const notable = useCore(useShallow((s) => keys.filter((k) => takesNote(s, k))));
   const muted = useSettings((s) => s.mutedAgents);
   const clear = () => useBoard.getState().clearPicked();
-  const actions = bulkActions(agents.filter((a) => a !== undefined), muted ?? [], Date.now());
+  const actions = bulkActions(agents.filter((a) => a !== undefined), muted ?? [], Date.now(), notable);
   return (
     <>
       <ContextMenuLabel>{keys.length} agents selected</ContextMenuLabel>
@@ -764,7 +774,7 @@ export function Sidebar() {
   }, [selecting]);
 
   // The peek overlay closes on navigation, Escape, or when the window grows out of rail mode.
-  const routeId = routeKey(route);
+  const routeId = routeKey(route, false);
   useEffect(() => setPeek(false), [routeId, rail, setPeek]);
   useEffect(() => {
     if (!overlay) return;

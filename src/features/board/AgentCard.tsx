@@ -27,11 +27,12 @@ import { hostAccent } from "@/features/hosts/kinds";
 import { ShipStepper } from "@/features/review/ShipPanel";
 import { ACTIONS, type AgentStateId, agentStateId, agentStateWord, stateTime } from "@/features/shell/vocab";
 import { Ticks } from "@/features/shell/Ticks";
-import { archiveWithUndo, canReview, deleteWorktree, openAgent, openTerminal, promptAgent, stopAgent, useMuted } from "./agentActions";
+import { archiveWithUndo, canReview, deleteWorktree, openAgent, openTerminal, promptAgent, useMuted } from "./agentActions";
 import { AgentSaid } from "@/features/session/ask/AgentSaid";
 import { withoutQuestion } from "@/features/session/ask/askContext";
 import { resumeNow } from "@/features/session/resume/actions";
 import { ticketActions } from "@/features/session/resume/words";
+import { AgentWord, stopTurn } from "@/features/session/stop";
 import { CardContextMenu, CardMenuButton } from "./CardMenu";
 import { LANE_BY_COLUMN } from "./lanes";
 import { AutoResumeBadge } from "./AutoResumeBadge";
@@ -40,16 +41,17 @@ import { ParkedChip } from "./ParkedChip";
 import { FeedbackChip } from "@/features/prFeedback/FeedbackChip";
 import { RetryLine } from "./RetryLine";
 import { retryOf } from "./retry";
-import { RestingLine } from "./RecapLine";
+import { RecapLine, RestingLine } from "./RecapLine";
 import { QuickAnswer } from "./QuickAnswer";
 import { FollowUpsChip } from "@/features/replies/FollowUps";
-import { restingLine } from "./recap";
+import { ReplyOffer } from "@/features/replies/ReplyOffer";
 import { RepoTag } from "./RepoTag";
 import { BranchIssueChip } from "@/features/refs/OriginChip";
 import { useShipMemo } from "./shipMemo";
 import { PrProbe, shippedWords, useShippedPr } from "./worktreePr";
 import { JobsMeter, WaitingForJobs } from "./JobsMeter";
 import { ProgressChip } from "./ProgressChip";
+import { AgentNote } from "@/features/notes/AgentNote";
 import { LoadChip } from "./LoadChip";
 import { useNotableLoad } from "@/features/hosts/agentLoad";
 import { RadarChip, useHasRadar } from "@/features/radar/RadarChip";
@@ -213,21 +215,11 @@ function ReviewBody({ agent, agentKey }: { agent: Agent & { hostId: string }; ag
   const stage = dirty > 0 ? 0 : ahead > 0 ? 1 : (memo?.stage ?? 0);
   const ticket = agent.parked?.ended && agent.autoResume ? ticketActions(agent.autoResume, { ended: agent.parked.ended }) : null;
   const stop = (e: { stopPropagation(): void }) => e.stopPropagation();
-  // Suggested replies the host is not sure about (§6.31): the card stays here, with its question once.
-  const asked = agent.replies && !agent.replies.sure ? agent.replies.ask.question : null;
   return (
     <>
-      <RestingLine agent={agent} className="mt-2" />
-      {asked && (
-        <>
-          {!restingLine(agent)?.text.includes(asked) && (
-            <p className="mt-2 line-clamp-2 text-xs font-semibold wrap-break-word text-ink-2">
-              “<Ticks text={asked} className="text-[0.9em]" />”
-            </p>
-          )}
-          <QuickAnswer agentKey={agentKey} replies appearance="card" className="mt-2" max={4} chat={false} />
-        </>
-      )}
+      {/* a message that ends on a question is quoted by it (§6.31), not by its last line too */}
+      {agent.replies ? <RecapLine agent={agent} lines={2} className="mt-2" /> : <RestingLine agent={agent} className="mt-2" />}
+      <ReplyOffer agentKey={agentKey} className="mt-2" />
       <div className="mt-2 flex empty:hidden">
         <FollowUpsChip agentKey={agentKey} />
       </div>
@@ -294,6 +286,7 @@ export interface AgentCardProps {
 /**
  * The kanban card. Five fixed zones on every lane (Density P1): (1) state strip with the timed verb,
  * (2) identity, (3) title, (4) lane body, (5) labelled meters in one fixed order that wrap instead of hiding.
+ * The user's note on the agent, when there is one, sits under the title.
  */
 export function AgentCard({ agentKey, lane, selected = false, picked = false, floating = false, hero = false }: AgentCardProps) {
   const agent = useAgent(agentKey);
@@ -306,9 +299,8 @@ export function AgentCard({ agentKey, lane, selected = false, picked = false, fl
   const multiHost = useHosts((s) => s.profiles.length > 1);
   const muted = useMuted(agentKey);
   const lively = useLivelyMotion();
-  // Waiting for background jobs is silent by design (omp's async wait), not quiet.
   const retry = retryOf(agent);
-  const quiet = useQuiet(lane === "running" && !stale && !agent?.omp?.jobs?.waiting && !retry, agent?.live.lastEventAt);
+  const quiet = useQuiet(lane === "running" && !stale, agent);
   // a muted agent still waits visibly, it just stops tugging at your sleeve
   const nudge = useNudge(lane === "needs" && !stale && !muted);
   const burst = useArrival(agentKey, lane, floating);
@@ -479,7 +471,7 @@ export function AgentCard({ agentKey, lane, selected = false, picked = false, fl
             isHero ? "bg-[rgb(40_0_20/0.28)] text-white" : herdr ? "bg-ink/6 text-mute" : PILL[state],
           )}
         >
-          {herdr ? herdrAgentWord(herdr) : agentStateWord({ ...agent, column: lane })}
+          {herdr ? herdrAgentWord(herdr) : <AgentWord agentKey={agentKey}>{agentStateWord({ ...agent, column: lane })}</AgentWord>}
           {lane === "running" && agent.live.tool && !stale && <span className="normal-case tracking-normal"> · {agent.live.tool.name}</span>}
         </span>
         {/* gives way to the hover actions, which take its corner (not glass over text) */}
@@ -538,6 +530,9 @@ export function AgentCard({ agentKey, lane, selected = false, picked = false, fl
         </div>
       </div>
 
+      {/* the user's own note on it */}
+      <AgentNote agentKey={agentKey} variant="card" sunset={isHero} readOnly={floating} className="mt-2" />
+
       {/* (4) lane body */}
       {body}
 
@@ -571,7 +566,7 @@ export function AgentCard({ agentKey, lane, selected = false, picked = false, fl
                 </IconButton>
               </Tooltip>
               <Tooltip content={ACTIONS.stopTurn.description}>
-                <IconButton label={ACTIONS.stopTurn.label} size="sm" onClick={() => void stopAgent(agentKey)}>
+                <IconButton label={ACTIONS.stopTurn.label} size="sm" onClick={() => void stopTurn(agentKey)}>
                   <svg viewBox="0 0 16 16" aria-hidden>
                     <rect x="4" y="4" width="8" height="8" rx="1.5" fill="currentColor" />
                   </svg>

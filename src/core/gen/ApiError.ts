@@ -14,6 +14,7 @@
  * `auth_flow_gone` (an `auth.*` flow that finished long ago or never existed),
  * `budget_exceeded` (`recording.start`: the recordings use their space), `no_remote` /
  * `cli_missing` / `not_signed_in` / `rate_limited` (the `forge.*` references, §3.45),
+ * `exists` / `gone` / `too_large` (saved app settings, §3.50),
  * `internal`.
  */
 export type ApiError = { code: string, message: string, 

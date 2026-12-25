@@ -46,6 +46,11 @@ export function isPaused(status: ConnStatus | undefined): boolean {
   return status?.paused === true;
 }
 
+/** The phase a host's orb shows: one that stopped answering is on its way back or down, not healthy (`ConnStatus.silentSince`). */
+export function orbPhase(status: ConnStatus | undefined): ConnPhase {
+  return status?.phase === "online" && status.silentSince !== undefined ? "reconnecting" : (status?.phase ?? "idle");
+}
+
 /** The phase's label, "Paused" for a parked host. */
 export function phaseLabel(status: ConnStatus | undefined): string {
   return isPaused(status) ? "Paused" : PHASE_LABEL[status?.phase ?? "idle"];
@@ -106,10 +111,10 @@ const ERROR_REASON: Record<string, string> = {
   "transport.tailnetUnavailable": "Tailscale unavailable",
 };
 
-/** Short latency/phase text for pills: "14 ms" online, "Error · unreachable", "Paused" for a parked host, otherwise the phase label. */
+/** Short latency/phase text for pills: "14 ms" online, "Not answering", "Error · unreachable", "Paused" for a parked host, otherwise the phase label. */
 export function connSummary(status: ConnStatus | undefined): string {
   if (!status) return PHASE_LABEL.idle;
-  if (status.phase === "online") return status.latencyMs !== undefined ? `${Math.round(status.latencyMs)} ms` : "Online";
+  if (status.phase === "online") return status.silentSince !== undefined ? "Not answering" : status.latencyMs !== undefined ? `${Math.round(status.latencyMs)} ms` : "Online";
   const reason = status.phase === "error" && status.error ? ERROR_REASON[status.error.code] : undefined;
   return reason ? `${PHASE_LABEL.error} · ${reason}` : phaseLabel(status);
 }

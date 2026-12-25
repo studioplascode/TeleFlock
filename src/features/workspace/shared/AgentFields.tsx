@@ -112,7 +112,7 @@ export function autoAgentName(suggestion: string | null, fallback: string, taken
 }
 
 export function useModelCatalog(hostId: string | undefined): ModelCatalog | undefined {
-  return useHostQuery(hostId, "host.models", {}).data;
+  return useHostQuery(hostId, "host.models", {}, { keep: true }).data;
 }
 
 export interface AgentFieldsProps {

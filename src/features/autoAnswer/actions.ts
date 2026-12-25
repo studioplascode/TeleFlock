@@ -1,7 +1,8 @@
 import { create } from "zustand";
-import { core, getAgentViews, parseAgentKey, toApiError, useHosts } from "@/core";
+import { agentKey, core, getAgentViews, parseAgentKey, toApiError, useHosts } from "@/core";
 import type { AutoAnswer } from "@/core/gen";
 import { toast } from "@/design";
+import { sendMessage } from "@/features/session/composer/outbox";
 import { clampPolicy, policySummary } from "./format";
 import { type AnswerChoice, changeAnswerMessage, decisionKey, type HostDecision } from "./review";
 
@@ -154,8 +155,9 @@ export async function reviewDecisions(list: readonly HostDecision[]): Promise<bo
 
 /**
  * Changes an answer decide for me sent: the question is gone, so the agent gets a message
- * (`agent.prompt`, `changeAnswerMessage`), then the decision is marked reviewed. `agent` is the
- * one on the board now (it may run under a newer id than the decision's).
+ * (`changeAnswerMessage`), then the decision is marked reviewed. `agent` is the one on the board now (it
+ * may run under a newer id than the decision's). The message goes as one from its composer does: it waits
+ * for the agent, and a refusal is told and settled there (false: the user dropped it).
  */
 export async function changeDecisionAnswer(d: HostDecision, agent: { id: string; name: string }, choice: AnswerChoice): Promise<boolean> {
   const text = changeAnswerMessage(d, choice);
@@ -163,11 +165,7 @@ export async function changeDecisionAnswer(d: HostDecision, agent: { id: string;
   if (!text || usePending.getState().keys[key]) return false;
   setPending(key, true);
   try {
-    try {
-      await core.host(d.hostId).call("agent.prompt", { agentId: agent.id, text, images: [], delivery: "auto" });
-    } catch (e) {
-      return failed(`Couldn't tell ${agent.name}`, e);
-    }
+    if (!(await sendMessage(agentKey(d.hostId, agent.id), { text }))) return false;
     toast({ title: `Told ${agent.name}`, description: text, status: "done", duration: 4000 });
     try {
       await markReviewed(d.hostId, [d]);

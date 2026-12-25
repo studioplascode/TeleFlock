@@ -1,10 +1,13 @@
 import { getTranscript, openLink } from "@/core";
-import type { Capabilities, CommandInfo, SessionMeta, ThinkingLevel, TranscriptItem } from "@/core/gen";
+import type { Capabilities, CommandInfo, HostMethods, SessionMeta, ThinkingLevel, TranscriptItem } from "@/core/gen";
 import { OMP_COMMANDS, type OmpCommand, type OmpCommandMode, type OmpSubcommand, ompCommandName } from "@/core/ompCommands";
 import { toast } from "@/design";
-import { hostCall } from "../api";
+import { type CallResult, type HostCallOptions, hostCall } from "../api";
+import { compactSession } from "../compaction";
 import { retryTurn } from "../resume/actions";
 import { useSessionUi } from "../state";
+import { stopTurn } from "../stop";
+import { inLane } from "./outbox";
 
 export interface SlashContext {
   hostId: string;
@@ -50,6 +53,10 @@ export interface SlashCommand {
 export const THINKING_LEVELS: ThinkingLevel[] = ["off", "minimal", "low", "medium", "high", "xhigh", "max", "auto"];
 
 const ok = (r: { ok: boolean }) => r.ok;
+
+/** A command's host call, in the order the user wrote it: once the messages sent before it are on the host. */
+const inOrder = <M extends keyof HostMethods>(c: SlashContext, method: M, params: HostMethods[M]["params"], opts: HostCallOptions = {}): Promise<CallResult<HostMethods[M]["result"]>> =>
+  inLane(c.key, () => hostCall(c.hostId, method, params, opts));
 const first = (args: string) => args.split(/\s+/, 1)[0] ?? "";
 
 function inspector(c: SlashContext, tab: "overview" | "todos" | "agents" | "files" | "tree" | "btw"): Promise<boolean> {
@@ -131,7 +138,7 @@ async function switchModel(c: SlashContext, a: string): Promise<boolean> {
   }
   const [model, level] = a.split(":");
   const thinking = THINKING_LEVELS.find((l) => l === level);
-  return ok(await hostCall(c.hostId, "agent.setModel", { agentId: c.agentId, model: model ?? a, thinking }, { success: `Model → ${a}` }));
+  return ok(await inOrder(c, "agent.setModel", { agentId: c.agentId, model: model ?? a, thinking }, { success: `Model → ${a}` }));
 }
 
 /** TeleFlock-native implementations layered over omp's builtins. */
@@ -153,7 +160,7 @@ const NATIVE: Record<string, Native> = {
         toast({ title: "Pick a thinking level", description: THINKING_LEVELS.join(" · "), status: "error" });
         return false;
       }
-      return ok(await hostCall(c.hostId, "agent.setThinking", { agentId: c.agentId, level }, { success: `Thinking → ${level}` }));
+      return ok(await inOrder(c, "agent.setThinking", { agentId: c.agentId, level }, { now: { meta: { thinking: level }, agent: { omp: { thinking: level } } } }));
     },
   },
   fast: {
@@ -161,7 +168,7 @@ const NATIVE: Record<string, Native> = {
     handles: (a) => !a || a === "on" || a === "off",
     run: async (c, a) => {
       const on = a === "on" ? true : a === "off" ? false : !c.meta?.fast;
-      return ok(await hostCall(c.hostId, "agent.setFast", { agentId: c.agentId, on }, { success: `Fast ${on ? "on" : "off"}` }));
+      return ok(await inOrder(c, "agent.setFast", { agentId: c.agentId, on }, { now: { meta: { fast: on }, agent: { omp: { fast: on } } } }));
     },
   },
   plan: {
@@ -175,7 +182,7 @@ const NATIVE: Record<string, Native> = {
         return false;
       }
       const on = (c.meta?.mode ?? "normal") === "normal";
-      return ok(await hostCall(c.hostId, "agent.setPlan", { agentId: c.agentId, on }, { success: on ? "Plan mode on" : "Plan mode off" }));
+      return ok(await inOrder(c, "agent.setPlan", { agentId: c.agentId, on }, { success: on ? "Plan mode on" : "Plan mode off" }));
     },
   },
   goal: {
@@ -187,24 +194,24 @@ const NATIVE: Record<string, Native> = {
         useSessionUi.getState().openDialog(c.key, "goal");
         return true;
       }
-      if (sub === "pause" || sub === "resume" || sub === "drop") return ok(await hostCall(c.hostId, "agent.goal", { agentId: c.agentId, op: sub }, { success: `Goal ${sub}d` }));
+      if (sub === "pause" || sub === "resume" || sub === "drop") return ok(await inOrder(c, "agent.goal", { agentId: c.agentId, op: sub }, { success: `Goal ${sub}d` }));
       if (sub === "budget") {
         const n = Number.parseInt(rest[0] ?? "", 10);
-        return ok(await hostCall(c.hostId, "agent.goal", { agentId: c.agentId, op: "budget", budget: Number.isFinite(n) ? n : undefined }, { success: "Goal budget updated" }));
+        return ok(await inOrder(c, "agent.goal", { agentId: c.agentId, op: "budget", budget: Number.isFinite(n) ? n : undefined }, { success: "Goal budget updated" }));
       }
       const objective = sub === "set" ? rest.join(" ") : a;
-      return ok(await hostCall(c.hostId, "agent.goal", { agentId: c.agentId, op: "set", objective }, { success: "Goal set" }));
+      return ok(await inOrder(c, "agent.goal", { agentId: c.agentId, op: "set", objective }, { success: "Goal set" }));
     },
   },
   compact: {
     cap: "compact",
     // A compaction method (`/compact spotlight`) goes to omp; TeleFlock's compact takes focus text only.
     handles: (a) => !OMP_COMMANDS.find((c) => c.name === "compact")?.subs?.some((s) => s.name === first(a)),
-    run: async (c, a) => ok(await hostCall(c.hostId, "agent.compact", { agentId: c.agentId, instructions: a || undefined }, { success: "Compacting…" })),
+    run: (c, a) => compactSession(c.key, { instructions: a }),
   },
   handoff: {
     cap: "handoff",
-    run: async (c, a) => ok(await hostCall(c.hostId, "agent.handoff", { agentId: c.agentId, instructions: a || undefined }, { success: "Handoff started" })),
+    run: (c, a) => compactSession(c.key, { handoff: true, instructions: a }),
   },
   rename: {
     cap: "rename",
@@ -213,21 +220,21 @@ const NATIVE: Record<string, Native> = {
         useSessionUi.getState().openDialog(c.key, "rename");
         return true;
       }
-      return ok(await hostCall(c.hostId, "agent.rename", { agentId: c.agentId, title: a }, { success: "Renamed" }));
+      return ok(await hostCall(c.hostId, "agent.rename", { agentId: c.agentId, title: a }, { now: { meta: { title: a }, agent: { title: a } } }));
     },
   },
   fork: {
     cap: "fork",
     // window / tab: omp opens the fork in a new herdr tab.
     handles: (a) => !a || a === "pane",
-    run: async (c, a) => ok(await hostCall(c.hostId, "agent.fork", { agentId: c.agentId, placement: a === "pane" ? "pane" : "inPlace" }, { success: "Forked" })),
+    run: async (c, a) => ok(await inOrder(c, "agent.fork", { agentId: c.agentId, placement: a === "pane" ? "pane" : "inPlace" }, { success: "Forked" })),
   },
-  new: { run: async (c) => ok(await hostCall(c.hostId, "agent.newSession", { agentId: c.agentId }, { success: "New session" })) },
+  new: { run: async (c) => ok(await inOrder(c, "agent.newSession", { agentId: c.agentId }, { success: "New session" })) },
   export: {
     cap: "export",
     handles: (a) => !a,
     run: async (c) => {
-      const r = await hostCall(c.hostId, "agent.export", { agentId: c.agentId });
+      const r = await inOrder(c, "agent.export", { agentId: c.agentId });
       if (r.ok) toast({ title: "Session exported", description: r.value.path, status: "done" });
       return r.ok;
     },
@@ -350,7 +357,7 @@ const APP_ONLY: SlashCommand[] = [
     instant: true,
     source: "teleflock",
     modeFor: () => "native",
-    run: async (c) => ok(await hostCall(c.hostId, "agent.abort", { agentId: c.agentId })),
+    run: (c) => stopTurn(c.key),
   },
   {
     name: "terminal",
@@ -488,7 +495,7 @@ export function isSlashDraft(typed: string): boolean {
 
 /** Sends a command to omp. `report`/`terminal` show the agent's terminal, where omp renders that part. */
 async function viaOmp(ctx: SlashContext, command: string, mode: OmpCommandMode): Promise<boolean> {
-  const call = hostCall(ctx.hostId, "agent.slash", { agentId: ctx.agentId, command }, { failure: `${command} failed` });
+  const call = inOrder(ctx, "agent.slash", { agentId: ctx.agentId, command }, { failure: `${command} failed` });
   if (mode === "direct") {
     const r = await call;
     if (r.ok) toast({ title: `Sent ${command}`, status: "done", duration: 2200 });

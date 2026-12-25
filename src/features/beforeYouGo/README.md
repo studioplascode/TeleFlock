@@ -5,7 +5,7 @@ what it already knows, each with one fix built from an existing action, asks the
 decisions they will need, and sets Away until. Nothing shows unless it applies; "All set" otherwise.
 
 Entry points: the command palette ("Before you go…"), the desktop tray menu (`AppEvent::BeforeYouGo`), the
-phone's Flock ⋯ (`FlockMenuButton`), and once a night as quiet hours start (`quietOffer.ts`).
+phone's Flock ⋯ (`FlockMenuButton`), and, on computers, once a night as quiet hours start (`quietOffer.ts`).
 
 | File | What |
 |---|---|
@@ -21,8 +21,9 @@ phone's Flock ⋯ (`FlockMenuButton`), and once a night as quiet hours start (`q
 | `AwayChip.tsx` | "Away until 07:00 ✕" (board toolbar, Flock header) while a window holds; `FlockMenuButton`. |
 | `store.ts`, `quietOffer.ts` | Open state (`openBeforeYouGo`); the once-a-night offer. |
 
-The morning "While you were away" digest reports against the plan each host keeps with its window
-(`activity/WhileAwayToast.tsx`, `awayDigest.ts` `planDigest`).
+In the morning Activity has a row that reports against the plan each host keeps with its window
+(`activity/awayDigest.ts` `planDigest`); a computer also says it in a toast while an agent still waits
+(`activity/WhileAwayToast.tsx`).
 
 Demo (`?demo`): forge has Away until (`src/core/demo/autoAnswer.ts`); push's ★ question, limits' approval and
 flags' form are the requests; Claude's 5-hour window runs out at times; a pull request created for hero fails its

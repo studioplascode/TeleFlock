@@ -493,6 +493,8 @@ impl Worker {
         self.uses_managed = false;
         self.m.schedule_retry(now_ms());
         let h = &self.m.h;
+        // Only the user can start it again when TeleFlock doesn't.
+        let waits = h.restart_held || !h.config.auto_restart;
         let body = if h.restart_held {
             warn!(session = %self.ctx.herdr_session, attempt = h.attempt, "herdr keeps stopping soon after it starts; automatic restarts are held");
             "It kept stopping soon after each start, so TeleFlock stopped restarting it by itself. Restart herdr on the board starts it."
@@ -502,7 +504,7 @@ impl Worker {
         } else {
             "Automatic restart is off for this host: Restart herdr on the board starts it.".to_string()
         };
-        notify(&self.ctx, NotifyKind::Error, down_title(h), body);
+        notify_with(&self.ctx, NotifyKind::Error, down_title(h), body, Some(waits));
     }
 
     fn on_new_server(&mut self, outage: bool) {
@@ -782,7 +784,7 @@ impl Worker {
             }
             Err(e) => {
                 warn!(session = %self.ctx.herdr_session, %to, ?mode, "herdr load failed: {e}");
-                notify(&self.ctx, NotifyKind::Error, format!("Couldn't load herdr {to}"), e.clone());
+                notify_with(&self.ctx, NotifyKind::Error, format!("Couldn't load herdr {to}"), e.clone(), Some(false));
             }
         }
         self.result = Some(LoadResult { ok: outcome.is_ok(), from, to, mode, at: now_ms(), error: outcome.as_ref().err().cloned() });
@@ -961,6 +963,11 @@ fn down_title(h: &HerdrHealth) -> String {
 }
 
 fn notify(ctx: &Ctx, kind: NotifyKind, title: String, body: String) {
+    notify_with(ctx, kind, title, body, None);
+}
+
+/// [`notify`] that says whether the user has to act on it (`Notification::waits`).
+fn notify_with(ctx: &Ctx, kind: NotifyKind, title: String, body: String, waits: Option<bool>) {
     ctx.state.broadcast_notification(Notification {
         id: new_id("n"),
         at: now_ms(),
@@ -970,6 +977,7 @@ fn notify(ctx: &Ctx, kind: NotifyKind, title: String, body: String) {
         body,
         request_id: None,
         actions: vec![],
+        waits,
     });
 }
 

@@ -76,9 +76,9 @@ pub struct Turn {
 pub enum TurnState {
     /// The model is sorting its message (a restart drops it: [`load`] settles it).
     Pending,
-    /// It asks something: the model's kind, certainty and replies.
+    /// It asks something: the model's kind and replies.
     Sorted { result: Classified },
-    /// It asks nothing, the model failed, or the user answered or dismissed the replies.
+    /// It asks nothing, the model failed, or the user answered.
     Settled,
 }
 
@@ -148,7 +148,6 @@ mod tests {
             state: TurnState::Sorted {
                 result: Classified {
                     kind: Some(ReplyKind::Continue),
-                    sure: true,
                     replies: vec!["Yes".into(), "No".into()],
                 },
             },

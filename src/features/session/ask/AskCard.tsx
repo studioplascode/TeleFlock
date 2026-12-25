@@ -3,16 +3,17 @@ import { motion } from "motion/react";
 import { type RefObject, useEffect, useRef, useState } from "react";
 import { answerDraftKey, drafts, parseAgentKey, useAgent, useCore, useDraft } from "@/core";
 import type { Answer, NeedsKind, NeedsOption, UiRequest } from "@/core/gen";
-import { cn, Elapsed, Spinner } from "@/design";
+import { cn, Elapsed } from "@/design";
 import { useRamblerDictation } from "@/features/dictation/useRamblerDictation";
 import { lessonFor } from "@/features/dictation/dictionaryLedger";
 import { AskCountdown } from "@/features/autoAnswer/AskCountdown";
-import { FormActions, OptionTile, SkipButton, isTyping, optionFrame } from "@/features/inbox/AnswerParts";
-import { CONFIRM_OPTIONS, formControls, optionAnswer, otherAnswer, skipOffered, stepLabel } from "@/features/inbox/answers";
+import { FormActions, OptionTile, SendingSpinner, SkipButton, isTyping, optionFrame } from "@/features/inbox/AnswerParts";
+import { CONFIRM_OPTIONS, askGoesOn, formControls, optionAnswer, otherAnswer, skipOffered, stepLabel } from "@/features/inbox/answers";
 import { askText } from "@/features/inbox/askText";
+import { byOption, give, useGiven } from "@/features/inbox/given";
 import { haptic } from "@/features/shell/haptics";
 import { NEEDS_WORD } from "@/features/shell/vocab";
-import { hostCall, usePending } from "../api";
+import { hostCall } from "../api";
 import { Markdown } from "../markdown/Markdown";
 import { AgentSaid } from "./AgentSaid";
 import { contextFromRows, withoutQuestion } from "./askContext";
@@ -60,12 +61,10 @@ export function AskCard({ agentKey, request, compact = false, hotkeys = false, o
     if (v != null) setPicked([]);
   };
   const [text, setText] = useDraft(textKey, request.initial ?? "");
-  const [sent, setSent] = useState<string | null>(null);
-  const [wentBack, setWentBack] = useState(false);
-  const [backing, setBacking] = useState(false);
-  const done = sent !== null || wentBack;
-  const [choosing, setChoosing] = useState<string | null>(null);
-  const [busy, run] = usePending();
+  const given = useGiven(agentKey, request.id);
+  const done = given?.taken === true;
+  // the control whose answer is on its way
+  const pending = given && !given.taken ? given.by : undefined;
   const otherRef = useRef<HTMLInputElement>(null);
   const multi = request.kind === "multiSelect";
   const editor = request.kind === "editor" || request.kind === "input";
@@ -86,54 +85,46 @@ export function AskCard({ agentKey, request, compact = false, hotkeys = false, o
     return se ? contextFromRows(se.itemIds, se.items, request.callId) : "";
   });
 
-  // Back ends this request; the previous question comes as a new one (a new card). True once delivered.
-  const answer = async (a: Partial<Answer>, label: string): Promise<boolean> => {
-    if (busy || done) return false;
+  // Answers with the control `by`. Back ends this request; the previous question comes as a new one (a new card). True once delivered.
+  const answer = async (by: string, label: string, a: Partial<Answer>): Promise<boolean> => {
+    if (given) return false;
     const full: Answer = { choices: [], cancel: false, chat: false, ...a };
-    const res = await run(hostCall(hostId, "agent.answer", { agentId, requestId: request.id, answer: full }, { failure: a.back ? "Couldn't go back" : "Answer not delivered" }));
-    if (res.ok) {
-      haptic("success");
-      drafts.clear(otherKey);
-      drafts.clear(textKey);
-      if (a.back) setWentBack(true);
-      else {
-        setSent(label);
-        onAnswered?.();
-      }
-    } else haptic("warning");
-    return res.ok;
+    const sent = hostCall(hostId, "agent.answer", { agentId, requestId: request.id, answer: full }, { failure: a.back ? "Couldn't go back" : "Answer not delivered" }).then((r) => r.ok);
+    if (!(await give(agentKey, { requestId: request.id, by, label, goesOn: askGoesOn(step, a) }, sent))) {
+      haptic("warning");
+      return false;
+    }
+    haptic("success");
+    drafts.clear(otherKey);
+    drafts.clear(textKey);
+    if (!a.back) onAnswered?.();
+    return true;
   };
 
-  const goBack = async () => {
-    if (!canBack || busy || done) return;
-    setBacking(true);
-    await answer({ back: true }, "Back");
-    setBacking(false);
+  const goBack = () => {
+    if (canBack) void answer("back", "Back", { back: true });
   };
 
   const choose = (o: NeedsOption) => {
     if (multi) {
-      if (other != null) return;
+      if (given || other != null) return;
       haptic("select");
       setPicked((p) => (p.includes(o.id) ? p.filter((x) => x !== o.id) : [...p, o.id]));
       return;
     }
-    setChoosing(o.id);
-    return answer(optionAnswer(o.id), o.label);
+    void answer(byOption(o.id), o.label, optionAnswer(o.id));
   };
 
   const submit = () => {
-    if (editor) return answer({ text }, "Submitted");
-    if (other != null && other.trim()) {
+    if (editor) void answer("submit", "Submitted", { text });
+    else if (other != null && other.trim()) {
       // What the person corrected in dictated words joins their words (Your words) once the answer is delivered.
       const lesson = lessonFor(otherKey, other);
-      return answer(otherAnswer(other), other.trim()).then((ok) => {
+      void answer("submit", other.trim(), otherAnswer(other)).then((ok) => {
         if (ok) lesson();
-        return ok;
       });
-    }
-    if (multi && picked.length > 0) return answer({ choices: picked }, `${picked.length} selected`);
-    if (chosen) return choose(chosen);
+    } else if (multi && picked.length > 0) void answer("submit", `${picked.length} selected`, { choices: picked });
+    else if (chosen) void answer("submit", chosen.label, optionAnswer(chosen.id));
   };
 
   const canSubmit = editor ? true : (other != null && other.trim() !== "") || (multi && picked.length > 0) || chosen !== undefined;
@@ -152,32 +143,32 @@ export function AskCard({ agentKey, request, compact = false, hotkeys = false, o
       if (card) return;
       if (e.key === "ArrowLeft" && !e.shiftKey && canBack) {
         e.preventDefault();
-        void goBack();
+        goBack();
         return;
       }
-      if ((e.key === "s" || e.key === "S") && controls?.skip && !fromEmptyComposer && !busy && !done) {
+      if ((e.key === "s" || e.key === "S") && controls?.skip && !fromEmptyComposer && !given) {
         e.preventDefault();
-        void answer({ skip: true }, "Skipped");
+        void answer("skipQuestion", "Skipped", { skip: true });
         return;
       }
       if (fromEmptyComposer && e.key === "Enter") {
         e.preventDefault();
-        if (canSubmit && !editor) void submit();
+        if (canSubmit && !editor) submit();
         return;
       }
       if (/^[1-9]$/.test(e.key)) {
         const o = options[Number(e.key) - 1];
         if (o) {
           e.preventDefault();
-          void choose(o);
-        } else if (request.allowOther && Number(e.key) === options.length + 1) {
+          choose(o);
+        } else if (!given && request.allowOther && Number(e.key) === options.length + 1) {
           e.preventDefault();
           setOther("");
           window.setTimeout(() => otherRef.current?.focus(), 0);
         }
       } else if (e.key === "Enter" && canSubmit && !editor) {
         e.preventDefault();
-        void submit();
+        submit();
       }
     };
     window.addEventListener("keydown", onKey);
@@ -193,7 +184,7 @@ export function AskCard({ agentKey, request, compact = false, hotkeys = false, o
     <motion.section
       // Re-renders with its agent (5 Hz while streaming elsewhere): measure only when the card's shape changes.
       layout
-      layoutDependency={`${request.id}/${other != null}/${sent ?? ""}/${picked.length}`}
+      layoutDependency={`${request.id}/${other != null}/${done}/${picked.length}`}
       aria-label={request.title}
       data-status="needs-you"
       className={cn(
@@ -222,12 +213,12 @@ export function AskCard({ agentKey, request, compact = false, hotkeys = false, o
         {canBack && !card && (
           <button
             type="button"
-            onClick={() => void goBack()}
-            disabled={busy || done}
+            onClick={goBack}
+            disabled={given !== undefined}
             title={hotkeys ? "Previous question (←)" : "Previous question"}
-            className="pressable focus-ring inline-flex items-center gap-1 rounded-full px-2.5 py-1 text-[11.5px] font-extrabold hover:bg-[rgb(45_0_22/0.22)] disabled:opacity-60"
+            className={cn("pressable focus-ring inline-flex items-center gap-1 rounded-full px-2.5 py-1 text-[11.5px] font-extrabold hover:bg-[rgb(45_0_22/0.22)]", pending !== "back" && "disabled:opacity-60")}
           >
-            {backing ? <Spinner size={12} label="Going back" /> : <ArrowLeft className="size-3.5" aria-hidden />}
+            {pending === "back" ? <SendingSpinner label="Going back" /> : <ArrowLeft className="size-3.5" aria-hidden />}
             Back
           </button>
         )}
@@ -239,12 +230,12 @@ export function AskCard({ agentKey, request, compact = false, hotkeys = false, o
         {(canSubmit || editor) && !compact && !card && (
           <button
             type="button"
-            onClick={() => void submit()}
-            disabled={busy || done || !canSubmit}
-            className={cn("pressable focus-ring flex items-center gap-1.5 rounded-full bg-white px-3 py-1.5 text-xs font-extrabold text-[#d21a5a] disabled:opacity-60", compact && "ml-auto")}
+            onClick={submit}
+            disabled={given !== undefined || !canSubmit}
+            className={cn("pressable focus-ring flex items-center gap-1.5 rounded-full bg-white px-3 py-1.5 text-xs font-extrabold text-[#d21a5a]", pending !== "submit" && "disabled:opacity-60")}
           >
             {editor ? "Submit" : "Send answer"}
-            <Send className="size-3.5" />
+            {pending === "submit" ? <SendingSpinner /> : <Send className="size-3.5" aria-hidden />}
           </button>
         )}
       </div>
@@ -291,7 +282,7 @@ export function AskCard({ agentKey, request, compact = false, hotkeys = false, o
           onKeyDown={(e) => {
             if (e.key === "Enter" && (e.ctrlKey || e.metaKey)) {
               e.preventDefault();
-              void submit();
+              submit();
             }
           }}
           rows={compact ? 4 : 6}
@@ -309,14 +300,15 @@ export function AskCard({ agentKey, request, compact = false, hotkeys = false, o
           step={step}
           compact={compact}
           hotkeys={hotkeys}
-          disabled={busy || done}
+          disabled={given !== undefined}
+          pending={pending === "skipQuestion" ? "skip" : pending === "back" ? "undo" : undefined}
           imageSrc={imageSrc}
           onSide={(side) => {
             const id = side === "yes" ? card.yes : card.no;
-            return answer(optionAnswer(id), options.find((o) => o.id === id)?.label ?? id);
+            void answer(byOption(id), options.find((o) => o.id === id)?.label ?? id, optionAnswer(id));
           }}
-          onSkip={() => void answer({ skip: true }, "Skipped")}
-          onUndo={() => void goBack()}
+          onSkip={() => void answer("skipQuestion", "Skipped", { skip: true })}
+          onUndo={goBack}
         />
       )}
 
@@ -329,12 +321,12 @@ export function AskCard({ agentKey, request, compact = false, hotkeys = false, o
               option={o}
               number={!compact && i < 9 ? i + 1 : undefined}
               multi={multi}
-              on={picked.includes(o.id) || sent === o.label || (!done && chosen?.id === o.id)}
-              pending={busy && choosing === o.id}
+              on={picked.includes(o.id) || (given && given.by !== "submit" ? given.by === byOption(o.id) : chosen?.id === o.id)}
+              pending={pending === byOption(o.id)}
               describe="full"
-              disabled={busy || (done && sent !== o.label) || (multi && other != null)}
+              disabled={given !== undefined || (multi && other != null)}
               enter={i}
-              onClick={() => void choose(o)}
+              onClick={() => choose(o)}
             />
           ))}
           {request.allowOther &&
@@ -345,7 +337,7 @@ export function AskCard({ agentKey, request, compact = false, hotkeys = false, o
                 number={!compact && options.length < 9 ? options.length + 1 : undefined}
                 icon={compact ? <PenLine /> : undefined}
                 describe="full"
-                disabled={busy || done}
+                disabled={given !== undefined}
                 enter={options.length}
                 onClick={() => {
                   setOther("");
@@ -361,7 +353,7 @@ export function AskCard({ agentKey, request, compact = false, hotkeys = false, o
                 onChange={setOther}
                 setDraft={setOtherText}
                 draftKey={otherKey}
-                onSubmit={() => void submit()}
+                onSubmit={submit}
                 inputRef={otherRef}
                 multi={multi}
                 compact={compact}
@@ -374,11 +366,14 @@ export function AskCard({ agentKey, request, compact = false, hotkeys = false, o
       {compact && (canSubmit || editor) && !card && (
         <button
           type="button"
-          onClick={() => void submit()}
-          disabled={busy || done || !canSubmit}
-          className="pressable focus-ring relative mt-3 flex h-12 w-full items-center justify-center gap-2 rounded-lg bg-white text-sm font-extrabold text-[#d21a5a] shadow-[0_12px_26px_-8px_rgb(80_0_30/0.55)] disabled:opacity-60"
+          onClick={submit}
+          disabled={given !== undefined || !canSubmit}
+          className={cn(
+            "pressable focus-ring relative mt-3 flex h-12 w-full items-center justify-center gap-2 rounded-lg bg-white text-sm font-extrabold text-[#d21a5a] shadow-[0_12px_26px_-8px_rgb(80_0_30/0.55)]",
+            pending !== "submit" && "disabled:opacity-60",
+          )}
         >
-          {busy ? <Spinner size={14} label="Sending" /> : <Send className="size-4" />}
+          {pending === "submit" ? <SendingSpinner size={16} /> : <Send className="size-4" aria-hidden />}
           {editor ? "Submit" : multi && picked.length > 0 ? `Send ${picked.length} selected` : "Send answer"}
         </button>
       )}
@@ -389,23 +384,23 @@ export function AskCard({ agentKey, request, compact = false, hotkeys = false, o
           {request.allowChat && (
             <button
               type="button"
-              disabled={busy || done}
-              onClick={() => void answer({ chat: true }, "Chat")}
-              className="pressable focus-ring flex items-center gap-1.5 rounded-full bg-black/20 px-3 py-1.5 hover:bg-black/30"
+              disabled={given !== undefined}
+              onClick={() => void answer("chat", "Chat about this", { chat: true })}
+              className={cn("pressable focus-ring flex items-center gap-1.5 rounded-full bg-black/20 px-3 py-1.5 hover:bg-black/30", pending !== "chat" && "disabled:opacity-60")}
             >
-              <MessageCircle className="size-3.5" />
+              {pending === "chat" ? <SendingSpinner /> : <MessageCircle className="size-3.5" aria-hidden />}
               Chat about this
             </button>
           )}
           {controls?.form || controls?.decline ? (
-            <FormActions step={step} sunset className="ml-auto justify-end" disabled={busy || done} onAnswer={(a, label) => void answer(a, label)} />
+            <FormActions step={step} sunset className="ml-auto justify-end" disabled={given !== undefined} pending={pending} onAnswer={(by, label, a) => void answer(by, label, a)} />
           ) : null}
           {!controls?.form && skipOffered(kindKey) && (request.options.length > 0 || editor) ? (
-            <SkipButton sunset className={controls?.decline ? undefined : "ml-auto"} disabled={busy || done} onClick={() => void answer({ cancel: true }, "Skipped")} />
+            <SkipButton sunset className={controls?.decline ? undefined : "ml-auto"} disabled={given !== undefined} pending={pending === "skip"} onClick={() => void answer("skip", "Skipped", { cancel: true })} />
           ) : null}
           {done && (
             <motion.span initial={{ opacity: 0, scale: 0.8 }} animate={{ opacity: 1, scale: 1 }} className="flex items-center gap-1 rounded-full bg-white/25 px-2.5 py-1">
-              {wentBack ? <ArrowLeft className="size-3.5" /> : <Check className="size-3.5" />} {wentBack ? "Back" : "Sent"} · waiting for omp
+              {given.by === "back" ? <ArrowLeft className="size-3.5" /> : <Check className="size-3.5" />} {given.by === "back" ? "Back" : "Sent"} · waiting for omp
             </motion.span>
           )}
         </div>

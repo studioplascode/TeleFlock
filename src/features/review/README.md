@@ -10,6 +10,11 @@ the repository, or its changes gone) leaves Review at its top with "Not in this 
 last file shorter than the view (`DiffViewer` `endRoom`), so a jump to it (the file tree, `j`, `?file=`) brings its
 header to the top and the file tree follows; without it the scroll stopped short and the tree stayed on an earlier file.
 
+Opened again, Review shows the last status, diff and pull request it had (`useHostQuery` with `keep`) while the host reads
+the worktree anew: "Refreshing…" or "From 4m ago · refreshing…" beside the branch, and "Couldn't refresh · this is from 4m
+ago" with Retry when that fails. Nothing on the page waits for it. Committing, pushing, creating and merging each hold only
+their own button; a commit message written while a commit is on its way stays.
+
 ## Shared with Pull requests (`DiffPane.tsx`)
 
 Review's diff review is also how a presented pull request's changes show (`features/pulls/PullChanges.tsx`,
@@ -26,7 +31,7 @@ working tree passes it as `MediaView.head` (media previews read it with `git.sho
 // src/features/review/ShipPanel.tsx
 export function shipState(status: GitStatusResult, pr: PrInfo | undefined, forge?: Forge): ShipState; // stage, dirty, unpushed, merged, blocked?, next, forge? (the PR's, else `forge`: PrStatusResult.forge ?? RepoInfo.forge)
 export function shipStages(forge?: Forge): readonly ShipStage[];                        // Commit, Push, PR ("MR" on GitLab), Merge, Done
-export function usePrStatus(hostId, cwd): HostQuery<PrStatusResult>;                    // gh.prStatus, polled 4 s while checks run / mergeability is computed (`mergeChecking`), else 15 s
+export function usePrStatus(hostId, cwd): HostQuery<PrStatusResult>;                    // gh.prStatus, asked again 4 s after each answer while checks run / mergeability is computed (`mergeChecking`), else 15 s
 export function ShipPanel(props: ShipPanelProps): JSX.Element; export function ShipStepper(…, forge?); export function ShipStrip(…);
 
 // src/features/review/fix.ts — Make it green / rebase and resolve (pure parts tested in fix.test.ts)

@@ -12,7 +12,8 @@ import { Term } from "@/features/shell/Term";
 import { openTerminal } from "@/features/board/agentActions";
 import { RecapLine } from "@/features/board/RecapLine";
 import { ACTIONS, agentStateWord, stateTime, VIEWS } from "@/features/shell/vocab";
-import { agentStatus, hostCall, useBeat, useMute } from "../api";
+import { agentStatus, useBeat, useMute } from "../api";
+import { stopTurn, useStopping } from "../stop";
 import { AutoResumeStrip } from "../resume/AutoResumeStrip";
 import { RetryStrip } from "../resume/RetryStrip";
 import { ResumeButton } from "../resume/ResumeButton";
@@ -124,6 +125,7 @@ export function SessionHeader({ agentKey, compact = false, inspector = false }: 
   const live = agent?.omp?.link === "live" && online && !herdr;
   const working = agent?.column === "running" && !herdr;
   const stoppable = working && live;
+  const stopping = useStopping(agentKey);
   const cost = meta?.cost ?? agent?.omp?.cost;
   const chat = isChat(agent);
   // What gives way beside the name and beside the title: only what this header has.
@@ -139,7 +141,7 @@ export function SessionHeader({ agentKey, compact = false, inspector = false }: 
   if (radar) for (const p of ["radarWords", "radar"] as const) titleParts.add(p);
   if (multiHost) titleParts.add("host");
   // What the lines hold, beyond what grows (a clock, the cost): another name, state or dev server fits them afresh.
-  const nameContent = [agent?.name, herdr ? herdrAgentWord(herdr) : agent && agentStateWord(agent), muted, agent?.omp?.devServers?.map((s) => `${s.name}:${s.ports[0]}`).join(" "), stoppable, ...nameParts].join("|");
+  const nameContent = [agent?.name, herdr ? herdrAgentWord(herdr) : agent && agentStateWord(agent), muted, agent?.omp?.devServers?.map((s) => `${s.name}:${s.ports[0]}`).join(" "), stoppable, stopping, ...nameParts].join("|");
   const titleContent = [agent?.title, agent?.repo, agent?.branch, ...titleParts].join("|");
   const row = useRef<HTMLDivElement>(null);
   const titleLine = useRef<HTMLDivElement>(null);
@@ -168,7 +170,7 @@ export function SessionHeader({ agentKey, compact = false, inspector = false }: 
             </h2>
             {beside.has("pill") && (
               <StatusPill status={status} activity={tier} size="sm">
-                {herdr ? herdrAgentWord(herdr) : <StateWord agent={agent} />}
+                {herdr ? herdrAgentWord(herdr) : stopping ? "Stopping…" : <StateWord agent={agent} />}
               </StatusPill>
             )}
             {muted && (
@@ -277,7 +279,8 @@ export function SessionHeader({ agentKey, compact = false, inspector = false }: 
               size="sm"
               variant="danger"
               icon={<Square className="fill-current" />}
-              onClick={() => void hostCall(hostId, "agent.abort", { agentId }, { success: "Turn stopped", failure: "Stop failed" })}
+              loading={stopping}
+              onClick={() => void stopTurn(agentKey)}
               trailing={
                 <Kbd data-fit="give" className={cn("hidden", beside.has("esc") && "@min-[40rem]/hdr:inline-flex")}>
                   Esc
@@ -285,7 +288,7 @@ export function SessionHeader({ agentKey, compact = false, inspector = false }: 
               }
               className="shrink-0"
             >
-              {ACTIONS.stopTurn.label}
+              {stopping ? "Stopping…" : ACTIONS.stopTurn.label}
             </Button>
           </Tooltip>
         )}

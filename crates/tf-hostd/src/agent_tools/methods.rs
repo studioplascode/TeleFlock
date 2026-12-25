@@ -674,6 +674,7 @@ fn card(a: &Agent) -> Value {
         "progress": a.omp.as_ref().and_then(|o| o.progress.as_ref()).map(|p| json!({ "pct": p.pct, "stage": p.stage })),
         "recap": a.omp.as_ref().and_then(|o| o.recap.as_ref()).map(|r| r.text.clone()),
         "needs": a.needs.as_ref().map(|n| json!({ "kind": n.kind, "title": n.title, "question": n.question })),
+        "userNote": a.note.as_ref().map(|n| &n.text),
         "since": a.state_since,
     })
 }

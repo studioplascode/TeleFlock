@@ -6,13 +6,13 @@ import { isChat } from "@/core/chats";
 import type { Column } from "@/core/gen";
 import { useHerdrDown } from "@/features/hosts/HerdrControls";
 import { herdrAgentWord, herdrCardTime, herdrOrbStatus } from "@/features/hosts/herdrHealth";
-import { WhileAwayToast } from "@/features/activity/WhileAwayToast";
 import { CountdownChip } from "@/features/autoAnswer/CountdownChip";
 import { askText } from "@/features/inbox/askText";
 import { AgentSaid } from "@/features/session/ask/AgentSaid";
 import { withoutQuestion } from "@/features/session/ask/askContext";
 import { resumeNow } from "@/features/session/resume/actions";
 import { ticketActions } from "@/features/session/resume/words";
+import { stopTurn } from "@/features/session/stop";
 import { ACTIONS, isFresh, LANE_TITLE, NEEDS_WORD, STATE_WORD, stateTime } from "@/features/shell/vocab";
 import { Ticks } from "@/features/shell/Ticks";
 import {
@@ -35,27 +35,31 @@ import {
   useNow,
 } from "@/design";
 import { DiffStat } from "./AgentCard";
-import { archiveWithUndo, canReview, openAgent, openAnswerHud, openTerminal, promptAgent, setArchived, stopAgent, useMuted } from "./agentActions";
+import { archiveWithUndo, canReview, openAgent, openAnswerHud, openTerminal, promptAgent, setArchived, useMuted } from "./agentActions";
 import { CardMenuButton } from "./CardMenu";
 import { FilterChip } from "./FilterChip";
 import { SelectionBar } from "./SelectionBar";
 import { useTodayUsage } from "./BentoRow";
 import { useBoard } from "./boardStore";
 import { FlockFab, FlockHeaderChips } from "./FlockActions";
-import { LANE_BY_COLUMN, QUIET_AFTER_MS } from "./lanes";
+import { LANE_BY_COLUMN } from "./lanes";
 import { AutoResumeBadge } from "./AutoResumeBadge";
 import { JobsMeter, WaitingForJobs } from "./JobsMeter";
 import { LoadChip } from "./LoadChip";
 import { useNotableLoad } from "@/features/hosts/agentLoad";
 import { RadarChip, useHasRadar } from "@/features/radar/RadarChip";
 import { DevServerChip } from "@/features/preview/DevServerChip";
+import { AgentNote } from "@/features/notes/AgentNote";
 import { KeepPostedToggle } from "@/features/settings/KeepPosted";
 import { RetryLine } from "./RetryLine";
+import { QUIET_AFTER_MS, silentSince } from "./quiet";
 import { retryOf } from "./retry";
 import { AgentHeartbeat, AgentOrb, ConnectLinkButton, ContextMeter, LiveLine, QuietChip, SubagentsDone, TpsSparkline, useQuiet } from "./LiveBits";
 import { ParkedChip } from "./ParkedChip";
+import { FeedbackChip } from "@/features/prFeedback/FeedbackChip";
 import { ProgressChip } from "./ProgressChip";
 import { RecapLine } from "./RecapLine";
+import { ReplyOffer } from "@/features/replies/ReplyOffer";
 import { PhoneNotices } from "./Notices";
 import { QuickAnswer } from "./QuickAnswer";
 import { RepoTag } from "./RepoTag";
@@ -103,7 +107,7 @@ function swipeActions(key: string, column: Column): SwipeAction[] {
   const out: SwipeAction[] = [];
   if (column === "needs") out.push({ id: "answer", label: ACTIONS.answer.label, icon: ICON.answer, tone: "bg-sun text-on-sun", run: () => openAnswerHud(key) });
   out.push({ id: "terminal", label: ACTIONS.terminal.label, icon: ICON.terminal, tone: "bg-tile-5 text-ink", run: () => openTerminal(key, true) });
-  if (column === "running") out.push({ id: "stop", label: ACTIONS.stopTurn.label, icon: ICON.stop, tone: "bg-error text-on-error", run: () => void stopAgent(key) });
+  if (column === "running") out.push({ id: "stop", label: ACTIONS.stopTurn.label, icon: ICON.stop, tone: "bg-error text-on-error", run: () => void stopTurn(key) });
   if (column === "review") out.push({ id: "markDone", label: ACTIONS.markDone.label, icon: ICON.markDone, tone: "bg-done text-on-done", run: () => void archiveWithUndo([key]) });
   if (column === "done") out.push({ id: "reopen", label: ACTIONS.reopen.label, icon: ICON.reopen, tone: "bg-review text-on-review", run: () => void setArchived(key, false).catch(() => {}) });
   return out;
@@ -125,14 +129,14 @@ function Widgets() {
   const { cost, tokens } = useTodayUsage(hostId);
   const { beat, lastAt } = useBeat(running);
   const calm = useCalmMotion();
-  // Board quiet heuristic: working, host online, no events for QUIET_AFTER_MS (possibly stuck).
+  // Working, its host online, and silent although something should be coming (possibly stuck).
   const now = useNow(5000);
   const quiet = useCore((s) =>
     running.reduce((n, k) => {
       const a = s.agents[k];
-      const at = a?.live.lastEventAt;
+      const at = silentSince(a);
       const online = a !== undefined && (s.hosts[a.hostId] === undefined || s.status[a.hostId]?.phase === "online");
-      return online && at !== undefined && !retryOf(a) && now - at > QUIET_AFTER_MS ? n + 1 : n;
+      return online && at !== undefined && now - at > QUIET_AFTER_MS ? n + 1 : n;
     }, 0),
   );
   // At least 96 px, taller when Android's text zoom grows the figures; each button is a grid, so its tile fills the row.
@@ -225,6 +229,7 @@ function NeedsCard({ agentKey }: { agentKey: string }) {
           </span>
         </div>
         <RepoTag hostId={agent.hostId} repo={agent.repo} branch={agent.branch} cwd={agent.cwd} chat={isChat(agent)} className="mt-1 flex" />
+        <AgentNote agentKey={agentKey} variant="phone" className="mt-2 w-full" />
         {said && <AgentSaid key={n.requestId} text={said} variant="phone" className="mt-2" />}
         <p className="mt-1.5 font-display text-lg leading-snug font-bold text-ink">
           <Ticks text={headline} className="text-[0.8em]" />
@@ -291,7 +296,7 @@ function AgentRow({ agentKey, column }: { agentKey: string; column: Column }) {
   const stale = useHostStale(agent?.hostId ?? "") || herdr !== undefined;
   const muted = useMuted(agentKey);
   const retry = retryOf(agent);
-  const quiet = useQuiet(column === "running" && !stale && !retry && !agent?.omp?.jobs?.waiting, agent?.live.lastEventAt);
+  const quiet = useQuiet(column === "running" && !stale, agent);
   const now = useNow(30_000);
   if (!agent) return null;
   // the lane the row is drawn in leads the host state during an optimistic move
@@ -341,6 +346,9 @@ function AgentRow({ agentKey, column }: { agentKey: string; column: Column }) {
           </div>
           <p className={cn("pr-1.5 font-semibold text-ink-2", column === "done" ? "truncate text-xs" : "line-clamp-2 text-sm leading-snug")}>{agent.title || agent.name}</p>
           <div className="pr-1.5">
+            {/* not in the line above: at the largest text size the name, the time and ⋯ fill it */}
+            <FeedbackChip agentKey={agentKey} className="mt-1" />
+            <AgentNote agentKey={agentKey} variant="phone" className="mt-1.5 mb-0.5 w-full" />
             {herdr && <p className="mt-1 text-xs font-semibold text-mute">{herdrAgentWord(herdr)}</p>}
             {column === "running" && !herdr && (
               <>
@@ -385,6 +393,7 @@ function AgentRow({ agentKey, column }: { agentKey: string; column: Column }) {
             {column === "review" && !fresh && (
               <>
                 <RecapLine agent={agent} lines={2} className="mt-1" />
+                <ReplyOffer agentKey={agentKey} mobile className="mt-1.5" />
                 <RowMeta agentKey={agentKey} />
                 <div className="mt-1.5 flex items-center justify-end gap-1.5" {...stopRow}>
                   <button
@@ -512,7 +521,6 @@ export function FlockHome() {
 
   return (
     <div className="flex min-h-full flex-col gap-3 px-3.5 pt-2.5 pb-22">
-      <WhileAwayToast />
       <header className="flex items-center justify-between gap-2">
         <h1 className="shrink-0 font-display text-2xl font-bold text-ink">Flock</h1>
         <FlockHeaderChips>

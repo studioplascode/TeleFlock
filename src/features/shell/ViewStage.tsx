@@ -86,9 +86,9 @@ function direction(prev: Route, next: Route): number {
  */
 export function ViewStage({ mobile }: { mobile: boolean }) {
   const route = useRoute();
-  const key = routeKey(route);
+  const key = routeKey(route, mobile);
   const [nav, setNav] = useState<{ route: Route; dir: number }>({ route, dir: 1 });
-  const changed = routeKey(nav.route) !== key;
+  const changed = routeKey(nav.route, mobile) !== key;
   const dir = changed ? direction(nav.route, route) : nav.dir;
   if (changed) setNav({ route, dir });
   const full = isFullBleed(route, mobile);

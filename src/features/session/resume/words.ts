@@ -250,7 +250,7 @@ export interface F5Facts {
   autoResume?: unknown;
   parked?: unknown;
   live?: { lastEventAt?: number; tool?: { name: string } };
-  omp?: { link: string; retryable?: boolean; requestRestart?: boolean; request?: RequestTrace; retry?: unknown; jobs?: { waiting?: unknown }; turnStartedAt?: number };
+  omp?: { link: string; retryable?: boolean; requestRestart?: boolean; request?: RequestTrace; retry?: unknown; compaction?: unknown; jobs?: { waiting?: unknown }; turnStartedAt?: number };
 }
 
 /** Silence from which a session offers to restart its request in flight: omp's connection line warns from 30 s without data. */
@@ -264,7 +264,7 @@ export function attemptStartedAt(r: RequestTrace): number {
 
 /**
  * Since when the agent's provider request has sent nothing, while omp's F5 can restart it: the agent works and waits on
- * the provider (no tool runs, nothing is asked, no background job or retry wait of omp's own holds it), and its session's
+ * the provider (no tool runs, nothing is asked, no compaction, background job or retry wait of omp's own holds it), and its session's
  * bridge restarts requests (`OmpInfo.requestRestart`). omp's trace of the request says it (`OmpInfo.request`, bridge
  * ≥ 2.11.0): its newest event, shown or not, else its answer, else when the attempt went out; nothing while omp already
  * restarts it. An older bridge has only the agent's last event, which a model thinking unseen does not move. Undefined
@@ -273,7 +273,7 @@ export function attemptStartedAt(r: RequestTrace): number {
 export function stalledSince(a: F5Facts | undefined): number | undefined {
   const omp = a?.omp;
   if (!a || !omp?.requestRestart || omp.link !== "live" || a.column !== "running") return undefined;
-  if (a.needs || a.autoResume || a.parked || a.live?.tool || omp.retry || omp.jobs?.waiting) return undefined;
+  if (a.needs || a.autoResume || a.parked || a.live?.tool || omp.compaction || omp.retry || omp.jobs?.waiting) return undefined;
   const r = omp.request;
   if (!r) return a.live?.lastEventAt ?? omp.turnStartedAt;
   return r.restarting ? undefined : (r.lastFrameAt ?? r.response?.at ?? attemptStartedAt(r));

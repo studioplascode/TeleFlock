@@ -14,17 +14,17 @@ The home of the app: the "is everything alive?" surface.
 // Lanes (vocab LANE_ORDER/LANE_TITLE/LANE_LEGEND): Needs you (header links to Inbox; top card gets the sunset
 // hero treatment) · Running (header: "Queue for all", see below) · Review · Done (footer: Older → Activity, Closed panes → Past sessions).
 export function BoardView(): JSX.Element;
-// src/features/board/FlockHome.tsx — mobile home (same routes on mobile). Mounts <WhileAwayToast/> itself.
+// src/features/board/FlockHome.tsx — mobile home (same routes on mobile).
 // Header (FlockActions.tsx `FlockHeaderChips`): repo chip (shown once the agents in view span 2+ repos, or while one is
 // picked; its sheet sets useBoard().repo, the same filter as the desktop toolbar), sort chip, host chip (one host: name
 // and latency or phase → Hosts; several: the filter and "1/2 online" → host-filter sheet driving useHosts().setFilter),
 // Keep me posted, ⋯. Measured, they step back until they fit (`useStepFit`): "Repos", the host's name, the sort's word,
 // a picked repo's name, then the host's detail truncates (never under 3 characters) and goes; icons, orbs and chevrons
 // stay, nothing spills. "+" FAB above the bottom nav → create sheet (new worktree / agent, fan out, open folder, past sessions).
-// Acting tiles: "need you · Answer →" opens the HUD, "running ↓" scrolls to Running (counts quiet agents: working,
-// no events for QUIET_AFTER_MS), "$ … today ›" opens Usage. Above them <PhoneNotices/> (Notices.tsx): every notice folded
-// into one line until expanded. Rows: name · RepoTag, ⋯ (CardMenuButton mobile; Review/Done rows add "Delete worktree…" once the PR
-// is merged or closed), Review rows with Mark done + Review, ctx/subs/diff/Connect/model meta, swipe Stop turn on
+// Acting tiles: "need you · Answer →" opens the HUD, "running ↓" scrolls to Running (counts quiet agents: quiet.ts
+// `silentSince`, no events for QUIET_AFTER_MS where something should be coming), "$ … today ›" opens Usage. Above them
+// <PhoneNotices/> (Notices.tsx): the notices that can't wait, folded into one line until expanded. Rows: name · RepoTag,
+// ⋯ (CardMenuButton mobile; Review/Done rows add "Delete worktree…" once the PR is merged or closed), Review rows with Mark done + Review, ctx/subs/diff/Connect/model meta, swipe Stop turn on
 // running rows. Needs cards show the RepoTag under the agent pill. Running section header: "Queue for all" (as on the desktop lane).
 export function FlockHome(): JSX.Element;
 // src/features/inbox/InboxView.tsx — #/inbox (desktop + mobile): "Needs you" (today's needs cards, oldest first), "Decided for you"
@@ -41,7 +41,9 @@ export function InboxView(): JSX.Element;
 export function AnswerNextHud(): JSX.Element | null;
 // src/features/activity/ActivityView.tsx — #/activity
 export function ActivityView(): JSX.Element;
-// src/features/activity/WhileAwayToast.tsx — reconnect digest (finished / needs / decided for you / cost delta per host; awayDigest.ts)
+// (an Away window that ended has its report there: a row "Away", awayDigest.ts `planDigest`)
+// src/features/activity/WhileAwayToast.tsx — on computers, after a reconnect or an Away window and only while an agent
+// waits: what waits, finished, was decided for you and cost, per host (awayDigest.ts)
 export function WhileAwayToast(): null;
 // src/features/usage/UsageView.tsx — #/usage: spend history and insights from omp's stats index (`host.usage`, see
 // src/features/usage/README.md) + "Subscriptions & limits"
@@ -70,7 +72,8 @@ export function archiveWithUndo(keys: readonly string[]): Promise<void>; // Mark
 export function markDoneAndRemove(key: string): Promise<void>; // confirm → worktree.remove (dirty → force confirm, trust prompt) → archive; never rejects
 export function deleteWorktree(key: string): Promise<void>; // the same flow for shipped PRs ("Delete worktree…"); archives only agents not done yet
 export function resumeParked(key: string): Promise<string | null>; // agent.resume of a parked agent → new key (failures toast; old hosts: "update")
-// also: setArchived (unarchiving a parked agent resumes it), answerAgent, stopAgent, openAgent, promptAgent,
+// setArchived(key, archived, after?): the card moves at once (`showAtOnce` in @/core), back when the host refuses; unarchiving a parked agent resumes it
+// also: answerAgent, openAgent, promptAgent (stopping: `stopTurn` in features/session/stop.ts),
 // openTerminal (parked: resume first, then the new pane), openAnswerHud, canReview, setMuted, useMuted
 
 // src/features/board/renameAgain.ts — "Name it again" (✨ in every agent menu: sidebar, board card ⋯/right-click, phone rows, session header ⋯ and sheet, palette)
@@ -84,7 +87,7 @@ export function useRenameAgain(key: string): { available: boolean; busy: boolean
 // and 15 %; "Clean up…" = #/cleanup/<id>; hidden for a day unless it gets worse) · setup gap (setupGap.ts: no TeleFlock bridge and no session sharing, else no herdr
 // integration; never for demo hosts; "Fix…" = #/hosts?setup=<id>, dismiss per host in tf.board.setupGaps) · demo.
 export function BoardNotices(): JSX.Element; // desktop: one box, one row per notice
-export function PhoneNotices(): JSX.Element; // phone: NoticeTray, the most urgent notice on one line + its action + "+N ⌄"; expanded: the full rows + "Show less"
+export function PhoneNotices(): JSX.Element; // phone: only a host that isn't there, herdr down, an expired login (and the demo); the rest is on the Hosts and Cleanup pages. NoticeTray: the most urgent notice on one line + its action + "+N ⌄"; expanded: the full rows + "Show less"
 // src/features/board/notice.tsx — row classes, `noticeRank`/`trayTop` (tested), `NoticeTray`, `useNoticeView(key, rank)`
 // (row | line | hidden: every notice stays mounted, so the accounts check keeps running while folded), `NoticeLine`.
 // src/features/board/setupGap.ts — `setupGap` / `boardSetupGap` (tested): the one setup-gap rule for the notices,
@@ -107,6 +110,11 @@ export function PhoneNotices(): JSX.Element; // phone: NoticeTray, the most urge
 // current): RestingLine (Review/Done cards: recap with a scroll mark and its age in the tooltip, else `live.line`),
 // RecapLine (recap only: phone Review/Done rows, desktop session header, phone session under the chips), RecapText.
 // currentRecap(agent) / restingLine(agent): never for running or needs-you agents.
+
+// src/features/notes — the user's own note on an agent (`Agent.note`, architecture §6.41), under a card's title on every lane and
+// on the phone's cards and rows. AgentNote: the strip, and on a board card its editor in place; NoteDialog: the dialog / phone sheet
+// (mounted by app/App.tsx); editor.ts: openNote(keys, place?), saveNote (at once; a refusal comes back into the editor),
+// useNoteFromMenu ("Add note…" in the card menus), takesNote (hosts ≥ 0.10.2). Bulk: `bulkActions` "Note for N".
 
 // src/features/board/RepoTag.tsx — where an agent works, on every agent surface (cards, phone rows, Inbox/HUD header, Wall tiles)
 export function RepoTag(props: { hostId: string; repo?: string; branch?: string; cwd?: string; chat?: boolean; sunset?: boolean; className?: string }): JSX.Element | null;
@@ -191,7 +199,7 @@ glab missing or signed out (`glab_error`) never stops the host's GitHub cards, n
 while it resumes) on the card and the phone row; the ⋯ menu offers Open, Resume, Terminal (resumes first),
 Reopen (resumes too) and, once its worktree's pull request is merged or closed, Delete worktree…; no Review (the
 worktree workspace may be gone), no Connect. Dragging one back to Review
-resumes it; the card then reappears under the new id (the optimistic move clears when the old one leaves).
+resumes it; the card then reappears under the new id.
 
 **Sort** (toolbar select beside Status|Repo; phone: the ↕ chip in the Flock header, a sheet; `useBoard().sort`,
 kept in localStorage "tf.board"): **Lane order** (each lane's own, `LANE_LEGEND`), **Project** (by repository name,
@@ -220,8 +228,8 @@ cut off mid-turn (`restart`) "Continuing soon" / "Continuing…" / "Continue by 
 provider · model and since (wording shared with the session strip, `features/session/resume/words.ts`). Ended cards
 show their ticket in `EndedChip` instead. The ⋯ / right-click menu adds Resume now (Continue) and Don't auto-resume
 (Dismiss), with the ticket's own hints. Static styles; the minute clock (seconds while a restart counts down).
-Settings → "Auto-resume after usage limits" switches it per host (`host.autoResumeSet`; a host without it: "Update
-TeleFlock on this host"); its second row, "Bring agents back after a reboot", is the consent for the host's boot service
+Settings → Agents → "Resume after usage limits" switches it on the host shown (`host.autoResumeSet`); the row under it,
+"Bring agents back after a reboot", is the consent for the host's boot service
 (`bringBack`, default on; off removes the units the agents asked for, an enabled automation keeps its own).
 
 **Provider retry line** (`RetryLine`, running cards, phone rows, Dispatch replies; `retryOf(agent)` in `retry.ts`): while omp waits to
@@ -279,12 +287,12 @@ follow-ups already wait in its queue.
 **Queue for N** (Ctrl/⌘+Enter) sends `agent.prompt {delivery: "followUp"}` to every picked agent at once, each through its
 own host: omp runs it after the current turn, and it shows in that session's Queued strip meanwhile (the host's queue,
 `OmpInfo.queue`); an agent idle by then starts on it at once. **Steer now** sends `delivery: "auto"` (a steer mid-turn, a
-prompt when idle). Then one toast: "Queued for 5 agents" ("Sent to …" for a steer), or "Queued for 3 of 5 agents" listing
-who failed with the host's message and hint ("Couldn't queue the message" when none went through). After a failure the
-dialog stays open: the agents it reached are unticked with "✓ Queued", the failed ones stay ticked with "Not queued: …",
-so Queue for N tries them again. The box is read-only while it sends, and what a send does once every host has answered
-is judged against the dialog as it is then (`settleSend`): a dialog closed and opened again meanwhile is left alone (only
-the toast shows), and a draft edited meanwhile stays, with the dialog open over it showing who got the earlier message.
+prompt when idle). Each agent's row tells its own result as it comes ("Queueing…", "✓ Queued", "Not queued: …"; "Maybe not
+queued: …" when no answer came, and then Queue asks again under the same `sendId`, so the agent gets it once). Agents that
+have the message are unticked, failed ones stay ticked, and neither waits for the rest: the box and the other agents stay
+usable, another text can go out meanwhile. The dialog closes and clears the box once every agent it went to has the text;
+closed before that, a toast shows how many are still being sent to. A draft edited meanwhile stays, and so does a dialog
+opened again (`settleSend`).
 No new host or bridge version: it is the composer's follow-up.
 
 Demo: on forge `kanban`, `pool`, `ci` and `quota` take it, `copy` (kind claude) and studio-pc's `render` (host not online)

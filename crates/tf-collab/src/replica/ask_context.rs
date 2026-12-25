@@ -137,7 +137,7 @@ mod tests {
     }
 
     fn think(id: &str, at: Millis, text: &str) -> TranscriptItem {
-        TranscriptItem::Thinking(ThinkingItem { id: id.into(), at, text: text.into(), streaming: false, duration_ms: None, redacted: false })
+        TranscriptItem::Thinking(ThinkingItem { id: id.into(), at, text: text.into(), streaming: false, duration_ms: None, since: None, redacted: false })
     }
 
     fn user(id: &str, at: Millis, text: &str, synthetic: bool) -> TranscriptItem {

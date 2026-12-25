@@ -1,9 +1,10 @@
-import { ArchiveRestore, Bell, BellOff, CheckCheck, Columns2, RotateCw, X } from "lucide-react";
+import { ArchiveRestore, Bell, BellOff, CheckCheck, Columns2, RotateCw, StickyNote, X } from "lucide-react";
 import { AnimatePresence, motion } from "motion/react";
 import { type ReactNode, useEffect, useRef } from "react";
 import { useShallow } from "zustand/react/shallow";
 import { useCore, useSettings, useUi } from "@/core";
 import { Kbd, NumberTicker, cn, spring } from "@/design";
+import { takesNote } from "@/features/notes/editor";
 import { haptic } from "@/features/shell/haptics";
 import { openAgent, runBulk } from "./agentActions";
 import { useBoard } from "./boardStore";
@@ -18,6 +19,7 @@ const BULK_ICON: Record<BulkId, ReactNode> = {
       <rect x="4" y="4" width="8" height="8" rx="1.5" fill="currentColor" />
     </svg>
   ),
+  note: <StickyNote />,
   mute: <BellOff />,
   unmute: <Bell />,
 };
@@ -49,6 +51,7 @@ export function SelectionBar({ mobile = false }: { mobile?: boolean }) {
   // the picked agents, in pick order (undefined when the agent vanished)
   const agents = useCore(useShallow((s) => picked.map((k) => s.agents[k])));
   const muted = useSettings((s) => s.mutedAgents);
+  const notable = useCore(useShallow((s) => picked.filter((k) => takesNote(s, k))));
 
   // drop agents that disappeared (closed panes) from the selection
   useEffect(() => {
@@ -78,7 +81,7 @@ export function SelectionBar({ mobile = false }: { mobile?: boolean }) {
     };
   }, [mobile, showing]);
 
-  const actions = bulkActions(agents.filter((a) => a !== undefined), muted ?? [], Date.now());
+  const actions = bulkActions(agents.filter((a) => a !== undefined), muted ?? [], Date.now(), notable);
   const run = (fn: () => void) => () => {
     haptic("select");
     fn();

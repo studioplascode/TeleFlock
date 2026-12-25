@@ -82,8 +82,19 @@ pub fn systemd_run_args(manager: Manager, unit: &str, description: &str) -> Vec<
 /// `<prefix>-<pid>-<ms>.scope`, with every byte outside `[A-Za-z0-9_-]` of the prefix replaced
 /// by `_` (unit names allow few characters; session names may contain more).
 pub fn unit_name(prefix: &str, pid: u32, ms: u64) -> String {
-    let clean: String = prefix.chars().take(64).map(|c| if c.is_ascii_alphanumeric() || c == '-' || c == '_' { c } else { '_' }).collect();
-    format!("{clean}-{pid}-{ms}.scope")
+    format!("{}-{pid}-{ms}.scope", unit_prefix(prefix))
+}
+
+fn unit_prefix(prefix: &str) -> String {
+    prefix.chars().take(64).map(|c| if c.is_ascii_alphanumeric() || c == '-' || c == '_' { c } else { '_' }).collect()
+}
+
+/// Whether `unit` is a name [`unit_name`] gives for `prefix`, whatever the pid and the time.
+pub fn is_named_for(unit: &str, prefix: &str) -> bool {
+    let number = |s: &str| !s.is_empty() && s.bytes().all(|b| b.is_ascii_digit());
+    unit.strip_prefix(unit_prefix(prefix).as_str())
+        .and_then(|rest| rest.strip_prefix('-')?.strip_suffix(".scope")?.split_once('-'))
+        .is_some_and(|(pid, ms)| number(pid) && number(ms))
 }
 
 fn now_ms() -> u64 {
@@ -214,6 +225,19 @@ mod tests {
             systemd_run_args(Manager::User, "u.scope", "d"),
             ["--user", "--scope", "--quiet", "--collect", "--unit=u.scope", "--description=d", "--"]
         );
+    }
+
+    /// A session's scope is told from those of sessions whose names begin or end alike.
+    #[test]
+    fn units_named_for_a_prefix() {
+        let named = |unit: &str| is_named_for(unit, "teleflock-herdr-lab");
+        assert!(named("teleflock-herdr-lab-42-1700.scope"));
+        assert!(!named("teleflock-herdr-lab-7-42-1700.scope"), "session `lab-7`");
+        assert!(!named("teleflock-herdr-tf-lab-42-1700.scope"));
+        assert!(!named("teleflock-herdr-lab-42.scope"));
+        assert!(!named("teleflock-herdr-lab-42-1700.service"));
+        let long = format!("teleflock-herdr-{}", "x/".repeat(40));
+        assert!(is_named_for(&unit_name(&long, 42, 1700), &long), "shortened and cleaned the same way");
     }
 
     #[test]

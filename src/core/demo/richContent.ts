@@ -4,8 +4,8 @@ import { say, type Step } from "./scripts";
 /*
  * The docs session's rich transcript: Mermaid diagrams (one that doesn't parse), math next to
  * prices and shell variables, an SVG fence, written .svg / .mmd / .md files that the tool card
- * previews, and a summary in omp's rich blocks (richContent.test.ts keeps them in step with the
- * renderer's expectations).
+ * previews, a summary in omp's rich blocks, and the blocks that are wider than a phone
+ * (richContent.test.ts keeps them in step with the renderer's expectations).
  */
 
 export const FLOCK_SVG = `<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 240 120" width="240" height="120">
@@ -219,6 +219,77 @@ What changes for hosts on 0.8, and how to move.
 
 Search engines probably still list the old wiki pages [INFERENCE], so I'd add redirects before deleting them.`;
 
+/** What no phone is wide enough for, each kind of block: a command line (also inside a list and tabs), a table of many columns, a formula, a row of tabs. */
+export const WIDE_TEXT = `Some of the docs are wide by nature. The unattended install, in one line:
+
+\`\`\`sh
+curl -fsSL https://teleflock.dev/install.sh | TELEFLOCK_CHANNEL=stable sh -s -- --user --with-herdr --with-omp --no-service
+\`\`\`
+
+What runs where:
+
+| Platform | App | tf-hostd | Starts at boot with | omp | Tested on |
+|---|---|---|---|---|---|
+| Linux | \`teleflock_amd64.deb\` | \`tf-hostd-x86_64-linux-musl\` | \`tf-hostd-keepalive.timer\` | 19.8.2 | Debian 13, Fedora 43 |
+| macOS | \`TeleFlock_universal.dmg\` | \`tf-hostd-aarch64-darwin\` | \`dev.teleflock.hostd.plist\` | 19.8.2 | macOS 26 |
+| Windows | \`TeleFlock_x64-setup.exe\` | \`tf-hostd-x86_64-windows.exe\` | Task Scheduler | 19.8.2 | Windows 11 25H2 |
+
+To check an install:
+
+1. Look at what it put where:
+
+   \`\`\`sh
+   ls -l ~/.local/bin/tf-hostd ~/.local/bin/herdr ~/.teleflock/ext/teleflock-bridge.ts ~/.config/systemd/user/tf-hostd-keepalive.timer
+   \`\`\`
+2. Pair a host and send it a prompt.
+
+::::tabs Services
+:::tab Linux (systemd)
+\`\`\`ini
+ExecStart=/usr/bin/flock -n %t/teleflock.lock %h/.teleflock/bin/tf-hostd ensure --home %h/.teleflock --quiet
+\`\`\`
+:::
+:::tab macOS (launchd)
+\`\`\`sh
+launchctl print gui/$(id -u)/dev.teleflock.hostd
+\`\`\`
+:::
+:::tab Windows (Task Scheduler)
+\`\`\`powershell
+Get-ScheduledTask -TaskName TeleFlock-*
+\`\`\`
+:::
+:::tab By hand
+\`\`\`sh
+tf-hostd ensure
+\`\`\`
+:::
+::::
+
+And the wait at the tail, written out for a pool of $c$ connections:
+
+$$
+W_{99} \\approx \\frac{1}{c\\,\\mu - \\lambda}\\,\\ln\\left(100 \\cdot \\frac{(\\lambda/\\mu)^c}{c!}\\,\\frac{c\\,\\mu}{c\\,\\mu - \\lambda}\\left[\\sum_{k=0}^{c-1} \\frac{(\\lambda/\\mu)^k}{k!} + \\frac{(\\lambda/\\mu)^c}{c!}\\,\\frac{c\\,\\mu}{c\\,\\mu - \\lambda}\\right]^{-1}\\right)
+$$
+
+Next I look for pages that still quote the old command.`;
+
+/** A call whose arguments and answer are longer than a phone's line: the args as JSON, the output in terminal colours. */
+const OLD_COMMAND_SEARCH: Step = {
+  t: "tool",
+  spec: {
+    tool: "mcp__github_search_code",
+    title: "search_code",
+    args: { query: '"install.sh | sh" repo:demo/teleflock path:docs OR path:README.md language:Markdown NOT path:docs/archive', sort: "indexed", per_page: 30 },
+    ms: 1300,
+    output: [
+      "docs/quick-start.md:41: curl -fsSL https://teleflock.dev/install.sh | sh   # was: curl -fsSL https://get.teleflock.dev | bash",
+      "docs/hosts/linux.md:17: curl -fsSL https://teleflock.dev/install.sh | sh -s -- --user",
+      "2 matches in 2 files",
+    ],
+  },
+};
+
 export function richContentSteps(): Step[] {
   return [
     written("docs/img/flock.svg", FLOCK_SVG, "xml"),
@@ -226,5 +297,7 @@ export function richContentSteps(): Step[] {
     written("docs/architecture.md", ARCHITECTURE_MD, "markdown"),
     say(RICH_TEXT),
     say(RICH_BLOCKS),
+    say(WIDE_TEXT),
+    OLD_COMMAND_SEARCH,
   ];
 }

@@ -6,7 +6,6 @@ import { Button, cn, Tooltip, useIsMobile } from "@/design";
 import { useHerdrDown, useHostName } from "@/features/hosts/HerdrControls";
 import { haptic } from "@/features/shell/haptics";
 import { ResponsiveDialog } from "@/features/workspace/shared/ResponsiveDialog";
-import { usePending } from "../api";
 import { sendBlock } from "../composer/sendBlock";
 import { useArming } from "./arming";
 import { formMessage, type FormTarget, sendFormAnswer, sentClock, useSentForms } from "./formSend";
@@ -253,7 +252,6 @@ export function FormSheet({ target, submission, onClose }: { target: FormTarget;
   const herdr = useHerdrDown(hostId);
   const resuming = useResuming(target.agentKey);
   const sent = useSentForms(target.agentKey, target.document);
-  const [busy, run] = usePending();
   const [raw, setRaw] = useState(false);
   const [shownAll, setShownAll] = useState<ReadonlySet<string>>(new Set());
   const [holding, setHolding] = useState(false);
@@ -278,7 +276,9 @@ export function FormSheet({ target, submission, onClose }: { target: FormTarget;
   const clash = sub?.clash ?? [];
   const message = useMemo(() => (sub ? formMessage(target, sub, update) : undefined), [target, sub, update]);
   const working = agent?.column === "running" || agent?.live.streaming === true || agent?.live.tool != null;
-  const blocked = sendBlock({ agent, phase, hostName, herdr, caps: meta?.caps, resuming }, "form");
+  // What passes by itself (the host reconnects) doesn't hold the form back: the message waits for it.
+  const block = sendBlock({ agent, phase, hostName, herdr, caps: meta?.caps, resuming }, "form");
+  const blocked = block && !block.passing ? block.why : undefined;
   const name = agent?.name ?? "the agent";
   const revive = agent?.parked != null || agent?.column === "done";
 
@@ -286,10 +286,9 @@ export function FormSheet({ target, submission, onClose }: { target: FormTarget;
   const hold = useRef<number | undefined>(undefined);
   useEffect(() => () => clearTimeout(hold.current), []);
 
-  const send = async () => {
+  const send = () => {
     if (!sub || !message || !agent || blocked || message.tooLarge || clash.length > 0 || !armed) return;
-    const ok = await run(sendFormAnswer(target, sub, message.text, { agent, working }));
-    if (!ok) return;
+    void sendFormAnswer(target, sub, message.text, { agent, working });
     haptic("success");
     onClose();
   };
@@ -360,7 +359,6 @@ export function FormSheet({ target, submission, onClose }: { target: FormTarget;
       <Button
         variant="primary"
         icon={<Send />}
-        loading={busy}
         disabled={!!blocked || message?.tooLarge || clash.length > 0 || !agent}
         aria-disabled={!armed || undefined}
         aria-description={holds ? "Press and hold to send" : undefined}

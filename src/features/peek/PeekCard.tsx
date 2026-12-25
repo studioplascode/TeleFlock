@@ -22,6 +22,7 @@ import { ProgressLine } from "@/features/session/header/ProgressLine";
 import { useSessionUi } from "@/features/session/state";
 import { SubagentMeters } from "@/features/session/subagents/SubagentMeters";
 import { SUB_LABEL, SUB_STATUS } from "@/features/session/subagents/Subagents";
+import { AgentNote } from "@/features/notes/AgentNote";
 import { ACTIONS, agentStateId, NEEDS_WORD } from "@/features/shell/vocab";
 import { Ticks } from "@/features/shell/Ticks";
 import { basename } from "@/features/workspace/shared/paths";
@@ -174,6 +175,7 @@ export function AgentPeek({ agentKey, focus }: { agentKey: string; focus: boolea
         </div>
       </header>
 
+      <AgentNote agentKey={agentKey} variant="peek" beforeEdit={peekDismiss} className="mx-3" />
       <SummaryBlock view={summary} />
 
       <section aria-label="Now" className="flex flex-col gap-2 px-3.5">

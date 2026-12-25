@@ -1,9 +1,10 @@
 import { ChevronRight, Plus, Server, SquareTerminal, X } from "lucide-react";
 import type { ReactNode } from "react";
 import { navigate, useAgent, useColumnKeys, useHostIds, useHosts, useHostStates } from "@/core";
-import { Button, EmptyState, IconButton, StatusOrb, Tile } from "@/design";
+import type { PaneInfo } from "@/core/gen";
+import { Button, EmptyState, IconButton, Spinner, StatusOrb, Tile } from "@/design";
 import { haptic } from "@/features/shell/haptics";
-import { closePane } from "@/features/workspace/workspaceActions";
+import { closePane, useGoingAway } from "@/features/workspace/workspaceActions";
 import { MobileHeader } from "@/features/shell/MobileHeader";
 import { agentTier, COLUMN_STATUS, connSummary, PHASE_STATUS } from "@/features/shell/status";
 import { agentStateWord } from "@/features/shell/vocab";
@@ -47,6 +48,17 @@ function AgentChoice({ agentKey, multiHost }: { agentKey: string; multiHost: boo
   );
 }
 
+/** A shell row's ✕: the one Close (§3.5 "Closing"), which asks only when something runs there. */
+function CloseShellButton({ hostId, pane }: { hostId: string; pane: PaneInfo }) {
+  const closing = useGoingAway(hostId, pane.id);
+  const name = paneName(pane);
+  return (
+    <IconButton label={closing ? `Closing ${name}` : `Close ${name}`} className="size-11" disabled={closing} onClick={() => void closePane(hostId, pane)}>
+      {closing ? <Spinner size={16} label="Closing" /> : <X />}
+    </IconButton>
+  );
+}
+
 /**
  * Phone Terminal tab with nothing remembered: "Attach to…" an agent (status orbs, needs-you and
  * running first) or a shell pane, or open a new shell, instead of silently attaching to whichever
@@ -76,7 +88,7 @@ export function TerminalChooser() {
     const workspaces = states[hostId]?.workspaces ?? [];
     const ws = workspaces.find((w) => w.tabs.some((t) => t.panes.some((p) => p.focused))) ?? workspaces[0];
     const empty = !workspaces.some((w) => w.tabs.some((t) => t.panes.length > 0));
-    return { hostId, ws, empty, open: () => openNewShell({ hostId, workspaceId: ws?.id ?? null, cwd: ws?.cwd ?? null }) };
+    return { hostId, ws, empty, open: () => openNewShell({ hostId, workspaceId: ws?.id ?? null, cwd: ws?.cwd ?? null, split: "tab" }) };
   });
   const emptyHosts = newShells.filter((s) => s.empty);
   const nothing = agents.length === 0 && shells.length === 0;
@@ -125,7 +137,6 @@ export function TerminalChooser() {
             <h2 className="kicker px-1 pb-1">Shells</h2>
             <Tile className="divide-y divide-line overflow-hidden">
               {shells.map(({ hostId, ws, tab, pane }) => (
-                // One Close (§3.5 "Closing"), beside the row: asks only when something runs there.
                 <div key={`${hostId}/${pane.id}`} className="flex items-center pr-1.5">
                   <div className="min-w-0 flex-1">
                     <Row
@@ -135,9 +146,7 @@ export function TerminalChooser() {
                       onClick={() => navigate({ name: "terminal", hostId, paneId: pane.id })}
                     />
                   </div>
-                  <IconButton label={`Close ${paneName(pane)}`} className="size-11" onClick={() => void closePane(hostId, pane)}>
-                    <X />
-                  </IconButton>
+                  <CloseShellButton hostId={hostId} pane={pane} />
                 </div>
               ))}
               {newShells

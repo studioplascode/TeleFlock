@@ -1,10 +1,12 @@
 import { useEffect, useMemo } from "react";
 import { create } from "zustand";
-import { core, getTranscript, markResuming, onAgentMoved, parseAgentKey, type SessionEntry, useCore } from "@/core";
+import { core, onAgentMoved, parseAgentKey, type SessionEntry, useCore } from "@/core";
 import { composeFormAnswer, FORM_ANSWER_LEAD, FORM_ANSWER_LIMITS, type FormAnswer, type FormPresenter, parseFormAnswer, revealHidden } from "@/core/formAnswer";
 import type { Agent, SessionFindResult, UserItem } from "@/core/gen";
-import { hostCall } from "../api";
-import { usePendingQueue, userRowsWithText } from "../composer/queue";
+import { coreStore } from "@/core/store/store";
+import { toast } from "@/design";
+import { sendMessage } from "../composer/outbox";
+import { userRowsWithText } from "../composer/queue";
 import { loadUntil } from "../find/loadUntil";
 import { answerFields, type FormSubmission } from "./forms";
 
@@ -245,24 +247,17 @@ export function formMessage(t: FormTarget, sub: FormSubmission, update?: number)
 /**
  * Sends a form answer to the session's main agent: into the turn that runs, as the composer's
  * Enter (an agent that waits for the answer gets it then, not once its turn is over), a turn of its
- * own while it is idle; a parked agent resumes with it. Shown in the Queued strip at once until it
- * lands. True when the host took it.
+ * own while it is idle; a parked agent resumes with it. Shown in the session at once, and the form
+ * counts as answered from here on. Resolves as `sendMessage` does; a message the user took back
+ * leaves the form unanswered.
  */
 export async function sendFormAnswer(t: FormTarget, sub: FormSubmission, text: string, s: { agent: Agent; working: boolean }): Promise<boolean> {
-  const { hostId, agentId } = parseAgentKey(t.agentKey);
-  const at = Date.now();
-  const before = userRowsWithText(getTranscript(t.agentKey).items, text);
-  const queued = s.working ? usePendingQueue.getState().add(t.agentKey, { text, kind: "steer", before }) : null;
-  const done = s.agent.parked || s.agent.column === "done";
-  const success = s.agent.parked ? `Reviving ${s.agent.name} with your answers` : !s.working && done ? `Sent: ${s.agent.name} is working again` : `Sent to ${s.agent.name}`;
-  const r = await hostCall(hostId, "agent.prompt", { agentId, text, images: [], delivery: "auto" }, { success, failure: "The form wasn't sent" });
-  if (queued !== null) {
-    if (r.ok) usePendingQueue.getState().sent(t.agentKey, queued);
-    else usePendingQueue.getState().remove(t.agentKey, queued);
-  }
-  if (!r.ok) return false;
-  if (s.agent.parked) markResuming(t.agentKey, true);
-  const send: LocalSend = { agentKey: t.agentKey, document: t.document, form: sub.form, text, at, before };
+  const send: LocalSend = { agentKey: t.agentKey, document: t.document, form: sub.form, text, at: Date.now(), before: userRowsWithText(coreStore.getState(), t.agentKey, text) };
   useLocalSends.setState(({ list }) => ({ list: [...list, send].slice(-LOCAL_MAX) }));
-  return true;
+  const done = s.agent.parked || s.agent.column === "done";
+  const delivered = await sendMessage(t.agentKey, { text });
+  if (delivered) toast({ title: s.agent.parked ? `Reviving ${s.agent.name} with your answers` : !s.working && done ? `Sent: ${s.agent.name} is working again` : `Sent to ${s.agent.name}`, status: "done", duration: 2600 });
+  // Compared by what it sent: its agent may have a new key by now.
+  else useLocalSends.setState(({ list }) => ({ list: list.filter((l) => l.at !== send.at || l.text !== text) }));
+  return delivered;
 }

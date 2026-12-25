@@ -262,7 +262,14 @@ wire_struct! {
         pub at: Millis,
         pub text: String,
         pub streaming: bool,
+        /// How long the model thought, the silence before its first token included: from when omp sent
+        /// the request, or from the end of the reply's part before, to the end of the thought. Absent
+        /// while it streams and where it can't be known (sessions of older omps); hosts before 0.10.2
+        /// measured the streaming alone.
         pub duration_ms: Option<u64>,
+        /// While it streams: when that time began (host time). Absent once it ended, where it can't
+        /// be known, and from hosts before 0.10.2.
+        pub since: Option<Millis>,
         /// Provider returned encrypted/redacted thinking only.
         pub redacted: bool,
     }

@@ -8,13 +8,11 @@
 //! sorts one message at a time ([`crate::ops::ai::complete_unattended`], a budget that follows omp's
 //! activity), with no app needed. The result is kept per turn in `<home>/replies.json` ([`store`]).
 //!
-//! Every rebuild then gives the agent what its turns left ([`Replies::attach`]): while it waits
-//! after that turn, `Agent.replies` (the replies as an ask, request `reply:<turn>`), and when the
-//! model is sure the message waits for an answer, the same ask as `Agent.needs` with the card in
-//! Needs you: the Inbox, the Answer-next HUD and the Wall answer it like any ask, through
-//! `agent.answer`, which sends the reply as a message ([`answer`]). Decide for me never answers one,
-//! and none notifies: the turn sent its "finished" notification like any other, and the question
-//! waits quietly (`state::build::needs_notification`). `Agent.followUps` lists the open follow-ups
+//! Every rebuild then gives the agent what its turns left ([`Replies::attach`]): while it rests in
+//! Review after that turn, `Agent.replies` (the replies as an ask, request `reply:<turn>`), which
+//! `agent.answer` sends as a message ([`answer`]). They are an offer: nearly every turn ends on a
+//! question, so one never makes the agent need the user (no `Agent.needs`, no Needs you, no Inbox
+//! entry, no notification beyond the turn's "finished"). `Agent.followUps` lists the open follow-ups
 //! (parked agents too) until `agent.followUpsDone`. `host.repliesSet` turns it all off for the
 //! session.
 
@@ -222,9 +220,8 @@ impl Replies {
     }
 
     /// Gives a live omp agent of omp session `session_id`, as the board built it, its open
-    /// follow-ups and, while it waits after the turn they answer (nothing newer in its replica,
-    /// whose newest row started at `last_row_at`), the replies; when the model is sure, the replies
-    /// are its needs-you ask and the card moves to Needs you.
+    /// follow-ups and, while it rests in Review after the turn they answer (nothing newer in its
+    /// replica, whose newest row started at `last_row_at`), the replies. The card stays where it is.
     pub fn attach(&self, agent: &mut Agent, session_id: &str, last_row_at: Option<Millis>) {
         let d = self.lock();
         if !d.file.enabled {
@@ -248,15 +245,10 @@ impl Replies {
         {
             return;
         }
-        let ask = scan::ask(&t.key, kind, &result.replies, &t.question, t.ended_at);
-        if result.sure {
-            agent.needs = Some(ask.clone());
-            agent.column = Column::Needs;
-        }
         agent.replies = Some(TurnReplies {
             kind,
-            sure: result.sure,
-            ask,
+            sure: false,
+            ask: scan::ask(&t.key, kind, &result.replies, &t.question, t.ended_at),
         });
     }
 
@@ -395,8 +387,8 @@ impl Replies {
     }
 
     /// Forgets omp sessions untouched for [`FORGET_AFTER_MS`], and the oldest beyond [`SESSIONS_MAX`],
-    /// but never one an agent in herdr's panes holds (`keep`): its question waits in Needs you, and
-    /// its follow-ups stay, until the user acts, however long it rests.
+    /// but never one an agent in herdr's panes holds (`keep`): its replies and follow-ups are offered
+    /// for as long as it rests.
     fn sweep(&self, now: Millis, keep: &HashSet<String>) -> usize {
         let mut d = self.lock();
         let before = d.file.sessions.len();
@@ -476,12 +468,12 @@ fn wire(f: &StoredFollowUp) -> FollowUp {
 
 fn off() -> ApiError {
     ApiError::new("unsupported", "Suggested replies are off on this host")
-        .with_hint("Turn them on in Settings → Help and AI")
+        .with_hint("Turn them on in Settings → Agents")
 }
 
 /// `agent.answer` of a `reply:<turn>` request: the chosen reply's words (or `Answer.text`, the
-/// user's own) go to the agent as a message, as `agent.prompt` sends one; a cancel dismisses the
-/// replies (the card goes back to Review). A reply to a turn the agent has moved on from is `stale`.
+/// user's own) go to the agent as a message, as `agent.prompt` sends one. A reply to a turn the
+/// agent has moved on from is `stale`.
 pub async fn answer(ctx: &Ctx, p: AnswerParams, client: &ClientHandle) -> Result<(), ApiError> {
     let r = ctx.state.replies().ok_or_else(off)?;
     let stale = || {
@@ -504,12 +496,6 @@ pub async fn answer(ctx: &Ctx, p: AnswerParams, client: &ClientHandle) -> Result
         .request_id
         .trim_start_matches(tf_proto::REPLY_REQUEST_PREFIX)
         .to_string();
-    if p.answer.cancel {
-        // Dismissed: the replies leave the agent, the card goes back to Review.
-        r.claim(&session_id, &key);
-        ctx.state.mark_dirty();
-        return Ok(());
-    }
     let own = p
         .answer
         .text
@@ -544,6 +530,7 @@ pub async fn answer(ctx: &Ctx, p: AnswerParams, client: &ClientHandle) -> Result
             text,
             images: Vec::new(),
             delivery: Delivery::Auto,
+            send_id: None,
         },
         client,
     )
@@ -725,6 +712,7 @@ mod tests {
                 last_event_at: None,
                 streaming: false,
                 thinking: false,
+                thinking_since: None,
                 tool: None,
                 tps: None,
                 tps_split: None,
@@ -739,11 +727,12 @@ mod tests {
             browser: None,
             replies: None,
             follow_ups: None,
+            note: None,
         }
     }
 
     /// A turn of `sid` the model sorted: `row_at` 50.
-    fn sorted_turn(r: &Replies, sid: &str, sure: bool) -> String {
+    fn sorted_turn(r: &Replies, sid: &str) -> String {
         let key = scan::turn_key(sid, 50, "Shall I also update the docs?");
         let mut d = r.lock();
         d.file.sessions.entry(sid.into()).or_default().turn = Some(Turn {
@@ -765,7 +754,6 @@ mod tests {
             &job,
             Some(Classified {
                 kind: Some(ReplyKind::Continue),
-                sure,
                 replies: vec!["Yes, go ahead".into(), "No, stop here".into()],
             }),
         );
@@ -773,20 +761,19 @@ mod tests {
     }
 
     #[test]
-    fn a_sure_ask_moves_the_card_to_needs_you_while_the_turn_stands() {
+    fn a_turn_that_ends_on_a_question_rests_in_review_with_its_replies() {
         let r = replies();
-        let key = sorted_turn(&r, "s1", true);
+        let key = sorted_turn(&r, "s1");
         let mut a = resting("s1");
         r.attach(&mut a, "s1", Some(50));
-        assert_eq!(a.column, Column::Needs);
-        let needs = a.needs.as_ref().unwrap();
+        // Its replies are an offer: the card never moves to Needs you for them, and nothing alerts.
+        assert_eq!((a.column, a.needs.is_none()), (Column::Review, true));
+        assert!(crate::state::build::needs_notification(&a, 1).is_none());
+        let offered = a.replies.as_ref().unwrap();
+        assert_eq!((offered.kind, offered.sure), (ReplyKind::Continue, false));
         assert_eq!(
-            (needs.kind, needs.request_id.as_deref()),
-            (NeedsKind::Ask, Some(format!("reply:{key}").as_str()))
-        );
-        assert_eq!(
-            a.replies.as_ref().map(|t| (t.kind, t.sure)),
-            Some((ReplyKind::Continue, true))
+            (offered.ask.kind, offered.ask.request_id.as_deref(), offered.ask.options.len()),
+            (NeedsKind::Ask, Some(format!("reply:{key}").as_str()), 2)
         );
         // A newer row (the user wrote, the agent works) ends the replies.
         let mut later = resting("s1");
@@ -795,7 +782,7 @@ mod tests {
             (later.column, later.needs.is_none(), later.replies.is_none()),
             (Column::Review, true, true)
         );
-        // A card marked done gets no replies; nor does a card with a real question.
+        // A card marked done gets no replies.
         let mut done = resting("s1");
         done.column = Column::Done;
         r.attach(&mut done, "s1", Some(50));
@@ -803,24 +790,23 @@ mod tests {
     }
 
     #[test]
-    fn a_waiting_question_is_never_forgotten_while_its_agent_holds_the_session() {
+    fn replies_are_never_forgotten_while_their_agent_holds_the_session() {
         let r = replies();
-        let key = sorted_turn(&r, "s1", true);
-        sorted_turn(&r, "s2", true);
+        let key = sorted_turn(&r, "s1");
+        sorted_turn(&r, "s2");
         // A month and a day later: s1's agent still rests in its pane, s2's pane is gone.
         let now = FORGET_AFTER_MS + 86_400_000;
         let keep: HashSet<String> = HashSet::from(["s1".to_string()]);
         assert_eq!(r.sweep(now, &keep), 1);
         let mut a = resting("s1");
         r.attach(&mut a, "s1", Some(50));
-        assert_eq!(a.column, Column::Needs);
         assert_eq!(
-            a.needs.and_then(|n| n.request_id),
+            a.replies.and_then(|t| t.ask.request_id),
             Some(format!("reply:{key}"))
         );
         let mut gone = resting("s2");
         r.attach(&mut gone, "s2", Some(50));
-        assert!(gone.needs.is_none() && gone.replies.is_none());
+        assert!(gone.replies.is_none());
         // Past the cap the oldest sessions go first, never the one an agent holds (the oldest of all).
         {
             let mut d = r.lock();
@@ -846,18 +832,18 @@ mod tests {
     #[test]
     fn a_turn_takes_one_answer_and_gets_its_replies_back_when_it_did_not_go_out() {
         let r = replies();
-        let key = sorted_turn(&r, "s1", true);
+        let key = sorted_turn(&r, "s1");
         let taken = r.claim("s1", &key).expect("offered");
         // A second tap, or another device, finds them gone.
         assert_eq!(r.claim("s1", &key), None);
         let mut a = resting("s1");
         r.attach(&mut a, "s1", Some(50));
-        assert!(a.replies.is_none() && a.needs.is_none());
+        assert!(a.replies.is_none());
         // The message did not reach the agent: they are offered again.
         r.unclaim("s1", &key, taken);
         let mut a = resting("s1");
         r.attach(&mut a, "s1", Some(50));
-        assert_eq!(a.column, Column::Needs);
+        assert!(a.replies.is_some());
     }
 
     #[test]
@@ -871,7 +857,7 @@ mod tests {
         leave("Add a demo agent", 40);
         // Its turn ended at 60. A message sent at 70 and taken back before its turn ended: the
         // question still stands.
-        sorted_turn(&r, "s1", true);
+        sorted_turn(&r, "s1");
         assert!(!r.forget_since("s1", 70));
         let mut a = resting("s1");
         r.attach(&mut a, "s1", Some(50));
@@ -881,32 +867,9 @@ mod tests {
         assert!(r.forget_since("s1", 45));
         let mut a = resting("s1");
         r.attach(&mut a, "s1", Some(50));
-        assert!(a.replies.is_none() && a.needs.is_none());
+        assert!(a.replies.is_none());
         let left = a.follow_ups.unwrap_or_default();
         assert_eq!(left.iter().map(|f| f.text.as_str()).collect::<Vec<_>>(), ["Add a demo agent"]);
-    }
-
-    #[test]
-    fn an_unsure_ask_keeps_the_card_in_review_with_its_replies() {
-        let r = replies();
-        sorted_turn(&r, "s1", false);
-        let mut a = resting("s1");
-        r.attach(&mut a, "s1", Some(50));
-        assert_eq!((a.column, a.needs.is_none()), (Column::Review, true));
-        assert_eq!(a.replies.as_ref().map(|t| t.ask.options.len()), Some(2));
-    }
-
-    #[test]
-    fn a_question_in_needs_you_never_notifies() {
-        let r = replies();
-        sorted_turn(&r, "s1", true);
-        let mut a = resting("s1");
-        r.attach(&mut a, "s1", Some(50));
-        assert_eq!(a.column, Column::Needs);
-        assert!(crate::state::build::needs_notification(&a, 1).is_none());
-        // The same card asking through omp's ask tool does.
-        a.needs.as_mut().unwrap().request_id = Some("r1".into());
-        assert!(crate::state::build::needs_notification(&a, 1).is_some());
     }
 
     #[test]
@@ -965,11 +928,11 @@ mod tests {
     #[test]
     fn turning_it_off_drops_what_was_kept() {
         let r = replies();
-        sorted_turn(&r, "s1", true);
+        sorted_turn(&r, "s1");
         r.set_enabled(false);
         let mut a = resting("s1");
         r.attach(&mut a, "s1", Some(50));
-        assert!(a.replies.is_none() && a.needs.is_none() && a.follow_ups.is_none());
+        assert!(a.replies.is_none() && a.follow_ups.is_none());
         assert!(!r.info().enabled);
     }
 }

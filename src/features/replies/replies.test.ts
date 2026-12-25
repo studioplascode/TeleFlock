@@ -1,4 +1,5 @@
 import { describe, expect, test } from "bun:test";
+import { selectAgentKeys } from "@/core/hooks";
 import { agentKey } from "@/core/keys";
 import { reduceEvents } from "@/core/store/reduce";
 import { type CoreEvent, type CoreState, initialCoreState } from "@/core/store/state";
@@ -7,7 +8,7 @@ import { DemoEngine } from "@/core/demo/engine";
 import { CHAT_REPO } from "@/core/chats";
 import { memoryLocalStorage } from "@/core/test/memoryLocalStorage";
 import { threadKey, useDispatch } from "@/features/dispatch/store";
-import { draftText, draftThread, replyForKey } from "./replies";
+import { draftText, draftThread, offeredReplies, replyForKey } from "./replies";
 
 // Dispatch's drafts persist to localStorage, which bun doesn't provide: an in-memory stand-in.
 memoryLocalStorage();
@@ -40,6 +41,27 @@ describe("suggested replies", () => {
     expect(replyForKey(undefined, "1")).toBeUndefined();
   });
 
+  test("demo: an agent whose turn ends on a question rests in Review: not in Needs you, not in the Inbox, not counted in the badge", () => {
+    const r = rig();
+    for (const id of ["retries", "purge"]) {
+      const a = r.state.agents[key(id)];
+      expect(a?.column).toBe("review");
+      expect(a?.needs).toBeUndefined();
+      expect(offeredReplies(a)?.requestId).toBe(`reply:${id}-1`);
+    }
+    // What the Inbox lists, Answer next goes through and the badges count.
+    const waiting = selectAgentKeys(r.state, { column: "needs" });
+    expect(waiting.length).toBeGreaterThan(0);
+    expect(waiting).not.toContain(key("retries"));
+    expect(waiting).not.toContain(key("purge"));
+  });
+
+  test("a question that offers no replies has none to tap", () => {
+    const agent = { replies: { kind: "info" as const, sure: false, ask: { kind: "ask" as const, since: 1, title: "Question", question: "Which port?", options: [], multi: false, allowOther: true, allowChat: false, answerable: true } } };
+    expect(offeredReplies(agent)).toBeUndefined();
+    expect(offeredReplies({})).toBeUndefined();
+  });
+
   test("follow-ups are drafted in the repository's main checkout thread, a chat's in the chat thread", () => {
     const workspaces = [
       { id: "w1", repo: { root: "/r/app", name: "app" } },
@@ -67,22 +89,13 @@ describe("suggested replies", () => {
     expect(useDispatch.getState().drafts[k]).toBeUndefined();
   });
 
-  test("demo: a sure prose question waits in Needs you, options stay in Review; a reply is sent as a message", async () => {
+  test("demo: a reply is sent as a message, once per turn; follow-ups go when done, everything when switched off", async () => {
     const r = rig();
     const retries = r.state.agents[key("retries")];
-    expect(retries).toMatchObject({ column: "needs", replies: { kind: "continue", sure: true }, needs: { requestId: "reply:retries-1" } });
     expect(retries?.followUps?.map((f) => f.text)).toEqual(["Expose the retry budget in the admin API", "Add a Grafana panel for retried requests"]);
-    const purge = r.state.agents[key("purge")];
-    expect(purge).toMatchObject({ column: "review", replies: { kind: "options", sure: false } });
-    expect(purge?.needs).toBeUndefined();
-    // Decide for me neither answers nor declines them: the agent is not waiting on a reply.
-    expect(retries?.autoAnswer?.countdown).toBeUndefined();
-    expect(retries?.autoAnswer?.decline).toBeUndefined();
 
     await r.call("agent.answer", { agentId: "retries", requestId: "reply:retries-1", answer: { choices: ["r1"], cancel: false, chat: false } });
-    const after = r.state.agents[key("retries")];
-    expect(after?.replies).toBeUndefined();
-    expect(after?.needs).toBeUndefined();
+    expect(r.state.agents[key("retries")]?.replies).toBeUndefined();
     // A reply to a turn the agent has moved on from is refused, not sent.
     await expect(r.call("agent.answer", { agentId: "retries", requestId: "reply:retries-1", answer: { choices: ["r2"], cancel: false, chat: false } })).rejects.toMatchObject({ code: "stale" });
 
@@ -93,29 +106,16 @@ describe("suggested replies", () => {
     expect(r.state.hosts.forge?.state.info.replies).toEqual({ enabled: false });
   });
 
-  test("demo: a sure question waits until you act, whatever decide for me's wait; Dismiss puts it back in Review and sends nothing", async () => {
+  test("demo: replies stay on offer in Review while the agent rests; decide for me and other devices leave them alone", async () => {
     const r = rig();
     // Decide for me on at its shortest wait: a ★ question would be answered within the minute.
     await r.call("host.autoAnswerSet", { enabled: true, afterSecs: 60, onlyWhenNoApp: false });
     const before = r.state.agents[key("retries")];
     expect(before?.autoAnswer?.policy.enabled).toBe(true);
-    r.clock.advance(10 * 60_000);
-    const waiting = r.state.agents[key("retries")];
-    expect(waiting).toMatchObject({ column: "needs", needs: { requestId: "reply:retries-1" }, replies: { sure: true } });
-    expect(waiting?.autoAnswer?.countdown).toBeUndefined();
-    expect(waiting?.autoAnswer?.decline).toBeUndefined();
-    expect(waiting?.turns).toBe(before?.turns);
-
-    await r.call("agent.answer", { agentId: "retries", requestId: "reply:retries-1", answer: { choices: [], cancel: true, chat: false } });
-    r.clock.advance(30_000);
-    const dismissed = r.state.agents[key("retries")];
-    expect(dismissed?.column).toBe("review");
-    expect(dismissed?.needs).toBeUndefined();
-    expect(dismissed?.replies).toBeUndefined();
-    // Nothing reached the agent (no turn ran), and its follow-ups stay.
-    expect(dismissed?.turns).toBe(before?.turns);
-    expect(dismissed?.followUps).toHaveLength(2);
-    // The turn's one answer is taken: a reply after Dismiss is refused, not sent.
-    await expect(r.call("agent.answer", { agentId: "retries", requestId: "reply:retries-1", answer: { choices: ["r1"], cancel: false, chat: false } })).rejects.toMatchObject({ code: "stale" });
-  });
+    r.clock.advance(3 * 60_000);
+    const after = r.state.agents[key("retries")];
+    expect(after).toMatchObject({ column: "review", replies: { ask: { requestId: "reply:retries-1" } } });
+    expect(after?.needs).toBeUndefined();
+    expect(after?.turns).toBe(before?.turns);
+  }, 30_000);
 });

@@ -19,6 +19,7 @@ use std::time::Duration;
 
 use serde::{Deserialize, Deserializer, Serialize};
 use serde_json::{Value, json};
+use tf_collab::replica::CompactionEnd;
 use tf_collab::{AgentCmdKind, HostFrame, ImageContent};
 use tf_proto::methods::Delivery;
 use tf_proto::{
@@ -41,11 +42,19 @@ const MAX_LINE: usize = 64 * 1024 * 1024;
 /// Quick ops (state reads, model/thinking/rename, queue, plan answers).
 const QUICK: Duration = Duration::from_secs(10);
 /// Ops that go through the TUI composer or switch sessions.
-const TUI: Duration = Duration::from_secs(30);
+pub(crate) const TUI: Duration = Duration::from_secs(30);
+/// A message that must arrive once ([`crate::sends`]): omp reads it whenever it gets to run, as long
+/// as its connection stands, so until that ends nobody can call it lost.
+pub(crate) const UNTIL_GONE: Duration = Duration::from_secs(24 * 60 * 60);
 /// `undoMessage`: the agent's tools may take a while to stop (the bridge gives them 30 s).
 const UNDO: Duration = Duration::from_secs(60);
-/// Compaction and handoff run a summarisation turn.
-const LONG: Duration = Duration::from_secs(600);
+/// Ops that end when omp is done with them, not when somebody's patience is: a session opened, copied
+/// or written out, tools of the running turn that take their time to stop.
+pub const LONG: Duration = Duration::from_secs(600);
+/// `compact` on a bridge before 2.12.0 answers once omp is done. What it answers within
+/// [`BEGAN_AFTER`] is omp's reason not to begin; without an answer for [`SHOWN_AFTER`] omp is at it.
+const BEGAN_AFTER: Duration = Duration::from_millis(2_000);
+const SHOWN_AFTER: Duration = Duration::from_millis(300);
 
 // ─────────────────────────────────────────── public types ───────────────────────────────────────────
 
@@ -124,6 +133,11 @@ pub struct CtlState {
     /// the omp process's clock (epoch ms, this host).
     #[serde(default, deserialize_with = "lenient")]
     pub request: Option<tf_proto::RequestTrace>,
+    /// omp compacts the session right now (bridge ≥ 2.12.0, `caps.compaction`), whoever began it.
+    /// An older bridge doesn't say; for one of those, tf-hostd fills in the compaction it asked for
+    /// itself, while the bridge owes the answer ([`BridgeHandle::compact`]).
+    #[serde(default, deserialize_with = "lenient")]
+    pub compaction: Option<tf_proto::CompactionRun>,
 }
 
 impl Default for CtlState {
@@ -147,6 +161,7 @@ impl Default for CtlState {
             secret_masking: None,
             precise: false,
             request: None,
+            compaction: None,
         }
     }
 }
@@ -361,6 +376,11 @@ pub struct BridgeCaps {
     /// ([`BridgeHandle::undo_message`], §3.5 "Undo").
     #[serde(default)]
     pub undo_message: bool,
+    /// Compactions (2.12.0): `compact` and `handoff` answer once omp is at it, [`CtlState::compaction`]
+    /// says so for as long as it is, whoever began it, the live feed says how it ended
+    /// (`manual_compaction_end`), and `compactCancel` is omp's Esc meanwhile.
+    #[serde(default)]
+    pub compaction: bool,
 }
 
 impl BridgeCaps {
@@ -604,6 +624,38 @@ pub struct RequestRestart {
     pub started: bool,
 }
 
+/// omp took a `compact` or `handoff` on ([`BridgeHandle::compact`]).
+#[derive(Debug)]
+pub enum Compacting {
+    /// It is done already.
+    Done,
+    /// It goes on. [`CtlState::compaction`] is set while it does, and the session's live feed says how
+    /// it ends.
+    Running,
+    /// The same on a bridge before 2.12.0, whose feed doesn't: the bridge's answer comes here once
+    /// omp is done.
+    RunningUntil(oneshot::Receiver<Result<Value, BridgeError>>),
+    /// It goes on and nothing says how: a handoff on a bridge before 2.12.0.
+    Unseen,
+}
+
+/// How the compaction ended that a bridge before 2.12.0 answered for; `None` when its connection went
+/// first (its omp too, or it comes back without a word of it).
+pub fn compaction_end(answer: Result<Value, BridgeError>) -> Option<CompactionEnd> {
+    match answer {
+        Ok(_) => Some(CompactionEnd { done: true, ..Default::default() }),
+        // omp was at it, and such a bridge sees only that no summary came of it: a failure it showed
+        // in its terminal, or an Esc there.
+        Err(BridgeError::Rejected { code, .. }) if code == "nothing_to_compact" => {
+            Some(CompactionEnd { summary: Some("omp ended the compaction without a summary. Its terminal says why.".into()), ..Default::default() })
+        }
+        Err(BridgeError::Rejected { message, .. }) => {
+            Some(CompactionEnd { cancelled: message.starts_with("Compaction cancelled"), error: Some(message), ..Default::default() })
+        }
+        Err(_) => None,
+    }
+}
+
 /// `undoMessage` result (2.11.0 `caps.undoMessage`).
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Deserialize)]
 #[serde(rename_all = "camelCase", default)]
@@ -666,7 +718,7 @@ impl std::fmt::Display for BridgeError {
                 write!(f, "no TeleFlock bridge for session {session_id}")
             }
             Self::Timeout { op, after } => {
-                write!(f, "bridge {op} timed out after {}s", after.as_secs())
+                write!(f, "omp has not answered within {}s and may still be at it ({op})", after.as_secs())
             }
             Self::Disconnected { op } => write!(f, "bridge disconnected during {op}"),
             Self::Rejected { op, code, message } => {
@@ -713,6 +765,9 @@ struct Conn {
     /// `(pid, bridge version)` of the latest `hello`, kept while the connection is not routed.
     hello: Option<(u32, String)>,
     pending: HashMap<u64, oneshot::Sender<Reply>>,
+    /// The compaction this hostd asked a bridge before 2.12.0 for, while omp is at it
+    /// ([`CtlState::compaction`]).
+    compacting: Option<tf_proto::CompactionRun>,
     /// Live feed of `session` ([`BridgeHandle::live_subscribe`]); dropped (ending the feed) when
     /// the session switches or is taken away from this connection.
     feed: Option<mpsc::UnboundedSender<LiveMsg>>,
@@ -869,6 +924,11 @@ impl BridgeHandle {
             .cloned()
     }
 
+    /// The omp processes that run their session in the interactive TUI.
+    pub fn tui_pids(&self) -> Vec<u32> {
+        self.reg().conns.values().filter_map(|c| c.session.as_ref()).filter(|s| s.tui).map(|s| s.pid).collect()
+    }
+
     pub fn is_connected(&self, session_id: &str) -> bool {
         self.reg().by_session.contains_key(session_id)
     }
@@ -985,13 +1045,15 @@ impl BridgeHandle {
     }
 
     /// Prompts through omp's `pi.sendUserMessage`: `auto` steers while omp streams and starts a
-    /// turn otherwise. Returns whether omp queued it (a steer or follow-up) instead of starting.
+    /// turn otherwise. Returns whether omp queued it (a steer or follow-up) instead of starting,
+    /// waiting `wait` for that ([`TUI`], [`UNTIL_GONE`]).
     pub async fn prompt(
         &self,
         session_id: &str,
         text: &str,
         images: &[ImageContent],
         delivery: Delivery,
+        wait: Duration,
     ) -> Result<bool, BridgeError> {
         #[derive(Deserialize)]
         struct Queued {
@@ -999,7 +1061,7 @@ impl BridgeHandle {
             queued: bool,
         }
         let params = json!({ "text": text, "images": images, "delivery": delivery });
-        let r: Queued = self.typed(session_id, "prompt", params, TUI).await?;
+        let r: Queued = self.typed(session_id, "prompt", params, wait).await?;
         Ok(r.queued)
     }
 
@@ -1138,19 +1200,69 @@ impl BridgeHandle {
         .await
     }
 
-    /// Fails with `Rejected { code: "nothing_to_compact" }` on sessions too small to compact.
-    pub async fn compact(
-        &self,
-        session_id: &str,
-        instructions: Option<&str>,
-    ) -> Result<(), BridgeError> {
-        self.unit(
-            session_id,
-            "compact",
-            json!({ "instructions": instructions }),
-            LONG,
-        )
-        .await
+    /// Has omp compact the session, and says how it took it on. Never waits for the model, which
+    /// takes as long as it takes: only omp's reason not to begin is a failure
+    /// (`Rejected { code: "nothing_to_compact" }` on sessions too small to compact).
+    pub async fn compact(&self, session_id: &str, instructions: Option<&str>) -> Result<Compacting, BridgeError> {
+        let params = json!({ "instructions": instructions });
+        if self.by_session(session_id).is_none_or(|s| s.caps.compaction) {
+            return self.begin_compaction(session_id, "compact", params).await;
+        }
+        let Some(&conn_id) = self.reg().by_session.get(session_id) else {
+            return Err(BridgeError::NotConnected { session_id: session_id.to_owned() });
+        };
+        let (tx, mut answer) = oneshot::channel();
+        let (h, sid) = (self.clone(), session_id.to_owned());
+        // On its own, so that whoever asked can leave: the answer ends what the state says.
+        tokio::spawn(async move {
+            let since = now_ms();
+            let mut call = std::pin::pin!(h.call_on(conn_id, &sid, "compact", params, UNTIL_GONE));
+            let reply = match tokio::time::timeout(SHOWN_AFTER, &mut call).await {
+                Ok(reply) => reply,
+                Err(_) => {
+                    h.set_compacting(conn_id, Some(tf_proto::CompactionRun { since, mode: None, auto: false, background: false, cancel: false }));
+                    let reply = call.await;
+                    h.set_compacting(conn_id, None);
+                    reply
+                }
+            };
+            let _ = tx.send(reply);
+        });
+        match tokio::time::timeout(BEGAN_AFTER, &mut answer).await {
+            Ok(Ok(reply)) => reply.map(|_| Compacting::Done),
+            Ok(Err(_)) => Err(BridgeError::Disconnected { op: "compact".to_owned() }),
+            Err(_) => Ok(Compacting::RunningUntil(answer)),
+        }
+    }
+
+    /// `op` on a bridge ≥ 2.12.0, which answers once omp is at it (`running`) or, when that comes at
+    /// once, how it ended.
+    async fn begin_compaction(&self, session_id: &str, op: &str, params: Value) -> Result<Compacting, BridgeError> {
+        #[derive(Deserialize)]
+        struct Began {
+            #[serde(default)]
+            running: bool,
+        }
+        let r: Began = self.typed(session_id, op, params, TUI).await?;
+        Ok(if r.running { Compacting::Running } else { Compacting::Done })
+    }
+
+    /// The compaction asked of `conn_id`'s bridge (one before 2.12.0) began, or is over.
+    fn set_compacting(&self, conn_id: u64, run: Option<tf_proto::CompactionRun>) {
+        let event = {
+            let mut reg = self.reg();
+            let Some(conn) = reg.conns.get_mut(&conn_id) else { return };
+            conn.compacting.clone_from(&run);
+            let Some(session) = conn.session.as_mut() else { return };
+            session.state.compaction = run;
+            BridgeEvent::State { session_id: session.session_id.clone(), state: session.state.clone() }
+        };
+        let _ = self.inner.shared.events.send(event);
+    }
+
+    /// omp's Esc while it compacts (2.12.0, `caps.compaction`): the session stays as it is.
+    pub async fn compact_cancel(&self, session_id: &str) -> Result<(), BridgeError> {
+        self.unit(session_id, "compactCancel", json!({}), QUICK).await
     }
 
     pub async fn rename(&self, session_id: &str, title: &str) -> Result<(), BridgeError> {
@@ -1158,9 +1270,10 @@ impl BridgeHandle {
             .await
     }
 
-    /// Queues `text` to run after the current turn (starts now when idle). Returns the queue.
-    pub async fn follow_up(&self, session_id: &str, text: &str) -> Result<QueueInfo, BridgeError> {
-        self.typed(session_id, "followUp", json!({ "text": text }), TUI)
+    /// Queues `text` to run after the current turn (starts now when idle), waiting `wait` for omp as
+    /// [`Self::prompt`] does. Returns the queue.
+    pub async fn follow_up(&self, session_id: &str, text: &str, wait: Duration) -> Result<QueueInfo, BridgeError> {
+        self.typed(session_id, "followUp", json!({ "text": text }), wait)
             .await
     }
 
@@ -1170,19 +1283,18 @@ impl BridgeHandle {
         entry_id: &str,
         summarize: bool,
     ) -> Result<(), BridgeError> {
-        let timeout = if summarize { LONG } else { TUI };
         self.unit(
             session_id,
             "navigateTree",
             json!({ "entryId": entry_id, "summarize": summarize }),
-            timeout,
+            LONG,
         )
         .await
     }
 
     /// Rewinds to before user message `entry_id` (new session file → `SessionSwitch` event).
     pub async fn branch(&self, session_id: &str, entry_id: &str) -> Result<(), BridgeError> {
-        self.unit(session_id, "branch", json!({ "entryId": entry_id }), TUI)
+        self.unit(session_id, "branch", json!({ "entryId": entry_id }), LONG)
             .await
     }
 
@@ -1197,13 +1309,13 @@ impl BridgeHandle {
             session_id,
             "fork",
             json!({ "entryId": entry_id, "placement": placement }),
-            TUI,
+            LONG,
         )
         .await
     }
 
     pub async fn new_session(&self, session_id: &str) -> Result<(), BridgeError> {
-        self.unit(session_id, "newSession", json!({}), TUI).await
+        self.unit(session_id, "newSession", json!({}), LONG).await
     }
 
     pub async fn resolve_plan_review(
@@ -1249,13 +1361,19 @@ impl BridgeHandle {
         session_id: &str,
         path: Option<&str>,
     ) -> Result<ExportResult, BridgeError> {
-        self.typed(session_id, "export", json!({ "path": path }), TUI)
+        self.typed(session_id, "export", json!({ "path": path }), LONG)
             .await
     }
 
-    pub async fn handoff(&self, session_id: &str, focus: Option<&str>) -> Result<(), BridgeError> {
-        self.unit(session_id, "handoff", json!({ "focus": focus }), LONG)
-            .await
+    /// `/handoff`: omp writes a handoff summary and goes on from it, a compaction like any other
+    /// ([`Self::compact`]). A bridge before 2.12.0 answers once the command ran, 15 s at the longest,
+    /// and says nothing of how it goes on.
+    pub async fn handoff(&self, session_id: &str, focus: Option<&str>) -> Result<Compacting, BridgeError> {
+        let params = json!({ "focus": focus });
+        if self.by_session(session_id).is_none_or(|s| s.caps.compaction) {
+            return self.begin_compaction(session_id, "handoff", params).await;
+        }
+        self.unit(session_id, "handoff", params, TUI).await.map(|()| Compacting::Unseen)
     }
 
     pub async fn get_tree(&self, session_id: &str) -> Result<TreeInfo, BridgeError> {
@@ -1560,6 +1678,7 @@ where
             session: None,
             hello: None,
             pending: HashMap::new(),
+            compacting: None,
             feed: None,
             stop: stop.clone(),
         },
@@ -1835,7 +1954,7 @@ fn on_hello(shared: &Shared, conn_id: u64, h: Hello) {
             "bridge protocol {} (hostd speaks 1–{BRIDGE_PROTOCOL}); continuing", h.v
         );
     }
-    let session = BridgeSession {
+    let mut session = BridgeSession {
         pid: h.pid,
         session_id: h.session_id,
         session_file: h.session_file,
@@ -1889,6 +2008,11 @@ fn on_hello(shared: &Shared, conn_id: u64, h: Hello) {
                 _ => None,
             }
         } else {
+            // A compaction this hostd asked for is the session's it was asked of.
+            conn.compacting = conn.compacting.take().filter(|_| conn.session.as_ref().is_some_and(|s| s.session_id == session.session_id));
+            if !session.caps.compaction {
+                session.state.compaction.clone_from(&conn.compacting);
+            }
             let previous = conn.session.replace(session.clone()).map(|s| s.session_id);
             if previous.as_ref().is_some_and(|p| p != &session.session_id) {
                 // A session switch ends the feed of the previous session; hostd subscribes anew.
@@ -1998,14 +2122,17 @@ fn on_event(shared: &Shared, conn_id: u64, msg: Value) {
     let data = msg.get("data").cloned().unwrap_or(Value::Null);
     // Events are attributed to the connection's current session, not the frame's claim.
     let mut reg = lock(&shared.reg);
-    let Some(session) = reg.conns.get_mut(&conn_id).and_then(|c| c.session.as_mut()) else {
+    let Some((session, compacting)) = reg.conns.get_mut(&conn_id).and_then(|c| Some((c.session.as_mut()?, &c.compacting))) else {
         debug!(conn_id, "bridge: event {name} before hello");
         return;
     };
     let session_id = session.session_id.clone();
     let event = match name.as_str() {
         "state" => match serde_json::from_value::<CtlState>(data) {
-            Ok(state) => {
+            Ok(mut state) => {
+                if !session.caps.compaction {
+                    state.compaction.clone_from(compacting);
+                }
                 session.state = state.clone();
                 Some(BridgeEvent::State { session_id, state })
             }
@@ -2880,7 +3007,7 @@ mod tests {
         let h2 = h.clone();
         let call = tokio::spawn(async move {
             let img = ImageContent::new("aGk=", "image/png");
-            h2.prompt("s1", "look", &[img], Delivery::FollowUp).await
+            h2.prompt("s1", "look", &[img], Delivery::FollowUp, TUI).await
         });
         let req = ext.recv_req().await;
         assert_eq!(req["op"], "prompt");

@@ -330,7 +330,7 @@ function renderBlock(b: Block, tail: ReactNode, fresh: FreshChunk[] = NO_FRESH, 
     }
     case "table":
       return (
-        <div className="my-3 overflow-x-auto rounded-md well max-md:my-2">
+        <div className="my-3 overflow-x-auto overscroll-x-contain rounded-md well max-md:my-2">
           <table className="w-full border-collapse text-sm">
             <thead>
               <tr>

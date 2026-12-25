@@ -1,169 +1,141 @@
-import { MessageSquareText } from "lucide-react";
-import { useEffect, useState } from "react";
-import { core, toApiError, useHostIds, useHosts } from "@/core";
+import { ChevronDown } from "lucide-react";
+import { useState } from "react";
+import { core } from "@/core";
 import type { PrFeedbackConfig, PrFeedbackConfigSetParams, PrFeedbackRepo, PrFeedbackRepoRef } from "@/core/gen";
-import { Select, Switch, toast } from "@/design";
-import { CommitInput, Row, Section } from "@/features/settings/parts";
+import { Button, cn, Select, Switch } from "@/design";
+import { useChange, useHostScope, useHostSetting } from "@/features/settings/host";
+import { CommitInput, HostSwitch, Row, Section, SettingRow } from "@/features/settings/parts";
 
 const ROUNDS = Array.from({ length: 10 }, (_, n) => ({ value: String(n + 1), label: n === 0 ? "1 round" : `${n + 1} rounds` }));
 
+type Repo = PrFeedbackRepo | PrFeedbackRepoRef;
+type RepoChange = NonNullable<PrFeedbackConfigSetParams["repo"]>;
+type Save = (patch: PrFeedbackConfigSetParams) => Promise<void>;
+
 /**
- * Settings → PR feedback, per host (`prFeedback.config`, `prFeedback.configSet`; hosts ≥ 0.10.0): the
- * host's switch (off by default), then each repository of its agents: watched or not, "Issue comments"
- * (the issues its agents were started from; on by default), and "Auto-send from collaborators and
- * review bots" with its rounds per pull request and its bots.
+ * Settings → Pull requests, on a host (`prFeedback.config`, `prFeedback.configSet`; hosts ≥ 0.10.0): the host's
+ * switch (off by default), then each repository of its agents: watched or not, and what is done with its feedback.
  */
-export function PrFeedbackSettings({ index }: { index: number }) {
-  const ids = useHostIds();
+export function PrFeedbackPage() {
+  const { id } = useHostScope();
+  const { value, error, put } = useHostSetting("prFeedback.config");
+  const { shown, change } = useChange(value?.enabled, "pull request feedback");
+  const save: Save = async (patch) => put(await core.host(id).call("prFeedback.configSet", patch));
   return (
-    <Section
-      index={index}
-      icon={<MessageSquareText />}
-      title="PR feedback"
-      description="Reviews and comments others leave on the pull requests agents opened, and new comments on the issues agents were started from, reach those agents: queued chips on a live agent, a Revive button in the Inbox for a done one."
-    >
-      {ids.length === 0 ? <p className="py-2 text-sm text-mute-2">No hosts yet.</p> : ids.map((id) => <HostRows key={id} hostId={id} />)}
+    <>
+      <Section settings={["prFeedback"]}>
+        <SettingRow
+          id="prFeedback"
+          about={error && `Couldn't read it: ${error}`}
+          help={
+            <>
+              <p>An agent at work gets it as chips above its message box, one that is done through a Revive button in the Inbox. New comments on the issue it was started from count too.</p>
+              <p>A comment made with this host's gh or glab account shows as @you (you or one of your agents wrote it) and waits for your Send. An agent's own comments don't come back to it.</p>
+            </>
+          }
+        >
+          <HostSwitch on={shown} failed={!!error} onChange={(enabled) => change(enabled, () => save({ enabled }))} label="Pull request feedback" />
+        </SettingRow>
+      </Section>
+      {value?.enabled && <Repositories config={value} save={save} />}
+    </>
+  );
+}
+
+const keyOf = (r: PrFeedbackRepoRef) => `${r.forge ?? "github"}:${r.repo}`;
+
+function Repositories({ config, save }: { config: PrFeedbackConfig; save: Save }) {
+  const repos: Repo[] = [...config.repos, ...config.suggested];
+  return (
+    <Section title="Repositories to watch">
+      {repos.length === 0 && <p className="py-3 text-xs text-mute-2">No agent on this host works in a GitHub or GitLab repository yet.</p>}
+      {repos.map((r) => (
+        <RepoRow key={keyOf(r)} repo={r} save={save} />
+      ))}
     </Section>
   );
 }
 
-function HostRows({ hostId }: { hostId: string }) {
-  const name = useHosts((h) => h.profiles.find((p) => p.id === hostId)?.name ?? hostId);
-  const online = useHosts((h) => h.status[hostId]?.phase === "online");
-  const [config, setConfig] = useState<PrFeedbackConfig | null>(null);
-  const [old, setOld] = useState(false);
-  const [error, setError] = useState<string | null>(null);
-  const [saving, setSaving] = useState(false);
-
-  useEffect(() => {
-    if (!online) return;
-    let live = true;
-    core
-      .host(hostId)
-      .call("prFeedback.config", {})
-      .then(
-        (c) => {
-          if (!live) return;
-          setConfig(c);
-          setOld(false);
-          setError(null);
-        },
-        (e: unknown) => {
-          if (!live) return;
-          const err = toApiError(e);
-          if (err.code === "unknown_method") setOld(true);
-          else setError(err.message);
-        },
-      );
-    return () => {
-      live = false;
-    };
-  }, [hostId, online]);
-
-  const save = async (patch: PrFeedbackConfigSetParams, what: string) => {
-    setSaving(true);
-    try {
-      setConfig(await core.host(hostId).call("prFeedback.configSet", patch));
-    } catch (e) {
-      const err = toApiError(e);
-      toast({ title: `Couldn't change ${what}`, description: err.hint ? `${err.message} — ${err.hint}` : err.message, status: "error" });
-    } finally {
-      setSaving(false);
-    }
-  };
-
-  const disabled = !online || old || config === null || saving;
-  const description = !online
-    ? "Connect the host to change it."
-    : old
-      ? "Needs TeleFlock 0.10.0 or newer on this host."
-      : (error ??
-        (config === null
-          ? "Checking…"
-          : config.enabled
-            ? "On: switch on the repositories to watch. An issue comment made with this host's gh or glab account shows as @you (you or one of your agents posted it) and waits for your Send, as another agent's post does; an agent's own posts don't come back to it."
-            : "Off: nothing is watched."));
-  const repos: (PrFeedbackRepo | PrFeedbackRepoRef)[] = config?.enabled ? [...config.repos, ...config.suggested] : [];
+/** One repository: watched or not, and while it is, what its feedback does (behind its options, said in one line). */
+function RepoRow({ repo, save }: { repo: Repo; save: Save }) {
+  const set = "on" in repo ? repo : undefined;
+  const ref = { repo: repo.repo, forge: repo.forge };
+  const { shown: on, change } = useChange(set?.on === true, repo.repo);
+  const [open, setOpen] = useState(false);
+  const send = (patch: Partial<RepoChange>) => save({ repo: { ...ref, ...patch } });
+  const handling = set?.autoSend ? `Sent by itself, up to ${set.maxRounds} ${set.maxRounds === 1 ? "round" : "rounds"}` : "Waits for your Send";
   return (
-    <>
-      <Row label={name} description={description}>
-        <Switch checked={config?.enabled === true} disabled={disabled} onCheckedChange={(on) => void save({ enabled: on }, "PR feedback")} label={`PR feedback on ${name}`} />
-      </Row>
-      {repos.map((r) => (
-        <RepoRows key={`${r.forge ?? "github"}:${r.repo}`} repo={r} disabled={disabled} save={save} />
-      ))}
-      {config?.enabled && repos.length === 0 && <p className="py-2 text-xs text-mute-2">No agent on this host works in a GitHub or GitLab repository yet.</p>}
-    </>
+    <Row
+      label={<span className="[overflow-wrap:anywhere]">{repo.repo}</span>}
+      about={set?.on && `${handling}${set.issues ? " · issue comments too" : ""}`}
+      below={set?.on && open && <RepoOptions repo={set} send={send} />}
+    >
+      {set?.on && (
+        <Button
+          size="sm"
+          variant="ghost"
+          aria-label={`Options for ${repo.repo}`}
+          aria-expanded={open}
+          trailing={<ChevronDown className={cn("transition-transform", open && "rotate-180")} />}
+          onClick={() => setOpen(!open)}
+        >
+          <span className="max-md:hidden">Options</span>
+        </Button>
+      )}
+      <Switch checked={on === true} onCheckedChange={(next) => change(next, () => send({ on: next }))} label={`Watch ${repo.repo}`} />
+    </Row>
   );
 }
 
-function RepoRows({ repo, disabled, save }: { repo: PrFeedbackRepo | PrFeedbackRepoRef; disabled: boolean; save(patch: PrFeedbackConfigSetParams, what: string): Promise<void> }) {
-  const set = "on" in repo ? repo : undefined;
-  const ref = { repo: repo.repo, forge: repo.forge };
-  const where = repo.forge === "gitlab" ? "merge requests" : "pull requests";
+function RepoOptions({ repo, send }: { repo: PrFeedbackRepo; send(patch: Partial<RepoChange>): Promise<void> }) {
+  const gitlab = repo.forge === "gitlab";
+  const requests = gitlab ? "merge request" : "pull request";
+  const issues = useChange(repo.issues, "issue comments");
+  const auto = useChange(repo.autoSend, "auto-send");
+  const rounds = useChange(repo.maxRounds, "the rounds");
+  const bots = useChange(repo.bots.join(", "), "the bots");
   return (
-    <>
-      <Row label={repo.repo} description={set?.on ? `Its agents' ${where} are watched.` : `Not watched.${repo.forge === "gitlab" ? " GitLab: merge request notes." : ""}`}>
-        <Switch checked={set?.on === true} disabled={disabled} onCheckedChange={(on) => void save({ repo: { ...ref, on } }, repo.repo)} label={`Watch ${repo.repo}`} />
+    <div className="flex flex-col divide-y divide-line rounded-lg bg-ink/[0.025] px-4 shadow-hairline max-md:px-3">
+      <Row label="Issue comments" about="New comments on the issue an agent was started from, until a day after it is done.">
+        <Switch checked={issues.shown === true} onCheckedChange={(on) => issues.change(on, () => send({ issues: on }))} label={`Issue comments in ${repo.repo}`} />
       </Row>
-      {set?.on && (
-        <Row
-          label="Issue comments"
-          description={
-            set.issues
-              ? "New comments on the issue an agent was started from, and edits of the ones it has, reach it too; for a day after it is done."
-              : "Off: only its pull requests are watched."
-          }
-        >
-          <Switch checked={set.issues} disabled={disabled} onCheckedChange={(on) => void save({ repo: { ...ref, issues: on } }, "issue comments")} label={`Issue comments in ${repo.repo}`} />
-        </Row>
-      )}
-      {set?.on && (
-        <Row
-          label="Auto-send from collaborators and review bots"
-          description={
-            set.autoSend
-              ? `Feedback from people with write access and the bots below goes to the agent by itself, ${set.maxRounds} round${set.maxRounds === 1 ? "" : "s"} per ${where.slice(0, -1)}${set.issues ? " or issue" : ""}; then the agent's card asks you. ${set.issues ? `Issue comments made with this host's ${repo.forge === "gitlab" ? "glab" : "gh"} account (yours or an agent's) and anyone else's feedback need your tap.` : "Anyone else's needs your tap."}`
-              : "Off: every comment waits for your Send."
-          }
-        >
-          <Switch checked={set.autoSend} disabled={disabled} onCheckedChange={(on) => void save({ repo: { ...ref, autoSend: on } }, "auto-send")} label={`Auto-send in ${repo.repo}`} />
-        </Row>
-      )}
-      {set?.on && set.autoSend && (
+      <Row
+        label="Send by itself"
+        about="From people with write access and the review bots below."
+        help={
+          <>
+            <p>After that many rounds for one {requests}, the agent's card asks you instead.</p>
+            <p>Anyone else's feedback, and issue comments made with this host's {gitlab ? "glab" : "gh"} account, always wait for your tap.</p>
+          </>
+        }
+      >
+        <Switch checked={auto.shown === true} onCheckedChange={(on) => auto.change(on, () => send({ autoSend: on }))} label={`Auto-send in ${repo.repo}`} />
+      </Row>
+      {auto.shown && (
         <>
-          <Row label={set.issues ? "Rounds per pull request or issue" : "Rounds per pull request"} description="How often auto-send hands one pull request's (or issue's) feedback over before it waits for you.">
+          <Row label="At most" about={`For one ${requests} or issue, before it waits for you.`} wide>
             <Select
-              value={String(set.maxRounds)}
-              disabled={disabled}
+              className="w-36"
+              value={String(rounds.shown)}
               options={ROUNDS}
-              onValueChange={(v) => void save({ repo: { ...ref, maxRounds: Number(v) } }, "the rounds")}
+              onValueChange={(v) => rounds.change(Number(v), () => send({ maxRounds: Number(v) }))}
               aria-label={`Auto-send rounds in ${repo.repo}`}
             />
           </Row>
-          <Row label="Review bots" description="Bots auto-send takes, by their login (coderabbitai[bot]); other bots need your tap." wide>
+          <Row label="Review bots" about="By their login, separated by commas." wide>
             <CommitInput
-              value={set.bots.join(", ")}
+              value={bots.shown ?? ""}
               aria-label={`Review bots of ${repo.repo}`}
-              className="min-w-72"
-              onCommit={(v) =>
-                void save(
-                  {
-                    repo: {
-                      ...ref,
-                      bots: v
-                        .split(/[,\s]+/)
-                        .map((b) => b.trim())
-                        .filter(Boolean),
-                    },
-                  },
-                  "the bots",
-                )
-              }
+              placeholder="coderabbitai[bot]"
+              className="min-w-64 max-md:min-w-0"
+              onCommit={(v) => {
+                const list = v.split(/[,\s]+/).filter(Boolean);
+                bots.change(list.join(", "), () => send({ bots: list }));
+              }}
             />
           </Row>
         </>
       )}
-    </>
+    </div>
   );
 }

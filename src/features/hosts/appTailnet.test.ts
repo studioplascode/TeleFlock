@@ -21,10 +21,10 @@ describe("hostConnLine", () => {
 });
 
 describe("tailnetFix", () => {
-  test("sign-in, expiry and approval are fixed in Settings → Tailscale; the core's own hint wins", () => {
-    expect(tailnetFix(err("transport.tailnetNotReady", { hint: "Sign in again under Settings → Tailscale." }))).toEqual({ hint: "Sign in again under Settings → Tailscale.", action: "tailscale" });
+  test("sign-in, expiry and approval are fixed in Settings → Connections; the core's own hint wins", () => {
+    expect(tailnetFix(err("transport.tailnetNotReady", { hint: "Sign in again under Settings → Connections." }))).toEqual({ hint: "Sign in again under Settings → Connections.", action: "tailscale" });
     expect(tailnetFix(err("transport.tailnetUnavailable"))?.action).toBe("tailscale");
-    expect(tailnetFix(err("transport.tailnetUnavailable"))?.hint).toContain("Settings → Tailscale");
+    expect(tailnetFix(err("transport.tailnetUnavailable"))?.hint).toContain("Settings → Connections");
   });
 
   test("still connecting and unreachable retry on their own; an unknown host is fixed in its settings", () => {

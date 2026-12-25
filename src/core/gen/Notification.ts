@@ -2,4 +2,11 @@
 import type { NotifyAction } from "./NotifyAction";
 import type { NotifyKind } from "./NotifyKind";
 
-export type Notification = { id: string, at: number, kind: NotifyKind, agentId: string, title: string, body: string, requestId?: string, actions: Array<NotifyAction>, };
+export type Notification = { id: string, at: number, kind: NotifyKind, agentId: string, title: string, body: string, requestId?: string, actions: Array<NotifyAction>, 
+/**
+ * Whether the user has to act on it: an agent waits for them (a question, an approval, a
+ * plan, pull requests to review) or stopped and won't go on by itself. Phones alert for
+ * nothing else unless told to (hosts and apps ≥ 0.10.2). Absent: by its kind
+ * (`Notification::waits_for_user`).
+ */
+waits?: boolean, };

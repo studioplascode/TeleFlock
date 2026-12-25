@@ -10,6 +10,7 @@ use std::time::Duration;
 use tf_proto::{DeviceKind, Millis, Presence, PresenceState, Settings, UiPresence};
 
 use crate::platform::{Platform, SystemPresence};
+use crate::settings::alert_kinds;
 
 /// Minutes without input before a device counts as idle, unless the settings say otherwise.
 pub const IDLE_AFTER_MIN: u16 = 3;
@@ -54,13 +55,13 @@ pub fn compute(ui: &UiPresence, sys: SystemPresence, settings: &Settings, platfo
     } else {
         PresenceState::Idle
     };
-    Presence { state, device: device_kind(settings, platform), input_at: input_at.or(ui.input_at), os_notifications }
+    Presence { state, device: device_kind(settings, platform), input_at: input_at.or(ui.input_at), os_notifications, alerts: Some(alert_kinds(settings, platform)) }
 }
 
 /// Whether `next` says something hosts route by that `prev` did not (the input time alone, which
 /// moves with every key press while active, does not).
 pub fn changed(prev: Option<&Presence>, next: &Presence) -> bool {
-    prev.is_none_or(|p| p.state != next.state || p.device != next.device || p.os_notifications != next.os_notifications)
+    prev.is_none_or(|p| p.state != next.state || p.device != next.device || p.os_notifications != next.os_notifications || p.alerts != next.alerts)
 }
 
 /// Reads the system's presence off the async runtime; unknown when the platform doesn't answer

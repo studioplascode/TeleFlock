@@ -7,7 +7,7 @@ import { openRecordingsList, openReview, startRecordings, useRecordings } from "
 
 /*
  * The review sheet and the Recordings dialog, rendered by whichever surface that offers them is on
- * screen (the browser toolbar, Settings → Recordings): the first one mounted shows them, so two
+ * screen (the browser toolbar, Settings → Browser): the first one mounted shows them, so two
  * surfaces never open them twice.
  */
 

@@ -134,7 +134,7 @@ export function TabGroup({ title, labels, finds, writing, panel }: { title: Reac
     <div className={OUTSIDE}>
       <Caption title={title} />
       <Tabs value={active} onValueChange={setValue} defaultValue="0">
-        <TabsList className="no-scrollbar scroll-fade-x gap-4 overflow-x-auto pb-px max-md:gap-3.5">
+        <TabsList className="no-scrollbar scroll-fade-x gap-4 overflow-x-auto overscroll-x-contain pb-px max-md:gap-3.5">
           {labels.map((label, i) => (
             <TabsTrigger
               key={i}

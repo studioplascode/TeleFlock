@@ -99,8 +99,8 @@ pub fn prune(dir: &Path) {
 mod tests {
     use super::*;
 
-    fn note(author: Option<&str>, steering: bool, thought_ms: Option<u64>) -> RowNote {
-        RowNote { author: author.map(str::to_owned), steering, thought_ms }
+    fn note(author: Option<&str>, steering: bool, thinking_ms: Option<u64>) -> RowNote {
+        RowNote { author: author.map(str::to_owned), steering, thinking_ms }
     }
 
     #[test]
@@ -121,7 +121,7 @@ mod tests {
         assert_eq!(got["a2.0"], note(None, false, Some(600)));
         // Compact lines: unset fields are left out.
         let raw = std::fs::read_to_string(notes.join(format!("{sid}.jsonl"))).unwrap();
-        assert!(raw.starts_with("{\"id\":\"u1\",\"steering\":true}\n{\"id\":\"a2.0\",\"thoughtMs\":600}\n"), "{raw}");
+        assert!(raw.starts_with("{\"id\":\"u1\",\"steering\":true}\n{\"id\":\"a2.0\",\"thinkingMs\":600}\n"), "{raw}");
         // Other sessions are separate.
         assert!(load(&notes, "other").is_empty());
     }

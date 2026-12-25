@@ -669,6 +669,7 @@ fn post_fallback(state: &StateHandle, agent: &Agent, e: &TurnError, refusal: &Re
         body: clip(&format!("{}. {detail}", what_happened(names, refusal, e)), 240),
         request_id: None,
         actions: vec![],
+        waits: None,
     });
 }
 

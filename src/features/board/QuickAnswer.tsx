@@ -1,15 +1,16 @@
 import { ArrowLeft, MessageCircle, Mic, MicOff, PenLine, Send } from "lucide-react";
 import { motion, useIsPresent } from "motion/react";
 import { type FormEvent, type KeyboardEvent as ReactKeyboardEvent, useEffect, useRef, useState } from "react";
+import { create } from "zustand";
 import { answerDraftKey, openSession, parseAgentKey, useAgent, useCore, useDraft } from "@/core";
 import type { Answer, NeedsOption } from "@/core/gen";
-import { AnimatePresence, Kbd, Spinner, cn, popIn, spring } from "@/design";
+import { AnimatePresence, Kbd, cn, popIn, spring } from "@/design";
 import { useRamblerDictation } from "@/features/dictation/useRamblerDictation";
 import { lessonFor } from "@/features/dictation/dictionaryLedger";
-import { DismissButton, FormActions, type OptionSkin, OptionTile, SkipButton, isTyping } from "@/features/inbox/AnswerParts";
-import { formControls, needsOptions, optionAnswer, otherAnswer, skipOffered, stepLabel } from "@/features/inbox/answers";
+import { FormActions, type OptionSkin, OptionTile, SendingSpinner, SkipButton, isTyping } from "@/features/inbox/AnswerParts";
+import { askGoesOn, formControls, needsOptions, optionAnswer, otherAnswer, skipOffered, stepLabel } from "@/features/inbox/answers";
+import { byOption, give, useGiven } from "@/features/inbox/given";
 import { useHostsBrowser } from "@/features/browser/RequestCard";
-import { isReplyAsk } from "@/features/replies/replies";
 import { SecretQuickAnswer } from "@/features/session/secrets/SecretAnswer";
 import { answerAgent, openAgent, openAnswerHud, openTerminal } from "./agentActions";
 
@@ -34,6 +35,9 @@ const CHIP: Record<QuickAnswerAppearance, { base: string; action: string; neutra
   },
 };
 
+/** What is ticked on a multi-select, by agent: its question leaves the HUD as it is answered, and is back with its ticks when the answer didn't get through. */
+const useTicks = create<Readonly<Record<string, { requestId: string; ids: string[] }>>>()(() => ({}));
+
 export interface QuickAnswerProps {
   agentKey: string;
   appearance?: QuickAnswerAppearance;
@@ -45,13 +49,12 @@ export interface QuickAnswerProps {
   numbered?: boolean;
   /** 1–9 answer from anywhere (the HUD: one question on screen). */
   hotkeys?: boolean;
+  /** Keys answer nothing yet: the question took another one's place a moment ago (the HUD). */
+  paused?: boolean;
   mobile?: boolean;
   /** Offer "Chat about this" when the ask allows it (off on dense surfaces; the session has it). */
   chat?: boolean;
-  /**
-   * The agent's suggested replies (`Agent.replies`, §6.31) instead of its pending request: a Review
-   * card's chips while the host is not sure the message waits (a sure one is `needs` already).
-   */
+  /** The replies its last message offers (`Agent.replies`, §6.31), a Review card's chips, instead of its pending request. */
   replies?: boolean;
   onAnswered?: () => void;
   className?: string;
@@ -78,6 +81,7 @@ function QuickAnswerControls({
   full = false,
   numbered = false,
   hotkeys = false,
+  paused = false,
   mobile = false,
   chat = true,
   replies = false,
@@ -87,9 +91,6 @@ function QuickAnswerControls({
   const agent = useAgent(agentKey);
   const needs = replies ? agent?.replies?.ask : agent?.needs;
   const requestId = needs?.requestId ?? "";
-  // A suggested reply waiting in Needs you (§6.31): Dismiss, in Skip's place, sends the card back to
-  // Review and nothing reaches the agent. A Review card's chips (`replies`) are there already.
-  const dismissible = !replies && isReplyAsk(needs);
   const live = !!needs?.answerable && requestId !== "";
   const step = needs?.step;
   const canBack = !!step?.canBack;
@@ -98,15 +99,19 @@ function QuickAnswerControls({
   // The answer this question already has (Back brought it up again): its options show picked, else
   // its typed text fills Other.
   const earlier = step?.choices?.filter((id) => needs?.options.some((o) => o.id === id)) ?? [];
-  const [sent, setSent] = useState<{ requestId: string; label: string; back?: boolean; dismissed?: boolean } | null>(null);
-  const [pending, setPending] = useState<string | null>(null);
+  const given = useGiven(agentKey, requestId || undefined);
+  const busy = given !== undefined && !given.taken;
+  const answered = given?.taken === true;
+  // the control whose answer is on its way
+  const pending = busy ? given.by : undefined;
   // Per request (cards outlive their questions); null = untouched: the "Other…" field shows on its own when a typed answer is waiting
   const [otherState, setOtherState] = useState<{ requestId: string; open: boolean } | null>(null);
   const otherOpen = otherState?.requestId === requestId ? otherState.open : null;
   const otherKey = answerDraftKey(agentKey, requestId, "other");
   const [otherText, setOtherText, clearOther] = useDraft(otherKey, earlier.length === 0 ? (step?.text ?? "") : "");
-  const [pickState, setPickState] = useState<{ requestId: string; ids: string[] } | null>(null);
-  const picked = pickState?.requestId === requestId ? pickState.ids : needs?.multi ? earlier : [];
+  const ticks = useTicks((s) => s[agentKey]);
+  const setPicked = (ids: string[]) => useTicks.setState({ [agentKey]: { requestId, ids } });
+  const picked = ticks?.requestId === requestId ? ticks.ids : needs?.multi ? earlier : [];
   const otherRef = useRef<HTMLInputElement>(null);
   // Dictation into "Other…", tidied by Rambler when it is on (Settings → Dictation).
   const ramble = useRamblerDictation({
@@ -137,26 +142,20 @@ function QuickAnswerControls({
   // An agent's request for the user's browser: Deny only where this device can't allow it.
   const hostsBrowser = useHostsBrowser();
   const options: readonly NeedsOption[] = needs ? needsOptions(needs, hostsBrowser) : [];
-  const busy = pending !== null;
-  const answered = sent !== null && sent.requestId === requestId;
 
-  /** Answers the request; true once it was delivered. */
-  const send = async (label: string, answer: Partial<Answer>): Promise<boolean> => {
-    if (!live || busy) return false;
-    setPending(label);
-    try {
-      await answerAgent(agentKey, requestId, { choices: [], cancel: false, chat: false, ...answer });
-      setSent({ requestId, label, back: answer.back, dismissed: dismissible && answer.cancel === true });
-      clearOther();
-      clearText();
-      if (!answer.back) onAnswered?.();
-      return true;
-    } catch {
-      // answerAgent already toasted the error; keep the controls so the user can retry.
-      return false;
-    } finally {
-      setPending(null);
-    }
+  /** Answers the request with the control `by`; true once it was delivered. */
+  const send = async (by: string, label: string, answer: Partial<Answer>): Promise<boolean> => {
+    if (!live || given) return false;
+    const sent = answerAgent(agentKey, requestId, { choices: [], cancel: false, chat: false, ...answer }).then(
+      () => true,
+      // answerAgent told why; the controls are open again
+      () => false,
+    );
+    if (!(await give(agentKey, { requestId, by, label, goesOn: askGoesOn(step, answer) }, sent))) return false;
+    clearOther();
+    clearText();
+    if (!answer.back) onAnswered?.();
+    return true;
   };
   // On a multi-select, a typed answer replaces the ticks (the host takes text only without choices).
   const showOther = !!needs?.allowOther && (otherOpen ?? otherText !== "");
@@ -174,23 +173,23 @@ function QuickAnswerControls({
   // A single-select's earlier answer shows picked (a tap on any option answers, that one included).
   const chosen = !needs?.multi && !showOther ? earlier[0] : undefined;
   const onOption = (o: NeedsOption) => {
-    if (!needs?.multi) void send(o.label, optionAnswer(o.id));
-    else if (!showOther) setPickState({ requestId, ids: picked.includes(o.id) ? picked.filter((x) => x !== o.id) : [...picked, o.id] });
+    if (!needs?.multi) void send(byOption(o.id), o.label, optionAnswer(o.id));
+    else if (!showOther) setPicked(picked.includes(o.id) ? picked.filter((x) => x !== o.id) : [...picked, o.id]);
   };
   const openOther = () => {
     setOtherState({ requestId, open: true });
-    setPickState({ requestId, ids: [] });
+    setPicked([]);
     window.setTimeout(() => otherRef.current?.focus(), 0);
   };
   /** 1…N picks an option, N+1 opens Other, ← goes back (Back ends this request; the previous question arrives as a new one). */
   const pickByKey = (key: string): boolean => {
-    if (!live || busy || answered) return false;
+    if (!live || given || paused) return false;
     if ((key === "s" || key === "S") && controls?.skip) {
-      void send("Skipped", { skip: true });
+      void send("skipQuestion", "Skipped", { skip: true });
       return true;
     }
     if (key === "ArrowLeft" && canBack) {
-      void send("Back", { back: true });
+      void send("back", "Back", { back: true });
       return true;
     }
     if (!/^[1-9]$/.test(key)) return false;
@@ -206,7 +205,7 @@ function QuickAnswerControls({
     if (!hotkeys || !present) return;
     // Capture phase: the HUD's question wins over a session ask card underneath.
     const onKey = (e: KeyboardEvent) => {
-      if (e.defaultPrevented || e.ctrlKey || e.metaKey || e.altKey || isTyping(e.target)) return;
+      if (e.defaultPrevented || e.repeat || e.ctrlKey || e.metaKey || e.altKey || isTyping(e.target)) return;
       if (pickByKey(e.key)) {
         e.preventDefault();
         e.stopPropagation();
@@ -236,10 +235,10 @@ function QuickAnswerControls({
   }
 
   if (answered) {
-    if (sent.back) {
+    if (given.by === "back") {
       return (
         <div className={cn("flex items-center gap-2 text-xs font-bold", appearance === "hero" ? "text-white" : "text-mute", className)}>
-          <Spinner size={12} label="Going back" />
+          <SendingSpinner size={12} label="Going back" />
           Back to the previous question…
         </div>
       );
@@ -256,26 +255,28 @@ function QuickAnswerControls({
             <path d="M2.5 6.2 5 8.5l4.5-5" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round" />
           </svg>
         </motion.span>
-        <span className="truncate">{sent.dismissed ? "Back in Review" : `Sent · ${sent.label}`}</span>
+        <span className="truncate">Sent · {given.label}</span>
       </motion.div>
     );
   }
 
   const onRootKey = (e: ReactKeyboardEvent) => {
     e.stopPropagation();
-    if (numbered && !hotkeys && !e.ctrlKey && !e.metaKey && !e.altKey && !isTyping(e.target) && pickByKey(e.key)) e.preventDefault();
+    if (numbered && !hotkeys && !e.repeat && !e.ctrlKey && !e.metaKey && !e.altKey && !isTyping(e.target) && pickByKey(e.key)) e.preventDefault();
   };
   const skin: OptionSkin = appearance === "card" ? (full ? "panel" : "card") : appearance;
   const describe = full ? "full" : "clamp";
   const shown = max !== undefined && options.length > max ? options.slice(0, max) : options;
   const more = options.length - shown.length;
   const offerChat = chat && needs.allowChat;
+  // A phone's Review row: its replies are as tall as its buttons.
+  const tall = replies && mobile && "min-h-9 items-center";
   // Roomy and phone layouts give Other / Chat their own row (half width each); cards keep chips.
   const rowed = full || appearance === "big";
   // Skip cancels, which omp reads as Deny / No: approvals and confirms have those as options, and omp refuses to dismiss a plan review remotely.
-  const skip = !dismissible && full && skipOffered(needs.kind) && (needs.options.length > 0 || editor) && !controls?.form;
+  const skip = full && skipOffered(needs.kind) && (needs.options.length > 0 || editor) && !controls?.form;
   // A form's own row: roomy and phone surfaces (the board's cards keep their chips).
-  const formRow = rowed && (controls?.form || controls?.decline) ? <FormActions step={step} disabled={busy} className="justify-end" onAnswer={(a, label) => void send(label, a)} /> : null;
+  const formRow = rowed && (controls?.form || controls?.decline) ? <FormActions step={step} disabled={busy} pending={pending} className="justify-end" onAnswer={(by, label, a) => void send(by, label, a)} /> : null;
 
   const submitOther = (e: FormEvent) => {
     e.preventDefault();
@@ -283,7 +284,7 @@ function QuickAnswerControls({
     if (!answer.text) return;
     // What the person corrected in dictated words joins their words (Your words) once the answer is delivered.
     const lesson = lessonFor(otherKey, otherText);
-    void send(answer.text, answer).then((ok) => {
+    void send("other", answer.text, answer).then((ok) => {
       if (ok) lesson();
     });
   };
@@ -297,10 +298,11 @@ function QuickAnswerControls({
       describe={describe}
       disabled={busy}
       onClick={openOther}
+      className={cn(tall)}
     />
   );
   const chatTile = offerChat && (
-    <OptionTile skin={skin} option={{ label: "Chat about this" }} icon={<MessageCircle />} disabled={busy} pending={pending === "Chat about this"} onClick={() => void send("Chat about this", { chat: true })} />
+    <OptionTile skin={skin} option={{ label: "Chat about this" }} icon={<MessageCircle />} disabled={busy} pending={pending === "chat"} onClick={() => void send("chat", "Chat about this", { chat: true })} />
   );
 
   return (
@@ -312,11 +314,11 @@ function QuickAnswerControls({
             <button
               type="button"
               disabled={busy}
-              onClick={() => void send("Back", { back: true })}
+              onClick={() => void send("back", "Back", { back: true })}
               title={hotkeys || numbered ? "Previous question (←)" : "Previous question"}
-              className={cn(chip.base, chip.neutral, "pressable focus-ring inline-flex items-center gap-1.5 disabled:opacity-50", appearance === "big" && "min-h-9 py-1.5")}
+              className={cn(chip.base, chip.neutral, "pressable focus-ring inline-flex items-center gap-1.5", pending !== "back" && "disabled:opacity-50", appearance === "big" && "min-h-9 py-1.5")}
             >
-              {pending === "Back" ? <Spinner size={12} label="Going back" /> : <ArrowLeft className="size-3.5" aria-hidden />}
+              {pending === "back" ? <SendingSpinner label="Going back" /> : <ArrowLeft className="size-3.5" aria-hidden />}
               Back
             </button>
           )}
@@ -330,7 +332,7 @@ function QuickAnswerControls({
             onKeyDown={(e) => {
               if (e.key === "Enter" && (e.ctrlKey || e.metaKey)) {
                 e.preventDefault();
-                void send("Submitted", { text });
+                void send("submit", "Submitted", { text });
               }
             }}
             rows={mobile ? 4 : 5}
@@ -339,8 +341,13 @@ function QuickAnswerControls({
             className={cn("well w-full resize-y rounded-md px-3 py-2.5 font-mono text-xs leading-relaxed text-ink outline-none placeholder:text-mute-2 focus-ring", mobile && "text-sm")}
           />
           <div className="flex flex-wrap items-center gap-2">
-            <button type="button" disabled={busy} onClick={() => void send("Submitted", { text })} className={cn(chip.base, chip.action, "pressable focus-ring flex items-center gap-1.5 disabled:opacity-60")}>
-              {busy ? <Spinner size={12} label="Sending" /> : <Send className="size-3.5" aria-hidden />}
+            <button
+              type="button"
+              disabled={busy}
+              onClick={() => void send("submit", "Submitted", { text })}
+              className={cn(chip.base, chip.action, "pressable focus-ring flex items-center gap-1.5", pending !== "submit" && "disabled:opacity-60")}
+            >
+              {pending === "submit" ? <SendingSpinner /> : <Send className="size-3.5" aria-hidden />}
               Submit
             </button>
             {!mobile && (
@@ -348,7 +355,7 @@ function QuickAnswerControls({
                 <Kbd>Ctrl</Kbd> <Kbd>Enter</Kbd>
               </span>
             )}
-            {skip && <SkipButton className="ml-auto" disabled={busy} onClick={() => void send("Skipped", { cancel: true })} />}
+            {skip && <SkipButton className="ml-auto" disabled={busy} pending={pending === "skip"} onClick={() => void send("skip", "Skipped", { cancel: true })} />}
             {formRow}
           </div>
         </div>
@@ -381,20 +388,20 @@ function QuickAnswerControls({
                 option={o}
                 number={numbered && i < 9 ? i + 1 : undefined}
                 multi={needs.multi}
-                on={needs.multi ? picked.includes(o.id) : o.id === chosen}
-                pending={pending === o.label}
+                on={needs.multi ? picked.includes(o.id) : given ? given.by === byOption(o.id) : o.id === chosen}
+                pending={pending === byOption(o.id)}
                 describe={describe}
                 disabled={busy || (needs.multi && showOther)}
                 onClick={() => onOption(o)}
-                className={appearance === "card" && !full ? "max-w-full" : undefined}
+                className={cn(appearance === "card" && !full && "max-w-full", tall)}
               />
             ))}
             {more > 0 && (
               <button
                 type="button"
-                onClick={() => openAnswerHud(agentKey)}
-                title="See every option in Answer next"
-                className={cn(chip.base, chip.neutral, "pressable focus-ring")}
+                onClick={() => (replies ? openAgent(agentKey) : openAnswerHud(agentKey))}
+                title={replies ? "See every reply in its session" : "See every option in Answer next"}
+                className={cn(chip.base, chip.neutral, "pressable focus-ring", tall)}
               >
                 +{more} more
               </button>
@@ -408,9 +415,10 @@ function QuickAnswerControls({
               <button
                 type="button"
                 disabled={busy || picked.length === 0 || showOther}
-                onClick={() => void send(`${picked.length} selected`, { choices: picked })}
-                className={cn(chip.base, chip.action, "pressable focus-ring disabled:opacity-50")}
+                onClick={() => void send("submit", `${picked.length} selected`, { choices: picked })}
+                className={cn(chip.base, chip.action, "pressable focus-ring inline-flex items-center gap-1.5", pending !== "submit" && "disabled:opacity-50")}
               >
+                {pending === "submit" && <SendingSpinner />}
                 Submit {picked.length > 0 && `(${picked.length})`}
               </button>
             </div>
@@ -454,19 +462,15 @@ function QuickAnswerControls({
                     {dictation.listening ? <MicOff className="size-3.5" /> : <Mic className="size-3.5" />}
                   </button>
                 )}
-                <button type="submit" disabled={busy || !otherText.trim()} className={cn(chip.base, chip.action, "pressable focus-ring disabled:opacity-50")}>
-                  {busy ? <Spinner size={12} /> : "Send"}
+                <button type="submit" disabled={busy || !otherText.trim()} className={cn(chip.base, chip.action, "pressable focus-ring", pending !== "other" && "disabled:opacity-50")}>
+                  {pending === "other" ? <SendingSpinner /> : "Send"}
                 </button>
               </motion.form>
             )}
           </AnimatePresence>
-          {(skip || dismissible) && (
+          {skip && (
             <div className="flex justify-end">
-              {dismissible ? (
-                <DismissButton sunset={appearance === "hero"} disabled={busy} onClick={() => void send("Dismissed", { cancel: true })} />
-              ) : (
-                <SkipButton disabled={busy} onClick={() => void send("Skipped", { cancel: true })} />
-              )}
+              <SkipButton disabled={busy} pending={pending === "skip"} onClick={() => void send("skip", "Skipped", { cancel: true })} />
             </div>
           )}
           {formRow}

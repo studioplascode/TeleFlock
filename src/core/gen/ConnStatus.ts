@@ -25,4 +25,10 @@ appTailnet?: boolean,
  * Android: parked while TeleFlock is in the background (phase `offline`); it connects
  * again by itself when the app is back. Absent otherwise.
  */
-paused?: boolean, };
+paused?: boolean, 
+/**
+ * The host stopped answering while the connection stands (phase `online`; apps ≥ 0.10.2):
+ * nothing has come from it since then although it was asked. Gone with the next byte from it;
+ * a host that stays silent ends in `reconnecting`.
+ */
+silentSince?: number, };

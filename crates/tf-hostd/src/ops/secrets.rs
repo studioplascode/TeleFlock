@@ -116,7 +116,7 @@ pub async fn send(ctx: &Ctx, p: SecretSendParams, client: &ClientHandle) -> Resu
     info!(agent = %p.agent_id, session_id = %sid, name = %secret.name, ?masking, replaced, "secret stored for the agent");
     let text = message(&secret, placeholder.as_deref(), masking, replaced);
     let delivery = p.deliver;
-    super::agent::prompt(ctx, PromptParams { agent_id: p.agent_id.clone(), text, images: Vec::new(), delivery }, client).await.map_err(|e| {
+    super::agent::prompt(ctx, PromptParams { agent_id: p.agent_id.clone(), text, images: Vec::new(), delivery, send_id: None }, client).await.map_err(|e| {
         let hint = e.hint.clone().unwrap_or_else(|| "It is in the agent's secrets; send it again to tell the agent".into());
         ApiError::new(e.code.clone(), format!("{} is stored, but the message naming it did not reach the agent: {}", secret.name, e.message)).with_hint(hint)
     })?;

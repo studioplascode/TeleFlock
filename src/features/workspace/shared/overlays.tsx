@@ -11,13 +11,18 @@ import { ResponsiveDialog } from "./ResponsiveDialog";
  * can ask the user without owning any UI. `OpsOverlayHost` renders them; NewAgentDialog mounts it.
  */
 
-interface ConfirmRequest {
-  id: number;
-  type: "confirm";
+/** What a confirm says. */
+export interface ConfirmWords {
   title: string;
   body?: ReactNode;
-  confirmLabel: string;
+  /** null: there is nothing to confirm (any more), only Close. */
+  confirmLabel?: string | null;
   danger?: boolean;
+}
+
+interface ConfirmRequest extends ConfirmWords {
+  id: number;
+  type: "confirm";
   resolve: (ok: boolean) => void;
 }
 
@@ -51,8 +56,20 @@ function settle() {
   useOverlays.setState((s) => ({ current: s.queue[0] ?? null, queue: s.queue.slice(1) }));
 }
 
-export function confirmAction(opts: { title: string; body?: ReactNode; confirmLabel?: string; danger?: boolean }): Promise<boolean> {
-  return new Promise((resolve) => enqueue({ id: nextId++, type: "confirm", confirmLabel: opts.confirmLabel ?? "Confirm", ...opts, resolve }));
+/** New words for a confirm that is still open (or waits its turn). */
+function reword(id: number, words: Partial<ConfirmWords>) {
+  const apply = <T extends OverlayRequest | null>(r: T): T => (r?.id === id ? { ...r, ...words } : r);
+  useOverlays.setState((s) => ({ current: apply(s.current), queue: s.queue.map(apply) }));
+}
+
+/**
+ * Asks; true when confirmed. It opens at once: what a host still has to say about it comes as `later`, which rewords the
+ * open confirm when it resolves (and must not reject). It can be confirmed before that.
+ */
+export function confirmAction(words: ConfirmWords, later?: Promise<Partial<ConfirmWords>>): Promise<boolean> {
+  const id = nextId++;
+  void later?.then((more) => reword(id, more));
+  return new Promise((resolve) => enqueue({ ...words, id, type: "confirm", resolve }));
 }
 
 export function promptText(opts: {
@@ -95,11 +112,13 @@ function ConfirmOverlay({ req }: { req: ConfirmRequest }) {
       footer={
         <div className="flex w-full justify-end gap-2">
           <Button variant="ghost" onClick={() => finish(false)}>
-            Cancel
+            {req.confirmLabel === null ? "Close" : "Cancel"}
           </Button>
-          <Button variant={req.danger ? "danger" : "primary"} onClick={() => finish(true)} autoFocus>
-            {req.confirmLabel}
-          </Button>
+          {req.confirmLabel !== null && (
+            <Button variant={req.danger ? "danger" : "primary"} onClick={() => finish(true)} autoFocus>
+              {req.confirmLabel ?? "Confirm"}
+            </Button>
+          )}
         </div>
       }
     >

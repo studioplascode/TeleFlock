@@ -2,32 +2,26 @@ import { useEffect, useRef, useState } from "react";
 import { core, toApiError, useHosts } from "@/core";
 import type { ApiError, Automation, AutomationDraft, AutomationList, GlabAuthStatus, SchedulePreview } from "@/core/gen";
 import { ghLogin } from "@/features/hosts/github";
-import { useHostQuery } from "@/features/workspace/shared/useHostQuery";
+import { type HostQuery, useHostQuery } from "@/features/workspace/shared/useHostQuery";
 
 const POLL_MS = 30_000;
 /** After a run comes due, ask again once hostd has had a moment to start it. */
 const AFTER_DUE_MS = 2_500;
 
-export interface AutomationsQuery {
-  data: AutomationList | undefined;
-  error: ApiError | undefined;
-  loading: boolean;
-  /** Waiting for the host to come online (the request re-runs by itself). */
-  waiting: boolean;
+export interface AutomationsQuery extends HostQuery<AutomationList> {
   /** The host's tf-hostd predates automations (`unknown_method`). */
   outdated: boolean;
-  reload(): void;
 }
 
 /**
  * `automation.list` of one host, refreshed every 30 s while the page is visible, when it becomes
- * visible again, and just after the soonest scheduled run (so next/last run stay current). A host
- * that predates automations isn't polled (each reload would blank its notice); it is asked again
- * when it reconnects (after an update).
+ * visible again, and just after the soonest scheduled run (so next/last run stay current). The list stays
+ * while the host is asked again, and when that fails. A host that predates automations isn't polled (each
+ * reload would blank its notice); it is asked again when it reconnects (after an update).
  */
 export function useAutomations(hostId: string | undefined): AutomationsQuery {
-  const q = useHostQuery(hostId, "automation.list", hostId ? {} : null);
-  const { reload, data } = q;
+  const q = useHostQuery(hostId, "automation.list", hostId ? {} : null, { keep: true });
+  const { reload, data, loading } = q;
   const outdated = q.error?.code === "unknown_method";
   const outdatedRef = useRef(outdated);
   outdatedRef.current = outdated;
@@ -36,17 +30,17 @@ export function useAutomations(hostId: string | undefined): AutomationsQuery {
     if (online && outdatedRef.current) reload();
   }, [online, reload]);
 
+  // Asked again only once the host answered the last request.
   useEffect(() => {
-    if (!hostId || outdated) return;
-    const visible = () => document.visibilityState === "visible";
-    const timer = setInterval(() => visible() && reload(), POLL_MS);
-    const onVisible = () => visible() && reload();
-    document.addEventListener("visibilitychange", onVisible);
+    if (!hostId || outdated || loading) return;
+    const ask = () => document.visibilityState === "visible" && reload();
+    const timer = setInterval(ask, POLL_MS);
+    document.addEventListener("visibilitychange", ask);
     return () => {
       clearInterval(timer);
-      document.removeEventListener("visibilitychange", onVisible);
+      document.removeEventListener("visibilitychange", ask);
     };
-  }, [hostId, outdated, reload]);
+  }, [hostId, outdated, loading, reload]);
 
   const soonest = data?.automations.reduce<number | undefined>((min, a) => (a.nextRunAt !== undefined && (min === undefined || a.nextRunAt < min) ? a.nextRunAt : min), undefined);
   useEffect(() => {
@@ -57,7 +51,7 @@ export function useAutomations(hostId: string | undefined): AutomationsQuery {
     return () => clearTimeout(timer);
   }, [soonest, reload]);
 
-  return { data, error: q.error, loading: q.loading, waiting: q.waiting, outdated, reload };
+  return { ...q, outdated };
 }
 
 /**

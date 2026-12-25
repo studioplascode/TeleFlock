@@ -221,8 +221,8 @@ wire_struct! {
         /// older daemons, so apps offer no "Away until" for them.
         pub away: Option<crate::autoanswer::AwayInfo>,
         /// What tf-hostd does so the host stays responsive while agents load it (§3.35, hosts
-        /// ≥ 0.9.5): TeleFlock's own processes, the SSH server and Tailscale run above the agents'
-        /// work. Absent from older daemons.
+        /// ≥ 0.9.5): TeleFlock's own processes, the SSH server, Tailscale, herdr's server and the
+        /// agents' omp run above what the agents run. Absent from older daemons.
         pub priority: Option<PriorityStatus>,
         /// omp's agent mesh on this host (§3.34, hosts ≥ 0.9.8): what `host.agentMesh` holds now,
         /// so apps fetch it again when it moves. Absent from older daemons.
@@ -257,15 +257,22 @@ wire_struct! {
         #[serde(default, skip_serializing_if = "Vec::is_empty")]
         #[ts(as = "Option<Vec<crate::mcp::McpSignIn>>", optional)]
         pub mcp_sign_ins: Vec<crate::mcp::McpSignIn>,
+        /// `true` on daemons that keep notes on agents (`agent.setNote`, hosts ≥ 0.10.2), so apps
+        /// offer to write one only there.
+        pub agent_notes: Option<bool>,
+        /// The settings of the user's apps this host keeps (§3.50, hosts ≥ 0.10.2): the set of each
+        /// kind of device and its revision, so apps that share one fetch a change at once
+        /// (`host.clientSettings`). Absent from older daemons, so apps can't save settings there.
+        pub client_settings: Option<crate::clientsettings::ClientSettingsInfo>,
     }
 }
 
 wire_struct! {
-    /// [`HostInfo::priority`]: what runs above the agents' work on this host, and what could not
+    /// [`HostInfo::priority`]: what runs above what the agents run on this host, and what could not
     /// be raised.
     pub struct PriorityStatus {
-        /// What runs above the agents now, as the user knows it (`TeleFlock`, `SSH server`,
-        /// `Tailscale`).
+        /// What runs above what the agents run now, as the user knows it (`TeleFlock`, `SSH
+        /// server`, `Tailscale`; hosts ≥ 0.10.2 also `herdr` and `omp`).
         pub raised: Vec<String>,
         /// Why something could not be raised, in words (e.g. "needs root to raise the SSH
         /// server"); absent when everything was.
@@ -667,6 +674,29 @@ wire_struct! {
 }
 
 wire_struct! {
+    /// omp sums the session's conversation up to make room in its context ([`OmpInfo::compaction`]):
+    /// `/compact`, a handoff, or omp's own upkeep.
+    pub struct CompactionRun {
+        /// When it began (host time).
+        #[serde(default)]
+        pub since: Millis,
+        /// How, in omp's word, where omp says it: the mode asked for (`/compact <mode>`) or the
+        /// method omp chose. `handoff`: it writes a handoff summary.
+        pub mode: Option<String>,
+        /// omp began it by itself (the context is full, or the session rested); else somebody asked
+        /// for it, in an app or in the terminal.
+        #[serde(default)]
+        pub auto: bool,
+        /// The agent's turns go on meanwhile (omp's handoff): the summary is put in once it is ready.
+        #[serde(default)]
+        pub background: bool,
+        /// `agent.compactCancel` stops it. False where only stopping the agent's turn would.
+        #[serde(default)]
+        pub cancel: bool,
+    }
+}
+
+wire_struct! {
     /// omp-specific facts about an agent (present when the agent is omp).
     pub struct OmpInfo {
         pub session_id: Option<String>,
@@ -714,12 +744,18 @@ wire_struct! {
         /// Absent while none is (idle, a tool runs, omp waits to retry a failed turn), and from
         /// older bridges, omps and daemons.
         pub request: Option<RequestTrace>,
+        /// omp compacts the session right now, whoever began it, for as long as it does (hosts ≥
+        /// 0.10.2). How it ended is in the transcript: the `compaction` row, or a notice. Absent
+        /// otherwise, from older hosts, and where omp doesn't tell: one begun in the terminal of an
+        /// agent whose TeleFlock bridge is older than 2.12.0.
+        pub compaction: Option<CompactionRun>,
         /// The newest message sent to the agent, while it can be taken back (`agent.undoMessage`;
         /// hosts ≥ 0.10.1, TeleFlock's bridge ≥ 2.11.0 in the session). Absent without one: none was
         /// sent, omp summed the conversation up since, or a newer one is on its way (a queued one is
         /// taken off the queue instead, `agent.dequeue`).
         pub undo: Option<crate::undo::UndoPoint>,
         pub queue: QueueInfo,
+        /// When the agent's turn began, or between turns the compaction omp is at (`compaction`).
         pub turn_started_at: Option<Millis>,
         pub last_turn_ended_at: Option<Millis>,
         /// omp's idle recap of where the session stands (history.db `session_recaps`, written
@@ -861,8 +897,13 @@ wire_struct! {
         pub last_event_at: Option<Millis>,
         /// Assistant text tokens are streaming.
         pub streaming: bool,
-        /// Thinking tokens are streaming (or waiting for the first token of a turn).
+        /// Thinking tokens are streaming, or the model sends nothing: before the first token of a
+        /// reply, or between two parts of it.
         pub thinking: bool,
+        /// While `thinking`: since when the model is at it (host time), measured like
+        /// `ThinkingItem.durationMs`: from when omp sent the request, or from the end of the reply's
+        /// part before. Absent where the host can't tell, and from hosts before 0.10.2.
+        pub thinking_since: Option<Millis>,
         pub tool: Option<ActiveTool>,
         /// Rolling output tokens per second over every spender (main + subagents + advisor);
         /// absent while none of them produces output.
@@ -982,13 +1023,17 @@ wire_struct! {
         /// The TeleFlock Browser (§3.33, hosts ≥ 0.9.0): the agent's pending request to use the
         /// user's browser, and whose browser it drives now.
         pub browser: Option<crate::browser::AgentBrowser>,
-        /// Suggested replies to the last message of its latest turn (§3.42, hosts ≥ 0.10.0): while
-        /// it waits after a turn whose last message asks something. Absent otherwise, and from older
-        /// hosts.
+        /// Suggested replies to the last message of its latest turn (§3.42, hosts ≥ 0.10.0), offered
+        /// while it rests in Review after a turn whose last message asks something. Absent otherwise,
+        /// and from older hosts.
         pub replies: Option<crate::replies::TurnReplies>,
         /// What it left for later that nobody sent, drafted or dismissed yet (§3.42, hosts
         /// ≥ 0.10.0), newest turn first. Absent while there is none, and from older hosts.
         pub follow_ups: Option<Vec<crate::replies::FollowUp>>,
+        /// The user's note on it (`agent.setNote`, hosts ≥ 0.10.2). It stays with the agent while
+        /// that is parked and when it goes on under a new id. Absent while there is none, and from
+        /// older hosts.
+        pub note: Option<crate::notes::AgentNote>,
     }
 }
 
@@ -1080,6 +1125,9 @@ pub enum NotifyKind {
     Needs,
     Finished,
     Error,
+    /// An agent silent for two minutes while working. Only hosts before 0.10.2 send it: the app
+    /// core drops it, and a push channel saved with it loads without it.
+    #[ts(skip)]
     Quiet,
     Info,
     /// An agent (or one of its subagents) presented a document live (§3.32): a new title or a new
@@ -1211,6 +1259,24 @@ impl HostPage {
 }
 
 impl Notification {
+    /// Whether the user has to act on it ([`Notification::waits`]). A host before 0.10.2 doesn't
+    /// say: its questions and errors do, and so do pull requests an agent wants reviewed.
+    pub fn waits_for_user(&self) -> bool {
+        self.waits.unwrap_or_else(|| matches!(self.kind, NotifyKind::Needs | NotifyKind::Error) || HostPage::of(self) == Some(HostPage::Pulls))
+    }
+
+    /// Whether a device or push channel that alerts for `kinds` alerts for this one. What waits for
+    /// the user counts as `needs` whatever it is about (an agent's error as `error`); an error
+    /// nobody has to act on is news as well and takes `info` beside `error`.
+    pub fn wanted(&self, kinds: &[NotifyKind]) -> bool {
+        let on = |k| kinds.contains(&k);
+        match (self.kind, self.waits_for_user()) {
+            (NotifyKind::Error, waits) => on(NotifyKind::Error) && (waits || on(NotifyKind::Info)),
+            (_, true) => on(NotifyKind::Needs),
+            (kind, false) => on(kind),
+        }
+    }
+
     /// The presented snapshot the notification opens (`presented/<slug>-v<n>.<ext>`): its first
     /// action without an answer whose id is `open:presented/…`.
     pub fn presented(&self) -> Option<&str> {
@@ -1228,6 +1294,11 @@ wire_struct! {
         pub body: String,
         pub request_id: Option<String>,
         pub actions: Vec<NotifyAction>,
+        /// Whether the user has to act on it: an agent waits for them (a question, an approval, a
+        /// plan, pull requests to review) or stopped and won't go on by itself. Phones alert for
+        /// nothing else unless told to (hosts and apps ≥ 0.10.2). Absent: by its kind
+        /// (`Notification::waits_for_user`).
+        pub waits: Option<bool>,
     }
 }
 
@@ -1272,6 +1343,45 @@ mod tests {
         assert!(serde_json::from_str::<NotifyKind>("3").is_err());
     }
 
+    /// What a phone (`needs`, `error`) and a computer (every kind, or without errors) alert for.
+    #[test]
+    fn what_waits_for_the_user_is_wanted_as_a_question() {
+        use NotifyKind::*;
+        let n = |kind, waits| Notification {
+            id: "n1".into(),
+            at: 1,
+            kind,
+            agent_id: "a1".into(),
+            title: "t".into(),
+            body: String::new(),
+            request_id: None,
+            actions: vec![],
+            waits,
+        };
+        let (phone, computer, no_errors) = ([Needs, Error], [Needs, Finished, Error, Info, Presented], [Needs, Finished, Info, Presented]);
+        for (kind, waits, on_phone, without_errors) in [
+            (Needs, None, true, true),
+            (Error, None, true, false),
+            // omp tries again, or auto-resume goes on: nobody has to do anything.
+            (Error, Some(false), false, false),
+            (Finished, None, false, true),
+            (Presented, None, false, true),
+            (Info, None, false, true),
+            // An agent that ended and won't come back by itself.
+            (Info, Some(true), true, true),
+        ] {
+            let n = n(kind, waits);
+            assert!(n.wanted(&computer), "{kind:?}");
+            assert_eq!((n.wanted(&phone), n.wanted(&no_errors)), (on_phone, without_errors), "{kind:?} {waits:?}");
+        }
+        // A phone that wants finished turns too gets those, and still no other news.
+        assert!(n(Finished, None).wanted(&[Needs, Error, Finished]) && !n(Info, None).wanted(&[Needs, Error, Finished]));
+        // Hosts 0.10.0 and 0.10.1 present pull requests as plain news.
+        let mut pulls = n(Info, None);
+        pulls.actions = vec![NotifyAction { id: HostPage::Pulls.action_id().into(), label: "Review".into(), answer: None }];
+        assert!(pulls.wanted(&phone));
+    }
+
     #[test]
     fn a_presented_notification_names_its_snapshot() {
         let mut n = Notification {
@@ -1283,6 +1393,7 @@ mod tests {
             body: String::new(),
             request_id: None,
             actions: vec![NotifyAction::open_presented("presented/q3-report-v2.html")],
+            waits: None,
         };
         assert_eq!(n.actions[0].id, "open:presented/q3-report-v2.html");
         assert_eq!(n.presented(), Some("presented/q3-report-v2.html"));

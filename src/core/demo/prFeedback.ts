@@ -307,11 +307,9 @@ export class DemoPrFeedback {
     }
   }
 
-  /** `agent.answer` of a `prfb:` request: a notification's Send / Revive & address, or Dismiss. */
+  /** `agent.answer` of a `prfb:<id>` request: a notification's Send / Revive & address, or Dismiss. */
   answer(p: Record<string, unknown>): unknown {
-    const request = String(p.requestId);
-    const ids = request.startsWith("prfb:agent:") ? [] : (this.batches.get(request.slice(5)) ?? ["-"]);
-    const list = this.waiting(p.agentId, ids);
+    const list = this.waiting(p.agentId, this.batches.get(String(p.requestId).slice(5)) ?? ["-"]);
     const answer = p.answer as { choices?: string[]; cancel?: boolean } | undefined;
     if (answer?.cancel || answer?.choices?.[0] === "dismiss") this.take(list);
     else this.send(String(p.agentId), list);

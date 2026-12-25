@@ -1,13 +1,18 @@
 import { ChevronRight } from "lucide-react";
 import { AnimatePresence, motion } from "motion/react";
-import { useState } from "react";
-import { type HostActivityEvent, type HostNotification, loadOlderActivity, navigate, type Route, useActivity, useCore, useHosts, useNotifications } from "@/core";
-import type { ActivityKind, NotifyKind } from "@/core/gen";
-import { AgentGlyph, Button, EmptyState, NumberTicker, PageHeader, SegmentedControl, Sparkline, StatusOrb, type Status, cn, formatAge, spring, useIsMobile, useNow } from "@/design";
+import { useEffect, useState } from "react";
+import { useShallow } from "zustand/react/shallow";
+import { type HostActivityEvent, type HostNotification, loadOlderActivity, navigate, type Route, toApiError, useActivity, useCore, useHosts, useNotifications, useUi } from "@/core";
+import { loadActivity } from "@/core/client";
+import type { ActivityKind, ApiError } from "@/core/gen";
+import { AgentGlyph, Button, EmptyState, NumberTicker, PageHeader, SegmentedControl, Sparkline, StatusOrb, type Status, cn, formatAge, spring, toast, useIsMobile, useNow } from "@/design";
 import { HostTag } from "@/features/board/AgentCard";
+import { openHostPage } from "@/features/notify/openNotification";
 import { MobileHeader } from "@/features/shell/MobileHeader";
 import { STATE_WORD, VIEWS } from "@/features/shell/vocab";
-import { isTimelineNotice, noticeName } from "./timeline";
+import { describeError } from "@/features/workspace/shared/errors";
+import { endedWindow, planDigest, planOutcome } from "./awayDigest";
+import { finishedIn, isTimelineNotice } from "./timeline";
 
 type Group = "all" | "finished" | "needs" | "problems" | "git" | "lifecycle";
 
@@ -68,8 +73,6 @@ const KIND_LABEL: Record<ActivityKind, string> = {
   shellClosed: "Closed",
 };
 
-const NOTIFY_STATUS: Record<NotifyKind, Status> = { needs: "needs-you", finished: "review", error: "error", quiet: "idle", info: "idle", presented: "review" };
-
 /** Filter chips, in the board's words: finished turns are what the Review lane holds, asks are Needs you. */
 const GROUPS = [
   { value: "all", label: "All" },
@@ -80,11 +83,14 @@ const GROUPS = [
   { value: "lifecycle", label: "Lifecycle" },
 ] as const;
 
-/** Timeline rows: host activity, plus live notifications it has no entry for (`isTimelineNotice`). */
+/**
+ * Timeline rows: host activity, live notifications it has no entry for (`isTimelineNotice`), and the report on a host's
+ * Away window that ended (`finished`: the turns that did in it, null when unknown).
+ */
 type Row =
   | { type: "event"; id: string; at: number; ev: HostActivityEvent }
-  /** `named`: what the host's activity last called the notice's agent (for one that left the board). */
-  | { type: "notice"; id: string; at: number; n: HostNotification; named?: string };
+  | { type: "notice"; id: string; at: number; n: HostNotification }
+  | { type: "away"; id: string; at: number; hostId: string; finished: number | null };
 
 function dayLabel(at: number, now: number): string {
   const d = new Date(at);
@@ -100,19 +106,16 @@ function clock(at: number): string {
   return new Date(at).toLocaleTimeString(undefined, { hour: "2-digit", minute: "2-digit" });
 }
 
-/** `index` (the row's place in its day) is what moves a row: it measures its layout only when that changes. */
-function EventRow({ row, now, index }: { row: Row; now: number; index: number }) {
-  const isEvent = row.type === "event";
-  const hostId = isEvent ? row.ev.hostId : row.n.hostId;
-  const agentId = isEvent ? row.ev.agentId : row.n.agentId;
-  const onBoard = useCore((s) => (isEvent || !agentId ? undefined : s.hosts[hostId]?.state.agents.find((a) => a.id === agentId)?.name));
-  // A host's own notice (idle shells it closed, a test) belongs to no agent: TeleFlock on that host sent it.
-  const name = isEvent ? row.ev.agentName : noticeName(row.n, onBoard ?? row.named);
-  const status = isEvent ? KIND_STATUS[row.ev.kind] : NOTIFY_STATUS[row.n.kind];
-  const label = isEvent ? KIND_LABEL[row.ev.kind] : row.n.kind === "quiet" ? "Quiet" : "Notice";
-  const title = isEvent ? row.ev.title : row.n.title;
-  const detail = isEvent ? row.ev.detail : row.n.body;
-  const fresh = now - row.at < 8000;
+interface EntryProps {
+  at: number;
+  now: number;
+  /** The row's place in its day is what moves it: it measures its layout only when that changes. */
+  index: number;
+}
+
+/** One row: who (`name`, the host), what, and where a tap leads. `whole`: its detail isn't cut to two lines. */
+function Entry({ hostId, name, status, label, title, detail, whole, open, at, now, index }: EntryProps & { hostId: string; name: string; status: Status; label: string; title: string; detail?: string; whole?: boolean; open?: () => void }) {
+  const fresh = now - at < 8000;
   return (
     <motion.li
       layout="position"
@@ -127,7 +130,7 @@ function EventRow({ row, now, index }: { row: Row; now: number; index: number })
       </span>
       <button
         type="button"
-        onClick={() => agentId && navigate({ name: "agent", hostId, agentId })}
+        onClick={open}
         className={cn(
           "flex w-full items-start gap-3 rounded-lg p-2.5 text-left transition-colors hover:bg-ink/4 focus-ring",
           fresh && "bg-(--st-solid)/6",
@@ -142,15 +145,61 @@ function EventRow({ row, now, index }: { row: Row; now: number; index: number })
               {label}
             </span>
             <HostTag hostId={hostId} />
-            <span className="ml-auto font-mono text-2xs text-mute-2 tabular" title={new Date(row.at).toLocaleString()}>
-              {now - row.at < 3_600_000 ? formatAge(now - row.at) : clock(row.at)}
+            <span className="ml-auto font-mono text-2xs text-mute-2 tabular" title={new Date(at).toLocaleString()}>
+              {now - at < 3_600_000 ? formatAge(now - at) : clock(at)}
             </span>
           </div>
           <p className="mt-0.5 text-sm font-semibold text-ink-2">{title}</p>
-          {detail && <p className="mt-0.5 line-clamp-2 text-xs text-mute">{detail}</p>}
+          {detail && <p className={cn("mt-0.5 text-xs text-mute", !whole && "line-clamp-2")}>{detail}</p>}
         </div>
       </button>
     </motion.li>
+  );
+}
+
+/** The morning report on a host's Away window: how it went against the plan. It follows what still waits. */
+function AwayEntry({ hostId, finished, ...place }: EntryProps & { hostId: string; finished: number | null }) {
+  const info = useCore((s) => s.hosts[hostId]?.state.info);
+  const agents = useCore((s) => s.hosts[hostId]?.state.agents);
+  const night = info && endedWindow(info);
+  if (!info || !night || !agents) return null;
+  const { parts, status, action } = planDigest(planOutcome({ info, agents }, night, finished), clock);
+  const [title = "", ...rest] = parts;
+  return (
+    <Entry
+      {...place}
+      hostId={hostId}
+      name="TeleFlock"
+      status={status}
+      label="Away"
+      title={title.charAt(0).toUpperCase() + title.slice(1)}
+      detail={rest.join(" · ")}
+      whole
+      open={action === "answer" ? () => useUi.getState().setAnswerNext(true) : action === "review" ? () => openHostPage(hostId, "decisions") : undefined}
+    />
+  );
+}
+
+function EventRow({ row, now, index }: { row: Row; now: number; index: number }) {
+  const place = { at: row.at, now, index };
+  if (row.type === "away") return <AwayEntry {...place} hostId={row.hostId} finished={row.finished} />;
+  // A host's own notice belongs to no agent: TeleFlock on that host sent it.
+  if (row.type === "notice") {
+    const { hostId, kind, title, body } = row.n;
+    return <Entry {...place} hostId={hostId} name="TeleFlock" status={kind === "error" ? "error" : "idle"} label="Notice" title={title} detail={body} />;
+  }
+  const { hostId, agentId, agentName, kind, title, detail } = row.ev;
+  return (
+    <Entry
+      {...place}
+      hostId={hostId}
+      name={agentName}
+      status={KIND_STATUS[kind]}
+      label={KIND_LABEL[kind]}
+      title={title}
+      detail={detail}
+      open={agentId ? () => navigate({ name: "agent", hostId, agentId }) : undefined}
+    />
   );
 }
 
@@ -238,11 +287,34 @@ function ActivityPulse({ events, now, group, onPick, mobile }: { events: HostAct
   );
 }
 
+/** The core loads a feed as it is watched and keeps quiet when that fails. One not there after this long is asked for again here. */
+const ASK_AGAIN_MS = 1_500;
+
+/** The hosts whose feed isn't there yet, and why (`errors`, once asked here). */
+function useMissingFeeds(hostId: string | undefined) {
+  const online = useHosts(useShallow((h) => h.profiles.map((p) => p.id).filter((id) => (!hostId || id === hostId) && h.status[id]?.phase === "online")));
+  const missing = useCore(useShallow((s) => online.filter((id) => !s.activity[id]?.loaded)));
+  const [errors, setErrors] = useState<Readonly<Record<string, ApiError>>>({});
+  const ask = (ids: readonly string[]) => {
+    setErrors((cur) => Object.fromEntries(Object.entries(cur).filter(([id]) => !ids.includes(id))));
+    for (const id of ids) loadActivity(id, false).catch((e: unknown) => setErrors((cur) => ({ ...cur, [id]: toApiError(e) })));
+  };
+  useEffect(() => {
+    if (missing.length === 0) return;
+    const t = window.setTimeout(() => ask(missing), ASK_AGAIN_MS);
+    return () => clearTimeout(t);
+  }, [missing]);
+  const failed = missing.filter((id) => errors[id]);
+  return { online, loading: missing.length > failed.length, failed, error: errors[failed[0] ?? ""], retry: () => ask(failed) };
+}
+
 /** Cross-agent timeline (spec §5 Activity): host activity + live notifications, newest first. */
 export function ActivityView() {
   const filter = useHosts((s) => s.filter);
   const hostId = filter === "all" ? undefined : filter;
   const events = useActivity(hostId);
+  const feeds = useMissingFeeds(hostId);
+  const names = useHosts((h) => h.profiles);
   const notes = useNotifications((v) => v.items);
   const withMore = useCore((s) =>
     Object.entries(s.activity)
@@ -250,22 +322,33 @@ export function ActivityView() {
       .map(([id]) => id)
       .join("|"),
   );
-  const loaded = useCore((s) => Object.values(s.activity).some((a) => a.loaded));
+  // "host \n since \n ended \n its whole activity is loaded" of each Away window that is over
+  const nights = useCore(
+    useShallow((s) =>
+      Object.entries(s.hosts).flatMap(([id, h]) => {
+        const w = !hostId || id === hostId ? endedWindow(h.state.info) : undefined;
+        const feed = s.activity[id];
+        return w ? [`${id}\n${w.since}\n${w.endedAt}\n${feed?.loaded && !feed.hasMore ? 1 : 0}`] : [];
+      }),
+    ),
+  );
   const [group, setGroup] = useState<Group>("all");
-  const [loading, setLoading] = useState(false);
+  /** Hosts asked for older events. */
+  const [paging, setPaging] = useState<readonly string[]>([]);
   const now = useNow(5000);
   const mobile = useIsMobile();
 
   const rows: Row[] = [];
   for (const ev of events) if (group === "all" || KIND_GROUP[ev.kind] === group) rows.push({ type: "event", id: `${ev.hostId}:${ev.id}`, at: ev.at, ev });
-  if (group === "all" || group === "problems") {
-    // newest first: the first entry of an agent has the name it had last
-    const named = new Map<string, string>();
-    for (const ev of events) if (!named.has(`${ev.hostId}:${ev.agentId}`)) named.set(`${ev.hostId}:${ev.agentId}`, ev.agentName);
+  if (group === "all" || group === "problems")
     for (const n of notes)
-      if (isTimelineNotice(n) && (!hostId || n.hostId === hostId) && (group === "all" || n.kind === "quiet"))
-        rows.push({ type: "notice", id: `n:${n.hostId}:${n.id}`, at: n.at, n, named: named.get(`${n.hostId}:${n.agentId}`) });
-  }
+      if (isTimelineNotice(n) && (!hostId || n.hostId === hostId) && (group === "all" || n.kind === "error")) rows.push({ type: "notice", id: `n:${n.hostId}:${n.id}`, at: n.at, n });
+  if (group === "all")
+    for (const night of nights) {
+      const [id = "", since, ended, whole] = night.split("\n");
+      const finished = finishedIn(events.filter((ev) => ev.hostId === id), Number(since), Number(ended), whole === "1");
+      rows.push({ type: "away", id: `away:${id}:${since}`, at: Number(ended), hostId: id, finished });
+    }
   rows.sort((a, b) => b.at - a.at);
 
   const days: { label: string; rows: Row[] }[] = [];
@@ -276,22 +359,54 @@ export function ActivityView() {
     else days.push({ label, rows: [r] });
   }
 
-  // a promise chain, not try/finally: the React Compiler can't compile a component holding try without catch
+  const nameOf = (id: string) => names.find((p) => p.id === id)?.name ?? id;
+  const pageable = withMore.split("|").filter((id) => id && !paging.includes(id));
+  // each host by itself: a slow one holds up no other's older events
   const loadOlder = () => {
-    setLoading(true);
-    return Promise.all(withMore.split("|").filter(Boolean).map((id) => loadOlderActivity(id))).finally(() => setLoading(false));
+    setPaging([...paging, ...pageable]);
+    for (const id of pageable)
+      void loadOlderActivity(id)
+        .catch((e: unknown) => {
+          const { title, hint } = describeError(e);
+          toast({ title: `Couldn't load older activity from ${nameOf(id)}`, description: hint ? `${title} — ${hint}` : title, status: "error" });
+        })
+        .finally(() => setPaging((ids) => ids.filter((x) => x !== id)));
   };
+
+  const failed = feeds.failed.map(nameOf).join(", ");
+  const empty =
+    feeds.online.length === 0
+      ? { title: hostId ? `${nameOf(hostId)} isn't connected` : "No host is connected", description: "Activity shows here once it is." }
+      : feeds.loading
+        ? { title: "Loading activity…" }
+        : feeds.failed.length > 0
+          ? {
+              title: `Couldn't load activity from ${failed}`,
+              description: [feeds.error?.message, feeds.error?.hint].filter(Boolean).join(" · "),
+              action: (
+                <Button variant="secondary" size="sm" onClick={feeds.retry}>
+                  Retry
+                </Button>
+              ),
+            }
+          : { title: "Nothing here yet", description: "Finished turns, questions, failures and commits from every agent show up here as they happen." };
 
   const content = (
     <>
       <ActivityPulse events={events} now={now} group={group} onPick={setGroup} mobile={mobile} />
       <SegmentedControl<Group> size="sm" value={group} onValueChange={setGroup} options={GROUPS} className={cn(mobile && "w-full scroll-row")} />
+      {rows.length > 0 && feeds.failed.length > 0 && (
+        <p role="status" className="flex items-center gap-2 text-xs font-semibold text-warn">
+          <span className="min-w-0 truncate" title={feeds.error?.message}>
+            Couldn't load activity from {failed}
+          </span>
+          <Button variant="ghost" size="sm" onClick={feeds.retry}>
+            Retry
+          </Button>
+        </p>
+      )}
       {rows.length === 0 ? (
-        <EmptyState
-          title={loaded ? "Nothing here yet" : "Loading activity…"}
-          description={loaded ? "Finished turns, questions, failures and commits from every agent show up here as they happen." : undefined}
-          className="mt-10"
-        />
+        <EmptyState {...empty} className="mt-10" />
       ) : (
         days.map((d) => (
           <section key={d.label} aria-label={d.label} className="[content-visibility:auto]">
@@ -309,7 +424,7 @@ export function ActivityView() {
         ))
       )}
       {withMore && (
-        <Button variant="secondary" size="sm" className="self-center" loading={loading} onClick={() => void loadOlder()}>
+        <Button variant="secondary" size="sm" className="self-center" loading={pageable.length === 0} onClick={loadOlder}>
           Load older
         </Button>
       )}
@@ -319,7 +434,7 @@ export function ActivityView() {
   if (mobile)
     return (
       <div className="flex min-h-full flex-col">
-        <MobileHeader title="Activity" subtitle="Every agent, one timeline" back />
+        <MobileHeader title="Activity" subtitle={feeds.loading ? "Loading…" : "Every agent, one timeline"} back />
         <div className="flex flex-col gap-3 px-3 pt-1 pb-5">{content}</div>
       </div>
     );
@@ -330,7 +445,7 @@ export function ActivityView() {
         title="Activity"
         meta={
           <>
-            <StatusOrb status="running" size={7} label={null} activity="steady" /> live · {rows.length} events
+            <StatusOrb status="running" size={7} label={null} activity="steady" /> {feeds.loading ? "loading…" : `live · ${rows.length} event${rows.length === 1 ? "" : "s"}`}
           </>
         }
         className="mb-1"

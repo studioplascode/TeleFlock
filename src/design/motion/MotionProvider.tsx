@@ -6,7 +6,7 @@ import { type MotionLevel, REDUCED_QUERY, effectivePreference, motionAttribute, 
 import { spring } from "./springs";
 
 /**
- * True when motion is *reduced* (Settings → Motion → Reduced, or the OS prefers-reduced-motion):
+ * True when motion is *reduced* (Settings → Appearance → Animation → Reduced, or the OS prefers-reduced-motion):
  * no loops, no tilt, no scrolling heartbeat. The default Calm level is not reduced; ask
  * `useMotionLevel()` when Calm and Lively must differ. Like every hook here it follows the level in
  * force, which may change with the power source (`effectivePreference`).
@@ -25,7 +25,7 @@ export function useMotionLevel(): MotionLevel {
 }
 
 /**
- * Settings → Motion → Lively ("full"): every running agent breathes, glows and orbits and the
+ * Settings → Appearance → Animation → Lively ("full"): every running agent breathes, glows and orbits and the
  * ambient background drifts. The default ("Calm", stored as "system") holds the screen still: what
  * needs you pulses a few times when it arrives, then rests (the card nudge repeats every 20 s);
  * Reduced animates nothing.

@@ -1,8 +1,8 @@
-import { AlertTriangle, Brain, Check, ChevronDown, CircleAlert, Copy, CornerDownRight, Info, Layers, Repeat2, Sparkles } from "lucide-react";
+import { AlertTriangle, Check, ChevronDown, CircleAlert, Copy, CornerDownRight, Info, Layers, Repeat2, Sparkles } from "lucide-react";
 import { memo, useContext, useMemo, useState } from "react";
 import { getSessionItem, getTranscript, ircOf, useAgent, useCore, useSessionItem, useSettings } from "@/core";
 import type { CompactionItem, ImageRef, ModeItem, NoticeItem, ThinkingItem, ToolItem, TranscriptItem, UserItem, UserRun } from "@/core/gen";
-import { cn, Elapsed, formatCompact, formatElapsed, formatUsd, Lightbox, LightboxTrigger, LogoMark, Shimmer, Tooltip, useNow } from "@/design";
+import { cn, formatCompact, formatUsd, Lightbox, LightboxTrigger, LogoMark, Tooltip, useNow } from "@/design";
 import { useHerdrFreeze } from "@/features/hosts/HerdrControls";
 import { SessionCtx } from "../context";
 import { UndoMessage } from "../takeback/UndoMessage";
@@ -15,6 +15,7 @@ import { ImagePlaceholder, useImageSources, useOriginal } from "../lib/images";
 import { ToolCard } from "../tools/ToolCard";
 import { ErrorCard } from "./ErrorCard";
 import { retryNoticeText } from "./limitRuns";
+import { ThinkingNow, thoughtChip, thoughtFor, thoughtSince } from "./thinking";
 import { RefsText } from "@/features/refs/ForgeChip";
 import { MakeRuleButton } from "@/features/rules/MakeRule";
 import { FormAnswerCard } from "../artifacts/FormAnswerCard";
@@ -30,7 +31,16 @@ export function ircThreadKey(item: TranscriptItem | undefined): string | null {
 export const isRailTool = (item: TranscriptItem | undefined) => item?.kind === "tool" && item.view?.type !== "irc" && !item.userRun;
 
 const timeFmt = new Intl.DateTimeFormat(undefined, { hour: "2-digit", minute: "2-digit" });
-const clock = (at: number) => timeFmt.format(at);
+export const clock = (at: number) => timeFmt.format(at);
+
+/** The user's message bubble (`steering`: sent into a running turn). */
+export const userBubble = (steering: boolean) =>
+  cn(
+    "max-w-[min(720px,88%)] rounded-[20px] rounded-tr-[8px] px-4 py-2.5 text-[13.5px] leading-[1.55] whitespace-pre-wrap text-ink [overflow-wrap:anywhere] max-md:max-w-[92%] max-md:rounded-[18px] max-md:rounded-tr-[6px] max-md:px-3.5 max-md:py-2",
+    steering
+      ? "bg-[linear-gradient(135deg,color-mix(in_srgb,var(--color-accent)_24%,transparent),color-mix(in_srgb,var(--color-run-2)_16%,transparent))] shadow-[inset_0_0_0_1px_color-mix(in_srgb,var(--color-accent)_35%,transparent)]"
+      : "bg-tile-4 shadow-[inset_0_1px_0_rgb(255_255_255/0.06),var(--shadow-d1)]",
+  );
 
 export interface RowProps {
   agentKey: string;
@@ -183,14 +193,7 @@ function UserRow({ item, own }: { item: UserItem; own: boolean }) {
       {answer ? (
         <FormAnswerCard id={item.id} answer={answer} />
       ) : (
-        <div
-          className={cn(
-            "max-w-[min(720px,88%)] rounded-[20px] rounded-tr-[8px] px-4 py-2.5 text-[13.5px] leading-[1.55] whitespace-pre-wrap text-ink [overflow-wrap:anywhere] max-md:max-w-[92%] max-md:rounded-[18px] max-md:rounded-tr-[6px] max-md:px-3.5 max-md:py-2",
-            item.steering
-              ? "bg-[linear-gradient(135deg,color-mix(in_srgb,var(--color-accent)_24%,transparent),color-mix(in_srgb,var(--color-run-2)_16%,transparent))] shadow-[inset_0_0_0_1px_color-mix(in_srgb,var(--color-accent)_35%,transparent)]"
-              : "bg-tile-4 shadow-[inset_0_1px_0_rgb(255_255_255/0.06),var(--shadow-d1)]",
-          )}
-        >
+        <div className={userBubble(item.steering === true)}>
           <RefsText text={item.text} message />
           {item.images.length > 0 && <UserImages images={item.images} />}
         </div>
@@ -346,20 +349,15 @@ function ThinkingRow({ item }: { item: ThinkingItem }) {
         onClick={() => setOpen((o) => !o)}
         aria-expanded={open}
         disabled={item.redacted && !live}
-        className={cn(
-          "focus-ring pressable relative inline-flex touch-hit items-center gap-1.5 rounded-full px-2.5 py-1 text-[11.5px] font-semibold shadow-hairline",
-          live ? "bg-accent/10 text-accent-ink" : "bg-ink/[0.04] text-mute hover:text-ink",
-        )}
+        className={cn("focus-ring pressable relative touch-hit", thoughtChip(live))}
       >
-        {live ? <Brain className="tf-loop size-3 animate-breathe [--tf-breath:1.2s]" /> : <Sparkles className="size-3" />}
         {live ? (
-          <Shimmer>
-            Thinking… <Elapsed since={item.at} />
-          </Shimmer>
-        ) : item.redacted ? (
-          `Thought${item.durationMs != null ? ` for ${formatElapsed(item.durationMs)}` : ""} · redacted`
+          <ThinkingNow since={thoughtSince(item)} />
         ) : (
-          `Thought${item.durationMs != null ? ` for ${formatElapsed(item.durationMs)}` : ""}`
+          <>
+            <Sparkles className="size-3" />
+            {item.redacted ? `${thoughtFor(item)} · redacted` : thoughtFor(item)}
+          </>
         )}
         {!item.redacted && <ChevronDown className={cn("size-3 transition-transform duration-300", !open && "-rotate-90")} />}
       </button>

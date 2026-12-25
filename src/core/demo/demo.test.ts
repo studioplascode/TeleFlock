@@ -37,7 +37,7 @@ describe("demo engine", () => {
     expect(r.state.status.forge?.phase).toBe("online");
     const c = columns(r.state, "forge");
     for (const col of ["running", "needs", "review", "done"] as Column[]) expect(c[col].length).toBeGreaterThan(0);
-    expect(c.needs.sort()).toEqual(["cfg", "expenses", "flags", "limits", "onboard", "push", "retries", "revert", "toolissue", "triage"]);
+    expect(c.needs.sort()).toEqual(["cfg", "expenses", "flags", "limits", "onboard", "push", "revert", "toolissue", "triage"]);
     expect(Object.values(r.state.agents).some((a) => a.kind !== "omp")).toBe(true);
   });
 

@@ -3,6 +3,7 @@ import type { AgentMeshInfo } from "./AgentMeshInfo";
 import type { AutoAnswer } from "./AutoAnswer";
 import type { AutoDecision } from "./AutoDecision";
 import type { AwayInfo } from "./AwayInfo";
+import type { ClientSettingsInfo } from "./ClientSettingsInfo";
 import type { HerdrHealth } from "./HerdrHealth";
 import type { IdleShells } from "./IdleShells";
 import type { McpSignIn } from "./McpSignIn";
@@ -79,8 +80,8 @@ declines?: Array<AutoDecision>,
 away?: AwayInfo, 
 /**
  * What tf-hostd does so the host stays responsive while agents load it (§3.35, hosts
- * ≥ 0.9.5): TeleFlock's own processes, the SSH server and Tailscale run above the agents'
- * work. Absent from older daemons.
+ * ≥ 0.9.5): TeleFlock's own processes, the SSH server, Tailscale, herdr's server and the
+ * agents' omp run above what the agents run. Absent from older daemons.
  */
 priority?: PriorityStatus, 
 /**
@@ -129,4 +130,15 @@ radar?: RadarInfo,
  * MCP call's card counts a sign-in made elsewhere only from here. Carried in `HostInfo`
  * so every device hears of it at once and older apps ignore it.
  */
-mcpSignIns?: Array<McpSignIn>, };
+mcpSignIns?: Array<McpSignIn>, 
+/**
+ * `true` on daemons that keep notes on agents (`agent.setNote`, hosts ≥ 0.10.2), so apps
+ * offer to write one only there.
+ */
+agentNotes?: boolean, 
+/**
+ * The settings of the user's apps this host keeps (§3.50, hosts ≥ 0.10.2): the set of each
+ * kind of device and its revision, so apps that share one fetch a change at once
+ * (`host.clientSettings`). Absent from older daemons, so apps can't save settings there.
+ */
+clientSettings?: ClientSettingsInfo, };

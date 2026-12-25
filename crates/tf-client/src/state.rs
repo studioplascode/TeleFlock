@@ -93,6 +93,8 @@ pub(crate) mod fixtures {
                 pr_feedback: None,
                 radar: None,
                 mcp_sign_ins: Vec::new(),
+                agent_notes: None,
+                client_settings: None,
             },
             health: None,
             workspaces: vec![],
@@ -124,6 +126,7 @@ pub(crate) mod fixtures {
                 last_event_at: None,
                 streaming: false,
                 thinking: false,
+                thinking_since: None,
                 tool: None,
                 tps: None,
                 tps_split: None,
@@ -138,6 +141,7 @@ pub(crate) mod fixtures {
             browser: None,
             replies: None,
             follow_ups: None,
+            note: None,
         }
     }
 }

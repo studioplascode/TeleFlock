@@ -1,6 +1,6 @@
 import { BatteryLow, Check, CircleCheck, CircleX, Gauge, Hourglass, MessageSquareReply, Moon, RotateCw } from "lucide-react";
 import { type ReactNode, useEffect, useMemo, useRef, useState } from "react";
-import { agentKey, navigate, onAppEvent, parseAgentKey, useAgent, useCore, useSettings, useUi } from "@/core";
+import { agentKey, onAppEvent, parseAgentKey, useAgent, useCore, useSettings, useUi } from "@/core";
 import { prForge } from "@/core/forge";
 import type { ModelPreset } from "@/core/gen";
 import { Badge, Button, cn, Shimmer, toast, useIsMobile, useMotionPreference, useNow } from "@/design";
@@ -11,6 +11,7 @@ import { openMoveDialog } from "@/features/move/store";
 import { type PaletteCommand, usePaletteCommands } from "@/features/palette/registry";
 import { fixBlocker, fixKey, startFix, useFixRuns, worktreeAgent } from "@/features/review/fix";
 import { resumeNow } from "@/features/session/resume/actions";
+import { openSetting } from "@/features/settings/links";
 import { ACTIONS } from "@/features/shell/vocab";
 import { ResponsiveDialog } from "@/features/workspace/shared/ResponsiveDialog";
 import { AskSection } from "./AskSection";
@@ -285,7 +286,7 @@ function PresetSwitch({ keys, onSwitched }: { keys: readonly string[]; onSwitche
           variant="ghost"
           onClick={() => {
             closeBeforeYouGo();
-            navigate({ name: "settings" });
+            openSetting("modelPresets");
           }}
         >
           Model presets

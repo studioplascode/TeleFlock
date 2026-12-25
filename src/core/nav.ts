@@ -1,5 +1,27 @@
 import { useSyncExternalStore } from "react";
 
+/**
+ * The pages of Settings, in the order they are listed: this device's, then one host's. What is on each is in
+ * `features/settings/catalog.ts`.
+ */
+export const SETTINGS_PAGES = [
+  "sync",
+  "appearance",
+  "notifications",
+  "new-agents",
+  "dictation",
+  "browser",
+  "shortcuts",
+  "connections",
+  "updates",
+  "agents",
+  "pull-requests",
+  "alerts",
+  "cleanup",
+  "omp",
+] as const;
+export type SettingsPage = (typeof SETTINGS_PAGES)[number];
+
 /** Hash routes (single router for the whole app). */
 export type Route =
   | { name: "board" }
@@ -20,7 +42,8 @@ export type Route =
   | { name: "forward" }
   /** This device's TeleFlock Browser (a device-level page, no host in the route). */
   | { name: "browser" }
-  | { name: "settings" }
+  /** Settings: one of its pages, or none (the list of pages on a phone, Appearance beside it on a desktop). A link to one setting is `openSetting`. */
+  | { name: "settings"; page?: SettingsPage }
   | { name: "more" }
   | { name: "design" }
   /** Live transcripts of 4 or 9 agents in a grid (desktop; a big monitor). */
@@ -45,12 +68,13 @@ export type Route =
 export type RouteName = Route["name"];
 
 /**
- * The page a sub-page opens from (Flock Wrapped: Usage). The shell treats it as the sub-page's parent: back
- * lands there when there is no page to go back to, the desktop sidebar lights its entry, and phones slide between
- * the two as a push and a pop.
+ * The page a sub-page opens from (Flock Wrapped: Usage; a page of Settings: Settings). The shell treats it as the
+ * sub-page's parent: back lands there when there is no page to go back to, the desktop sidebar lights its entry, and
+ * phones slide between the two as a push and a pop.
  */
 export function parentRoute(route: Route): Route | undefined {
-  return route.name === "wrapped" ? { name: "usage" } : undefined;
+  if (route.name === "wrapped") return { name: "usage" };
+  return route.name === "settings" && route.page ? { name: "settings" } : undefined;
 }
 
 const SIMPLE: Record<string, Route> = {
@@ -63,7 +87,6 @@ const SIMPLE: Record<string, Route> = {
   hosts: { name: "hosts" },
   forward: { name: "forward" },
   browser: { name: "browser" },
-  settings: { name: "settings" },
   more: { name: "more" },
   design: { name: "design" },
   wall: { name: "wall" },
@@ -85,6 +108,8 @@ export function routeToHash(route: Route): string {
     case "pulls":
       if (!route.hostId || !route.setId) return "#/pulls";
       return `#/pulls/${enc(route.hostId)}/${enc(route.setId)}${route.pr ? `?pr=${route.pr}` : ""}`;
+    case "settings":
+      return route.page ? `#/settings/${route.page}` : "#/settings";
     case "automations":
     case "omp":
     case "mcp":
@@ -123,6 +148,10 @@ export function parseHash(hash: string): Route {
   const a = dec(parts[1]);
   const b = dec(parts[2]);
   const c = dec(parts[3]);
+  if (head === "settings") {
+    const page = SETTINGS_PAGES.find((p) => p === a);
+    return page ? { name: "settings", page } : { name: "settings" };
+  }
   if (head === "agent" && a && b) return { name: "agent", hostId: a, agentId: b };
   if (head === "review" && a && b) {
     const file = q < 0 ? null : new URLSearchParams(raw.slice(q + 1)).get("file");

@@ -38,7 +38,7 @@ function useBlip(stale: boolean, connecting: boolean, paused: boolean): boolean 
   return blip && (connecting || paused);
 }
 
-/** A host that isn't online: its cards below are its cached snapshot, read-only until it reconnects. */
+/** A host that isn't online: its cards below are its cached snapshot until it reconnects. */
 function StaleHost({ hostId, order }: { hostId: string; order: number }) {
   const stale = useHostStale(hostId);
   const st = useHosts((s) => s.status[hostId]);
@@ -72,7 +72,7 @@ function StaleHost({ hostId, order }: { hostId: string; order: number }) {
         <span className={cn("text-mute", phaseBusy(st.phase) && "tf-shimmer-text")}>
           <b className="text-ink">{name}</b> {st.phase === "reconnecting" && retryIn !== null ? `reconnects in ${retryIn}s` : PHASE_TEXT[st.phase]}
           {" · "}
-          showing its snapshot{st.lastOnlineAt ? ` from ${formatAge(now - st.lastOnlineAt)}` : ""} · cards are read-only until it reconnects
+          showing its snapshot{st.lastOnlineAt ? ` from ${formatAge(now - st.lastOnlineAt)}` : ""} · what you send its agents waits until it reconnects
         </span>
         {st.error && (
           <span className="max-w-full min-w-0 truncate text-error-ink" title={st.error.message}>
@@ -218,8 +218,11 @@ function useShownHosts(): string[] {
  * hosts whose omp has no account to run agents with, setup gaps, omp settings TeleFlock recommends another value
  * for, idle shells a host leaves open, then the demo.
  * Dismissible ones stay hidden per host (the Hosts view keeps showing them).
+ *
+ * `phone`: only what keeps agents from working until someone does something (the host or its herdr isn't there, a
+ * login expired) and the demo. The rest waits where it belongs, on the Hosts and Cleanup pages.
  */
-function NoticeRows() {
+function NoticeRows({ phone = false }: { phone?: boolean }) {
   const shown = useShownHosts();
   return (
     <AnimatePresence initial={false}>
@@ -230,20 +233,12 @@ function NoticeRows() {
         <HerdrNotice key={`herdr:${id}`} hostId={id} order={i} />
       ))}
       {shown.map((id, i) => (
-        <LinkAccountNudge key={`accounts:${id}`} hostId={id} order={i} />
+        <LinkAccountNudge key={`accounts:${id}`} hostId={id} order={i} expiredOnly={phone} />
       ))}
-      {shown.map((id, i) => (
-        <LowDiskNotice key={`disk:${id}`} hostId={id} order={i} />
-      ))}
-      {shown.map((id, i) => (
-        <SetupGap key={`setup:${id}`} hostId={id} order={i} />
-      ))}
-      {shown.map((id, i) => (
-        <OmpRecommendNotice key={`recommend:${id}`} hostId={id} order={i} />
-      ))}
-      {shown.map((id, i) => (
-        <IdleShellsNotice key={`shells:${id}`} hostId={id} order={i} />
-      ))}
+      {!phone && shown.map((id, i) => <LowDiskNotice key={`disk:${id}`} hostId={id} order={i} />)}
+      {!phone && shown.map((id, i) => <SetupGap key={`setup:${id}`} hostId={id} order={i} />)}
+      {!phone && shown.map((id, i) => <OmpRecommendNotice key={`recommend:${id}`} hostId={id} order={i} />)}
+      {!phone && shown.map((id, i) => <IdleShellsNotice key={`shells:${id}`} hostId={id} order={i} />)}
       <DemoNotice key="demo" />
     </AnimatePresence>
   );
@@ -258,11 +253,11 @@ export function BoardNotices() {
   );
 }
 
-/** Phone Flock: the same notices folded into one line (the most urgent one, its action, "+N") until expanded. */
+/** Phone Flock: the notices that can't wait, folded into one line (the most urgent one, its action, "+N") until expanded. */
 export function PhoneNotices() {
   return (
     <NoticeTray>
-      <NoticeRows />
+      <NoticeRows phone />
     </NoticeTray>
   );
 }

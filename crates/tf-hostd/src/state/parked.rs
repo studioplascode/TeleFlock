@@ -119,6 +119,7 @@ pub fn parked_agent(r: &ParkedRecord) -> Agent {
         retryable: None,
         request_restart: None,
         request: None,
+        compaction: None,
         undo: None,
         queue: QueueInfo { steering: vec![], follow_up: vec![], after_reload: None },
         turn_started_at: None,
@@ -148,7 +149,7 @@ pub fn parked_agent(r: &ParkedRecord) -> Agent {
         branch: r.branch.clone(),
         started_at: r.started_at,
         omp: Some(omp),
-        live: Liveness { last_event_at: None, streaming: false, thinking: false, tool: None, tps: None, tps_split: None, line: r.line.clone() },
+        live: Liveness { last_event_at: None, streaming: false, thinking: false, thinking_since: None, tool: None, tps: None, tps_split: None, line: r.line.clone() },
         needs: None,
         diff: r.diff.clone(),
         parked: Some(Parked {
@@ -168,6 +169,8 @@ pub fn parked_agent(r: &ParkedRecord) -> Agent {
         // Marked done: no replies; the state store's rebuild adds its follow-ups (`crate::replies`).
         replies: None,
         follow_ups: None,
+        // Put on by the state store's rebuild (`super::agent_notes`).
+        note: None,
     }
 }
 
@@ -292,7 +295,7 @@ pub fn trim_pruned(list: &mut Vec<PrunedAgent>, now: Millis) -> bool {
     list.len() != before
 }
 
-/// Removes every trace of an agent from the session data (archive, counters, activity).
+/// Removes every trace of an agent from the session data (archive, counters, activity, note).
 fn forget(s: &mut SessionData, agent_id: &str, session_id: Option<&str>) {
     s.parked.remove(agent_id);
     s.archived.remove(agent_id);
@@ -302,6 +305,7 @@ fn forget(s: &mut SessionData, agent_id: &str, session_id: Option<&str>) {
     s.turns.remove(agent_id);
     s.first_seen.remove(agent_id);
     s.activity.retain(|e| e.agent_id != agent_id);
+    super::agent_notes::forget(&mut s.notes, agent_id, session_id);
 }
 
 /// Not in the middle of a move: no move, or one that finished (`moving` / `interrupted` records
@@ -440,6 +444,7 @@ impl StateHandle {
         self.inner.persist.session(&self.inner.session, |s| {
             let Some(mut r) = s.parked.remove(old_id) else { return };
             found = true;
+            super::agent_notes::goes_on(&mut s.notes, &r, new_id);
             r.agent_id = new_id.to_string();
             s.parked.entry(new_id.to_string()).or_insert(r);
             if let Some(at) = s.archived.remove(old_id) {
@@ -627,7 +632,10 @@ pub(super) fn merge_into(h: &StateHandle, m: &mut super::Inner, persisted: &Sess
     info!(session = %h.inner.session, ?drops, "parked agents live again");
     h.inner.persist.session(&h.inner.session, |s| {
         for (id, sid) in &sids {
-            s.parked.remove(id);
+            let card = s.parked.remove(id);
+            if let (Some(card), Some(new)) = (card, resumed_as.get(id)) {
+                super::agent_notes::goes_on(&mut s.notes, &card, new);
+            }
             s.archived.remove(id);
             if let Some(sid) = sid {
                 s.archived_sessions.remove(sid);
@@ -954,6 +962,7 @@ async fn prune_pass(ctx: &Ctx, mem: &mut PruneMemory) {
     if !gone.is_empty() {
         h.drop_parked_where(|r| gone.contains(&r.agent_id));
     }
+    super::agent_notes::prune(ctx).await;
 }
 
 #[cfg(test)]

@@ -2,7 +2,7 @@ import { ArrowRight, Pencil, Plus, Search, Trash2 } from "lucide-react";
 import { AnimatePresence, motion } from "motion/react";
 import { type KeyboardEvent, useMemo, useState } from "react";
 import { Badge, Button, cn, IconButton, Input, spring, Switch, toast } from "@/design";
-import { Row } from "@/features/settings/parts";
+import { SettingRow } from "@/features/settings/parts";
 import { confirmAction } from "@/features/workspace/shared/overlays";
 import { commonWordsOnly } from "./dictionaryCommon";
 import { entryKey, fold, forgetAllWords, forgetEntry, isAuto, restoreEntry, saveWord, setLearning, useWords, type WordEntry, type WordsEntry, wordProblem } from "./dictionary";
@@ -51,14 +51,11 @@ export function YourWordsRows() {
 
   return (
     <>
-      <Row
-        label="Your words"
-        description="How dictation should write your words. They help the speech recognition and Rambler spell them; one marked Replaces is written in for what was heard, as you speak. Kept on this device."
-      >
+      <SettingRow id="yourWords" help={<p>They help the speech recognition and Rambler spell them. One marked Replaces is written in for what was heard, as you speak.</p>}>
         <Button size="sm" variant="secondary" icon={<Plus />} aria-expanded={editing === "new"} onClick={() => setEditing(editing === "new" ? null : "new")}>
           Add
         </Button>
-      </Row>
+      </SettingRow>
       {editing === "new" && <WordForm onDone={() => setEditing(null)} />}
       {entries.length === 0 ? (
         editing !== "new" && (
@@ -124,9 +121,9 @@ export function YourWordsRows() {
           </div>
         </div>
       )}
-      <Row label="Learn from corrections" description="When you fix a dictated word before you send it, send a word Rambler fixed, or put back a word Rambler replaced, this device remembers it here.">
+      <SettingRow id="learnWords" help={<p>Sending a word Rambler fixed, and putting back one it replaced, are remembered too.</p>}>
         <Switch checked={learn} onCheckedChange={setLearning} label="Learn from corrections" />
-      </Row>
+      </SettingRow>
     </>
   );
 }

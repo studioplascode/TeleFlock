@@ -8,7 +8,7 @@ import { openChat } from "@/features/dispatch/openChat";
 import { openNewAgent } from "@/features/workspace/NewAgentDialog";
 import { haptic } from "@/features/shell/haptics";
 import { closeSheet, openSheet } from "@/features/shell/sheets";
-import { connSummary, hostsHealth, PHASE_LABEL, PHASE_STATUS } from "@/features/shell/status";
+import { connSummary, hostsHealth, orbPhase, PHASE_LABEL, PHASE_STATUS } from "@/features/shell/status";
 import { ACTIONS } from "@/features/shell/vocab";
 import { useRepoNames } from "./BoardToolbar";
 import { SORTS, useBoard } from "./boardStore";
@@ -131,7 +131,7 @@ function HostRow({ hostId, selected }: { hostId: string; selected: boolean }) {
   const status = useHosts((s) => s.status[hostId]);
   return (
     <SheetRow
-      icon={<StatusOrb status={PHASE_STATUS[status?.phase ?? "idle"]} size={10} label={null} />}
+      icon={<StatusOrb status={PHASE_STATUS[orbPhase(status)]} size={10} label={null} />}
       label={name}
       hint={connSummary(status)}
       selected={selected}
@@ -242,12 +242,12 @@ function HostChip({ named, detail: detailed, squeeze }: { named: boolean; detail
   const name = useHosts((s) => s.profiles.find((p) => p.id === hostId)?.name ?? hostId);
   const status = useHosts((s) => (hostId ? s.status[hostId] : undefined));
   // joined so the selector stays primitive
-  const packed = useHosts((s) => ids.map((id) => s.status[id]?.phase ?? "idle").join(","));
+  const packed = useHosts((s) => ids.map((id) => orbPhase(s.status[id])).join(","));
   if (!hostId) return null;
   const multi = ids.length > 1;
   const all = multi && filter === "all";
   const health = hostsHealth(packed.split(",") as ConnPhase[]);
-  const phase = status?.phase ?? "idle";
+  const phase = orbPhase(status);
   const orb = all ? health.orb : PHASE_STATUS[phase];
   const down = all ? health.online < health.total : phase !== "online";
   const bad = all ? health.orb === "error" || health.orb === "needs-you" || health.online === 0 : orb === "error" || orb === "needs-you";

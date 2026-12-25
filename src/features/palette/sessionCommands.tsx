@@ -20,12 +20,13 @@ import {
 } from "lucide-react";
 import type { ReactNode } from "react";
 import { agentKey, core, navigate, useUi } from "@/core";
-import { contextLabel, contextPct, MOBILE_MAX_WIDTH, toast } from "@/design";
+import { contextLabel, contextPct, MOBILE_MAX_WIDTH, toast, toastWhile } from "@/design";
 import { openTerminal } from "@/features/board/agentActions";
 import { canRenameAgain, renameAgain } from "@/features/board/renameAgain";
+import { type CompactOptions, compactSession } from "@/features/session/compaction";
 import { runSlash } from "@/features/session/composer/slash";
 import type { Agent } from "@/core/gen";
-import { errorHint, errorMessage } from "@/features/shell/errors";
+import { errorHint, errorMessage, isApiError } from "@/features/shell/errors";
 import { GLOSSARY } from "@/features/shell/glossary";
 import { haptic } from "@/features/shell/haptics";
 import { ACTIONS } from "@/features/shell/vocab";
@@ -48,20 +49,29 @@ export interface SessionCommand {
   page?: PalettePage;
 }
 
-/** Run a host call with success/failure toasts. */
-export function hostCall<T>(label: string, p: Promise<T>, success?: (r: T) => string | undefined): Promise<T | undefined> {
-  return p.then(
-    (r) => {
-      haptic("success");
-      toast({ title: success?.(r) ?? label, status: "done" });
-      return r;
-    },
-    (err: unknown) => {
-      haptic("warning");
-      toast({ title: `${label} failed: ${errorMessage(err)}`, description: errorHint(err), status: "error" });
-      return undefined;
-    },
-  );
+/**
+ * Runs a host call for the palette, which has closed by then: a toast says it is under way (`doing`) while the host takes
+ * its time, then how it went. A host that didn't answer can be asked again: what was typed for the call isn't lost.
+ */
+export async function hostCall<T>(doing: string, done: string, call: () => Promise<T>, success?: (r: T) => string | undefined): Promise<void> {
+  try {
+    const r = await toastWhile(`${doing}…`, call());
+    haptic("success");
+    toast({ title: success?.(r) ?? done, status: "done" });
+  } catch (err) {
+    haptic("warning");
+    toast({
+      title: `${doing} didn't work: ${errorMessage(err)}`,
+      description: errorHint(err),
+      status: "error",
+      action: isApiError(err) && err.retryable ? { label: "Retry", onClick: () => void hostCall(doing, done, call, success) } : undefined,
+    });
+  }
+}
+
+/** Compact and hand off, which say themselves how it went (`compactSession`): a toast while the host is asked. */
+async function makeRoom(key: string, opts: CompactOptions): Promise<void> {
+  haptic((await toastWhile(opts.handoff ? "Asking omp to hand off…" : "Asking omp to compact…", compactSession(key, opts))) ? "success" : "warning");
 }
 
 /**
@@ -84,7 +94,7 @@ export function sessionCommands(hostId: string, agent: Agent): SessionCommand[] 
       keywords: ["/plan", "mode"],
       icon: <ClipboardList />,
       hint: GLOSSARY.plan.text,
-      run: () => hostCall(plan ? "Plan mode off" : "Plan mode on", h.call("agent.setPlan", { agentId, on: !plan })),
+      run: () => hostCall(plan ? "Leaving plan mode" : "Entering plan mode", plan ? "Plan mode off" : "Plan mode on", () => h.call("agent.setPlan", { agentId, on: !plan })),
     },
     {
       id: "fast",
@@ -92,7 +102,7 @@ export function sessionCommands(hostId: string, agent: Agent): SessionCommand[] 
       keywords: ["/fast", "speed"],
       icon: <Zap />,
       hint: GLOSSARY.fast.text,
-      run: () => hostCall(omp.fast ? "Fast mode off" : "Fast mode on", h.call("agent.setFast", { agentId, on: !omp.fast })),
+      run: () => hostCall(omp.fast ? "Turning fast mode off" : "Turning fast mode on", omp.fast ? "Fast mode off" : "Fast mode on", () => h.call("agent.setFast", { agentId, on: !omp.fast })),
     },
     {
       id: "goal",
@@ -105,15 +115,15 @@ export function sessionCommands(hostId: string, agent: Agent): SessionCommand[] 
         title: "Goal",
         placeholder: "What should the agent keep working toward?",
         submitLabel: "Set goal",
-        run: (objective) => hostCall("Goal set", h.call("agent.goal", { agentId, op: "set", objective })),
+        run: (objective) => hostCall("Setting the goal", "Goal set", () => h.call("agent.goal", { agentId, op: "set", objective })),
       },
     },
     ...(goal
       ? [
           goal.status === "paused"
-            ? { id: "goal-resume", title: "Resume goal", keywords: ["/goal resume"], icon: <Play />, run: () => hostCall("Goal resumed", h.call("agent.goal", { agentId, op: "resume" })) }
-            : { id: "goal-pause", title: "Pause goal", keywords: ["/goal pause"], icon: <Pause />, run: () => hostCall("Goal paused", h.call("agent.goal", { agentId, op: "pause" })) },
-          { id: "goal-drop", title: "Drop goal", keywords: ["/goal drop", "clear"], icon: <X />, run: () => hostCall("Goal dropped", h.call("agent.goal", { agentId, op: "drop" })) },
+            ? { id: "goal-resume", title: "Resume goal", keywords: ["/goal resume"], icon: <Play />, run: () => hostCall("Resuming the goal", "Goal resumed", () => h.call("agent.goal", { agentId, op: "resume" })) }
+            : { id: "goal-pause", title: "Pause goal", keywords: ["/goal pause"], icon: <Pause />, run: () => hostCall("Pausing the goal", "Goal paused", () => h.call("agent.goal", { agentId, op: "pause" })) },
+          { id: "goal-drop", title: "Drop goal", keywords: ["/goal drop", "clear"], icon: <X />, run: () => hostCall("Dropping the goal", "Goal dropped", () => h.call("agent.goal", { agentId, op: "drop" })) },
         ]
       : []),
     {
@@ -128,7 +138,7 @@ export function sessionCommands(hostId: string, agent: Agent): SessionCommand[] 
         placeholder: "Optional: what to focus the summary on",
         submitLabel: "Compact now",
         allowEmpty: true,
-        run: (instructions) => hostCall("Compacting", h.call("agent.compact", { agentId, instructions: instructions || undefined })),
+        run: (instructions) => makeRoom(agentKey(hostId, agentId), { instructions }),
       },
     },
     {
@@ -137,7 +147,7 @@ export function sessionCommands(hostId: string, agent: Agent): SessionCommand[] 
       keywords: ["/fork", "branch", "copy"],
       icon: <GitFork />,
       hint: ACTIONS.forkNewPane.description,
-      run: () => hostCall("Forked into a new pane", h.call("agent.fork", { agentId, placement: "pane" })),
+      run: () => hostCall("Forking into a new pane", "Forked into a new pane", () => h.call("agent.fork", { agentId, placement: "pane" })),
     },
     {
       id: "fork-here",
@@ -145,7 +155,7 @@ export function sessionCommands(hostId: string, agent: Agent): SessionCommand[] 
       keywords: ["/fork", "branch"],
       icon: <GitFork />,
       hint: ACTIONS.forkInPlace.description,
-      run: () => hostCall("Forked", h.call("agent.fork", { agentId, placement: "inPlace" })),
+      run: () => hostCall("Forking", "Forked", () => h.call("agent.fork", { agentId, placement: "inPlace" })),
     },
     {
       id: "rename",
@@ -153,7 +163,7 @@ export function sessionCommands(hostId: string, agent: Agent): SessionCommand[] 
       keywords: ["/rename", "title"],
       icon: <SquarePen />,
       hint: agent.title || ACTIONS.rename.description,
-      page: { kind: "text", title: "Rename", placeholder: agent.title || "New session title", submitLabel: "Rename", run: (title) => hostCall("Renamed", h.call("agent.rename", { agentId, title })) },
+      page: { kind: "text", title: "Rename", placeholder: agent.title || "New session title", submitLabel: "Rename", run: (title) => hostCall("Renaming", "Renamed", () => h.call("agent.rename", { agentId, title })) },
     },
     ...(canRenameAgain(agent)
       ? [{ id: "rename-again", title: ACTIONS.renameAgain.label, keywords: ["name", "rename", "ai", "tiny", "sparkle"], icon: <Sparkles />, hint: ACTIONS.renameAgain.description, run: () => renameAgain(agentKey(hostId, agent.id)) }]
@@ -170,7 +180,7 @@ export function sessionCommands(hostId: string, agent: Agent): SessionCommand[] 
         placeholder: "Optional: what the next session should focus on",
         submitLabel: "Hand off",
         allowEmpty: true,
-        run: (instructions) => hostCall("Handing off", h.call("agent.handoff", { agentId, instructions: instructions || undefined })),
+        run: (instructions) => makeRoom(agentKey(hostId, agentId), { handoff: true, instructions }),
       },
     },
     {
@@ -179,7 +189,7 @@ export function sessionCommands(hostId: string, agent: Agent): SessionCommand[] 
       keywords: ["/export", "html", "save", "export session"],
       icon: <FileDown />,
       hint: ACTIONS.exportHtml.description,
-      run: () => hostCall("Exported", h.call("agent.export", { agentId }), (r) => `Exported to ${r.path}`),
+      run: () => hostCall("Exporting", "Exported", () => h.call("agent.export", { agentId }), (r) => `Exported to ${r.path}`),
     },
     {
       id: "secret",
@@ -195,7 +205,7 @@ export function sessionCommands(hostId: string, agent: Agent): SessionCommand[] 
       keywords: ["/btw", "side question", "aside"],
       icon: <MessageCircleQuestion />,
       hint: GLOSSARY.btw.text,
-      page: { kind: "text", title: "By the way", placeholder: "A quick side question that won't derail the agent", submitLabel: "Ask", run: (question) => hostCall("Side question sent", h.call("agent.btw", { agentId, question })) },
+      page: { kind: "text", title: "By the way", placeholder: "A quick side question that won't derail the agent", submitLabel: "Ask", run: (question) => hostCall("Sending the side question", "Side question sent", () => h.call("agent.btw", { agentId, question })) },
     },
     {
       id: "new-session",
@@ -209,7 +219,7 @@ export function sessionCommands(hostId: string, agent: Agent): SessionCommand[] 
         placeholder: "Press Enter to start over in this pane",
         submitLabel: "Start a new session",
         allowEmpty: true,
-        run: () => hostCall("New session started", h.call("agent.newSession", { agentId })),
+        run: () => hostCall("Starting a new session", "New session started", () => h.call("agent.newSession", { agentId })),
       },
     },
     {
@@ -222,8 +232,9 @@ export function sessionCommands(hostId: string, agent: Agent): SessionCommand[] 
         title: "Slash command",
         placeholder: "/command arguments",
         submitLabel: "Run",
-        run: (command) =>
-          runSlash(
+        run: (typed) => {
+          const command = typed.startsWith("/") ? typed : `/${typed}`;
+          const ran = runSlash(
             {
               hostId,
               agentId,
@@ -237,8 +248,10 @@ export function sessionCommands(hostId: string, agent: Agent): SessionCommand[] 
                 else useUi.getState().setSplit({ kind: "terminal", hostId, agentId, paneId: agent.paneId });
               },
             },
-            command.startsWith("/") ? command : `/${command}`,
-          ),
+            command,
+          );
+          return toastWhile(`Running ${command.split(/\s/, 1)[0]}…`, ran);
+        },
       },
     },
   ];

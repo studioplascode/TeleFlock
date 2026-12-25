@@ -15,10 +15,9 @@
 //!   resumes it with the feedback;
 //! * with auto-send on for the repository, feedback from people with write access and from listed
 //!   bots goes to a live agent as a follow-up by itself, up to the repository's rounds per pull
-//!   request; past them, or while paused, it waits and the agent's card asks the user (Needs you,
-//!   [`attach`]). What it can't hand over (the agent waits for an answer, restarts) waits for the
-//!   user after a few tries, announced with why. Anything else needs the user's tap and reaches
-//!   the agent marked untrusted.
+//!   request; past them, or while paused, it waits for the user's Send. What it can't hand over
+//!   (the agent waits for an answer, restarts) waits for the user after a few tries, announced
+//!   with why. Anything else needs the user's tap and reaches the agent marked untrusted.
 //!
 //! The issues agents were started from ([`record_origins`]: Dispatch's tasks on issues, an
 //! automation's run on an issue event) are followed the same way ([`issues`]): comments written
@@ -30,8 +29,9 @@
 //! always needs the user's tap and is never called theirs, and what else that account wrote is
 //! trusted but never sent by itself: no agent's rows can say for certain who wrote it.
 //!
-//! The app sees the waiting items in `HostInfo.prFeedback`. Notifications and the Needs-you card
-//! are answered through `agent.answer` with their `prfb:…` request ids ([`answer`]).
+//! The app sees the waiting items in `HostInfo.prFeedback`. They never put their agent in Needs you:
+//! it rests in Review with them. A notification is answered through `agent.answer` with its
+//! `prfb:…` request id ([`answer`]).
 
 pub mod github;
 pub mod gitlab;
@@ -53,7 +53,7 @@ use std::time::Duration;
 
 use serde_json::Value;
 use tf_proto::host::ClientInfo;
-use tf_proto::model::{ActivityKind, Agent, Column, NeedsKind, NeedsOption, NeedsYou, OptionTone};
+use tf_proto::model::{ActivityKind, Agent};
 use tf_proto::{
     AgentIssue, AnswerParams, ApiError, Delivery, Empty, Forge, HostMethod, PrFeedbackEdited,
     PrFeedbackItemsParams, PrFeedbackRepoRef, PrFeedbackSendParams, PrFeedbackSendResult,
@@ -75,10 +75,8 @@ const EVERY: Duration = Duration::from_secs(60);
 /// The first look after the daemon starts (its sessions' contexts come up first).
 const FIRST: Duration = Duration::from_secs(20);
 /// The prefix of PR feedback's request ids (`agent.answer`): `prfb:<notification id>` answers what a
-/// notification announced, `prfb:agent:<agent id>:<tag>` an agent's Needs-you card (the tag names
-/// what it sends, [`store::card_tag`]).
+/// notification announced.
 const PREFIX: &str = "prfb:";
-const AGENT_PREFIX: &str = "prfb:agent:";
 
 /// One per hostd home: the settings, the watch's state and the feedback.
 pub struct Service {
@@ -86,8 +84,6 @@ pub struct Service {
     data: Mutex<StoreData>,
     daemon: Mutex<Weak<Daemon>>,
     kick: tokio::sync::Notify,
-    /// The store's `rev` each session was last shown.
-    shown: Mutex<HashMap<String, u64>>,
     /// One delivery at a time, each reading what still waits under it: a piece of feedback reaches
     /// its agent once, whichever device (or auto-send) sends it.
     sending: tokio::sync::Mutex<()>,
@@ -104,7 +100,7 @@ pub struct Service {
 }
 
 static SERVICES: Mutex<Vec<(PathBuf, Arc<Service>)>> = Mutex::new(Vec::new());
-/// The daemon's service (`start`): what the board ([`attach`]) and notifications ([`still_waits`]) ask.
+/// The daemon's service (`start`): what notifications ask ([`still_waits`]).
 static DAEMON: OnceLock<Arc<Service>> = OnceLock::new();
 
 /// The service of the home `home` (loaded on first use).
@@ -197,7 +193,6 @@ impl Service {
             file,
             daemon: Mutex::new(Weak::new()),
             kick: tokio::sync::Notify::new(),
-            shown: Mutex::new(HashMap::new()),
             sending: tokio::sync::Mutex::new(()),
             batch: AtomicI64::new(store::BATCH_MS),
             auto_tries: Mutex::new(HashMap::new()),
@@ -274,22 +269,11 @@ impl Service {
         }
     }
 
-    /// Shows the session what it holds now (`HostInfo.prFeedback`), and rebuilds its board when it
-    /// moved (an agent's Needs-you card comes or goes, [`attach`]).
+    /// Shows the session what it holds now (`HostInfo.prFeedback`).
     fn publish(&self, ctx: &Ctx) {
         let batch = self.batch();
-        let info = self.read(|d| d.info(&ctx.herdr_session, batch));
-        let rev = self.read(|d| d.rev);
-        let moved = self
-            .shown
-            .lock()
-            .unwrap()
-            .insert(ctx.herdr_session.clone(), rev)
-            != Some(rev);
-        ctx.state.set_pr_feedback(info);
-        if moved {
-            ctx.state.mark_dirty();
-        }
+        ctx.state
+            .set_pr_feedback(self.read(|d| d.info(&ctx.herdr_session, batch)));
     }
 
     /// Every session of the daemon sees it ([`Self::publish`]).
@@ -352,6 +336,7 @@ impl Service {
             // What the user sends is for now: it joins the turn that runs and ends a `wait` the
             // agent sits in, as a message of theirs does. What goes by itself waits for its end.
             delivery: if auto { Delivery::FollowUp } else { Delivery::Auto },
+            send_id: None,
         };
         let went = if auto {
             crate::ops::agent::prompt_live(ctx, params, client).await
@@ -442,8 +427,7 @@ pub async fn handle(ctx: &Ctx, req: HostMethod, client: &ClientHandle) -> Result
                 issue: p.issue,
             };
             if p.issue {
-                // The board's store is asked first: never with PR feedback's data locked (the
-                // board's rebuild asks PR feedback with its own locked, `attach`).
+                // The board is asked with PR feedback's data unlocked.
                 let agents: Vec<String> = svc.read(|d| {
                     d.origins
                         .iter()
@@ -599,47 +583,21 @@ fn dismiss(ctx: &Ctx, svc: &Service, agent_id: &str, ids: &[String]) -> Result<(
     Ok(())
 }
 
-/// A request id of PR feedback's (a notification's or a Needs-you card's).
+/// A PR feedback notification's request id.
 pub fn owns(request_id: &str) -> bool {
     request_id.starts_with(PREFIX)
 }
 
-/// A Needs-you card's request id: `prfb:agent:<agent id>:<tag>`, the tag naming what it sends
-/// ([`store::card_tag`]).
-fn card_request(agent_id: &str, items: &[store::Item]) -> String {
-    format!("{AGENT_PREFIX}{agent_id}:{}", store::card_tag(items))
-}
-
-/// The agent id and tag of a Needs-you card's request id (after [`AGENT_PREFIX`]).
-fn card_of(rest: &str) -> (&str, &str) {
-    rest.rsplit_once(':').unwrap_or((rest, ""))
-}
-
-/// `agent.answer` of a PR feedback request: `send` hands the feedback over (Send, Revive &
-/// address), `dismiss` (or a cancel) puts it aside. A Needs-you card's answer takes what the card
-/// showed or nothing: when what waits changed since, it is refused (the card shows the change).
-/// A notification's answer never sends untrusted comments (it offers only Open for them): the
-/// user reads those in the strip or the Inbox first.
+/// `agent.answer` of a PR feedback notification: `send` hands the feedback over (Send, Revive &
+/// address), `dismiss` (or a cancel) puts it aside. It never sends untrusted comments (the
+/// notification offers only Open for them): the user reads those in the strip or the Inbox first.
 pub async fn answer(ctx: &Ctx, p: AnswerParams, client: &ClientHandle) -> Result<(), ApiError> {
     let svc = service(&ctx.paths.home);
-    let items = match p.request_id.strip_prefix(AGENT_PREFIX).map(card_of) {
-        Some((agent, tag)) if agent == p.agent_id => {
-            let items = svc.read(|d| d.card(&ctx.herdr_session, agent));
-            if !items.is_empty() && store::card_tag(&items) != tag {
-                return Err(
-                    ApiError::new("not_found", "The PR feedback on this card changed")
-                        .with_hint("Look at the card again: it shows what waits now"),
-                );
-            }
-            items
-        }
-        Some(_) => Vec::new(),
-        None => svc
-            .read(|d| d.of_batch(&p.request_id[PREFIX.len()..]))
-            .into_iter()
-            .filter(|i| i.agent_id == p.agent_id && i.session == ctx.herdr_session)
-            .collect(),
-    };
+    let items: Vec<store::Item> = svc
+        .read(|d| d.of_batch(&p.request_id[PREFIX.len()..]))
+        .into_iter()
+        .filter(|i| i.agent_id == p.agent_id && i.session == ctx.herdr_session)
+        .collect();
     if items.is_empty() {
         return Err(nothing_waits());
     }
@@ -668,76 +626,9 @@ pub async fn answer(ctx: &Ctx, p: AnswerParams, client: &ClientHandle) -> Result
 /// Whether what the notification with request id `request_id` announced still waits (its pushed
 /// copies stay until it doesn't, `notify::still_relevant`), also for a parked agent.
 pub fn still_waits(request_id: &str) -> bool {
-    let Some(svc) = DAEMON.get() else {
-        return false;
-    };
-    // A Needs-you card's push holds while anything of its agent's waits, whatever the card shows
-    // now (an answer to an out-of-date card is refused, `answer`).
-    match request_id.strip_prefix(AGENT_PREFIX).map(card_of) {
-        Some((agent, _)) => svc.read(|d| {
-            d.items
-                .iter()
-                .any(|i| i.status == Status::Waiting && i.agent_id == agent)
-        }),
-        None => request_id
+    DAEMON.get().is_some_and(|svc| {
+        request_id
             .strip_prefix(PREFIX)
-            .is_some_and(|b| svc.read(|d| d.batch_waits(b))),
-    }
-}
-
-/// The board's agents of `session` (`state::Store::rebuild`): an agent that rests in Review while
-/// auto-send stopped for its pull request (the round cap, or paused) asks the user, Needs you
-/// with a card that sends or dismisses what waits. Only when the agent asks nothing else.
-pub fn attach(session: &str, agents: &mut [Agent]) {
-    let Some(svc) = DAEMON.get() else { return };
-    let needs = svc.read(|d| d.needs(session));
-    if needs.is_empty() {
-        return;
-    }
-    for a in agents.iter_mut() {
-        if a.parked.is_some() || a.archived || a.needs.is_some() || a.column != Column::Review {
-            continue;
-        }
-        let Some(n) = needs.get(&a.id) else { continue };
-        let (question, detail) = message::needs_words(n);
-        let count = n.waiting.len();
-        a.needs = Some(NeedsYou {
-            kind: NeedsKind::Confirm,
-            request_id: Some(card_request(&a.id, &n.waiting)),
-            since: n.since,
-            title: "PR feedback".into(),
-            question,
-            detail: Some(detail),
-            options: vec![
-                NeedsOption {
-                    id: "send".into(),
-                    label: if count == 1 {
-                        "Send it".into()
-                    } else {
-                        format!("Send all {count}")
-                    },
-                    description: None,
-                    recommended: false,
-                    tone: OptionTone::Primary,
-                },
-                NeedsOption {
-                    id: "dismiss".into(),
-                    label: "Dismiss".into(),
-                    description: None,
-                    recommended: false,
-                    tone: OptionTone::Neutral,
-                },
-            ],
-            multi: false,
-            allow_other: false,
-            allow_chat: false,
-            command: None,
-            answerable: true,
-            context: None,
-            step: None,
-            browser: false,
-            secret: None,
-        });
-        a.column = Column::Needs;
-    }
+            .is_some_and(|b| svc.read(|d| d.batch_waits(b)))
+    })
 }

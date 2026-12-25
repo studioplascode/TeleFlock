@@ -1015,7 +1015,7 @@ mod tests {
             /// The user sends it a message. What its bridge is asked until omp has the message, its
             /// model ops answered by the session doing what they say (or `refused`).
             async fn send(&mut self, refused: bool) -> Vec<(String, Value)> {
-                let sent = self.call(HostMethod::AgentPrompt(PromptParams { agent_id: "term_a".into(), text: "go on".into(), images: vec![], delivery: Delivery::Auto }));
+                let sent = self.call(HostMethod::AgentPrompt(PromptParams { agent_id: "term_a".into(), text: "go on".into(), images: vec![], delivery: Delivery::Auto, send_id: None }));
                 let mut asked = Vec::new();
                 loop {
                     let req = self.ext.recv_req().await;

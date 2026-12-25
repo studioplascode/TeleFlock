@@ -3,7 +3,7 @@ import { AnimatePresence, animate, motion, useDragControls, useMotionValue, useT
 import { type RefObject, useEffect, useLayoutEffect, useRef, useState } from "react";
 import { agentKey as makeKey, navigate, parseAgentKey, useAgent, useColumnKeys, useHosts, useInbox } from "@/core";
 import { isChat } from "@/core/chats";
-import { AgentGlyph, BottomSheet, cn, IconButton, Skeleton, spring, StatusOrb, StatusPill, useActivity, useCalmMotion, useIdleReady, useStepFit } from "@/design";
+import { AgentGlyph, BottomSheet, cn, IconButton, Skeleton, spring, startsSwipe, StatusOrb, StatusPill, useActivity, useCalmMotion, useIdleReady, useStepFit } from "@/design";
 import { MobileHeader } from "@/features/shell/MobileHeader";
 import { haptic } from "@/features/shell/haptics";
 import { useFirstUse } from "@/features/shell/hints";
@@ -24,6 +24,7 @@ import { DevServerChip } from "@/features/preview/DevServerChip";
 import { ResumeButton } from "../resume/ResumeButton";
 import { SessionPane } from "../SessionPane";
 import { useSessionUi } from "../state";
+import { AgentWord } from "../stop";
 import { dotsFor, pagerWindow } from "./pager";
 
 const SWIPE_PX = 90;
@@ -71,7 +72,7 @@ function Peek({ agentKey, side }: { agentKey: string | undefined; side: "left" |
       <AgentGlyph name={agent.name} size={40} status={status} />
       <div className="w-full truncate font-display text-sm font-bold text-ink">{agent.name}</div>
       <StatusPill status={status} size="sm">
-        {herdr ? herdrAgentWord(herdr) : agentStateWord(agent)}
+        {herdr ? herdrAgentWord(herdr) : <AgentWord agentKey={agent.key}>{agentStateWord(agent)}</AgentWord>}
       </StatusPill>
       {agent.live.line && !herdr && <div className="line-clamp-2 text-[10.5px] text-mute">{agent.live.line}</div>}
     </div>
@@ -220,7 +221,7 @@ function PagerRow({ k, current, onPick }: { k: string; current: boolean; onPick:
         </span>
       </span>
       <StatusPill status={status} size="sm">
-        {herdr ? herdrAgentWord(herdr) : agentStateWord(agent)}
+        {herdr ? herdrAgentWord(herdr) : <AgentWord agentKey={agent.key}>{agentStateWord(agent)}</AgentWord>}
       </StatusPill>
     </button>
   );
@@ -404,14 +405,15 @@ export function MobileSession({ hostId, agentId }: { hostId: string; agentId: st
           dragElastic={{ left: next ? 0.9 : 0.15, right: prev ? 0.9 : 0.15 }}
           onDragEnd={onDragEnd}
           style={{ x, opacity: fade }}
-          // Horizontal pans belong to the pager. With `dragListener={false}` motion doesn't set
-          // touch-action itself, and nested scrollers re-enable every pan, so the browser would
-          // claim the swipe (pointercancel). Code blocks, tables and inputs keep native panning.
-          className="relative flex h-full min-h-0 flex-col px-2 pb-1.5 touch-pan-y [&_*]:touch-pan-y [&_:is(pre,table,textarea,input,[data-no-swipe])]:touch-auto [&_:is(pre,table,[data-no-swipe])_*]:touch-auto"
+          // Sideways pans belong to the pager. With `dragListener={false}` motion doesn't set
+          // touch-action itself, and a scroller re-enables every pan for what is in it, so the ones
+          // that scroll up and down leave sideways pans out too, else the browser would claim the
+          // swipe (pointercancel). Whatever scrolls sideways keeps its pans: code, tables, diffs,
+          // formulas, rows of chips.
+          className="relative flex h-full min-h-0 flex-col px-2 pb-1.5 touch-pan-y [&_.overflow-y-auto]:touch-pan-y"
           onPointerDown={(e) => {
-            // Page from anywhere except text inputs, so typing and selecting never swipe.
-            const t = e.target as HTMLElement;
-            if (t.closest("textarea, input, [data-no-swipe], pre, table")) return;
+            // Page from anywhere else except text inputs, so typing and selecting never swipe.
+            if (!startsSwipe(e) || (e.target as Element).closest("textarea, input, [data-no-swipe]")) return;
             controls.start(e);
           }}
         >

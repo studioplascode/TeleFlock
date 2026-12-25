@@ -266,7 +266,7 @@ mod tests {
 
 /// The whole op against a scripted bridge serving ana's session.
 #[cfg(all(test, unix))]
-mod op_tests {
+pub(crate) mod op_tests {
     use std::sync::Arc;
 
     use serde_json::{json, Value};
@@ -277,16 +277,17 @@ mod op_tests {
     use super::*;
     use crate::bridge::fake::{handle, FakeExt};
 
-    const ANA: &str = "term_ana";
+    pub(crate) const ANA: &str = "term_ana";
     /// When her messages were sent.
-    const FIRST: Millis = 1_797_840_000_000;
+    pub(crate) const FIRST: Millis = 1_797_840_000_000;
     const SECOND: Millis = FIRST + 60_000;
 
-    struct Lab {
-        ctx: Arc<Ctx>,
-        ext: FakeExt,
-        client: ClientHandle,
-        sid: String,
+    /// ana, whose session a scripted bridge serves.
+    pub(crate) struct Lab {
+        pub(crate) ctx: Arc<Ctx>,
+        pub(crate) ext: FakeExt,
+        pub(crate) client: ClientHandle,
+        pub(crate) sid: String,
         seq: u64,
         running: tokio_util::sync::CancellationToken,
         bridge_dir: std::path::PathBuf,
@@ -300,11 +301,11 @@ mod op_tests {
         }
     }
 
-    fn user(at: Millis, text: &str) -> Value {
+    pub(crate) fn user(at: Millis, text: &str) -> Value {
         json!({ "role": "user", "content": [{ "type": "text", "text": text }], "timestamp": at })
     }
 
-    fn says(at: Millis, text: &str) -> Value {
+    pub(crate) fn says(at: Millis, text: &str) -> Value {
         json!({ "role": "assistant", "content": [{ "type": "text", "text": text }], "provider": "mock", "model": "m", "timestamp": at, "stopReason": "stop" })
     }
 
@@ -318,7 +319,7 @@ mod op_tests {
 
     impl Lab {
         /// ana rests; her session's conversation is `messages`.
-        async fn new(sid: &str, messages: &[Value]) -> Lab {
+        pub(crate) async fn new(sid: &str, messages: &[Value]) -> Lab {
             let sid = format!("{sid}-{}", std::process::id());
             let (bridge, bridge_dir) = handle();
             let td = tempfile::tempdir().unwrap();
@@ -350,12 +351,16 @@ mod op_tests {
             lab
         }
 
-        async fn connect(&mut self, messages: &[Value]) {
+        pub(crate) async fn connect(&mut self, messages: &[Value]) {
+            self.connect_as("2.11.0", json!({ "live": 1, "dialogs": true, "prompt": true, "undoMessage": true }), messages).await;
+        }
+
+        pub(crate) async fn connect_as(&mut self, bridge_version: &str, caps: Value, messages: &[Value]) {
             self.ext
                 .send(json!({
                     "t": "hello", "v": 2, "reason": "connect", "pid": std::process::id(), "sessionId": self.sid,
-                    "sessionFile": format!("/tmp/{}.jsonl", self.sid), "cwd": "/w", "ompVersion": "19.8.14", "bridgeVersion": "2.11.0", "tui": true,
-                    "caps": { "live": 1, "dialogs": true, "prompt": true, "undoMessage": true },
+                    "sessionFile": format!("/tmp/{}.jsonl", self.sid), "cwd": "/w", "ompVersion": "19.8.14", "bridgeVersion": bridge_version, "tui": true,
+                    "caps": caps,
                     "state": { "fast": false, "mode": "normal", "idle": true, "queue": { "steering": [], "followUp": [] }, "attached": false },
                 }))
                 .await;
@@ -388,7 +393,13 @@ mod op_tests {
             self.ext.send(json!({ "t": "resync", "seq": self.seq, "sessionId": self.sid, "leafId": leaf, "lastEntryId": null, "live": { "streaming": false, "frames": frames } })).await;
         }
 
-        async fn shows(&self, what: &str, want: impl Fn(&[TranscriptItem]) -> bool) {
+        /// An event of omp's session, as the bridge's live feed carries it.
+        pub(crate) async fn live(&mut self, event: Value) {
+            self.seq += 1;
+            self.ext.send(json!({ "t": "live", "seq": self.seq, "f": { "t": "event", "event": event } })).await;
+        }
+
+        pub(crate) async fn shows(&self, what: &str, want: impl Fn(&[TranscriptItem]) -> bool) {
             let shown = wait_until(Duration::from_secs(10), || self.ctx.omp.session(&self.sid).is_some_and(|s| want(&s.lock().replica.snapshot(usize::MAX).items))).await;
             assert!(shown, "{what}");
         }
@@ -441,7 +452,7 @@ mod op_tests {
         let all = [user(FIRST, "fix the login"), says(FIRST + 10, "Fixed.")];
         let mut lab = Lab::new("undo-on-its-way", &all).await;
         let session = lab.ctx.omp.session(&lab.sid).unwrap();
-        let sends = tokio::spawn(async move { session.prompt("and the logout", Vec::new(), tf_proto::methods::Delivery::Auto).await });
+        let sends = tokio::spawn(async move { session.prompt("and the logout", Vec::new(), tf_proto::methods::Delivery::Auto, crate::bridge::TUI).await });
         let req = lab.ext.recv_req().await;
         lab.ext.ok(&req, json!({})).await;
         sends.await.unwrap().unwrap();

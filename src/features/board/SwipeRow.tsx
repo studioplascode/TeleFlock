@@ -1,8 +1,8 @@
-import { animate, motion, useMotionValue, useTransform } from "motion/react";
+import { animate, motion, useDragControls, useMotionValue, useTransform } from "motion/react";
 import { type ReactNode, useEffect, useRef } from "react";
 import { create } from "zustand";
 import { haptic } from "@/features/shell/haptics";
-import { AnimatePresence, cn, spring } from "@/design";
+import { AnimatePresence, cn, spring, startsSwipe } from "@/design";
 import { useBoard } from "./boardStore";
 
 export interface SwipeAction {
@@ -44,6 +44,7 @@ export function SwipeRow({
   className?: string;
 }) {
   const x = useMotionValue(0);
+  const controls = useDragControls();
   const dragged = useRef(false);
   const press = useRef<{ timer: number; x: number; y: number; fired: boolean } | null>(null);
   const open = useOpenRow((s) => s.open === id);
@@ -107,6 +108,8 @@ export function SwipeRow({
       </div>
       <motion.div
         drag={selecting ? false : "x"}
+        dragControls={controls}
+        dragListener={false}
         dragDirectionLock
         dragConstraints={{ left: -width, right: 0 }}
         dragElastic={{ left: 0.15, right: 0.05 }}
@@ -124,8 +127,10 @@ export function SwipeRow({
           setOpen(shouldOpen ? id : null);
           void animate(x, shouldOpen ? -width : 0, spring.snappy);
         }}
-        onPointerDownCapture={() => {
+        onPointerDownCapture={(e) => {
           dragged.current = false;
+          // Not on a command wider than the row: that one scrolls sideways itself.
+          if (!selecting && startsSwipe(e)) controls.start(e);
         }}
         onClick={() => {
           // a swipe or a long-press ends with a click on the row; neither should open the session
@@ -140,7 +145,7 @@ export function SwipeRow({
           } else if (open) setOpen(null);
           else onOpen();
         }}
-        className={cn("relative cursor-pointer rounded-xl", picked && "shadow-[0_0_0_2px_var(--color-accent),0_0_24px_-4px_color-mix(in_srgb,var(--color-accent)_60%,transparent)]")}
+        className={cn("relative cursor-pointer rounded-xl", !selecting && "select-none [-webkit-touch-callout:none]", picked && "shadow-[0_0_0_2px_var(--color-accent),0_0_24px_-4px_color-mix(in_srgb,var(--color-accent)_60%,transparent)]")}
       >
         {children}
         <AnimatePresence>

@@ -26,6 +26,7 @@ use crate::cleanup::{
     CleanupPruneStatusParams, CleanupRemoveParams, CleanupReport, CleanupScanParams, CleanupStorage, CleanupStorageParams, CleanupStorageRunParams,
     IdleShells, IdleShellsCloseParams, IdleShellsCloseResult, IdleShellsSetParams,
 };
+use crate::clientsettings::{ClientSettings, ClientSettingsForgetParams, ClientSettingsParams, ClientSettingsPutParams};
 use crate::close::{CloseParams, CloseResult};
 use crate::dictation::{
     DictationLanguageParams, DictationMicrophoneAccess, DictationMicrophoneParams, DictationMicrophones, DictationModelRef, DictationSelectParams,
@@ -46,6 +47,7 @@ use crate::plugins::{
     SkillEnableParams, SkillInstallParams, SkillList, SkillRemoveParams, SkillRemoveUploadedParams, SkillSearchParams, SkillSearchResult,
     SkillUpdateParams, SkillsChanged, SkillsListParams,
 };
+use crate::notes::SetNoteParams;
 use crate::model::{ActivityEvent, Answer, HostHealth, HostState, SetupStatus, ThinkingLevel, ToolUpdates};
 use crate::moves::{MoveCheck, MoveCheckParams, MoveChunk, MoveFinishParams, MoveProbe, MoveProbeParams, MoveReadParams, MoveReceiveParams, MoveRef, MoveStartParams, MoveStatus};
 use crate::notify::{NotifyConfig, NotifyPolicy, NotifyTestParams, NotifyTestResult, PushChannelRef, PushChannelSave, UiPresence};
@@ -160,6 +162,10 @@ wire_struct! {
         #[serde(default)]
         pub images: Vec<ImageInput>,
         pub delivery: Delivery,
+        /// This message's own id, made by the app (hosts ≥ 0.10.2). The host delivers an id once: asked
+        /// again (the answer was lost with the connection, or took longer than the app waits), it answers
+        /// as the first time, or once that one is through. So an app may repeat a prompt until it knows.
+        pub send_id: Option<String>,
     }
 }
 
@@ -255,6 +261,19 @@ wire_struct! {
     pub struct CompactParams {
         pub agent_id: String,
         pub instructions: Option<String>,
+    }
+}
+
+wire_struct! {
+    /// `agent.compact` and `agent.handoff`: omp took it on. A failure is omp's reason why it did not
+    /// begin (nothing to compact, no model).
+    pub struct CompactStarted {
+        /// omp is at it still: `OmpInfo.compaction` says for how long, the transcript how it ends.
+        /// Absent: it is done already. Hosts before 0.10.2 answer only then, however long it takes.
+        pub running: Option<bool>,
+        /// With `running`: omp tells the host nothing of it (a handoff through a bridge older than
+        /// 2.12.0, a command typed into an omp without one), so the session may not show it.
+        pub unseen: Option<bool>,
     }
 }
 
@@ -2082,13 +2101,15 @@ methods!(HostMethod, "HostMethods", {
     "agent.setFast" => AgentSetFast(ToggleParams) -> Empty;
     "agent.setPlan" => AgentSetPlan(ToggleParams) -> Empty;
     "agent.goal" => AgentGoal(GoalParams) -> Empty;
-    "agent.compact" => AgentCompact(CompactParams) -> Empty;
+    "agent.compact" => AgentCompact(CompactParams) -> CompactStarted;
+    // omp's Esc while it compacts (`OmpInfo.compaction.cancel`); hosts before 0.10.2 answer `unknown_method`.
+    "agent.compactCancel" => AgentCompactCancel(AgentRef) -> Empty;
     "agent.rename" => AgentRename(RenameParams) -> Empty;
     "agent.fork" => AgentFork(ForkParams) -> Empty;
     "agent.branch" => AgentBranch(EntryParams) -> Empty;
     "agent.navigate" => AgentNavigate(EntryParams) -> Empty;
     "agent.newSession" => AgentNewSession(AgentRef) -> Empty;
-    "agent.handoff" => AgentHandoff(CompactParams) -> Empty;
+    "agent.handoff" => AgentHandoff(CompactParams) -> CompactStarted;
     "agent.export" => AgentExport(AgentRef) -> ExportResult;
     "agent.btw" => AgentBtw(BtwParams) -> BtwStarted;
     "agent.btwCancel" => AgentBtwCancel(BtwRef) -> Empty;
@@ -2128,6 +2149,9 @@ methods!(HostMethod, "HostMethods", {
     // Follow-ups (replies/, §3.42): sent, drafted or dismissed, gone from the agent on every
     // device; hosts before 0.10.0 answer `unknown_method`.
     "agent.followUpsDone" => AgentFollowUpsDone(FollowUpsDoneParams) -> Empty;
+    // The user's note on an agent, also a parked one (state/agent_notes.rs, §3.5 "Notes"); hosts
+    // before 0.10.2 answer `unknown_method`.
+    "agent.setNote" => AgentSetNote(SetNoteParams) -> Empty;
 
     // Chat tasks (chats.rs, §3.31): the folders TeleFlock made for agents started without one.
     "chat.list" => ChatListReq(Empty) -> ChatFolders;
@@ -2223,6 +2247,12 @@ methods!(HostMethod, "HostMethods", {
     // Suggested replies and follow-ups on this host (replies/, §3.42, `HostInfo.replies`): on or
     // off; hosts before 0.10.0 answer `unknown_method`.
     "host.repliesSet" => HostRepliesSet(RepliesSetParams) -> RepliesInfo;
+    // Saved app settings (client_settings.rs, §3.50, `HostInfo.clientSettings`): the user's own app
+    // settings, one set for computers and one for phones, merged setting by setting; hosts before
+    // 0.10.2 answer `unknown_method`.
+    "host.clientSettings" => HostClientSettings(ClientSettingsParams) -> ClientSettings;
+    "host.clientSettingsPut" => HostClientSettingsPut(ClientSettingsPutParams) -> ClientSettings;
+    "host.clientSettingsForget" => HostClientSettingsForget(ClientSettingsForgetParams) -> Empty;
 
     "omp.settings" => OmpSettingsGet(OmpSettingsParams) -> OmpSettings;
     "omp.settingsSet" => OmpSettingsSet(OmpSettingsSetParams) -> OmpSettings;

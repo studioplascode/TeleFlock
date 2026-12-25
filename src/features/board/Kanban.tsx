@@ -45,36 +45,6 @@ function refusal(from: Column, to: Column, name: string): { title: string; descr
   return null;
 }
 
-/**
- * Clears an optimistic lane override once the host state agrees (or after a grace period), or once
- * the agent is gone (a parked agent dropped back into Review resumes under a new id).
- */
-function MoveWatcher({ agentKey, target }: { agentKey: string; target: Column }) {
-  const column = useAgent(agentKey)?.column;
-  const setMove = useBoard((s) => s.setMove);
-  useEffect(() => {
-    if (column === target || column === undefined) setMove(agentKey, null);
-  }, [column, target, agentKey, setMove]);
-  useEffect(() => {
-    const t = window.setTimeout(() => setMove(agentKey, null), 6000);
-    return () => clearTimeout(t);
-  }, [agentKey, setMove]);
-  return null;
-}
-
-/** Lane contents after applying optimistic moves. */
-export function applyMoves(lanes: LaneKeys, moves: Record<string, Column>): LaneKeys {
-  const keys = Object.keys(moves);
-  if (keys.length === 0) return lanes;
-  const out = {} as LaneKeys;
-  for (const lane of LANES) {
-    const own = lanes[lane.column].filter((k) => !(k in moves) || moves[k] === lane.column);
-    const incoming = keys.filter((k) => moves[k] === lane.column && !own.includes(k));
-    out[lane.column] = [...incoming, ...own];
-  }
-  return out;
-}
-
 /** Every lane's keys in order: what moves a card on the board (FlightGroup `arrangement`). */
 export function arrangementOf(view: LaneKeys): string {
   return LANES.map((l) => view[l.column].join(" ")).join("|");
@@ -238,14 +208,11 @@ function Lane({
 
 /** Four status lanes with card flights and Review ↔ Done drag to mark done / reopen. */
 export function Kanban({ lanes, selectedKey }: { lanes: LaneKeys; selectedKey: string | null }) {
-  const moves = useBoard((s) => s.moves);
-  const setMove = useBoard((s) => s.setMove);
   const calm = useCalmMotion();
   const sensors = useSensors(useSensor(PointerSensor, { activationConstraint: { distance: 6 } }));
   const [drag, setDrag] = useState<{ key: string; from: Column } | null>(null);
   const [dropOk, setDropOk] = useState(false);
   const dragAgent = useAgent(drag?.key ?? "");
-  const view = applyMoves(lanes, moves);
   // Whole-document grabbing cursor while a card is in flight (lanes and cards underneath would show their own).
   const dragging = drag !== null;
   useEffect(() => {
@@ -276,22 +243,20 @@ export function Kanban({ lanes, selectedKey }: { lanes: LaneKeys; selectedKey: s
       toast({ title: why.title, description: why.description, status: LANE_BY_COLUMN[to].live ? LANE_BY_COLUMN[to].status : "idle" });
       return;
     }
-    const key = current.key;
-    setMove(key, to);
-    if (to === "done") void archiveWithUndo([key]).then((done) => done.length === 0 && setMove(key, null));
-    else setArchived(key, false).catch(() => setMove(key, null));
+    if (to === "done") void archiveWithUndo([current.key]);
+    else setArchived(current.key, false).catch(() => {});
   };
 
   return (
     <DndContext sensors={sensors} onDragStart={onStart} onDragOver={onOver} onDragEnd={onEnd} onDragCancel={() => setDrag(null)}>
-      <FlightGroup arrangement={arrangementOf(view)}>
+      <FlightGroup arrangement={arrangementOf(lanes)}>
         {/* Bleeds into the board padding so a narrow window scrolls lanes edge to edge instead of clipping them short. */}
         <div className="-mx-4 grid min-h-0 flex-1 snap-x scroll-px-4 grid-cols-[repeat(4,minmax(216px,1fr))] gap-3 overflow-x-auto overscroll-x-contain px-4 short:-mx-3 short:scroll-px-3 short:px-3 [&>section]:snap-start">
           {LANES.map((meta) => (
             <Lane
               key={meta.column}
               meta={meta}
-              keys={view[meta.column]}
+              keys={lanes[meta.column]}
               selectedKey={selectedKey}
               dragFrom={drag?.from ?? null}
               dragName={dragAgent?.name ?? "This agent"}
@@ -299,9 +264,6 @@ export function Kanban({ lanes, selectedKey }: { lanes: LaneKeys; selectedKey: s
           ))}
         </div>
       </FlightGroup>
-      {Object.entries(moves).map(([k, target]) => (
-        <MoveWatcher key={k} agentKey={k} target={target} />
-      ))}
       {/* Portalled: any transformed/filtered ancestor would offset the fixed-position overlay. */}
       {createPortal(
         <DragOverlay zIndex={z.drag} dropAnimation={dropOk || calm ? null : { ...defaultDropAnimation, duration: 420, easing: "cubic-bezier(0.34, 1.56, 0.64, 1)" }}>

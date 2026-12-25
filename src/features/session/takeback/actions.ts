@@ -9,7 +9,7 @@ import { haptic } from "@/features/shell/haptics";
 import { confirmAction } from "@/features/workspace/shared/overlays";
 import { hostCall } from "../api";
 import { copyText } from "../artifacts/artifacts";
-import { usePendingQueue } from "../composer/queue";
+import { forgetQueued, sendOnItsWay, settleQueued } from "../composer/outbox";
 import { createInflight } from "../lib/inflight";
 import { cachedImage, loadImage } from "../lib/images";
 import { composerDraftKey } from "../state";
@@ -24,16 +24,11 @@ export const useUndoPending = usePending;
 /** How long the host's word on a message this device just queued may take. */
 const LISTED_WITHIN_MS = 2_000;
 
-/** This device just sent agent `key` a message that the host neither lists as queued nor shows as delivered yet. */
-function sendOnItsWay(key: string): boolean {
-  return (usePendingQueue.getState().byAgent[key] ?? []).some((p) => p.landed === undefined && !p.seen && (p.sending || Date.now() - p.at < LISTED_WITHIN_MS));
-}
-
 const agentOf = (key: string) => getAgentViews().find((a) => a.key === key);
 
 /** What "Undo last message" takes back for `agent` now; menus show it while there is something. */
 export function lastMessageOffer(agent: AgentView | undefined): UndoOffer | null {
-  return agent ? undoOffer(agent, sendOnItsWay(agent.key)) : null;
+  return agent ? undoOffer(agent, sendOnItsWay(agent.key, LISTED_WITHIN_MS)) : null;
 }
 
 /** "Undo last message": takes back what {@link lastMessageOffer} says for agent `key`. */
@@ -101,14 +96,14 @@ export async function pullQueued(key: string, held: boolean): Promise<string | n
   if (!r.ok) return null;
   const text = r.value.text;
   if (text) {
-    usePendingQueue.getState().forget(key, text);
+    forgetQueued(key, text);
     return text;
   }
   if (held) {
     toast({ title: "Not waiting any more", description: "It went to the agent after the reload, or it was dropped, before it could be cancelled.", status: "idle" });
   } else {
     // omp had nothing left to pull back: what showed as queued reached the agent already.
-    usePendingQueue.getState().settle(key);
+    settleQueued(key);
     toast({ title: "Already delivered", description: "It reached the agent before it could be pulled back.", status: "idle" });
   }
   return null;

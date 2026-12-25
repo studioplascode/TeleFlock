@@ -22,7 +22,7 @@ import {
   useNow,
 } from "@/design";
 import { reportError } from "./agentActions";
-import { QUIET_AFTER_MS } from "./lanes";
+import { QUIET_AFTER_MS, silentSince } from "./quiet";
 import { useBeat } from "./useBeat";
 
 /**
@@ -156,11 +156,12 @@ export function AgentHeartbeat({
 }
 
 /**
- * True once a working agent has emitted nothing for QUIET_AFTER_MS. A single timer at the threshold,
- * not a clock subscription: the card using it re-renders when quiet flips, not every second.
+ * True once an agent that is `working` has been silent for QUIET_AFTER_MS (`silentSince`). A single timer at the
+ * threshold, not a clock subscription: the card using it re-renders when quiet flips, not every second.
  */
-export function useQuiet(working: boolean, lastEventAt: number | undefined): boolean {
-  const due = working && lastEventAt !== undefined ? lastEventAt + QUIET_AFTER_MS : null;
+export function useQuiet(working: boolean, agent: Parameters<typeof silentSince>[0]): boolean {
+  const since = working ? silentSince(agent) : undefined;
+  const due = since === undefined ? null : since + QUIET_AFTER_MS;
   const [passed, setPassed] = useState<number | null>(() => (due !== null && Date.now() >= due ? due : null));
   useEffect(() => {
     if (due === null) return;
@@ -205,8 +206,8 @@ export function ToolChip({ tool, className }: { tool: ActiveTool; className?: st
 }
 
 /**
- * The agent's live line: tool chip > streaming text with caret > "thinking…" shimmer with timer >
- * last line at rest.
+ * The agent's live line: tool chip > streaming text with caret > "thinking…" shimmer with how long the model has been
+ * at it (a host before 0.10.2 doesn't say), or a wait for the model with the turn's timer > last line at rest.
  */
 export function LiveLine({
   live,
@@ -226,13 +227,15 @@ export function LiveLine({
         <StreamText text={live.line} streaming />
       </p>
     );
-  if (running && (live.thinking || !live.line))
+  if (running && (live.thinking || !live.line)) {
+    const since = live.thinking ? live.thinkingSince : turnStartedAt;
     return (
       <p className={cn("flex items-center gap-2 text-xs", className)}>
         <Shimmer>{live.thinking ? "Thinking…" : "Waiting on the model…"}</Shimmer>
-        {turnStartedAt !== undefined && <Elapsed since={turnStartedAt} className="font-mono text-2xs text-mute tabular" />}
+        {since !== undefined && <Elapsed since={since} className="font-mono text-2xs text-mute tabular" />}
       </p>
     );
+  }
   if (!live.line) return null;
   return <p className={cn("line-clamp-2 text-xs text-mute", className)}>{live.line}</p>;
 }

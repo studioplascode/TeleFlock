@@ -1,12 +1,13 @@
 //! Protocol client for one `tf-hostd attach` stdio stream (JSON lines,
 //! `tf_proto::host::{ClientMsg, ServerMsg}`): hello/welcome with feature negotiation (zstd
 //! streams after the welcome, `sessionSync`), snapshot + patches with revision-gap resync,
-//! request correlation with timeouts, liveness by unanswered pings, and passthrough of
-//! pulse/session/term/notify messages to a [`LinkSink`].
+//! request correlation with timeouts, liveness by unanswered pings (a silent host is reported
+//! within seconds, a dead link closed), and passthrough of pulse/session/term/notify messages to a
+//! [`LinkSink`].
 
 use std::collections::{HashMap, VecDeque};
 use std::pin::Pin;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::task::{Context, Poll};
 use std::time::Duration;
@@ -17,7 +18,7 @@ use serde_json::Value;
 use tf_proto::host::{FEATURE_BROWSER, FEATURE_FORWARD, FEATURE_NOTIFY_KINDS, FEATURE_PRESENCE, FEATURE_SESSION_SYNC, FEATURE_ZSTD};
 use tf_proto::{ai_request_ms, ApiError, ClientMsg, FwdEv, FwdOffer, HostMethod, HostState, Millis, Presence, ServerMsg, StatePatch};
 use tokio::io::{AsyncBufRead, AsyncBufReadExt, AsyncRead, AsyncWrite, AsyncWriteExt, BufReader, Lines, ReadBuf};
-use tokio::sync::{mpsc, oneshot, watch};
+use tokio::sync::{Notify, mpsc, oneshot, watch};
 use tokio::time::Instant;
 
 use crate::util::now_ms;
@@ -31,6 +32,13 @@ pub const LAUNCH_TIMEOUT: Duration = Duration::from_secs(180);
 pub const PING_EVERY: Duration = Duration::from_secs(15);
 /// The link is dead once not one byte arrived since a ping sent this long ago (`Pings`).
 pub const PING_DEADLINE: Duration = Duration::from_secs(30);
+/// How long a host that owes an answer may send nothing before a ping asks whether it is there.
+const QUIET: Duration = Duration::from_millis(1500);
+/// How long a ping may go unanswered before the host counts as silent (`Silence`); also the least
+/// time between two pings sent because an answer is owed.
+const SILENT_AFTER: Duration = Duration::from_secs(2);
+/// A look at the silence this much later than planned: the app did not run meanwhile.
+const OVERSLEPT: Duration = Duration::from_millis(500);
 /// `attach` waits up to 30 s for a daemon it starts, the daemon then creates the herdr session
 /// context (starting herdr waits up to 15 s) before it welcomes the client; slow hosts need it.
 pub const WELCOME_TIMEOUT: Duration = Duration::from_secs(60);
@@ -58,6 +66,11 @@ pub const RULES_CHANGE_TIMEOUT: Duration = Duration::from_secs(90);
 /// `agent.undoMessage` answers once the agent stopped what it ran (the host gives omp 60 s for the
 /// step back) and the transcript followed (up to 5 s), after a listing of its background jobs.
 pub const UNDO_TIMEOUT: Duration = Duration::from_secs(90);
+/// What omp does to a whole session: copy it, write it out, open another, step to another point in it.
+/// It answers when omp is done, after the running turn's tools stopped (the host gives it 10 min), and a
+/// host before 0.10.2 answers a compaction and a handoff as late. The app must not call one failed that
+/// omp still works on.
+pub const SESSION_WORK_TIMEOUT: Duration = Duration::from_secs(610);
 /// `ai.complete` / `ai.wait`: what the link allows beyond the request's own `timeoutMs`, by which the host
 /// answers (the answer, an error, or `pending` for a call that runs on).
 pub const AI_SLACK: Duration = Duration::from_secs(5);
@@ -72,6 +85,9 @@ pub trait LinkSink: Send + Sync + 'static {
     /// `Pulse`, `Session`, `Term`, `Notify`, `NotifyAlert`, `NotifyDone`, `FwdOffered`, `Fwd`.
     fn push(&self, msg: ServerMsg);
     fn latency(&self, ms: u32);
+    /// The host stopped answering while the link stands (since when), or sent something again
+    /// (`None`). Called when that changes, not while it lasts; a link that closes says nothing more.
+    fn silent(&self, _since: Option<Millis>) {}
 }
 
 pub fn timeout_for(method: &str) -> Duration {
@@ -87,6 +103,7 @@ pub fn timeout_for(method: &str) -> Duration {
         | "plugins.marketplaceAdd" | "plugins.marketplaceUpdate" => PLUGINS_CHANGE_TIMEOUT,
         "rules.save" | "rules.remove" | "rules.setEnabled" | "rules.setBuiltin" => RULES_CHANGE_TIMEOUT,
         "agent.undoMessage" => UNDO_TIMEOUT,
+        "agent.compact" | "agent.handoff" | "agent.fork" | "agent.branch" | "agent.navigate" | "agent.newSession" | "agent.export" => SESSION_WORK_TIMEOUT,
         _ => DEFAULT_TIMEOUT,
     }
 }
@@ -179,6 +196,12 @@ struct WireStats {
     last_rx: AtomicU64,
     /// `rx` as the last message was complete: bytes since belong to one on its way.
     whole: AtomicU64,
+    /// When the first of the requests that wait now was sent, in ms since `born`.
+    asked: AtomicU64,
+    /// A ping is out: the first bytes after it wake the watch.
+    pinged: AtomicBool,
+    /// Wakes [`Link::watch_loop`]: a request or a ping went out, or something came after the ping.
+    wake: Notify,
     born: Instant,
 }
 
@@ -200,14 +223,25 @@ impl WireStats {
             tx_plain: AtomicU64::new(0),
             last_rx: AtomicU64::new(0),
             whole: AtomicU64::new(0),
+            asked: AtomicU64::new(0),
+            pinged: AtomicBool::new(false),
+            wake: Notify::new(),
             born: Instant::now(),
         }
+    }
+
+    /// Now, in ms since `born`.
+    fn now(&self) -> u64 {
+        self.born.elapsed().as_millis() as u64
     }
 
     fn received(&self, bytes: usize) {
         if bytes > 0 {
             self.rx.fetch_add(bytes as u64, Ordering::Relaxed);
-            self.last_rx.store(self.born.elapsed().as_millis() as u64, Ordering::Relaxed);
+            self.last_rx.store(self.now(), Ordering::Relaxed);
+            if self.pinged.load(Ordering::Acquire) && self.pinged.swap(false, Ordering::AcqRel) {
+                self.wake.notify_one();
+            }
         }
     }
 
@@ -277,14 +311,17 @@ pub struct Link {
     pub id: u64,
     pub features: Features,
     stats: Arc<WireStats>,
+    silence: Mutex<Silence>,
 }
 
 fn line(msg: &ClientMsg) -> String {
     serde_json::to_string(msg).expect("ClientMsg serializes")
 }
 
-fn not_connected(reason: &str) -> ApiError {
-    ApiError::new("not_connected", format!("connection to tf-hostd lost: {reason}")).retryable()
+/// The user reads this and every other error and close reason made here as it stands (toasts, the
+/// host's connection card), so they are in their words; the log names methods and protocols.
+fn not_connected() -> ApiError {
+    ApiError::new("not_connected", "the connection to the host was lost").retryable()
 }
 
 /// Reads the next `ServerMsg`, skipping unparsable lines. `Ok(None)` = EOF.
@@ -306,6 +343,12 @@ async fn next_msg(lines: &mut Reader, stats: &WireStats) -> std::io::Result<Opti
 
 fn tail_text(tail: &Mutex<VecDeque<String>>) -> String {
     tail.lock().unwrap().iter().cloned().collect::<Vec<_>>().join(" | ")
+}
+
+/// `what` went wrong, with what attach had to say about it, if anything.
+fn with_tail(what: String, tail: &Mutex<VecDeque<String>>) -> String {
+    let t = tail_text(tail);
+    if t.is_empty() { what } else { format!("{what}: {t}") }
 }
 
 /// `fut`, given up on (`None`) once nothing at all arrived for `quiet`, however long it takes.
@@ -358,7 +401,7 @@ async fn write_loop(
                 stats.tx_plain.fetch_add(m.len() as u64, Ordering::Relaxed);
                 if let Err(e) = async { w.write_all(m.as_bytes()).await?; w.flush().await }.await {
                     closed_tx.send_if_modified(|c| {
-                        c.get_or_insert_with(|| format!("write failed: {e}"));
+                        c.get_or_insert_with(|| format!("the connection to the host was lost: {e}"));
                         true
                     });
                     break;
@@ -408,12 +451,7 @@ impl Link {
         let _ = async { w.write_all(hello.as_bytes()).await?; w.flush().await }.await;
 
         let eof = |tail: &Mutex<VecDeque<String>>| {
-            let t = tail_text(tail);
-            ApiError::new(
-                "not_connected",
-                if t.is_empty() { "tf-hostd attach exited during the handshake".to_string() } else { t },
-            )
-            .retryable()
+            ApiError::new("not_connected", with_tail("the host ended the connection before it was ready".into(), tail)).retryable()
         };
         let welcome = tokio::time::timeout(WELCOME_TIMEOUT, async {
             loop {
@@ -428,7 +466,7 @@ impl Link {
                         tokio::time::sleep(Duration::from_millis(100)).await;
                         return Err(eof(&tail));
                     }
-                    Err(e) => return Err(ApiError::new("io_error", format!("reading tf-hostd: {e}")).retryable()),
+                    Err(e) => return Err(ApiError::new("io_error", format!("reading from the host failed: {e}")).retryable()),
                 }
             }
         })
@@ -441,21 +479,13 @@ impl Link {
             Ok(Ok(w)) => w,
             Ok(Err(e)) => return Err(fail(e)),
             Err(_) => {
-                let t = tail_text(&tail);
-                return Err(fail(
-                    ApiError::new(
-                        "timeout",
-                        format!("no welcome from tf-hostd within {}s{}", WELCOME_TIMEOUT.as_secs(), if t.is_empty() { String::new() } else { format!(": {t}") }),
-                    )
-                    .retryable(),
-                ));
+                let what = format!("the host didn't answer within {} s", WELCOME_TIMEOUT.as_secs());
+                return Err(fail(ApiError::new("timeout", with_tail(what, &tail)).retryable()));
             }
         };
         if protocol != tf_proto::PROTOCOL_VERSION {
-            let e = ApiError::new(
-                "version_mismatch",
-                format!("tf-hostd {hostd_version} speaks protocol {protocol}, this app speaks {}", tf_proto::PROTOCOL_VERSION),
-            );
+            log::warn!("tf-hostd {hostd_version} speaks protocol {protocol}, this app {}", tf_proto::PROTOCOL_VERSION);
+            let e = ApiError::new("version_mismatch", format!("TeleFlock {hostd_version} on the host can't work with this version of the app"));
             return Err(fail(if protocol > tf_proto::PROTOCOL_VERSION {
                 e.with_hint("A newer TeleFlock on another device installed it. Update TeleFlock on this device.")
             } else {
@@ -484,6 +514,7 @@ impl Link {
             id: NEXT_LINK.fetch_add(1, Ordering::Relaxed),
             features,
             stats,
+            silence: Mutex::default(),
         });
 
         // First snapshot.
@@ -494,7 +525,7 @@ impl Link {
                     Ok(Some(ServerMsg::Error { error })) => return Err(error),
                     Ok(Some(other)) => link.handle_other(other, &sink),
                     Ok(None) => return Err(eof(&link.stderr_tail)),
-                    Err(e) => return Err(ApiError::new("io_error", format!("reading tf-hostd: {e}")).retryable()),
+                    Err(e) => return Err(ApiError::new("io_error", format!("reading from the host failed: {e}")).retryable()),
                 }
             }
         })
@@ -504,7 +535,7 @@ impl Link {
             Some(Err(e)) => return Err(link.close_with(e)),
             None => {
                 return Err(link.close_with(
-                    ApiError::new("timeout", format!("tf-hostd sent nothing for {}s before its snapshot was complete", SNAPSHOT_SILENCE.as_secs()))
+                    ApiError::new("timeout", format!("the host sent nothing for {} s while it was connecting", SNAPSHOT_SILENCE.as_secs()))
                         .retryable(),
                 ));
             }
@@ -513,6 +544,7 @@ impl Link {
 
         tokio::spawn(link.clone().read_loop(lines, rev, sink.clone()));
         tokio::spawn(link.clone().ping_loop());
+        tokio::spawn(link.clone().watch_loop(sink));
         Ok(link)
     }
 
@@ -545,7 +577,7 @@ impl Link {
         let pending: Vec<_> = self.pending.lock().unwrap().drain().collect();
         for (_, p) in pending {
             if let Pending::Waiter(tx) = p {
-                let _ = tx.send(Err(not_connected(reason)));
+                let _ = tx.send(Err(not_connected()));
             }
         }
     }
@@ -572,9 +604,18 @@ impl Link {
 
     fn send(&self, msg: &ClientMsg) -> Result<(), ApiError> {
         if self.is_closed() {
-            return Err(not_connected("closed"));
+            return Err(not_connected());
         }
-        self.out.send(line(msg)).map_err(|_| not_connected("writer stopped"))
+        self.out.send(line(msg)).map_err(|_| not_connected())
+    }
+
+    /// Asks the host for a sign of life. Every ping counts for [`Silence`], whoever sends it.
+    /// `ts` comes back in the pong, which measures the latency; 0: not measured.
+    fn ping(&self, ts: Millis) -> Result<(), ApiError> {
+        self.silence.lock().unwrap().sent(Instant::now(), self.stats.rx.load(Ordering::Relaxed));
+        self.stats.pinged.store(true, Ordering::Release);
+        self.stats.wake.notify_one();
+        self.send(&ClientMsg::Ping { ts })
     }
 
     /// How long ago the host last sent anything: a live link hears at least the pong to the ping
@@ -587,7 +628,7 @@ impl Link {
     /// arrives within `timeout`.
     pub async fn check(&self, timeout: Duration) {
         let before = self.stats.rx.load(Ordering::Relaxed);
-        if self.send(&ClientMsg::Ping { ts: now_ms() }).is_err() {
+        if self.ping(now_ms()).is_err() {
             return;
         }
         let deadline = Instant::now() + timeout;
@@ -597,25 +638,41 @@ impl Link {
             }
             tokio::time::sleep(Duration::from_millis(100)).await;
         }
-        self.close(&format!("no response from tf-hostd within {}s after resume", timeout.as_secs()));
+        self.close(&format!("the host didn't answer within {} s", timeout.as_secs()));
+    }
+
+    /// Request `id` is about to go out: the host owes its answer from now on.
+    fn expect(&self, id: u64, p: Pending) {
+        let mut pending = self.pending.lock().unwrap();
+        if pending.is_empty() {
+            self.stats.asked.store(self.stats.now(), Ordering::Relaxed);
+            self.stats.wake.notify_one();
+        }
+        pending.insert(id, p);
+    }
+
+    /// Since when the host has sent nothing although it owes an answer; `None` when it owes none.
+    fn quiet_since(&self) -> Option<Instant> {
+        if self.pending.lock().unwrap().is_empty() {
+            return None;
+        }
+        let s = &self.stats;
+        Some(s.born + Duration::from_millis(s.asked.load(Ordering::Relaxed).max(s.last_rx.load(Ordering::Relaxed))))
     }
 
     /// Sends a request and waits for its response.
     pub async fn request(&self, method: &str, params: Value, timeout: Duration) -> Result<Value, ApiError> {
         let id = self.next_id.fetch_add(1, Ordering::Relaxed);
         let (tx, rx) = oneshot::channel();
-        self.pending.lock().unwrap().insert(id, Pending::Waiter(tx));
-        if let Err(e) = self.send(&ClientMsg::Req { id, method: method.to_string(), params }) {
-            self.pending.lock().unwrap().remove(&id);
-            return Err(e);
-        }
+        self.expect(id, Pending::Waiter(tx));
+        let _owed = Owed(self, id);
+        self.send(&ClientMsg::Req { id, method: method.to_string(), params })?;
         match self.answer(rx, timeout).await {
             Some(Ok(r)) => r,
-            Some(Err(_)) => Err(not_connected("closed")),
+            Some(Err(_)) => Err(not_connected()),
             None => {
-                self.pending.lock().unwrap().remove(&id);
-                Err(ApiError::new("timeout", format!("{method}: no response from tf-hostd within {}s", timeout.as_secs()))
-                    .retryable())
+                log::warn!("{method}: no answer from tf-hostd within {}s", timeout.as_secs());
+                Err(ApiError::new("timeout", format!("the host didn't answer within {} s", timeout.as_secs())).retryable())
             }
         }
     }
@@ -683,6 +740,7 @@ impl Link {
                     let _ = tx.send(r);
                 }
             }
+            ServerMsg::Pong { ts: 0 } => {}
             ServerMsg::Pong { ts } => {
                 let ms = (now_ms() - ts).clamp(0, u32::MAX as Millis) as u32;
                 sink.latency(ms);
@@ -699,7 +757,7 @@ impl Link {
             | ServerMsg::BrowserDetached { .. }) => sink.push(m),
             ServerMsg::Snapshot { rev, state } => sink.snapshot(rev, state),
             ServerMsg::Patch { rev, ops } => sink.patch(rev, ops),
-            ServerMsg::Error { error } => self.close(&error.to_string()),
+            ServerMsg::Error { error } => self.close(&error.message),
         }
     }
 
@@ -715,12 +773,11 @@ impl Link {
                 Ok(Some(m)) => m,
                 Ok(None) => {
                     tokio::time::sleep(Duration::from_millis(100)).await;
-                    let t = self.stderr_tail();
-                    self.close(&if t.is_empty() { "tf-hostd attach exited".to_string() } else { t });
+                    self.close(&with_tail("the host ended the connection".into(), &self.stderr_tail));
                     return;
                 }
                 Err(e) => {
-                    self.close(&format!("read failed: {e}"));
+                    self.close(&format!("the connection to the host was lost: {e}"));
                     return;
                 }
             };
@@ -737,7 +794,7 @@ impl Link {
                         log::warn!("tf-hostd: revision gap ({last_rev} → {rev}); resyncing");
                         last_rev = rev;
                         let id = self.next_id.fetch_add(1, Ordering::Relaxed);
-                        self.pending.lock().unwrap().insert(id, Pending::Resync);
+                        self.expect(id, Pending::Resync);
                         if self
                             .send(&ClientMsg::Req { id, method: "state.get".into(), params: serde_json::json!({}) })
                             .is_err()
@@ -756,8 +813,8 @@ impl Link {
                     match (error, result.map(serde_json::from_value::<HostState>)) {
                         (None, Some(Ok(state))) => sink.snapshot(last_rev, state),
                         (e, r) => {
-                            let why = e.map(|e| e.to_string()).or_else(|| r.and_then(|r| r.err()).map(|e| e.to_string()));
-                            self.close(&format!("state resync failed: {}", why.unwrap_or_default()));
+                            let why = e.map(|e| e.message).or_else(|| r.and_then(|r| r.err()).map(|e| e.to_string()));
+                            self.close(&format!("reading the host's state failed: {}", why.unwrap_or_default()));
                             return;
                         }
                     }
@@ -791,14 +848,54 @@ impl Link {
                 log::info!("tf-hostd: no ping for {}s (system sleep or a stopped app); asking the host", gap.as_secs());
             }
             let rx = self.stats.rx.load(Ordering::Relaxed);
-            if self.send(&ClientMsg::Ping { ts: now_ms() }).is_err() {
+            if self.ping(now_ms()).is_err() {
                 return;
             }
             if let Some(unanswered) = pings.sent(now, rx, stalled) {
-                self.close(&format!("no answer from tf-hostd for {}s", unanswered.as_secs()));
+                self.close(&format!("the host didn't answer for {} s", unanswered.as_secs()));
                 return;
             }
         }
+    }
+
+    /// Tells `sink` when the host falls silent and when it is heard again, by the rule in
+    /// [`Silence`], and sends the pings that rule asks for while an answer is owed.
+    async fn watch_loop(self: Arc<Self>, sink: Arc<dyn LinkSink>) {
+        let mut closed = self.closed_tx.subscribe();
+        let mut told = None;
+        loop {
+            let (now, quiet) = (Instant::now(), self.quiet_since());
+            let (look, due) = self.silence.lock().unwrap().look(now, self.stats.rx.load(Ordering::Relaxed), quiet);
+            let silent = match look {
+                Look::Ask => {
+                    if self.ping(0).is_err() {
+                        return;
+                    }
+                    continue;
+                }
+                Look::Silent(since) => Some(since),
+                Look::Fine => None,
+            };
+            if silent != told {
+                told = silent;
+                sink.silent(silent.map(|since| now_ms() - (now - since).as_millis() as Millis));
+            }
+            tokio::select! {
+                _ = tokio::time::sleep_until(due.unwrap_or(now)), if due.is_some() => {}
+                _ = self.stats.wake.notified() => {}
+                _ = wait_closed(&mut closed) => return,
+            }
+        }
+    }
+}
+
+/// Request `.1`, as long as somebody waits for its answer: the host owes nothing to a caller that
+/// gave up or went away.
+struct Owed<'a>(&'a Link, u64);
+
+impl Drop for Owed<'_> {
+    fn drop(&mut self) {
+        self.0.pending.lock().unwrap().remove(&self.1);
     }
 }
 
@@ -824,6 +921,64 @@ impl Pings {
                 None
             }
         }
+    }
+}
+
+/// Whether the host answers: it is silent once not one byte arrived within [`SILENT_AFTER`] of a
+/// ping, and has been since that ping. A request it works on for long is no silence: while one is
+/// owed its answer and nothing has come for [`QUIET`], a ping asks, and the pong tells. As in
+/// [`Pings`], what was sent before a stall is not judged (the answer may be here, unread); at this
+/// pace a look that comes [`OVERSLEPT`] late already counts as one.
+#[derive(Default)]
+struct Silence {
+    /// The oldest ping nothing arrived after: when it was sent, and the bytes received before it.
+    oldest: Option<(Instant, u64)>,
+    /// When the last ping was sent.
+    last: Option<Instant>,
+    /// When the next look is due.
+    due: Option<Instant>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Look {
+    Fine,
+    /// A ping is due.
+    Ask,
+    Silent(Instant),
+}
+
+impl Silence {
+    /// Lets go of the ping that is out once it is answered, or not to be judged.
+    fn settle(&mut self, now: Instant, rx: u64) {
+        if self.oldest.is_some_and(|(_, seen)| seen != rx) || self.due.is_some_and(|due| now >= due + OVERSLEPT) {
+            self.oldest = None;
+        }
+    }
+
+    /// Records a ping sent at `at` (`rx`: bytes received before it). The watch looks right away.
+    fn sent(&mut self, at: Instant, rx: u64) {
+        self.settle(at, rx);
+        self.oldest.get_or_insert((at, rx));
+        self.last = Some(at);
+        self.due = Some(at);
+    }
+
+    /// How things stand at `now` (`rx`: bytes received; `quiet`: [`Link::quiet_since`]), and when to
+    /// look again.
+    fn look(&mut self, now: Instant, rx: u64, quiet: Option<Instant>) -> (Look, Option<Instant>) {
+        self.settle(now, rx);
+        let (look, due) = match (self.oldest, quiet) {
+            // Looked at again only to notice a stall: the next byte ends it.
+            (Some((first, _)), _) if now >= first + SILENT_AFTER => (Look::Silent(first), Some(now + SILENT_AFTER)),
+            (Some((first, _)), _) => (Look::Fine, Some(first + SILENT_AFTER)),
+            (None, Some(quiet)) => {
+                let ask = self.last.map_or(quiet + QUIET, |last| (quiet + QUIET).max(last + SILENT_AFTER));
+                (if now >= ask { Look::Ask } else { Look::Fine }, Some(ask))
+            }
+            (None, None) => (Look::Fine, None),
+        };
+        self.due = due;
+        (look, due)
     }
 }
 
@@ -865,7 +1020,7 @@ mod tests {
         }
     }
 
-    #[tokio::test]
+    #[tokio::test(start_paused = true)]
     async fn handshake_requests_gaps_and_close() {
         let (client_w, server_r) = tokio::io::duplex(1 << 16);
         let (mut server_w, client_r) = tokio::io::duplex(1 << 16);
@@ -914,9 +1069,8 @@ mod tests {
         tokio::time::sleep(Duration::from_millis(50)).await;
         link.term_input("t1", "ls\r".into()).unwrap();
         let hanging = link.request("state.get", serde_json::json!({}), DEFAULT_TIMEOUT).await.unwrap_err();
-        assert_eq!(hanging.code, "not_connected");
-        let reason = link.closed().await;
-        assert!(reason.contains("exited"), "{reason}");
+        assert_eq!(hanging, ApiError::new("not_connected", "the connection to the host was lost").retryable());
+        assert_eq!(link.closed().await, "the host ended the connection");
         let _ = server.await.unwrap();
         let log = rec.0.lock().unwrap().clone();
         assert_eq!(log, ["snap 5 0", "patch 6 0", "snap 10 1", "patch 11 0", "push pulse"]);
@@ -1031,13 +1185,159 @@ mod tests {
         answer.store(false, Ordering::Relaxed);
         let t0 = Instant::now();
         let reason = link.closed().await;
-        assert_eq!(reason, "no answer from tf-hostd for 30s");
+        assert_eq!(reason, "the host didn't answer for 30 s");
         assert_eq!(t0.elapsed(), Duration::from_secs(44));
     }
 
+    /// When a sink heard that the host fell silent or was heard again, in ms since `t0`, and for how
+    /// many seconds the host had been silent by then.
+    struct Ear {
+        t0: Instant,
+        heard: Mutex<Vec<(u64, Option<i64>)>>,
+    }
+
+    impl Ear {
+        fn new() -> Arc<Ear> {
+            Arc::new(Ear { t0: Instant::now(), heard: Mutex::default() })
+        }
+
+        fn take(&self) -> Vec<(u64, Option<i64>)> {
+            std::mem::take(&mut *self.heard.lock().unwrap())
+        }
+    }
+
+    impl LinkSink for Ear {
+        fn snapshot(&self, _: u64, _: HostState) {}
+        fn patch(&self, _: u64, _: Vec<StatePatch>) {}
+        fn push(&self, _: ServerMsg) {}
+        fn latency(&self, _: u32) {}
+        fn silent(&self, since: Option<Millis>) {
+            // `since` is wall time, which goes on while the clock is paused: whole seconds only.
+            let ago = since.map(|at| (now_ms() - at) / 1000);
+            self.heard.lock().unwrap().push((self.t0.elapsed().as_millis() as u64, ago));
+        }
+    }
+
+    /// A link to a host that works on every request for `work` and answers pings (counted) at once,
+    /// but stands still while the sender says false: what it was sent waits until it runs again.
+    async fn host(work: Duration) -> (Arc<Link>, Arc<Ear>, watch::Sender<bool>, Arc<AtomicU64>) {
+        let (client_w, server_r) = tokio::io::duplex(1 << 16);
+        let (mut server_w, client_r) = tokio::io::duplex(1 << 16);
+        let (runs, mut running) = watch::channel(true);
+        let pings = Arc::new(AtomicU64::new(0));
+        let asked = pings.clone();
+        tokio::spawn(async move {
+            let mut lines = BufReader::new(server_r).lines();
+            lines.next_line().await.unwrap();
+            send(&mut server_w, &ServerMsg::Welcome { protocol: PROTOCOL_VERSION, hostd_version: "0.1.0".into(), client_id: "c1".into(), features: None }).await;
+            send(&mut server_w, &ServerMsg::Snapshot { rev: 1, state: host_state() }).await;
+            let (worked, mut done) = mpsc::unbounded_channel();
+            loop {
+                let answer = tokio::select! {
+                    l = lines.next_line() => match serde_json::from_str(&l.unwrap().unwrap()).unwrap() {
+                        ClientMsg::Ping { ts } => {
+                            asked.fetch_add(1, Ordering::Relaxed);
+                            ServerMsg::Pong { ts }
+                        }
+                        ClientMsg::Req { id, .. } => {
+                            let worked = worked.clone();
+                            tokio::spawn(async move {
+                                tokio::time::sleep(work).await;
+                                worked.send(id).unwrap();
+                            });
+                            continue;
+                        }
+                        other => panic!("{other:?}"),
+                    },
+                    Some(id) = done.recv() => ServerMsg::Res { id, result: Some(Value::Null), error: None },
+                };
+                running.wait_for(|runs| *runs).await.unwrap();
+                send(&mut server_w, &answer).await;
+            }
+        });
+        let ear = Ear::new();
+        let link = Link::establish(Box::new(client_w), Box::new(client_r), None, hello(), ear.clone()).await.unwrap();
+        (link, ear, runs, pings)
+    }
+
+    /// Asks the host something in the background.
+    fn ask(link: &Arc<Link>) -> tokio::task::JoinHandle<Result<Value, ApiError>> {
+        let link = link.clone();
+        tokio::spawn(async move { link.request("fs.home", serde_json::json!({}), LAUNCH_TIMEOUT).await })
+    }
+
+    /// A host that stops answering is noticed within seconds and said once: while a request waits, a
+    /// ping follows after 1.5 s without a byte, and 2 s later the host is silent since that ping. The
+    /// first byte ends it. With nothing asked of it, its next regular ping tells.
+    #[tokio::test(start_paused = true)]
+    async fn a_host_that_stops_answering_is_noticed_within_seconds() {
+        let (link, ear, runs, _) = host(Duration::ZERO).await;
+        let at = |secs| tokio::time::sleep_until(ear.t0 + Duration::from_secs(secs));
+        at(5).await;
+        runs.send_replace(false);
+        let asked = ask(&link);
+        at(25).await;
+        assert_eq!(ear.take(), [(8_500, Some(2))]);
+        runs.send_replace(true);
+        assert!(asked.await.unwrap().is_ok());
+        at(35).await;
+        assert_eq!(ear.take(), [(25_000, None)]);
+
+        runs.send_replace(false);
+        at(50).await;
+        assert_eq!(ear.take(), [(47_000, Some(2))], "the ping at +45 s");
+        runs.send_replace(true);
+        at(60).await;
+        assert_eq!(ear.take(), [(50_000, None)]);
+    }
+
+    /// A request the host works on for long is no silence: asked every 2 s, it says it is there. An
+    /// idle one hears only the regular pings.
+    #[tokio::test(start_paused = true)]
+    async fn a_long_request_is_no_silence() {
+        let (link, ear, _runs, pings) = host(Duration::from_secs(99)).await;
+        assert!(ask(&link).await.unwrap().is_ok());
+        assert_eq!(ear.t0.elapsed(), Duration::from_secs(99));
+        let asked = pings.load(Ordering::Relaxed);
+        assert!((45..=56).contains(&asked), "{asked} pings");
+        tokio::time::sleep(Duration::from_secs(60)).await;
+        assert_eq!(pings.load(Ordering::Relaxed) - asked, 4);
+        assert_eq!(ear.take(), []);
+    }
+
+    /// What was sent before a stall (system sleep, a stopped app) says nothing about the host: it is
+    /// asked again first, also when it was silent before.
+    #[tokio::test(start_paused = true)]
+    async fn silence_is_judged_afresh_after_a_stall() {
+        let (link, ear, runs, _) = host(Duration::ZERO).await;
+        let secs = |s| tokio::time::sleep(Duration::from_secs(s));
+        let stall = || tokio::time::advance(Duration::from_secs(60));
+        runs.send_replace(false);
+        let asked = ask(&link);
+        secs(3).await;
+        // The answer to the ping of +1.5 s comes while the app does not run.
+        runs.send_replace(true);
+        stall().await;
+        assert!(asked.await.unwrap().is_ok());
+        secs(10).await;
+        assert_eq!(ear.take(), []);
+
+        runs.send_replace(false);
+        let _asked = ask(&link);
+        secs(3).await;
+        stall().await;
+        secs(4).await;
+        assert_eq!(ear.take(), [(138_000, Some(2))], "since the ping on waking at +136 s");
+        stall().await;
+        secs(4).await;
+        assert_eq!(ear.take(), [(200_000, None), (202_000, Some(2))]);
+        assert!(!link.is_closed());
+    }
+
     /// A slow connection: the snapshot, then a large message, each trickle in for minutes. No pong
-    /// gets past them, yet the link stays up (the ping rule, and the check on resume) because bytes
-    /// keep arriving; once they stop, the ping rule closes it.
+    /// gets past them, yet the link stays up (the ping rule, and the check on resume) and the host is
+    /// not silent, whatever waits for its answer, because bytes keep arriving; once they stop, it is,
+    /// and the ping rule closes the link.
     #[tokio::test(start_paused = true)]
     async fn a_slow_transfer_is_not_a_dead_link() {
         async fn trickle(w: &mut DuplexStream, m: &ServerMsg, secs: usize) {
@@ -1059,16 +1359,19 @@ mod tests {
             trickle(&mut server_w, &big, 120).await;
             let _ = stop.await;
         });
-        let t0 = Instant::now();
-        let link = Link::establish(Box::new(client_w), Box::new(client_r), None, hello(), Arc::new(Rec::default())).await.unwrap();
-        assert!(t0.elapsed() > SNAPSHOT_SILENCE, "the snapshot took {:?}", t0.elapsed());
+        let ear = Ear::new();
+        let link = Link::establish(Box::new(client_w), Box::new(client_r), None, hello(), ear.clone()).await.unwrap();
+        assert!(ear.t0.elapsed() > SNAPSHOT_SILENCE, "the snapshot took {:?}", ear.t0.elapsed());
 
+        let _asked = ask(&link);
         tokio::time::sleep(Duration::from_secs(60)).await;
         link.check(Duration::from_secs(5)).await;
         tokio::time::sleep(Duration::from_secs(50)).await;
         assert!(!link.is_closed(), "{:?}", link.closed_tx.borrow());
+        assert_eq!(ear.take(), []);
 
-        assert_eq!(link.closed().await, "no answer from tf-hostd for 30s");
+        assert_eq!(link.closed().await, "the host didn't answer for 30 s");
+        assert_eq!(ear.take().len(), 1);
         drop(stop_tx);
     }
 
@@ -1115,14 +1418,14 @@ mod tests {
         assert!(t0.elapsed() > Duration::from_secs(250), "{:?}", t0.elapsed());
 
         let t0 = Instant::now();
-        assert_eq!(ask().await.unwrap_err().code, "timeout");
+        assert_eq!(ask().await.unwrap_err(), ApiError::new("timeout", "the host didn't answer within 30 s").retryable());
         let took = t0.elapsed();
         assert!(took >= DEFAULT_TIMEOUT && took < Duration::from_secs(33), "{took:?}");
 
         let t0 = Instant::now();
         assert_eq!(ask().await.unwrap_err().code, "not_connected");
         assert!(t0.elapsed() < Duration::from_secs(90), "{:?}", t0.elapsed());
-        assert_eq!(link.closed().await, "no answer from tf-hostd for 30s");
+        assert_eq!(link.closed().await, "the host didn't answer for 30 s");
     }
 
     /// A host that stops in the middle of its snapshot is given up on.
@@ -1151,6 +1454,14 @@ mod tests {
         // omp's credential export (≤ 60 s) and config reads on both sides of an apply.
         assert_eq!(timeout_for("hostSync.apply"), HOST_SYNC_TIMEOUT);
         assert_eq!(timeout_for("hostSync.keyBegin"), DEFAULT_TIMEOUT);
+    }
+
+    /// Given up here, omp would still copy, export or compact, and the user would read that it failed.
+    #[test]
+    fn session_work_outlasts_the_time_the_host_gives_omp() {
+        for method in ["agent.compact", "agent.handoff", "agent.fork", "agent.branch", "agent.navigate", "agent.newSession", "agent.export"] {
+            assert!(timeout_for(method) > tf_hostd::bridge::LONG, "{method}");
+        }
     }
 
     /// An AI request is held by the host for its own `timeoutMs` (clamped as the host clamps it): the link waits

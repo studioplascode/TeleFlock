@@ -19,6 +19,11 @@ export function useSessionRef(): SessionRef {
 /** Marks the element of a session view (its pane, the desktop view around it, a phone page) with its agent key. */
 const ROOT = "data-session-root";
 
+/** Whether a view of session `agentKey` is on the page now. */
+export function sessionOnPage(agentKey: string): boolean {
+  return Array.from(document.querySelectorAll(`[${ROOT}]`)).some((el) => el.getAttribute(ROOT) === agentKey);
+}
+
 /**
  * Whether a key pressed at `target` is meant for session `agentKey`: focus is inside an element
  * whose `data-session-root` is that key, or on nothing at all for the route's session (`fallback`).

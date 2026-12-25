@@ -3,7 +3,7 @@ import type { AgentToolsPolicy } from "@/core/gen";
 import { ManualClock } from "@/core/demo/clock";
 import { DemoAgentTools } from "@/core/demo/agentTools";
 import { DemoEngine } from "@/core/demo/engine";
-import { AGENT_TOOL_GROUPS, agentToolsPatch, agentToolsSummary, DEFAULT_AGENT_TOOLS } from "./agentToolsPolicy";
+import { AGENT_TOOL_GROUPS, agentToolsPatch, DEFAULT_AGENT_TOOLS } from "./agentToolsPolicy";
 
 describe("agent tools settings", () => {
   test("every group of the host's policy has a row, in the policy's own keys", () => {
@@ -12,13 +12,6 @@ describe("agent tools settings", () => {
 
   test("a change names one group only, so a change on another device to another group stays", () => {
     expect(agentToolsPatch("dispatch", "off")).toEqual({ dispatch: "off" });
-  });
-
-  test("the host row says in words what agents may do", () => {
-    expect(agentToolsSummary(DEFAULT_AGENT_TOOLS)).toBe("Read TeleFlock without asking; asks first to start agents, change automations and notify you.");
-    expect(agentToolsSummary({ read: "allow", dispatch: "allow", automations: "allow", notify: "allow" })).toBe("Agents may do all of it without asking.");
-    expect(agentToolsSummary({ read: "off", dispatch: "off", automations: "off", notify: "off" })).toBe("Agents can't use TeleFlock's tools on this host.");
-    expect(agentToolsSummary({ read: "ask", dispatch: "off", automations: "ask", notify: "off" })).toBe("Asks first to read TeleFlock and change automations; off: start agents and notify you.");
   });
 });
 

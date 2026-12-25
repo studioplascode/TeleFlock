@@ -11,7 +11,8 @@ export { useNow, onFrame } from "./lib/clock";
 export type { FrameCallback } from "./lib/clock";
 export { useMediaQuery, useIsMobile, useFinePointer, useInView, useMinWidth, useIdleReady, useStepFit, type FitMeasure, readableText, readableWidth } from "./lib/hooks";
 export { textZoom, unzoomed, useTextZoom } from "./lib/textZoom";
-export { isTauri, isAndroid, isWindows, hasCustomWindowChrome } from "./lib/platform";
+export { scrolledSideways, startsSwipe } from "./lib/sideways";
+export { isTauri, isAndroid, isWindows, onPhone, hasCustomWindowChrome } from "./lib/platform";
 export { saveBlob, savesThroughDialog } from "./lib/download";
 export { isWindowActive, isWindowVisible, onWindowActive, onWindowVisible, useWindowActive, useWindowVisible } from "./lib/windowActive";
 export { formatElapsed, formatAge, formatCompact, formatUsd, formatInt } from "./lib/format";
@@ -98,7 +99,7 @@ export {
   ContextMenuLabel,
   ContextMenuSeparator,
 } from "./ui/Menu";
-export { Toaster, toast, dismissToast, toastAnchorsChanged, useToastStore } from "./ui/Toast";
+export { Toaster, announce, toast, dismissToast, toastAnchorsChanged, toastWhile, useToastStore } from "./ui/Toast";
 export type { ToastInput } from "./ui/Toast";
 export { ScrollArea } from "./ui/ScrollArea";
 export { EmptyState } from "./ui/EmptyState";

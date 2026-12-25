@@ -161,7 +161,7 @@ const TRIAGE_STEPS: Step[] = [
       media: [CERTS],
       tool: { tool: "ask", title: "Which audit findings to fix this sprint", args: {}, ms: 0 },
       questions: [
-        card(0, "The Terraform state bucket has no versioning", "- One bad `terraform apply` could lose the state\n- Fix: turn on versioning and a 30-day noncurrent expiry"),
+        card(0, "The Terraform state bucket has no versioning", "- One bad `terraform apply` could lose the state\n- Fix: turn on versioning and a 30-day noncurrent expiry\n\n```hcl\nresource \"aws_s3_bucket_versioning\" \"state\" { versioning_configuration { status = \"Enabled\" } }\n```"),
         card(1, "CI runners use a three-year-old base image", "```mermaid\ngraph LR\n  push --> runner[ubuntu-20.04 runner]\n  runner --> build --> deploy\n```\n\n212 known CVEs in the image; the fix is a new base and a rebuild."),
         card(2, "TLS certificates are renewed by hand", "![Days left until each certificate expires](media:0)\n\n`api.example.com` expires in ==9 days==."),
         card(3, "Alerts page an engineer who left in October", "| Alert | Pages |\n| --- | --- |\n| api-5xx | jordan@ |\n| disk-full | jordan@ |"),

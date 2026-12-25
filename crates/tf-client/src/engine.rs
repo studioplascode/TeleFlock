@@ -28,7 +28,7 @@ use crate::platform::{BadgeState, NotifyStyle, Platform};
 use crate::presence;
 use crate::recording::{self, Recordings};
 use crate::secrets::{self, SecretStore};
-use crate::settings::{default_settings, in_quiet_hours, is_muted, local_minutes_now, validate, wants};
+use crate::settings::{alert_kinds, default_settings, in_quiet_hours, is_muted, local_minutes_now, quiet_phone, validate};
 use crate::session_cache::SessionCache;
 use crate::sessions::{self, AgentHint, SessionHost, Sessions};
 use crate::state::{CacheRecord, apply_patches, counts};
@@ -267,6 +267,10 @@ impl Inner {
         if v.status.phase != before.phase {
             v.status.since = now_ms();
         }
+        if v.status.phase != ConnPhase::Online {
+            // Only a connection that stands can be silent; the phase that ends it tells the rest.
+            v.status.silent_since = None;
+        }
         if v.status != before {
             self.send(AppEvent::HostStatus { host_id: rt.id.clone(), status: v.status.clone() });
         }
@@ -292,6 +296,8 @@ impl Inner {
 
     /// Recomputes the needs/running totals over live hosts and informs the platform.
     pub fn refresh_badge(&self) {
+        // Held to the end: two links' counts reach the platform in the order they were taken.
+        let mut last = self.badge.lock().unwrap();
         let hosts: Vec<Arc<HostRt>> = self.hosts.lock().unwrap().values().cloned().collect();
         let mut b = BadgeState::default();
         for rt in hosts {
@@ -302,13 +308,8 @@ impl Inner {
                 b.running += r;
             }
         }
-        let changed = {
-            let mut last = self.badge.lock().unwrap();
-            let changed = *last != Some(b);
+        if *last != Some(b) {
             *last = Some(b);
-            changed
-        };
-        if changed {
             self.platform.set_badge(b);
         }
     }
@@ -445,8 +446,13 @@ impl Inner {
     /// device that does not share its presence alerts for everything, like older apps. While
     /// TeleFlock is in front of the user the OS gets nothing and the UI alerts instead (`in_app`). A
     /// notification this app already has, sent again with new text (the host merged a newer
-    /// version of a presented document into it), changes in place without alerting again.
+    /// version of a presented document into it) or because it waits for the user now, changes in
+    /// place without alerting again.
     pub fn on_notify(&self, rt: &HostRt, mut n: Notification, alert: Option<bool>) {
+        // Hosts before 0.10.2 report an agent that is silent while it works: nobody has to know.
+        if n.kind == NotifyKind::Quiet {
+            return;
+        }
         // A browser request on a core without the browser: Deny only, in the OS and in the app.
         crate::browser::notification_for_device(self, &rt.id, &mut n);
         if rt.update_notification(&n) {
@@ -514,7 +520,7 @@ impl Inner {
             return None;
         }
         let settings = self.settings();
-        if !wants(&settings, n.kind) || is_muted(&settings, &rt.id, &n.agent_id) {
+        if !n.wanted(&alert_kinds(&settings, &self.cfg.platform_name)) || is_muted(&settings, &rt.id, &n.agent_id) {
             return None;
         }
         let quiet = in_quiet_hours(&settings, local_minutes_now());
@@ -801,8 +807,8 @@ fn request_pending(rt: &HostRt, n: &Notification) -> Option<bool> {
 /// Free text can answer this notification's pending request (else replies become prompts).
 fn reply_allowed(rt: &HostRt, n: &Notification) -> bool {
     match n.kind {
-        NotifyKind::Finished | NotifyKind::Error | NotifyKind::Quiet | NotifyKind::Presented => true,
-        NotifyKind::Info => false,
+        NotifyKind::Finished | NotifyKind::Error | NotifyKind::Presented => true,
+        NotifyKind::Info | NotifyKind::Quiet => false,
         NotifyKind::Needs => pending_needs(rt, n).is_some_and(|needs| text_answerable(&needs)),
     }
 }
@@ -989,6 +995,7 @@ impl Engine {
                 default_settings(String::new())
             }
         };
+        quiet_phone(&mut settings, &cfg.platform_name);
         if settings.device_name.trim().is_empty() {
             settings.device_name = platform.device_name();
         }
@@ -1591,6 +1598,7 @@ impl Engine {
                     body: "Notifications are working.".into(),
                     request_id: None,
                     actions: vec![],
+                    waits: None,
                 };
                 i.platform.notify(None, &n, NotifyStyle { sound: s.notify_sound, silent: false, reply: false });
                 to_value(&Empty {})
@@ -1944,6 +1952,7 @@ mod tests {
             body: String::new(),
             request_id: None,
             actions,
+            waits: None,
         };
         let shells = n("", vec![action("open:idleShells", None)]);
         assert_eq!(open_event("lab", &shells), AppEvent::OpenPage { host_id: "lab".into(), page: tf_proto::HostPage::IdleShells, notification_id: Some("n1".into()) });
@@ -2472,15 +2481,13 @@ mod tests {
     }
 
     #[test]
-    fn notify_quiet_hours_and_kinds() {
+    fn quiet_hours_across_now() {
         let mut s = default_settings("d".into());
         let now = local_minutes_now();
         let fmt = |m: u16| format!("{:02}:{:02}", (m % 1440) / 60, (m % 1440) % 60);
         s.quiet_start = Some(fmt(now + 1439));
         s.quiet_end = Some(fmt(now + 2));
         assert!(in_quiet_hours(&s, local_minutes_now()));
-        s.notify_errors = false;
-        assert!(!wants(&s, NotifyKind::Quiet));
     }
 
     /// Muted agents still reach the UI (`AppEvent::Notify`) but never the OS (no toast, no sound).
@@ -2503,6 +2510,7 @@ mod tests {
             body: "b".into(),
             request_id: None,
             actions: vec![],
+            waits: None,
         };
         engine.inner.on_notify(&rt, note("a1"), None);
         engine.inner.on_notify(&rt, note("a2"), None);
@@ -2572,6 +2580,54 @@ mod tests {
         assert_eq!(platform.notified.lock().unwrap().len(), 1);
     }
 
+    /// A phone interrupts for what needs the user: a question, an agent that stopped and waits (at
+    /// once, or once the host sees that nothing brings it on). A finished turn, a document, news and
+    /// an error that passes are listed. The switches move there once: what the user turns on after
+    /// the update survives the next start.
+    #[tokio::test]
+    async fn a_phone_alerts_only_for_what_needs_the_user() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut old = default_settings("pixel".into());
+        old.notify_presented = Some(true);
+        std::fs::write(dir.path().join("settings.json"), serde_json::to_vec(&old).unwrap()).unwrap();
+        let phone = || EngineConfig { platform_name: "android".into(), ..cfg(dir.path()) };
+        let platform = Arc::new(TestPlatform::default());
+        let (engine, _rx) = Engine::start(phone(), platform.clone()).await;
+        let (rt, _cmd) = HostRt::new("lab".into(), None);
+        let posted = || std::mem::take(&mut *platform.notified.lock().unwrap()).into_iter().map(|(_, n, _)| n.id).collect::<Vec<_>>();
+        let about = |id: &str, kind, waits| Notification { waits, ..note(id, kind, "a1", None) };
+        for (id, kind, waits) in [
+            ("finished", NotifyKind::Finished, None),
+            ("document", NotifyKind::Presented, None),
+            ("news", NotifyKind::Info, None),
+            ("passes", NotifyKind::Error, Some(false)),
+            ("silent", NotifyKind::Quiet, None),
+            ("question", NotifyKind::Needs, None),
+            ("stopped", NotifyKind::Error, None),
+            ("ended", NotifyKind::Info, Some(true)),
+        ] {
+            engine.inner.on_notify(&rt, about(id, kind, waits), None);
+        }
+        assert_eq!(posted(), ["question", "stopped", "ended"]);
+        assert!(rt.find_notification("finished").is_some() && rt.find_notification("silent").is_none(), "listed, but for the silent agent of an older host");
+
+        // The error did not pass: the host says so and alerts this phone.
+        engine.inner.on_notify(&rt, about("passes", NotifyKind::Error, Some(true)), Some(false));
+        assert!(posted().is_empty());
+        engine.inner.on_notify_alert(&rt, "passes");
+        assert_eq!(posted(), ["passes"]);
+
+        let mut s = engine.inner.settings();
+        assert_eq!(engine.inner.current_presence().await.alerts, Some(vec![NotifyKind::Needs, NotifyKind::Error]), "what hosts pick this phone for");
+        s.notify_finished = true;
+        engine.call(None, "settings.set", to_value(&s).unwrap()).await.unwrap();
+        engine.shutdown().await;
+        let (engine, _rx) = Engine::start(phone(), platform.clone()).await;
+        engine.inner.on_notify(&rt, note("later", NotifyKind::Finished, "a1", None), None);
+        assert_eq!(posted(), ["later"]);
+        engine.shutdown().await;
+    }
+
     /// A newer version of a presented document that the host merged into a notification this app
     /// has: the same id again changes it in place, quietly (no second OS notification, the UI told
     /// not to alert), and opening it shows the newer version.
@@ -2588,6 +2644,7 @@ mod tests {
             body: format!("HTML page · version {version}"),
             request_id: None,
             actions: vec![tf_proto::NotifyAction::open_presented(&format!("presented/q3-report-v{version}.html"))],
+            waits: None,
         };
         engine.inner.on_notify(&rt, presented(1), Some(true));
         engine.inner.on_notify(&rt, presented(2), Some(true));
@@ -2642,6 +2699,7 @@ mod tests {
                 Some(_) => vec![tf_proto::NotifyAction { id: "yes".into(), label: "Yes".into(), answer: Some(yes) }],
                 None => vec![],
             },
+            waits: None,
         }
     }
 

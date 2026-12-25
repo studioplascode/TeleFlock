@@ -2,7 +2,7 @@ import { ChevronDown, GitBranch, History, MessageSquareText, Pencil, Play, Trash
 import { useState } from "react";
 import { core, navigate, toApiError } from "@/core";
 import type { Automation, AutomationTriggerSpec } from "@/core/gen";
-import { Badge, Button, Chip, DropdownMenu, DropdownMenuContent, DropdownMenuItem, DropdownMenuTrigger, IconButton, Switch, Textarea, Tile, cn, formatAge, toast, useIsMobile } from "@/design";
+import { Badge, Button, Chip, DropdownMenu, DropdownMenuContent, DropdownMenuItem, DropdownMenuTrigger, IconButton, Spinner, Switch, Textarea, Tile, cn, formatAge, toast, useIsMobile } from "@/design";
 import { confirmAction } from "@/features/workspace/shared/overlays";
 import { tildify } from "@/features/workspace/shared/paths";
 import { ResponsiveDialog } from "@/features/workspace/shared/ResponsiveDialog";
@@ -26,8 +26,8 @@ export interface AutomationCardProps {
   onChanged(): void;
 }
 
-/** Run now on the host, with a text for this run (hosts ≥ 0.10.0); the toast links to the started agent. */
-async function runNow(hostId: string, a: Automation, text?: string): Promise<void> {
+/** Run now on the host, with a text for this run (hosts ≥ 0.10.0); the toast links to the started agent. False when the host didn't take it: `again` opens the text it was to run with. */
+async function runNow(hostId: string, a: Automation, text?: string, again?: () => void): Promise<boolean> {
   try {
     const run = await core.host(hostId).call("automation.run", text ? { id: a.id, text } : { id: a.id });
     if (run.status === "started") {
@@ -41,21 +41,20 @@ async function runNow(hostId: string, a: Automation, text?: string): Promise<voi
     } else {
       toast({ title: `“${a.name}” ${run.status === "failed" ? "failed to start" : "was skipped"}`, description: run.error, status: run.status === "failed" ? "error" : "idle" });
     }
+    return true;
   } catch (e) {
-    toast({ title: `Couldn't run “${a.name}”`, description: toApiError(e).message, status: "error" });
+    toast({ title: `Couldn't run “${a.name}”`, description: toApiError(e).message, status: "error", action: again && { label: "Show the text", onClick: again } });
+    return false;
   }
 }
 
-/** Run now with a text: it reaches the agent after the prompt, as data. */
-function RunTextDialog({ name, onClose, onRun }: { name: string; onClose(): void; onRun(text: string): Promise<void> }) {
+/** Run now with a text: it reaches the agent after the prompt, as data. The card runs it, and keeps the text until the host took it. */
+function RunTextDialog({ name, text, onText, onClose, onRun }: { name: string; text: string; onText(text: string): void; onClose(): void; onRun(text: string): void }) {
   const mobile = useIsMobile();
-  const [text, setText] = useState("");
-  const [busy, setBusy] = useState(false);
-  const run = async () => {
-    if (!text.trim() || busy) return;
-    setBusy(true);
-    await onRun(text.trim());
+  const run = () => {
+    if (!text.trim()) return;
     onClose();
+    onRun(text.trim());
   };
   return (
     <ResponsiveDialog
@@ -72,7 +71,7 @@ function RunTextDialog({ name, onClose, onRun }: { name: string; onClose(): void
               Cancel
             </Button>
           )}
-          <Button variant="primary" icon={<Play />} loading={busy} disabled={!text.trim()} onClick={() => void run()} className={mobile ? "flex-1" : undefined}>
+          <Button variant="primary" icon={<Play />} disabled={!text.trim()} onClick={run} className={mobile ? "flex-1" : undefined}>
             Run now
           </Button>
         </div>
@@ -82,11 +81,11 @@ function RunTextDialog({ name, onClose, onRun }: { name: string; onClose(): void
         autoFocus
         aria-label="Text for this run"
         value={text}
-        onChange={(e) => setText(e.target.value)}
+        onChange={(e) => onText(e.target.value)}
         onKeyDown={(e) => {
           if (e.key === "Enter" && (e.metaKey || e.ctrlKey)) {
             e.preventDefault();
-            void run();
+            run();
           }
         }}
         placeholder="An alert, a log excerpt, a link: what this run is about"
@@ -124,6 +123,9 @@ export function AutomationCard({ hostId, automation: a, home, now, withTriggers,
   const mobile = useIsMobile();
   const [running, setRunning] = useState(false);
   const [withText, setWithText] = useState(false);
+  const [runText, setRunText] = useState("");
+  /** Deleted from here: being asked (the card stays in its place, dimmed), then gone although the list has it until its next answer. */
+  const [deleting, setDeleting] = useState<"asked" | "gone" | null>(null);
   // The switch shows the requested state until the saved automation (new updatedAt) arrives.
   const [pending, setPending] = useState<{ enabled: boolean; since: number } | null>(null);
   if (pending && a.updatedAt !== pending.since) setPending(null);
@@ -148,7 +150,8 @@ export function AutomationCard({ hostId, automation: a, home, now, withTriggers,
 
   const run = async (text?: string) => {
     setRunning(true);
-    await runNow(hostId, a, text);
+    const taken = await runNow(hostId, a, text, text ? () => setWithText(true) : undefined);
+    if (taken) setRunText((t) => (t.trim() === text ? "" : t));
     setRunning(false);
     onChanged();
   };
@@ -161,10 +164,13 @@ export function AutomationCard({ hostId, automation: a, home, now, withTriggers,
       danger: true,
     });
     if (!ok) return;
+    setDeleting("asked");
     try {
       await core.host(hostId).call("automation.delete", { id: a.id });
+      setDeleting("gone");
       toast({ title: `Deleted “${a.name}”`, status: "idle", duration: 2500 });
     } catch (e) {
+      setDeleting(null);
       toast({ title: `Couldn't delete “${a.name}”`, description: toApiError(e).message, status: "error" });
     }
     onChanged();
@@ -210,7 +216,7 @@ export function AutomationCard({ hostId, automation: a, home, now, withTriggers,
         <Chip icon={MODE_ICON[mode]} className="h-5 px-2 text-2xs" title={MODES[mode].about}>
           {MODES[mode].chip}
         </Chip>
-        {done ? <Badge tone="done">Done</Badge> : !enabled && <Badge>Paused</Badge>}
+        {deleting ? <Badge>Deleting…</Badge> : done ? <Badge tone="done">Done</Badge> : !enabled && <Badge>Paused</Badge>}
       </div>
       {specs ? (
         specs.length === 0 ? (
@@ -302,11 +308,14 @@ export function AutomationCard({ hostId, automation: a, home, now, withTriggers,
         Run now
       </Button>
     );
-  const textDialog = withText && <RunTextDialog name={a.name} onClose={() => setWithText(false)} onRun={(text) => run(text)} />;
+  const textDialog = withText && <RunTextDialog name={a.name} text={runText} onText={setRunText} onClose={() => setWithText(false)} onRun={(text) => void run(text)} />;
 
+  const deleteIcon = deleting ? <Spinner size={14} label="Deleting" /> : <Trash2 />;
+
+  if (deleting === "gone") return null;
   if (mobile) {
     return (
-      <Tile className={cn("flex flex-col gap-3 p-3.5", !enabled && !done && "opacity-85")}>
+      <Tile inert={deleting !== null} className={cn("flex flex-col gap-3 p-3.5", deleting ? "opacity-55" : !enabled && !done && "opacity-85")}>
         <div className="flex items-start gap-3">
           <div className="min-w-0 flex-1">{info}</div>
           <div className="pt-1">{sw}</div>
@@ -330,7 +339,7 @@ export function AutomationCard({ hostId, automation: a, home, now, withTriggers,
             <Pencil />
           </IconButton>
           <IconButton label="Delete" size="md" variant="danger" onClick={() => void remove()}>
-            <Trash2 />
+            {deleteIcon}
           </IconButton>
         </div>
         {textDialog}
@@ -339,7 +348,7 @@ export function AutomationCard({ hostId, automation: a, home, now, withTriggers,
   }
 
   return (
-    <Tile className={cn("grid grid-cols-[minmax(0,1fr)_8.5rem_10.5rem_auto] items-center gap-5 px-5 py-4", !enabled && !done && "opacity-85")}>
+    <Tile inert={deleting !== null} className={cn("grid grid-cols-[minmax(0,1fr)_8.5rem_10.5rem_auto] items-center gap-5 px-5 py-4", deleting ? "opacity-55" : !enabled && !done && "opacity-85")}>
       {info}
       <div className="flex flex-col gap-1">
         <span className="kicker">Next run</span>
@@ -358,7 +367,7 @@ export function AutomationCard({ hostId, automation: a, home, now, withTriggers,
           <Pencil />
         </IconButton>
         <IconButton label="Delete" size="sm" variant="danger" onClick={() => void remove()}>
-          <Trash2 />
+          {deleteIcon}
         </IconButton>
       </div>
       {textDialog}

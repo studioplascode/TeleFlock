@@ -54,6 +54,11 @@ export function useResuming(key: string): boolean {
   return useResumingStore((s) => key in s.since);
 }
 
+/** `useResuming` outside React. */
+export function isResuming(key: string): boolean {
+  return key in useResumingStore.getState().since;
+}
+
 /** Resolves with the agent's new key once that agent is in host state (null after the follow window). */
 function whenPresent(key: string): Promise<string | null> {
   // Executor form: tsconfig lib is ES2023, so Promise.withResolvers is not typed.

@@ -1,5 +1,6 @@
 import type { Agent, HostState, SessionEvent, StatePatch, TranscriptItem } from "@/core/gen";
-import { agentKey } from "../keys";
+import { agentKey, parseAgentKey } from "../keys";
+import { type Expected, layAgent, layMeta, stillExpected } from "./expected";
 import { agentGone, agentSeen, dropPruned, newlyPruned, noteSuccessor } from "./lifecycle";
 import {
   type AgentView,
@@ -203,6 +204,19 @@ export function reduceEvents(prev: CoreState, events: readonly CoreEvent[], now 
       case "$successor":
         noteSuccessor(tx, draft(), e.hostId, e.from, e.to);
         break;
+      case "$expect":
+        expectNow(tx, draft(), e.key, [...(s.expected[e.key] ?? []), e.expected]);
+        break;
+      case "$expectMet": {
+        const cur = s.expected[e.key];
+        if (cur?.some((x) => x.id === e.id)) expectNow(tx, draft(), e.key, cur.map((x) => (x.id === e.id ? { ...x, met: true } : x)));
+        break;
+      }
+      case "$expectOver": {
+        const cur = s.expected[e.key];
+        if (cur?.some((x) => x.id === e.id)) expectNow(tx, draft(), e.key, cur.filter((x) => x.id !== e.id));
+        break;
+      }
       case "answerNext":
         effects.push({ kind: "answerNext" });
         break;
@@ -221,8 +235,27 @@ function sameAgent(a: Agent, b: AgentView): boolean {
   return JSON.stringify(a) === JSON.stringify(rest);
 }
 
-function viewOf(hostId: string, a: Agent): AgentView {
-  return { ...a, hostId, key: agentKey(hostId, a.id) };
+function viewOf(hostId: string, a: Agent, expected?: Expected[]): AgentView {
+  return { ...layAgent(a, expected), hostId, key: agentKey(hostId, a.id) };
+}
+
+/** Replaces what is expected of an agent, less what its host says already, and shows it and its open session accordingly. */
+function expectNow(tx: Tx, d: CoreState, key: string, expected: Expected[]): void {
+  const { hostId, agentId } = parseAgentKey(key);
+  const said = d.hosts[hostId]?.state.agents.find((a) => a.id === agentId);
+  const sess = d.sessions[key];
+  const left = stillExpected(expected, said, sess?.said);
+  d.expected = tx.own(d.expected);
+  if (left.length > 0 && said) d.expected[key] = left;
+  else delete d.expected[key];
+  if (!said) return;
+  d.agents = tx.own(d.agents);
+  d.agents[key] = viewOf(hostId, said, d.expected[key]);
+  if (!sess) return;
+  const next = tx.own(sess);
+  next.meta = layMeta(sess.said, d.expected[key]);
+  d.sessions = tx.own(d.sessions);
+  d.sessions[key] = next;
 }
 
 function replaceHost(
@@ -245,16 +278,19 @@ function replaceHost(
     const key = agentKey(hostId, a.id);
     keep.add(key);
     const old = d.agents[key];
-    if (old && sameAgent(a, old)) continue;
+    const expected = d.expected[key];
+    if (old && !expected && sameAgent(a, old)) continue;
     if (!old || old.column !== a.column) lanesChanged = true;
     relinkIfLive(d, hostId, old, a, effects);
-    d.agents[key] = viewOf(hostId, a);
+    if (expected) expectNow(tx, d, key, expected);
+    else d.agents[key] = viewOf(hostId, a);
     agentSeen(tx, d, hostId, a, now);
   }
   for (const key of Object.keys(d.agents)) {
     const old = d.agents[key];
     if (old && key.startsWith(prefix) && !keep.has(key)) {
       delete d.agents[key];
+      if (key in d.expected) expectNow(tx, d, key, []);
       agentGone(tx, d, old, now);
       lanesChanged = true;
     }
@@ -310,13 +346,16 @@ function applyPatch(tx: Tx, d: CoreState, hostId: string, rev: number, ops: Stat
         if (op.value === null) {
           if (old) {
             delete d.agents[key];
+            if (key in d.expected) expectNow(tx, d, key, []);
             agentGone(tx, d, old, now);
             effects.push({ kind: "lanes", hostId });
           }
         } else {
           if (!old || old.column !== op.value.column) effects.push({ kind: "lanes", hostId });
           relinkIfLive(d, hostId, old, op.value, effects);
-          d.agents[key] = viewOf(hostId, op.value);
+          const expected = d.expected[key];
+          if (expected) expectNow(tx, d, key, expected);
+          else d.agents[key] = viewOf(hostId, op.value);
           agentSeen(tx, d, hostId, op.value, now);
         }
         break;
@@ -358,7 +397,8 @@ function applySession(
     d0.sessions = tx.own(d0.sessions);
     d0.sessions[key] = tx.fresh<SessionEntry>({
       status: "live",
-      meta: ev.snapshot.meta,
+      meta: layMeta(ev.snapshot.meta, d0.expected[key]),
+      said: ev.snapshot.meta,
       itemIds,
       items,
       ui: ev.snapshot.ui ?? null,
@@ -404,7 +444,9 @@ function applySession(
     }
     case "meta":
       // tf-hostd ≥ 0.5.1 sends the session tree only when it changed: keep the one we have.
-      sess.meta = ev.meta.tree === undefined && sess.meta?.tree ? { ...ev.meta, tree: sess.meta.tree } : ev.meta;
+      sess.said = ev.meta.tree === undefined && sess.said?.tree ? { ...ev.meta, tree: sess.said.tree } : ev.meta;
+      if (d0.expected[key]) expectNow(tx, d0, key, d0.expected[key]);
+      else sess.meta = sess.said;
       break;
     case "ui":
       sess.ui = ev.request;

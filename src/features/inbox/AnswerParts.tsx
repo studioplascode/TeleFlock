@@ -1,9 +1,8 @@
-import { Ban, Check, SkipForward, Send, X } from "lucide-react";
+import { Ban, Check, type LucideIcon, SkipForward, Send, X } from "lucide-react";
 import { motion } from "motion/react";
 import { type ReactNode, useState } from "react";
 import type { Answer, AskStep, NeedsOption, OptionTone } from "@/core/gen";
 import { Button, Dialog, DialogContent, Spinner, cn, spring } from "@/design";
-import { ACTIONS } from "@/features/shell/vocab";
 import { answersText, dismissAsks, formControls } from "./answers";
 
 /*
@@ -11,8 +10,7 @@ import { answersText, dismissAsks, formControls } from "./answers";
  * Dispatch replies, phone Flock cards (`QuickAnswer`) and the session's ask card (`AskCard`).
  * Number badges 1…N where number keys work, "Other…" is N+1, recommended is an outline plus
  * "★ recommended" (never a fill: a filled tile means "picked"), the description sits inside the
- * button as a muted second line, and "Skip (answer nothing)" is a quiet text button, as is a
- * suggested reply's "Dismiss (back to Review)".
+ * button as a muted second line, and "Skip (answer nothing)" is a quiet text button.
  */
 
 /** Where an option is drawn: board card chip, roomy desktop tile (Inbox/HUD), sunset hero, phone, session ask card. */
@@ -86,6 +84,11 @@ const SKIN: Record<OptionSkin, SkinStyle> = {
   },
 };
 
+/** The spinner of an answer on its way, in the colour of the text beside it: omp's gradient is lost on a sunset or accent button. */
+export function SendingSpinner({ size = 14, label = "Sending", className }: { size?: number; label?: string; className?: string }) {
+  return <Spinner size={size} label={label} className={cn("[&_path]:stroke-current", className)} />;
+}
+
 /** Frame classes of an option tile (for custom tiles such as an open "Other…" field). */
 export function optionFrame(skin: OptionSkin, state: { tone?: OptionTone; recommended?: boolean; on?: boolean } = {}): string {
   const s = SKIN[skin];
@@ -151,7 +154,7 @@ export function OptionTile({ skin, option, number, multi = false, on = false, pe
       optionFrame(skin, { tone: option.tone, recommended: option.recommended, on }),
       "focus-ring disabled:cursor-default disabled:opacity-60",
       enter === undefined && "pressable",
-      on && "disabled:opacity-100",
+      (on || pending) && "disabled:opacity-100",
       className,
     ),
   };
@@ -171,7 +174,7 @@ export function OptionTile({ skin, option, number, multi = false, on = false, pe
           <span className={cn("mt-0.5 block", s.desc, describe === "clamp" && "line-clamp-1", on && "text-current opacity-80")}>{option.description}</span>
         )}
       </span>
-      {pending && <Spinner size={12} label="Sending" className="mt-px shrink-0" />}
+      {pending && <SendingSpinner className="mt-px" />}
     </>
   );
   // The session card staggers its options in; everywhere else they just sit there (CSS press feedback).
@@ -189,42 +192,25 @@ export function OptionTile({ skin, option, number, multi = false, on = false, pe
   );
 }
 
-/** "Skip (answer nothing)": cancels the request without choosing; quieter than any option (Deny is an option). */
-export function SkipButton({ onClick, disabled, sunset = false, className }: { onClick(): void; disabled?: boolean; sunset?: boolean; className?: string }) {
-  return (
-    <button
-      type="button"
-      disabled={disabled}
-      onClick={onClick}
-      className={cn(
-        "pressable focus-ring relative touch-hit-tight inline-flex items-center gap-1.5 rounded-full px-2.5 py-1.5 text-xs font-bold disabled:opacity-50",
-        sunset ? "text-white/85 hover:bg-black/20 hover:text-white" : "text-mute hover:bg-ink/5 hover:text-ink",
-        className,
-      )}
-    >
-      <X className="size-3.5" aria-hidden />
-      Skip <span className="font-semibold opacity-70">(answer nothing)</span>
-    </button>
-  );
-}
-
-/** A quiet text button of an answer surface's last row (Skip, Skip question, Dismiss form). */
-const quietButton = (sunset: boolean) =>
+/** A quiet text button of an answer surface's last row (Skip, Skip question, Dismiss form); `pending`: its answer is on its way. */
+const quietButton = (sunset: boolean, pending = false) =>
   cn(
     "pressable focus-ring relative touch-hit-tight inline-flex items-center gap-1.5 rounded-full px-2.5 py-1.5 text-xs font-bold disabled:opacity-50",
     sunset ? "text-white/85 hover:bg-black/20 hover:text-white" : "text-mute hover:bg-ink/5 hover:text-ink",
+    pending && "disabled:opacity-100",
   );
 
-/**
- * A suggested reply's Dismiss (§6.31): the question waiting in Needs you goes back to Review and
- * nothing reaches the agent (`agent.answer` cancel of its `reply:` request). It answers nothing, so
- * it is as quiet as Skip.
- */
-export function DismissButton({ onClick, disabled, sunset = false, className }: { onClick(): void; disabled?: boolean; sunset?: boolean; className?: string }) {
+/** A quiet button's icon, or its spinner while its answer is on its way. */
+function QuietIcon({ pending, icon: Icon }: { pending: boolean; icon: LucideIcon }) {
+  return pending ? <SendingSpinner /> : <Icon className="size-3.5" aria-hidden />;
+}
+
+/** "Skip (answer nothing)": cancels the request without choosing; quieter than any option (Deny is an option). */
+export function SkipButton({ onClick, disabled, pending = false, sunset = false, className }: { onClick(): void; disabled?: boolean; pending?: boolean; sunset?: boolean; className?: string }) {
   return (
-    <button type="button" disabled={disabled} onClick={onClick} className={cn(quietButton(sunset), className)} title={ACTIONS.dismissReply.description}>
-      <X className="size-3.5" aria-hidden />
-      {ACTIONS.dismissReply.label} <span className="font-semibold opacity-70">(back to Review)</span>
+    <button type="button" disabled={disabled} onClick={onClick} className={cn(quietButton(sunset, pending), className)}>
+      <QuietIcon pending={pending} icon={X} />
+      Skip <span className="font-semibold opacity-70">(answer nothing)</span>
     </button>
   );
 }
@@ -274,37 +260,53 @@ export function DismissFormDialog({ open, onOpenChange, answered, canSend, onSen
  * An ask form's own buttons (bridge ≥ 2.9.0 `step`): Skip question (a card has its own), Send answers
  * so far (N), a declinable form's Decline, and Dismiss form, which asks first when it would throw
  * answers away ({@link DismissFormDialog}; with an older bridge too). Nothing for a lone question that
- * is no declinable form: its Skip is {@link SkipButton}.
+ * is no declinable form: its Skip is {@link SkipButton}. `onAnswer` gets the button (`by`); `pending`
+ * is the one whose answer is on its way.
  */
-export function FormActions({ step, sunset = false, disabled = false, onAnswer, className }: { step: AskStep | undefined; sunset?: boolean; disabled?: boolean; onAnswer(answer: Partial<Answer>, label: string): void; className?: string }) {
+export function FormActions({
+  step,
+  sunset = false,
+  disabled = false,
+  pending,
+  onAnswer,
+  className,
+}: {
+  step: AskStep | undefined;
+  sunset?: boolean;
+  disabled?: boolean;
+  pending?: string;
+  onAnswer(by: string, label: string, answer: Partial<Answer>): void;
+  className?: string;
+}) {
   const [asking, setAsking] = useState(false);
   const c = formControls(step);
   if (!c || (!c.form && !c.decline)) return null;
-  const send = () => onAnswer({ finish: true }, `Sent ${answersText(c.answered)}`);
-  const discard = () => onAnswer({ cancel: true }, "Dismissed the form");
+  const send = () => onAnswer("finish", `Sent ${answersText(c.answered)}`, { finish: true });
+  const discard = () => onAnswer("dismissForm", "Dismissed the form", { cancel: true });
+  const quiet = (by: string) => quietButton(sunset, pending === by);
   return (
     <div className={cn("flex flex-wrap items-center gap-1", className)}>
       {c.skip && !c.card && (
-        <button type="button" disabled={disabled} onClick={() => onAnswer({ skip: true }, "Skipped")} className={quietButton(sunset)} title="Leave this question unanswered and go on">
-          <SkipForward className="size-3.5" aria-hidden />
+        <button type="button" disabled={disabled} onClick={() => onAnswer("skipQuestion", "Skipped", { skip: true })} className={quiet("skipQuestion")} title="Leave this question unanswered and go on">
+          <QuietIcon pending={pending === "skipQuestion"} icon={SkipForward} />
           Skip question
         </button>
       )}
       {c.finish && (
-        <button type="button" disabled={disabled} onClick={send} className={cn(quietButton(sunset), sunset ? "text-white" : "text-ink")} title="End the form now with the answers given">
-          <Send className="size-3.5" aria-hidden />
+        <button type="button" disabled={disabled} onClick={send} className={cn(quiet("finish"), sunset ? "text-white" : "text-ink")} title="End the form now with the answers given">
+          <QuietIcon pending={pending === "finish"} icon={Send} />
           Send answers so far ({c.answered})
         </button>
       )}
       {c.decline && (
-        <button type="button" disabled={disabled} onClick={() => onAnswer({ decline: true }, "Declined")} className={quietButton(sunset)} title="Refuse the whole form">
-          <Ban className="size-3.5" aria-hidden />
+        <button type="button" disabled={disabled} onClick={() => onAnswer("decline", "Declined", { decline: true })} className={quiet("decline")} title="Refuse the whole form">
+          <QuietIcon pending={pending === "decline"} icon={Ban} />
           Decline
         </button>
       )}
       {c.form && (
-        <button type="button" disabled={disabled} onClick={() => (dismissAsks(c) ? setAsking(true) : discard())} className={quietButton(sunset)} title="Cancel the whole form">
-          <X className="size-3.5" aria-hidden />
+        <button type="button" disabled={disabled} onClick={() => (dismissAsks(c) ? setAsking(true) : discard())} className={quiet("dismissForm")} title="Cancel the whole form">
+          <QuietIcon pending={pending === "dismissForm"} icon={X} />
           Dismiss form
         </button>
       )}

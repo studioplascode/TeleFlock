@@ -16,6 +16,7 @@ use tokio::sync::mpsc;
 use tokio_tungstenite::tungstenite::Message;
 
 use super::*;
+use crate::bridge::TUI;
 use crate::bridge::fake::{self as fake_bridge, FakeExt};
 use crate::feed::fixture::{self, GrowingFile};
 
@@ -395,11 +396,11 @@ fn statuses(s: &OmpSession) -> Vec<ToolStatus> {
 }
 
 /// Runs `call` while the scripted extension answers its one request with `result`.
-async fn via_bridge<T: Send + 'static>(
+async fn via_bridge<T: Send + 'static, E: Send + 'static>(
     ext: &mut FakeExt,
     result: Value,
-    call: impl Future<Output = Result<T, ApiError>> + Send + 'static,
-) -> (Value, Result<T, ApiError>) {
+    call: impl Future<Output = Result<T, E>> + Send + 'static,
+) -> (Value, Result<T, E>) {
     let call = tokio::spawn(call);
     let req = ext.recv_req().await;
     ext.ok(&req, result).await;
@@ -435,7 +436,7 @@ async fn controls_take_the_path_that_serves_the_session() {
     let why = "TeleFlock's bridge in omp disconnected; waiting for it to reconnect";
     s.lock().set_link(LinkStatus::connecting(LinkReason::BridgeLost, Some(LinkVia::Bridge), why));
     for err in [
-        s.prompt("x", vec![], Delivery::Auto).await.unwrap_err(),
+        s.prompt("x", vec![], Delivery::Auto, TUI).await.unwrap_err().error,
         s.abort().await.unwrap_err(),
         s.answer("7", &blue).await.unwrap_err(),
         s.agent_cmd(AgentCmdKind::Kill, "Sub", None).await.unwrap_err(),
@@ -452,7 +453,7 @@ async fn controls_take_the_path_that_serves_the_session() {
         st.set_link(LinkStatus::live(LinkVia::Collab));
     }
     assert!(!s.follow_up_prompts(), "a collab guest cannot queue follow-ups");
-    s.prompt("through the room", vec![], Delivery::Auto).await.unwrap();
+    s.prompt("through the room", vec![], Delivery::Auto, TUI).await.unwrap();
     assert_eq!(room.next_frame("prompt").await["text"], "through the room");
     s.abort().await.unwrap();
     room.next_frame("abort").await;
@@ -481,7 +482,7 @@ async fn controls_take_the_path_that_serves_the_session() {
     assert!(s.follow_up_prompts());
     let (req, r) = via_bridge(&mut ext, json!({ "queued": true }), {
         let s = s.clone();
-        async move { s.prompt("look", vec![ImageContent::new("aGk=", "image/png")], Delivery::FollowUp).await }
+        async move { s.prompt("look", vec![ImageContent::new("aGk=", "image/png")], Delivery::FollowUp, TUI).await }
     })
     .await;
     r.unwrap();
@@ -517,7 +518,7 @@ async fn controls_take_the_path_that_serves_the_session() {
     // A bridge whose data plane lacks a control says so instead of guessing.
     s.lock().transport = Transport::Bridge { token, caps: BridgeCaps { live: 1, ..BridgeCaps::default() } };
     assert!(!s.follow_up_prompts());
-    assert_eq!(s.prompt("x", vec![], Delivery::Auto).await.unwrap_err().code, "unsupported");
+    assert_eq!(s.prompt("x", vec![], Delivery::Auto, TUI).await.unwrap_err().error.code, "unsupported");
     assert_eq!(s.answer("7", &blue).await.unwrap_err().code, "unsupported");
     assert_eq!(s.agent_cmd(AgentCmdKind::Chat, "Sub", Some("x".into())).await.unwrap_err().code, "unsupported");
     let (req, r) = via_bridge(&mut ext, json!({}), {
@@ -1062,6 +1063,104 @@ async fn a_session_held_for_long_holds_up_no_other_user_of_the_sessions_map() {
     assert!(held.contains("slow") && held.contains("other"), "{held:?}");
 }
 
+/// The board of one herdr session over the lab's: `agents` are its panes' omps, by session.
+fn board(lab: &Lab, agents: &[(&str, &str)]) -> (crate::state::StateHandle, tf_herdr::Snapshot) {
+    let state = crate::state::StateHandle::new("lab", Persist::load(lab.dir.path().join("board.json")), lab.omp.clone(), lab.bridge.clone());
+    let agents = agents.iter().enumerate().map(|(i, (id, session))| tf_herdr::AgentInfo {
+        pane_id: format!("w1:p{i}"),
+        terminal_id: (*id).into(),
+        workspace_id: "w1".into(),
+        tab_id: "w1:t1".into(),
+        name: Some(format!("a{i}")),
+        agent: Some("omp".into()),
+        agent_status: tf_herdr::AgentStatus::Idle,
+        agent_session: Some(tf_herdr::AgentSession { kind: tf_herdr::AgentSessionKind::Id, value: (*session).into(), ..Default::default() }),
+        cwd: Some("/w".into()),
+        ..Default::default()
+    });
+    let snapshot = tf_herdr::Snapshot { agents: agents.collect(), ..Default::default() };
+    (state, snapshot)
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_session_loaded_whole_holds_up_nobody_and_goes_on_meanwhile() {
+    // A gap in the feed has the whole session loaded again, a file of hundreds of MB maybe. That
+    // held the session's lock; the board's rebuild waited for it with the board locked, and with
+    // it every request, whichever agent it was for.
+    let lab = Lab::start().await;
+    let file = session_file(lab.dir.path(), "loaded-anew", "a long story");
+    let other = session_file(lab.dir.path(), "beside-it", "a short one");
+    let mut ext = bridge_serves(&lab, "loaded-anew", &file, 1).await;
+    let mut other_ext = bridge_serves(&lab, "beside-it", &other, 1).await;
+    until("the bridges serve both", || ["loaded-anew", "beside-it"].iter().all(|s| lab.session(s).is_some_and(|s| link_of(&s) == LIVE))).await;
+    let (s, beside) = (lab.session("loaded-anew").unwrap(), lab.session("beside-it").unwrap());
+    let app = client("app");
+    s.subscribe(&app, "term_long", 100, None);
+
+    let held = crate::lab::hold_load("loaded-anew");
+    ext.send(json!({ "t": "live", "seq": 9, "f": { "t": "event", "event": { "type": "agent_start" } } })).await;
+    let req = ext.recv_req().await;
+    assert_eq!(req["op"], "liveSubscribe", "the gap has the feed start over");
+    let mut said = user_entry("e2", "said meanwhile");
+    said["parentId"] = json!("e1");
+    append_entries(&file, &[said]);
+    ext.send(idle_resync("loaded-anew", &file, 10, last_entry(&file).as_deref(), &[])).await;
+    ext.ok(&req, json!({})).await;
+    until("the session is being loaded", || held.reached()).await;
+
+    // The board is rebuilt, with both agents on it, and another agent's request answered.
+    let (state, panes) = board(&lab, &[("term_long", "loaded-anew"), ("term_other", "beside-it")]);
+    let rebuilt = tokio::task::spawn_blocking({
+        let state = state.clone();
+        move || state.rebuild_with(Some(panes))
+    });
+    tokio::time::timeout(Duration::from_secs(10), rebuilt).await.expect("the board waits for nobody's load").unwrap();
+    for agent in ["term_long", "term_other"] {
+        assert_eq!(state.agent(agent).and_then(|a| a.omp).map(|o| o.link), Some(LinkState::Live), "{agent}");
+    }
+    let (_, stopped) = via_bridge(&mut other_ext, json!({}), async move { beside.abort().await }).await;
+    stopped.unwrap();
+    // So is this one's: it shows what it had, and takes a message.
+    assert!(has_user_row(&s, "a long story") && !has_user_row(&s, "said meanwhile"));
+    let (told, sent) = via_bridge(&mut ext, json!({}), {
+        let s = s.clone();
+        async move { s.prompt("go on", vec![], Delivery::Auto, TUI).await }
+    })
+    .await;
+    sent.unwrap();
+    assert_eq!(told["params"]["text"], "go on");
+    assert!(!sent_kinds(&app).contains(&"reset".to_string()));
+
+    drop(held);
+    until("the load is in place", || has_user_row(&s, "said meanwhile") && !s.is_loading()).await;
+    assert!(has_user_row(&s, "a long story"));
+    until("its subscribers have it", || sent_kinds(&app).contains(&"reset".to_string())).await;
+    lab.stop().await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_session_opened_while_it_is_first_loaded_answers_with_its_rows() {
+    // tf-hostd started again: the app shows the rows it has from before and opens the session. An
+    // answer without rows had it drop them until the load was done.
+    let lab = Lab::start().await;
+    let file = session_file(lab.dir.path(), "first-load", "said before the restart");
+    let held = crate::lab::hold_load("first-load");
+    let _ext = bridge_serves(&lab, "first-load", &file, 1).await;
+    until("the session is being loaded", || held.reached()).await;
+    let (state, panes) = board(&lab, &[("term_a", "first-load")]);
+    state.rebuild_with(Some(panes));
+    let ctx = crate::ops::Ctx::for_test("lab", lab.dir.path(), state, lab.omp.clone(), lab.bridge.clone()).await;
+    let app = client("app");
+    let open = tf_proto::HostMethod::parse("session.open", json!({ "agentId": "term_a" })).unwrap();
+    let mut answer = std::pin::pin!(crate::ops::agent::handle(&ctx, open, &app));
+    assert!(futures::poll!(&mut answer).is_pending(), "nothing to answer with yet");
+    drop(held);
+    let snapshot = answer.await.unwrap();
+    assert_eq!(snapshot["items"].as_array().map(Vec::len), Some(1), "{snapshot}");
+    assert_eq!(snapshot["items"][0]["text"], "said before the restart");
+    lab.stop().await;
+}
+
 #[tokio::test] // current-thread: its clock can be paused
 async fn a_moved_session_file_is_waited_for_and_the_session_kept_meanwhile() {
     // omp's `/move` renames the session file, moves the artifacts, and only then points the
@@ -1175,7 +1274,7 @@ async fn a_steer_omp_takes_before_the_prompt_answers_is_not_left_queued() {
     let queued = |s: &OmpSession| s.lock().replica.meta().queue.steering.clone();
     let call = tokio::spawn({
         let s = s.clone();
-        async move { s.prompt_queued("land it now", vec![], Delivery::Auto).await }
+        async move { s.prompt_queued("land it now", vec![], Delivery::Auto, TUI).await }
     });
     let req = ext.recv_req().await;
     assert_eq!(req["op"], "prompt");
@@ -1191,7 +1290,7 @@ async fn a_steer_omp_takes_before_the_prompt_answers_is_not_left_queued() {
     // A send that fails is unlisted again.
     let call = tokio::spawn({
         let s = s.clone();
-        async move { s.prompt_queued("never sent", vec![], Delivery::Auto).await }
+        async move { s.prompt_queued("never sent", vec![], Delivery::Auto, TUI).await }
     });
     let req = ext.recv_req().await;
     assert_eq!(queued(&s), ["never sent"]);
@@ -1367,7 +1466,7 @@ async fn a_feed_driver_stuck_mid_turn_is_started_over_and_the_copy_reloaded_from
     until("the copy is reloaded from the file", || final_answer_shown(&s)).await;
     assert_eq!(statuses(&s), [ToolStatus::Ok, ToolStatus::Ok]);
     assert!(!s.is_streaming());
-    assert!(sent_kinds(&app).contains(&"reset".to_string()), "subscribers got the repaired rows");
+    until("subscribers got the repaired rows", || sent_kinds(&app).contains(&"reset".to_string())).await;
     ext.send(idle_resync("s1", &file, 5, last_entry(&file).as_deref(), &[])).await;
     ext.ok(&req, json!({})).await;
     until("the new driver serves it", || link_of(&s) == LIVE && s.lock().settle.ask.is_none()).await;

@@ -2,13 +2,10 @@ import { invoke } from "@tauri-apps/api/core";
 import { listen } from "@tauri-apps/api/event";
 import { Copy, RotateCcw, Zap } from "lucide-react";
 import { type KeyboardEvent, useEffect, useRef, useState } from "react";
-import { useSettings } from "@/core";
 import { Button, isAndroid, isTauri, Kbd, Switch, toast } from "@/design";
-import { Row, Section } from "@/features/settings/parts";
+import { Row, Section, saveSettings, SettingRow } from "@/features/settings/parts";
 import { errorMessage } from "@/features/shell/errors";
-import { haptic } from "@/features/shell/haptics";
 import { SHORTCUTS } from "@/features/shell/keyboard";
-import { ACTIONS } from "@/features/shell/vocab";
 import { acceleratorCaps, appClash, chordToAccelerator, type DesktopPlatform, systemClash } from "./shortcut";
 
 /** What the desktop shell reports about the Quick capture shortcut (`capture_status`, `capture-status` event). */
@@ -56,9 +53,8 @@ function statusText(s: CaptureStatus): { tone: "ok" | "warn" | "error"; text: st
   }
 }
 
-/** Settings → Quick capture (desktop app only): the system-wide shortcut, its state and its clashes. */
-export function QuickCaptureSettings({ index }: { index: number }) {
-  const save = useSettings((s) => s.update);
+/** Settings → Shortcuts → Quick capture (desktop app only): the system-wide shortcut, its state and its clashes. */
+export function QuickCaptureSettings() {
   const [status, setStatus] = useState<CaptureStatus | null>(null);
   const [recording, setRecording] = useState(false);
   const [recordError, setRecordError] = useState<string | null>(null);
@@ -82,10 +78,7 @@ export function QuickCaptureSettings({ index }: { index: number }) {
   const inApp = on ? appClash(status.shortcut, SHORTCUTS.flatMap((g) => g.items), platform) : null;
   const system = on && status.state !== "taken" ? systemClash(status.shortcut, platform) : null;
 
-  const update = (captureShortcut: string | undefined) => {
-    haptic("tick");
-    save({ captureShortcut }).catch((err: unknown) => toast({ title: `Couldn't save the shortcut: ${errorMessage(err)}`, status: "error" }));
-  };
+  const update = (captureShortcut: string | undefined) => saveSettings({ captureShortcut });
   const onRecordKey = (e: KeyboardEvent<HTMLButtonElement>) => {
     e.preventDefault();
     e.stopPropagation();
@@ -106,18 +99,34 @@ export function QuickCaptureSettings({ index }: { index: number }) {
   };
 
   return (
-    <Section
-      index={index}
-      icon={<Zap />}
-      title={ACTIONS.quickCapture.label}
-      description="A small box over any app: Enter sends a task to Dispatch's last repository, pasted screenshots come along, and 1–9 answers the next question. The system-wide shortcut is off until you turn it on here; the tray menu always opens it."
-    >
-      <Row
-        label="System-wide shortcut"
-        description={
-          <span className={line.tone === "ok" ? "text-done" : line.tone === "warn" ? "text-warn" : "text-error"} role={line.tone === "error" ? "alert" : undefined}>
-            {line.text}
-          </span>
+    <Section title="From any app">
+      <SettingRow
+        id="quickCapture"
+        about={
+          status.state === "off" ? undefined : (
+            <span className={line.tone === "ok" ? undefined : line.tone === "warn" ? "text-warn" : "text-error"} role={line.tone === "error" ? "alert" : undefined}>
+              {line.text}
+            </span>
+          )
+        }
+        help={
+          <>
+            <p>In the box, Enter sends a task to Dispatch's last repository, pasted screenshots come along, and 1 to 9 answers the next question.</p>
+            <p>The tray menu opens it too, with or without a shortcut.</p>
+          </>
+        }
+        below={
+          (recordError || inApp || system) && (
+            <div className="flex flex-col gap-1 text-xs font-semibold">
+              {recordError && <p className="text-error">{recordError}</p>}
+              {(inApp || system) && (
+                <p className="text-warn">
+                  {inApp && <>Inside TeleFlock this takes over “{inApp}”. </>}
+                  {system && <>Your desktop usually uses it: it {system}.</>}
+                </p>
+              )}
+            </div>
+          )
         }
       >
         {recording ? (
@@ -143,21 +152,10 @@ export function QuickCaptureSettings({ index }: { index: number }) {
             <Caps accelerator={status.defaultShortcut} platform={platform} />
           </Button>
         )}
-        <Switch checked={on} onCheckedChange={(v) => update(v ? status.defaultShortcut : undefined)} label="System-wide shortcut" />
-      </Row>
-      {recordError && <p className="-mt-1 pb-2 text-xs font-semibold text-error">{recordError}</p>}
-      {(inApp || system) && (
-        <p className="-mt-1 pb-2 text-xs font-semibold text-warn">
-          {inApp && <>Inside TeleFlock this takes over “{inApp}”. </>}
-          {system && <>Your desktop usually uses it: it {system}.</>}
-        </p>
-      )}
+        <Switch checked={on} onCheckedChange={(v) => update(v ? status.defaultShortcut : undefined)} label="Quick capture shortcut" />
+      </SettingRow>
       {status.command && (
-        <Row
-          label="Use your desktop's shortcut"
-          description="Add a custom shortcut in your desktop's keyboard settings that runs this command; it opens Quick capture like the built-in one would."
-          wide
-        >
+        <Row label="Use your desktop's shortcut" about="Add a shortcut in your desktop's keyboard settings that runs this command." wide>
           <code className="max-w-full truncate rounded-xs bg-well px-2 py-1 font-mono text-xs text-ink-2">{status.command}</code>
           <Button
             size="sm"
@@ -174,7 +172,7 @@ export function QuickCaptureSettings({ index }: { index: number }) {
           </Button>
         </Row>
       )}
-      <Row label="Try it" description="Opens the box now, as the shortcut would.">
+      <Row label="Try it" about="Opens the box now, as the shortcut would.">
         <Button size="sm" variant="secondary" icon={<Zap />} onClick={() => invoke("capture_open").catch((e: unknown) => toast({ title: `Couldn't open it: ${errorMessage(e)}`, status: "error" }))}>
           Open Quick capture
         </Button>

@@ -336,9 +336,9 @@ mod tests {
         assert_eq!(count(&generic, &n), 2);
         assert_eq!(count(&generic, &Needle::new("bash", false).unwrap()), 0);
         assert_eq!(count(&generic, &Needle::new("\"path\": \"src\"", false).unwrap()), 1, "arguments as the card prints them");
-        let think = TranscriptItem::Thinking(ThinkingItem { id: "a1.0".into(), at: 1, text: "maybe a panic".into(), streaming: false, duration_ms: None, redacted: false });
+        let think = TranscriptItem::Thinking(ThinkingItem { id: "a1.0".into(), at: 1, text: "maybe a panic".into(), streaming: false, duration_ms: None, since: None, redacted: false });
         assert_eq!(count(&think, &n), 1);
-        let redacted = TranscriptItem::Thinking(ThinkingItem { id: "a1.1".into(), at: 1, text: "panic".into(), streaming: false, duration_ms: None, redacted: true });
+        let redacted = TranscriptItem::Thinking(ThinkingItem { id: "a1.1".into(), at: 1, text: "panic".into(), streaming: false, duration_ms: None, since: None, redacted: true });
         assert_eq!(count(&redacted, &n), 0);
         let refused = TranscriptItem::Assistant(AssistantItem {
             id: "a2.e".into(),

@@ -9,7 +9,8 @@
 //! is caught up, so an entry omp wrote before an event reaches the replica before that event, as
 //! on a collab room; after a frame that settles something (an entry follows it) the tail is read
 //! once nothing else is queued, and it is polled every [`TAIL_EVERY`]. Every read of the file
-//! runs on the blocking pool, outside the session lock; only applying what it read takes the lock.
+//! runs on the blocking pool, outside the session lock; only applying what it read takes the lock,
+//! and a resync, the whole session, not even that ([`omp::load_aside`]).
 //! A gap in `seq`, a rewritten or moved file (also a resync naming a file omp wrote that is not
 //! there: omp is moving it), a file that cannot be read, or `agent.connect` while the session
 //! loads subscribe again (a fresh resync). Frames that reach a new subscription before its resync
@@ -83,7 +84,7 @@ fn starts_something(frame: &HostFrame) -> bool {
 
 /// A frame after which omp has written an entry (or will at once): read the file right away.
 fn settles_something(frame: &HostFrame) -> bool {
-    matches!(event_type(frame), Some("message_end" | "turn_end" | "agent_end" | "tool_execution_end" | "auto_compaction_end"))
+    matches!(event_type(frame), Some("message_end" | "turn_end" | "agent_end" | "tool_execution_end" | "auto_compaction_end" | "manual_compaction_end"))
 }
 
 /// A service of the session may have started or ended: a `bash` call that started a named service
@@ -98,7 +99,7 @@ fn service_changed(frame: &HostFrame) -> bool {
     }
 }
 
-fn merge(into: &mut Update, more: Update) {
+pub(crate) fn merge(into: &mut Update, more: Update) {
     into.events.extend(more.events);
     into.replies.extend(more.replies);
     for (kind, n) in more.pulses {
@@ -807,21 +808,21 @@ async fn run(weak: &Weak<Inner>, session: &Arc<OmpSession>, token: u64, mut feed
                 let settles = settles_something(&frame);
                 let service = service_changed(&frame);
                 let now = now_ms();
-                let (update, usage) = {
+                let (update, absorbed) = {
                     let mut st = session.lock();
                     if !owns(&st, token) {
                         return End::Stop;
                     }
                     match feeder.read_then_frame(&mut st.replica, read, seq, frame, now) {
-                        Ok(update) => {
-                            let usage = session.absorb(&mut st, &update);
-                            (update, usage)
+                        Ok(mut update) => {
+                            let absorbed = session.absorb(&mut st, &mut update);
+                            (update, absorbed)
                         }
                         Err(why) => return End::Restart(why.to_string()),
                     }
                 };
                 tail_due |= settles;
-                omp::publish(&inner, session, &update, usage, now, false).await;
+                omp::publish(&inner, session, &update, absorbed, now, false).await;
                 // Its port may be open now (the agent's card offers the preview), or closed: its
                 // server leaves the card at once, not at the next scheduled look (§3.48).
                 if service {
@@ -840,24 +841,26 @@ async fn catch_up(weak: &Weak<Inner>, session: &Arc<OmpSession>, token: u64, fee
     }
     let Some(inner) = weak.upgrade() else { return Err(End::Stop) };
     let now = now_ms();
-    let (update, usage) = {
+    let (update, absorbed) = {
         let mut st = session.lock();
         if !owns(&st, token) {
             return Err(End::Stop);
         }
-        let update = feeder.apply_read(&mut st.replica, read, now).map_err(|why| End::Restart(why.to_string()))?;
-        let usage = session.absorb(&mut st, &update);
-        (update, usage)
+        let mut update = feeder.apply_read(&mut st.replica, read, now).map_err(|why| End::Restart(why.to_string()))?;
+        let absorbed = session.absorb(&mut st, &mut update);
+        (update, absorbed)
     };
-    omp::publish(&inner, session, &update, usage, now, false).await;
+    omp::publish(&inner, session, &update, absorbed, now, false).await;
     Ok(())
 }
 
-/// A resync: the file read off the runtime, then everything applied under one lock, and the
-/// session switched over to the bridge (closing the collab guest that fed it, if any). The row
-/// notes kept for the session go first ([`omp::load_notes`]): the rows the resync rebuilds from
-/// the file then come out as they were built live.
+/// A resync: the file read off the runtime and applied beside the replica that serves the session
+/// until then ([`omp::load_aside`]), then under one lock that one replaced and the session switched
+/// over to the bridge (closing the collab guest that fed it, if any). The row notes kept for the
+/// session go first ([`omp::load_notes`]): the rows the resync rebuilds from the file then come out
+/// as they were built live.
 async fn apply_resync(inner: &Arc<Inner>, session: &Arc<OmpSession>, token: u64, resync: Resync, feeder: &mut Feeder) -> Result<(), String> {
+    let _loading = session.loading();
     omp::load_notes(inner, session).await;
     let bridged = inner.bridge.by_session(&session.session_id);
     let path = resync.session_file.clone().or_else(|| bridged.as_ref().and_then(|b| b.session_file.clone())).map(PathBuf::from);
@@ -892,13 +895,20 @@ async fn apply_resync(inner: &Arc<Inner>, session: &Arc<OmpSession>, token: u64,
         }
         None => (FullRead { header: None, title: None, entries: Vec::new(), found: false, tail: JournalTail::new(Path::new("")) }, Vec::new()),
     };
-    let now = now_ms();
-    let (update, usage, old_guest) = {
+    if !current(session, token) || session.is_closed() {
+        return Ok(());
+    }
+    let (now, started) = (now_ms(), Instant::now());
+    let mut fed = std::mem::take(feeder);
+    let (loaded, fed) = omp::load_aside(session, move |replica| (fed.resync(replica, resync, read, &origin, now), fed)).await?;
+    *feeder = fed;
+    debug!(session = %session.session_id, ms = started.elapsed().as_millis() as u64, "session loaded");
+    let (update, absorbed, old_guest) = {
         let mut st = session.lock();
         if !owns(&st, token) || session.is_closed() {
             return Ok(());
         }
-        let update = feeder.resync(&mut st.replica, resync, read, &origin, now);
+        let mut update = loaded.take_over(&mut st);
         let old = std::mem::replace(&mut st.transport, Transport::Bridge { token, caps });
         st.bridge_lost = None;
         st.room_lost = None;
@@ -907,18 +917,18 @@ async fn apply_resync(inner: &Arc<Inner>, session: &Arc<OmpSession>, token: u64,
         st.session_file = path;
         st.set_link(LinkStatus::live(LinkVia::Bridge));
         session.set_data_plane(&mut st, Some(caps));
-        let usage = session.absorb(&mut st, &update);
+        let absorbed = session.absorb(&mut st, &mut update);
         let old_guest = match old {
             Transport::Collab(room) => Some(room.guest),
             _ => None,
         };
-        (update, usage, old_guest)
+        (update, absorbed, old_guest)
     };
     if let Some(guest) = old_guest {
         info!(session = %session.session_id, "bridge takes the session over from its collab room");
         guest.close();
     }
-    omp::publish(inner, session, &update, usage, now, true).await;
+    omp::publish(inner, session, &update, absorbed, now, true).await;
     let _ = inner.updates.send(OmpUpdate::Registry);
     crate::shellviz::enrich(inner, session, traces);
     Ok(())

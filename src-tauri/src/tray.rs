@@ -8,11 +8,13 @@
 //!   indeterminate marquee in Lively, a still full bar otherwise; paused-yellow while something
 //!   needs you) and a flash when a new agent needs you while the window is in the background.
 //! * Closing the window hides it to the tray; Quit exits.
+//!
+//! Only the main thread can touch any of this, and Tauri's setters make other threads wait until it
+//! got to them: as long as the window is busy, and for good at Quit, where it waits for the engine
+//! that has a badge to set. So what is to show is kept here ([`Wanted`]) and the main thread is told
+//! to come for it; nobody waits.
 
-use std::sync::{
-    Arc, Mutex,
-    atomic::{AtomicBool, Ordering},
-};
+use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::Duration;
 
 use tauri::{
@@ -39,32 +41,78 @@ static BASE_ICON: &[u8] = include_bytes!("../icons/32x32.png");
 pub struct Tray<R: Runtime> {
     app: AppHandle<R>,
     base: Vec<u8>,
-    state: Mutex<BadgeState>,
+    wanted: Mutex<Wanted>,
+    /// What shows.
+    shown: Mutex<Look>,
     answer_item: MenuItem<R>,
     capture_item: MenuItem<R>,
-    animating: AtomicBool,
-    /// Settings → Motion → Lively: only then do the comet orbit and the taskbar show a marquee.
-    lively: AtomicBool,
+}
+
+/// What the tray and the taskbar show.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+struct Look {
+    counts: BadgeState,
+    /// Settings → Appearance → Animation → Lively: only then do the comet orbit and the taskbar show a marquee.
+    lively: bool,
+    /// Where the comet is on its orbit.
+    frame: usize,
+}
+
+/// The look the main thread is to show next: always the latest, however many it had no time for.
+#[derive(Debug, Default)]
+struct Wanted {
+    look: Look,
+    /// The main thread was told and has yet to come for it.
+    told: bool,
+    /// The comet's loop runs.
+    orbiting: bool,
+}
+
+/// What a change asks for.
+#[derive(Debug, Default, PartialEq, Eq)]
+struct Todo {
+    tell: bool,
+    orbit: bool,
+}
+
+impl Wanted {
+    fn change(&mut self, f: impl FnOnce(&mut Look)) -> Todo {
+        let before = self.look;
+        f(&mut self.look);
+        Todo {
+            tell: self.look != before && !std::mem::replace(&mut self.told, true),
+            orbit: animates(self.look) && !std::mem::replace(&mut self.orbiting, true),
+        }
+    }
+
+    fn take(&mut self) -> Look {
+        self.told = false;
+        self.look
+    }
 }
 
 /// The comet orbits (one icon swap every [`FRAME_MS`]) while agents run, in Lively only, and
 /// never on Linux, where every tray frame is a PNG written to disk and re-read by the panel over
 /// D-Bus (StatusNotifierItem).
-fn animates(s: BadgeState, lively: bool) -> bool {
-    lively && s.running > 0 && !cfg!(target_os = "linux")
+fn animates(look: Look) -> bool {
+    look.lively && look.counts.running > 0 && !cfg!(target_os = "linux")
+}
+
+fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
+    m.lock().unwrap_or_else(|e| e.into_inner())
 }
 
 /// Windows taskbar progress: full and paused (yellow) while something needs you; while agents
 /// run, the indeterminate marquee in Lively and a still full bar otherwise (the shell animates the
 /// marquee for as long as it shows); none when idle.
 #[cfg(any(windows, test))]
-fn taskbar_progress(s: BadgeState, lively: bool) -> (tauri::window::ProgressBarStatus, Option<u64>) {
+fn taskbar_progress(look: Look) -> (tauri::window::ProgressBarStatus, Option<u64>) {
     use tauri::window::ProgressBarStatus;
-    if s.needs > 0 {
+    if look.counts.needs > 0 {
         (ProgressBarStatus::Paused, Some(100))
-    } else if s.running > 0 && lively {
+    } else if look.counts.running > 0 && look.lively {
         (ProgressBarStatus::Indeterminate, None)
-    } else if s.running > 0 {
+    } else if look.counts.running > 0 {
         (ProgressBarStatus::Normal, Some(100))
     } else {
         (ProgressBarStatus::None, None)
@@ -127,11 +175,10 @@ impl<R: Runtime> Tray<R> {
         Ok(Arc::new(Self {
             app: app.clone(),
             base,
-            state: Mutex::new(BadgeState::default()),
+            wanted: Mutex::default(),
+            shown: Mutex::default(),
             answer_item,
             capture_item,
-            animating: AtomicBool::new(false),
-            lively: AtomicBool::new(false),
         }))
     }
 
@@ -142,89 +189,89 @@ impl<R: Runtime> Tray<R> {
         }
     }
 
-    fn current(&self) -> BadgeState {
-        *self.state.lock().unwrap_or_else(|e| e.into_inner())
-    }
-
-    fn set_frame(&self, s: BadgeState, frame: usize) {
-        if let Some(tray) = self.app.tray_by_id(TRAY_ID) {
-            let rgba = badge::tray(&self.base, s.running > 0, s.needs, frame);
-            let _ = tray.set_icon(Some(Image::new_owned(rgba, badge::SIZE, badge::SIZE)));
-        }
-    }
-
-    /// Follows Settings → Motion: Lively animates the tray and the taskbar, Calm and Reduced keep
-    /// them still.
+    /// Follows Settings → Appearance → Animation: Lively animates the tray and the taskbar, Calm and
+    /// Reduced keep them still.
     pub fn set_lively(self: &Arc<Self>, lively: bool) {
-        if self.lively.swap(lively, Ordering::AcqRel) != lively {
-            let s = self.current();
-            self.taskbar(s, s);
-            self.refresh(s);
-        }
+        self.change(|look| look.lively = lively);
     }
 
-    /// Applies new aggregate counts.
+    /// Applies new aggregate counts. Any thread, never waits.
     pub fn update(self: &Arc<Self>, s: BadgeState) {
-        let prev = std::mem::replace(&mut *self.state.lock().unwrap_or_else(|e| e.into_inner()), s);
-        if prev == s {
-            return;
-        }
-        if let Some(tray) = self.app.tray_by_id(TRAY_ID) {
-            let _ = tray.set_tooltip(Some(format!("TeleFlock · {}", present::summary(s.running, s.needs))));
-        }
-        let _ = self.answer_item.set_enabled(s.needs > 0);
-        let _ = self.answer_item.set_text(if s.needs > 0 { format!("Answer next ({})", s.needs) } else { "Answer next".to_owned() });
-        self.taskbar(prev, s);
-        self.refresh(s);
+        self.change(|look| look.counts = s);
     }
 
-    /// Static frame, or (re)start the orbit animation while agents run.
-    fn refresh(self: &Arc<Self>, s: BadgeState) {
-        if !animates(s, self.lively.load(Ordering::Acquire)) {
-            self.set_frame(s, 0);
-            return;
+    fn change(self: &Arc<Self>, f: impl FnOnce(&mut Look)) {
+        let todo = lock(&self.wanted).change(f);
+        if todo.tell {
+            let me = Arc::clone(self);
+            if self.app.run_on_main_thread(move || me.show()).is_err() {
+                // Its queue is full (or the app ends): the next change tells it again.
+                lock(&self.wanted).told = false;
+            }
         }
-        if self.animating.swap(true, Ordering::AcqRel) {
-            return; // the running loop picks up the new state
+        if todo.orbit {
+            self.orbit();
         }
+    }
+
+    /// Moves the comet along until nothing animates any more.
+    fn orbit(self: &Arc<Self>) {
         let me = Arc::clone(self);
         tauri::async_runtime::spawn(async move {
             let mut tick = tokio::time::interval(Duration::from_millis(FRAME_MS));
             tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
-            let mut frame = 0usize;
             loop {
                 tick.tick().await;
-                let s = me.current();
-                if !animates(s, me.lively.load(Ordering::Acquire)) {
-                    me.animating.store(false, Ordering::Release);
-                    // A concurrent update may have restarted the need for animation.
-                    me.set_frame(s, 0);
-                    if animates(me.current(), me.lively.load(Ordering::Acquire)) && !me.animating.swap(true, Ordering::AcqRel) {
-                        continue;
+                {
+                    let mut wanted = lock(&me.wanted);
+                    wanted.orbiting = animates(wanted.look);
+                    if !wanted.orbiting {
+                        break;
                     }
-                    break;
                 }
-                me.set_frame(s, frame);
-                frame = (frame + 1) % badge::FRAMES;
+                me.change(|look| look.frame = (look.frame + 1) % badge::FRAMES);
             }
         });
     }
 
+    /// Shows the look wanted now. Main thread.
+    fn show(&self) {
+        let look = lock(&self.wanted).take();
+        let was = std::mem::replace(&mut *lock(&self.shown), look);
+        let s = look.counts;
+        let tray = self.app.tray_by_id(TRAY_ID);
+        if s != was.counts {
+            if let Some(tray) = &tray {
+                let _ = tray.set_tooltip(Some(format!("TeleFlock · {}", present::summary(s.running, s.needs))));
+            }
+            let _ = self.answer_item.set_enabled(s.needs > 0);
+            let _ = self.answer_item.set_text(if s.needs > 0 { format!("Answer next ({})", s.needs) } else { "Answer next".to_owned() });
+        }
+        if (s, look.lively) != (was.counts, was.lively) {
+            self.taskbar(was, look);
+        }
+        if let Some(tray) = &tray {
+            let rgba = badge::tray(&self.base, s.running > 0, s.needs, if animates(look) { look.frame } else { 0 });
+            let _ = tray.set_icon(Some(Image::new_owned(rgba, badge::SIZE, badge::SIZE)));
+        }
+    }
+
     #[cfg(windows)]
-    fn taskbar(&self, prev: BadgeState, s: BadgeState) {
+    fn taskbar(&self, was: Look, look: Look) {
         use tauri::{UserAttentionType, window::ProgressBarState};
         let Some(w) = self.app.get_webview_window("main") else { return };
+        let s = look.counts;
         let overlay = badge::overlay(s.running, s.needs).map(|rgba| Image::new_owned(rgba, badge::SIZE, badge::SIZE));
         let _ = w.set_overlay_icon(overlay);
-        let (status, progress) = taskbar_progress(s, self.lively.load(Ordering::Acquire));
+        let (status, progress) = taskbar_progress(look);
         let _ = w.set_progress_bar(ProgressBarState { status: Some(status), progress });
-        if s.needs > prev.needs && !crate::front::focused(&w).unwrap_or(false) {
+        if s.needs > was.counts.needs && !crate::front::focused(&w).unwrap_or(false) {
             let _ = w.request_user_attention(Some(UserAttentionType::Informational));
         }
     }
 
     #[cfg(not(windows))]
-    fn taskbar(&self, _prev: BadgeState, _s: BadgeState) {}
+    fn taskbar(&self, _was: Look, _look: Look) {}
 }
 
 #[cfg(test)]
@@ -236,16 +283,30 @@ mod tests {
     /// Lively animates both. What needs you shows the same either way.
     #[test]
     fn only_lively_animates() {
-        let (idle, running, needs) =
-            (BadgeState::default(), BadgeState { needs: 0, running: 2 }, BadgeState { needs: 1, running: 2 });
-        assert!(!animates(running, false));
-        assert_eq!(animates(running, true), !cfg!(target_os = "linux"));
-        assert!(!animates(idle, true));
-        assert!(matches!(taskbar_progress(running, true), (P::Indeterminate, None)));
-        assert!(matches!(taskbar_progress(running, false), (P::Normal, Some(100))));
+        let look = |needs, running, lively| Look { counts: BadgeState { needs, running }, lively, frame: 0 };
+        assert!(!animates(look(0, 2, false)));
+        assert_eq!(animates(look(0, 2, true)), !cfg!(target_os = "linux"));
+        assert!(!animates(look(0, 0, true)));
+        assert!(matches!(taskbar_progress(look(0, 2, true)), (P::Indeterminate, None)));
+        assert!(matches!(taskbar_progress(look(0, 2, false)), (P::Normal, Some(100))));
         for lively in [false, true] {
-            assert!(matches!(taskbar_progress(needs, lively), (P::Paused, Some(100))));
-            assert!(matches!(taskbar_progress(idle, lively), (P::None, None)));
+            assert!(matches!(taskbar_progress(look(1, 2, lively)), (P::Paused, Some(100))));
+            assert!(matches!(taskbar_progress(look(0, 0, lively)), (P::None, None)));
         }
+    }
+
+    /// While the main thread is busy, however many counts come, it is told once and then shows the
+    /// latest; what comes after that is told again, and what changes nothing never.
+    #[test]
+    fn a_busy_main_thread_is_told_once_and_shows_the_latest() {
+        let mut wanted = Wanted::default();
+        let counts = |running| move |look: &mut Look| look.counts = BadgeState { needs: 0, running };
+        assert!(!wanted.change(counts(0)).tell);
+        let told: Vec<bool> = (1..=5).map(|n| wanted.change(counts(n)).tell).collect();
+        assert_eq!(told, [true, false, false, false, false]);
+        assert_eq!(wanted.take().counts.running, 5);
+        assert!(!wanted.change(counts(5)).tell);
+        assert!(wanted.change(counts(6)).tell);
+        assert_eq!(wanted.take().counts.running, 6);
     }
 }

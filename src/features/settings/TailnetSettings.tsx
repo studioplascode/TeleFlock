@@ -1,4 +1,4 @@
-import { ChevronDown, ExternalLink, KeyRound, LogIn, LogOut, Network, X } from "lucide-react";
+import { ChevronDown, ExternalLink, KeyRound, LogIn, LogOut, X } from "lucide-react";
 import { Fragment, type ReactNode, useEffect, useRef, useState } from "react";
 import { Button, cn, Input, Spinner, StatusOrb, toast, useNow } from "@/design";
 import { core } from "@/core";
@@ -6,10 +6,9 @@ import type { TailnetSignInParams, TailnetStatus } from "@/core/gen";
 import { useAppInfo } from "@/features/hosts/appInfo";
 import { openExternal } from "@/features/hosts/ConnStatusCard";
 import { ConfirmDialog } from "@/features/hosts/HerdrControls";
-import { bringIntoView } from "@/features/refusal/focus";
 import { errorHint, errorMessage } from "@/features/shell/errors";
 import { haptic } from "@/features/shell/haptics";
-import { Row, Section } from "./parts";
+import { Row, Section, SettingRow } from "./parts";
 import { applyTailnet, startTailnet, useTailnet } from "./tailnet";
 import { cleanAuthKey, sentence, TAILSCALE_MACHINES, tailnetView } from "./tailnetText";
 
@@ -27,44 +26,29 @@ function failed(what: string) {
 }
 
 /**
- * Settings → Tailscale (`capabilities.tailnet`, the Android app): Tailscale inside TeleFlock, which hosts connect
- * through instead of the device's network. Sign in in the browser or with an auth key, the device's name on the
- * tailnet, a Headscale control server, and Sign out. A host whose connection needs it opens this card.
+ * Settings → Connections → Tailscale (`capabilities.tailnet`, the Android app): Tailscale inside TeleFlock, which hosts
+ * connect through instead of the device's network. Sign in in the browser or with an auth key, the device's name on
+ * the tailnet, a Headscale control server, and Sign out. A host whose connection needs it leads here.
  */
-export function TailnetSettings({ index }: { index: number }) {
+export function TailnetSettings() {
   const info = useAppInfo();
   const on = info?.capabilities.tailnet === true;
   const status = useTailnet((s) => s.status);
   const problem = useTailnet((s) => s.problem);
-  const focus = useTailnet((s) => s.focus);
-  const card = useRef<HTMLDivElement>(null);
   useEffect(() => {
     if (on) startTailnet();
   }, [on]);
-  // The card is there once `app.info` says the app core has the node.
-  useEffect(() => {
-    if (!focus || !card.current) return;
-    bringIntoView(card.current);
-    useTailnet.setState({ focus: false });
-  }, [focus, on]);
   if (!on) return null;
   return (
-    <div id="settings-tailscale" ref={card} className="scroll-mt-4 max-md:scroll-mt-16">
-      <Section
-        index={index}
-        icon={<Network />}
-        title="Tailscale"
-        description="Your hosts connect through Tailscale inside TeleFlock: no VPN, no Tailscale app needed. It runs only while TeleFlock is open, or while it keeps you posted."
-      >
-        {status ? (
-          <TailnetRows status={status} />
-        ) : (
-          <Row label={problem ? "Couldn't read Tailscale in TeleFlock" : "Reading Tailscale in TeleFlock…"} description={problem ?? undefined}>
-            {!problem && <Spinner size={16} />}
-          </Row>
-        )}
-      </Section>
-    </div>
+    <Section title="Tailscale" help={<p>Your hosts connect through Tailscale inside TeleFlock: no VPN, no Tailscale app needed. It runs only while TeleFlock is open, or while it keeps you posted.</p>}>
+      {status ? (
+        <TailnetRows status={status} />
+      ) : (
+        <SettingRow id="tailscale" label={problem ? "Couldn't read Tailscale" : "Reading Tailscale…"} about={problem ?? ""}>
+          {!problem && <Spinner size={16} />}
+        </SettingRow>
+      )}
+    </Section>
   );
 }
 
@@ -243,10 +227,11 @@ function TailnetRows({ status }: { status: TailnetStatus }) {
   const registered = view.mode === "signedIn" || view.mode === "expired";
   return (
     <>
-      <Row
+      <SettingRow
+        id="tailscale"
         label={view.title}
         lead={<StatusOrb status={view.tone} size={8} label={null} />}
-        description={
+        about={
           <>
             {view.address && (
               <span className="block font-mono text-ink-2">
@@ -268,58 +253,57 @@ function TailnetRows({ status }: { status: TailnetStatus }) {
         }
       >
         {actions}
-      </Row>
+      </SettingRow>
 
       {canSignIn && (
-        <div className="py-3 last:pb-1 max-md:py-2.5">
-          <div className="flex flex-wrap items-center gap-x-4 gap-y-2 max-md:gap-x-3">
-            <div className="min-w-0 flex-1 basis-56 max-md:basis-48">
-              <div className="text-sm font-bold text-ink">Use an auth key</div>
-              <div className="text-xs text-mute">Signs in without the browser, as you or as tags.</div>
-            </div>
-            <Button size="sm" variant="secondary" icon={<KeyRound />} aria-expanded={keyOpen} onClick={() => setKeyOpen((o) => !o)}>
-              {keyOpen ? "Hide" : "Use a key"}
-            </Button>
-          </div>
-          {keyOpen && (
-            <div className="mt-2.5 flex flex-col gap-2">
-              <p id="tf-tailnet-key-help" className="text-xs text-mute">
-                {KEY_HELP}
-              </p>
-              <div className="flex items-center gap-2">
-                <Input
-                  ref={keyField}
-                  type="password"
-                  aria-label="Tailscale auth key"
-                  aria-describedby="tf-tailnet-key-help"
-                  placeholder="tskey-auth-…"
-                  autoComplete="off"
-                  autoCapitalize="none"
-                  autoCorrect="off"
-                  spellCheck={false}
-                  boxClassName="min-w-0 flex-1"
-                  className="font-mono"
-                  disabled={pending !== null}
-                  onChange={(e) => setHasKey(e.target.value.trim() !== "")}
-                  onKeyDown={(e) => {
-                    if (e.key === "Enter") signInWithKey();
-                  }}
-                />
-                <Button variant="primary" loading={pending === "key"} disabled={!hasKey || pending !== null} onClick={signInWithKey}>
-                  Sign in
-                </Button>
+        <Row
+          label="Use an auth key"
+          about="Signs in without the browser, as you or as tags."
+          below={
+            keyOpen && (
+              <div className="flex flex-col gap-2">
+                <p id="tf-tailnet-key-help" className="text-xs text-mute">
+                  {KEY_HELP}
+                </p>
+                <div className="flex items-center gap-2">
+                  <Input
+                    ref={keyField}
+                    type="password"
+                    aria-label="Tailscale auth key"
+                    aria-describedby="tf-tailnet-key-help"
+                    placeholder="tskey-auth-…"
+                    autoComplete="off"
+                    autoCapitalize="none"
+                    autoCorrect="off"
+                    spellCheck={false}
+                    boxClassName="min-w-0 flex-1"
+                    className="font-mono"
+                    disabled={pending !== null}
+                    onChange={(e) => setHasKey(e.target.value.trim() !== "")}
+                    onKeyDown={(e) => {
+                      if (e.key === "Enter") signInWithKey();
+                    }}
+                  />
+                  <Button variant="primary" loading={pending === "key"} disabled={!hasKey || pending !== null} onClick={signInWithKey}>
+                    Sign in
+                  </Button>
+                </div>
               </div>
-            </div>
-          )}
-        </div>
+            )
+          }
+        >
+          <Button size="sm" variant="secondary" icon={<KeyRound />} aria-expanded={keyOpen} onClick={() => setKeyOpen((o) => !o)}>
+            {keyOpen ? "Hide" : "Use a key"}
+          </Button>
+        </Row>
       )}
 
       {(canSignIn || registered) && (
         <Row
-          label="Device name"
+          label="Name on the tailnet"
           htmlFor="tf-tailnet-name"
           wide
-          description={registered ? "How this device shows on your tailnet; its MagicDNS name follows. Renaming reconnects it." : "How this device shows on your tailnet; its MagicDNS name follows."}
+          about={registered ? "Its MagicDNS name follows. Renaming reconnects it." : "How this phone shows there; its MagicDNS name follows."}
         >
           <Input
             id="tf-tailnet-name"
@@ -339,7 +323,7 @@ function TailnetRows({ status }: { status: TailnetStatus }) {
       )}
 
       {canSignIn && (
-        <div className="py-3 last:pb-1 max-md:py-2.5">
+        <div className="py-3">
           <button
             type="button"
             className="flex w-full items-center gap-2 rounded-sm text-left text-sm font-bold text-ink-2 focus-ring max-md:min-h-10"
@@ -372,7 +356,7 @@ function TailnetRows({ status }: { status: TailnetStatus }) {
       )}
 
       {registered && (
-        <Row label="Sign out" description="Logs this device out of the tailnet. Your hosts connect over this device's own network again.">
+        <Row label="Sign out" about="Your hosts then connect over this phone's own network again.">
           <Button size="sm" variant="danger" icon={<LogOut />} loading={acting === "signOut"} onClick={() => setConfirming(true)}>
             Sign out
           </Button>

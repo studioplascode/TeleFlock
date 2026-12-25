@@ -46,7 +46,8 @@ export function describeCron(expr: string): string | null;
   tf-hostd predates automations: "Update TeleFlock on <host>" (it updates when an updated app
   reconnects). Offline hosts show a waiting state; the list loads once the host is online.
 - The list refreshes after every mutation, every 30 s while the page is visible, when it becomes
-  visible, and ~2.5 s after the soonest next run (so the new last run shows up). A host whose
+  visible, and ~2.5 s after the soonest next run (so the new last run shows up). The last list shows at once when the
+  page opens again and stays when the host can't be asked, with a note saying how old it is (`RefreshNote`). A host whose
   tf-hostd predates automations isn't polled; it is asked again when it reconnects.
 - Scheduler banner from `AutomationList.scheduler`: the host's OS mechanism active (a systemd timer
   on Linux: runs without an app, survives reboots; a launchd agent on macOS or a Task Scheduler
@@ -65,8 +66,9 @@ export function describeCron(expr: string): string | null;
   the agent while it is still on the host. The switch saves the draft with `enabled` flipped (`toDraft`: everything it
   saved, triggers, roles and decide for me included; shows the requested state until the saved automation arrives).
   Run now → `automation.run`, toast with "Open agent"; on hosts with triggers its menu has "Run now with text…" (a
-  small dialog, `automation.run {id, text}`: the text reaches the agent after the prompt, as data). Delete asks first
-  (agents and worktrees already started stay).
+  small dialog, `automation.run {id, text}`: the text reaches the agent after the prompt, as data; it closes at once, the
+  card's Run now spins, and a text the host didn't take is still there when it opens again). Delete asks first
+  (agents and worktrees already started stay); the card then stays in its place, dimmed and "Deleting…", until it is gone.
 - Editor: name; worktree vs in place (worktree = a fresh `automation/<slug>-<date>` branch forked
   from the remote's default branch per run); repository / folder (typed, or the FolderBrowser in
   repo mode for worktrees, folder mode otherwise, shown in place of the form; Esc goes back); prompt (required unless plan mode, as in hostd);
@@ -81,7 +83,8 @@ export function describeCron(expr: string): string | null;
   is the host's `automation.preview` (debounced 300 ms; the host's time zone): description and the
   next 5 runs in this device's time (plus host time when the zones differ), or the error.
   Save → `automation.save`; `invalid_params` messages (hostd's `store::validate`) show inline, under the field they are
-  about (`errorField`), and a save that didn't go through scrolls its first message into view.
+  about (`errorField`), and a save that didn't go through scrolls its first message into view. Closed while it saves, the
+  save goes on: a toast shows it, and one that fails offers to open the editor again.
 - Triggers (hosts listing `AutomationList.triggerKinds`, tf-hostd ≥ 0.10.0; `TriggersField.tsx`, `triggers.ts`): a
   "Triggers" section in place of "Schedule", one card per trigger with a trash button and "+ Add trigger" offering the
   kinds the host lists (one API trigger at most); none: only Run now starts it. Schedule: the preset picker with its own

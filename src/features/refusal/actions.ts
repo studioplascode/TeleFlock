@@ -104,7 +104,7 @@ export function alwaysDoThis(session: RefusedSession, rule: RefusalRule, models:
         const words = ruleWords(rule, models);
         toast({
           title: `${words.when} now go to ${words.to}`,
-          description: "On this host, for every agent: the turn goes on by itself, with no prompt. Settings → Refusal fallback changes it.",
+          description: "On this host, for every agent: the turn goes on by itself, with no prompt. Change it in Settings → Agents.",
           status: "done",
           duration: 9000,
           action: { label: "Undo", onClick: () => void removeRule(hostId, rule).then((ok) => ok && toast({ title: "Rule removed", status: "idle", duration: 2400 })) },

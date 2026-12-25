@@ -1,7 +1,7 @@
 import { describe, expect, test } from "bun:test";
 import type { AgentView, CoreState } from "@/core";
-import type { Capabilities, ConnPhase, HerdrHealth } from "@/core/gen";
-import { type QueueResult, queueBlock, queueSummary, runningKeys, type SendState, settleSend } from "./queueAll";
+import type { ApiError, Capabilities, ConnPhase, HerdrHealth } from "@/core/gen";
+import { answeredBy, type QueueSends, queueBlock, queueSummary, runningKeys, sendingTo, settleSend, stillOut } from "./queueAll";
 
 function agent(id: string, over: Partial<AgentView> = {}): AgentView {
   const hostId = over.hostId ?? "forge";
@@ -116,48 +116,60 @@ describe("the toast after Send", () => {
   });
 });
 
-describe("a send that answers late", () => {
-  const ok = (name: string): QueueResult => ({ key: `forge::${name}`, name });
-  const failed = (name: string): QueueResult => ({ key: `forge::${name}`, name, error: "the agent is waiting for an answer" });
+describe("sends answered one by one", () => {
+  const TEXT = "Run the tests";
+  const REFUSED = { code: "conflict", message: "the agent is waiting for an answer", hint: "Answer it first", retryable: false };
+  const NO_ANSWER = { code: "timeout", message: "no response within 30s", retryable: true };
+  let n = 0;
+  const newId = () => `send-${++n}`;
+  const out = (sends: QueueSends, keys: string[], text = TEXT) => sendingTo(sends, keys, text, "followUp", newId);
+  const answer = (sends: QueueSends, key: string, failed?: ApiError) => answeredBy(sends, key, sends[key]?.id ?? "", failed);
+  const states = (sends: QueueSends) => Object.fromEntries(Object.entries(sends).map(([k, s]) => [k, s.state]));
 
-  /** A send the test answers when it likes, settled as the dialog does: against the dialog as it is by then. */
-  function deferredSend(dialog: SendState) {
-    const sent = { ...dialog };
-    let answer: (results: QueueResult[]) => void = () => {};
-    // Executor form: tsconfig lib is ES2023, so Promise.withResolvers is not typed.
-    const answered = new Promise<QueueResult[]>((resolve) => {
-      answer = resolve;
-    });
-    const settled = answered.then((results) => settleSend(sent, dialog, results.filter((r) => r.error !== undefined).length));
-    return { answer: (results: QueueResult[]) => answer(results), settled };
-  }
-
-  test("text edited before it answers stays, and the dialog stays open over it", async () => {
-    const dialog = { gen: 1, draft: "Run the tests" };
-    const send = deferredSend(dialog);
-    dialog.draft = "Run the tests, then commit";
-    send.answer([ok("kanban"), ok("pool")]);
-    expect(await send.settled).toBe("keep");
+  test("each agent's result shows as it comes, whatever the others take", () => {
+    let sends = out({}, ["kanban", "pool", "render"]);
+    sends = answer(sends, "pool");
+    expect(states(sends)).toEqual({ kanban: "sending", pool: "sent", render: "sending" });
+    sends = answer(sends, "kanban", REFUSED);
+    expect(states(sends)).toEqual({ kanban: "failed", pool: "sent", render: "sending" });
+    expect(sends.kanban?.error).toBe("the agent is waiting for an answer — Answer it first");
   });
 
-  test("closed and opened again before it answers: the new dialog keeps its draft, stays open, and keeps its picks", async () => {
-    const dialog = { gen: 1, draft: "Run the tests" };
-    const all = deferredSend(dialog);
-    const some = deferredSend(dialog);
-    dialog.gen = 2;
-    all.answer([ok("kanban")]);
-    some.answer([ok("kanban"), failed("pool")]);
-    expect(await all.settled).toBe("elsewhere");
-    expect(await some.settled).toBe("elsewhere");
+  test("a host that never answered is asked again under the same id, so the agent gets the message once", () => {
+    const first = answer(out({}, ["kanban"]), "kanban", NO_ANSWER);
+    expect(out(first, ["kanban"]).kanban?.id).toBe(first.kanban?.id ?? "");
+    // another text is another message
+    expect(out(first, ["kanban"], "Run the linter").kanban?.id).not.toBe(first.kanban?.id);
+    // refused: it surely didn't get it
+    const refused = answer(out({}, ["kanban"]), "kanban", REFUSED);
+    expect(out(refused, ["kanban"]).kanban?.id).not.toBe(refused.kanban?.id);
   });
 
-  test("the same text still in the box: everyone got it clears and closes, a failure stays open for a retry", async () => {
-    const dialog = { gen: 3, draft: "Run the tests" };
-    const done = deferredSend(dialog);
-    const retry = deferredSend(dialog);
-    done.answer([ok("kanban"), ok("pool")]);
-    retry.answer([ok("kanban"), failed("pool")]);
-    expect(await done.settled).toBe("done");
-    expect(await retry.settled).toBe("retry");
+  test("a late answer to an earlier message leaves the later one's row alone", () => {
+    const first = answer(out({}, ["kanban"]), "kanban", NO_ANSWER);
+    const second = out(first, ["kanban"], "Run the linter");
+    expect(answeredBy(second, "kanban", first.kanban?.id ?? "")).toBe(second);
+  });
+
+  test("a dialog opened again goes on showing what is still out, and only that", () => {
+    const sends = answer(answer(out({}, ["kanban", "pool", "render"]), "kanban"), "pool", REFUSED);
+    expect(Object.keys(stillOut(sends))).toEqual(["render"]);
+  });
+
+  test("the box still holds what was sent: an agent that has it is unticked, and the dialog closes once all have it", () => {
+    const sent = { gen: 1, draft: `${TEXT}\n` };
+    let sends = answer(out({}, ["kanban", "pool"]), "kanban");
+    expect(settleSend(sent, { ...sent, sends })).toBe("untick");
+    sends = answer(sends, "pool", REFUSED);
+    expect(settleSend(sent, { ...sent, sends })).toBe("untick");
+    sends = answer(out(sends, ["pool"]), "pool");
+    expect(settleSend(sent, { ...sent, sends })).toBe("close");
+  });
+
+  test("text edited meanwhile stays, with its picks; so does a dialog closed and opened again", () => {
+    const sent = { gen: 1, draft: TEXT };
+    const sends = answer(out({}, ["kanban"]), "kanban");
+    expect(settleSend(sent, { gen: 1, draft: `${TEXT}, then commit`, sends })).toBe("leave");
+    expect(settleSend(sent, { gen: 2, draft: TEXT, sends })).toBe("leave");
   });
 });

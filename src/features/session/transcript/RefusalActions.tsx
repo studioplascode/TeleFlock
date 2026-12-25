@@ -6,7 +6,7 @@ import { categoryOf, firstMatch, lastRefusalRowId, modelKey } from "@/core/refus
 import { Button } from "@/design";
 import { ModelCombobox } from "@/features/ompSettings/ModelRoles";
 import { alwaysDoThis, retryOnModel, useActionPending } from "@/features/refusal/actions";
-import { openRefusalSettings } from "@/features/refusal/focus";
+import { openSetting } from "@/features/settings/links";
 import { refusedModel, retryTarget, ruleWords, selectorName } from "@/features/refusal/model";
 import { useEnsureRules } from "@/features/refusal/store";
 import { SessionCtx, type SessionRef } from "../context";
@@ -106,7 +106,7 @@ function Actions({ session, item, refusal }: { session: SessionRef; item: Assist
       {covering && (
         <span className="text-2xs font-semibold text-mute">
           This host's rule: {ruleWords(covering, models).when} → {ruleWords(covering, models).to}.{" "}
-          <button type="button" onClick={() => openRefusalSettings(hostId)} className="rounded-xs font-bold text-accent-ink underline underline-offset-2 focus-ring">
+          <button type="button" onClick={() => openSetting("refusalFallback", hostId)} className="rounded-xs font-bold text-accent-ink underline underline-offset-2 focus-ring">
             Refusal fallback
           </button>
         </span>

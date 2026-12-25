@@ -3,6 +3,7 @@ import { type AgentView, core } from "@/core";
 import { startAgentLifecycle } from "@/core/agentLifecycle";
 import { composeFormAnswer, parseFormAnswer } from "@/core/formAnswer";
 import { coreStore } from "@/core/store/store";
+import { useOutbox } from "../composer/queue";
 import { type AnswerRow, answerTexts, type FormTarget, type LocalSend, sendFormAnswer, sentForms, useLocalSends } from "./formSend";
 import type { FormSubmission } from "./forms";
 import { closeFullscreen, showFullscreen, useFullscreenDoc } from "./viewer";
@@ -78,7 +79,7 @@ describe("Revive & send", () => {
     const saved = coreStore.getState();
     const realHost = core.host;
     const parked = view(OLD, { column: "done", parked: { at: 0, sessionFile: "/s.jsonl" } as AgentView["parked"] });
-    coreStore.setState({ agents: { ...saved.agents, [OLD]: parked } });
+    coreStore.setState({ agents: { ...saved.agents, [OLD]: parked }, status: { ...saved.status, forge: { phase: "online", since: 0, attempt: 0 } } });
     core.host = () => ({ call: () => Promise.resolve({} as never) });
     try {
       showFullscreen({ agentKey: OLD, kind: "local", name: DOC, as: "html", title: "Pick ideas" });
@@ -93,7 +94,8 @@ describe("Revive & send", () => {
     } finally {
       core.host = realHost;
       closeFullscreen();
-      coreStore.setState({ agents: saved.agents, successors: saved.successors });
+      useOutbox.setState({ byAgent: {} });
+      coreStore.setState({ agents: saved.agents, successors: saved.successors, status: saved.status });
     }
   });
 });

@@ -24,9 +24,10 @@ import { Badge, Button, Input, Kbd, SegmentedControl, Shimmer, Spinner, Switch, 
 import { archiveWithUndo, markDoneAndRemove } from "@/features/board/agentActions";
 import { Term } from "@/features/shell/Term";
 import { ACTIONS } from "@/features/shell/vocab";
-import { removeWorktree } from "../workspace/workspaceActions";
+import { removeWorktree, useGoingAway } from "../workspace/workspaceActions";
 import { AiMark, SuggestButton } from "../workspace/shared/ai";
 import { describeError } from "../workspace/shared/errors";
+import { RefreshNote } from "../workspace/shared/RefreshNote";
 import { type HostQuery, useHostQuery } from "../workspace/shared/useHostQuery";
 import { fileList, patchExcerpt } from "./diff/excerpt";
 import { mergeChecking, prNext } from "./fix";
@@ -100,17 +101,18 @@ export function shipState(status: GitStatusResult, pr: PrInfo | undefined, forge
   return { stage, dirty, unpushed, merged, blocked, next, ...(f ? { forge: f } : {}) };
 }
 
-/** PR status for a worktree, polled while it's open (checks and mergeability change server-side). */
+/** PR status for a worktree, polled while it's open (checks and mergeability change server-side): again a while after each answer. */
 export function usePrStatus(hostId: string, cwd: string | undefined): HostQuery<PrStatusResult> {
-  const pr = useHostQuery(hostId, "gh.prStatus", cwd ? { cwd } : null);
+  const pr = useHostQuery(hostId, "gh.prStatus", cwd ? { cwd } : null, { keep: true });
   const info = pr.data?.pr;
   const pending = !!info && info.state === "OPEN" && ((info.checks?.pending ?? 0) > 0 || mergeChecking(info));
   const open = info?.state === "OPEN";
+  const { loading, reload } = pr;
   useEffect(() => {
-    if (!open) return;
-    const id = window.setInterval(pr.reload, pending ? 4000 : 15000);
-    return () => window.clearInterval(id);
-  }, [open, pending, pr.reload]);
+    if (!open || loading) return;
+    const id = window.setTimeout(reload, pending ? 4000 : 15000);
+    return () => window.clearTimeout(id);
+  }, [open, pending, loading, reload]);
   return pr;
 }
 
@@ -138,6 +140,8 @@ export function ShipPanel({ hostId, workspace, cwd, status, pr, agents, diff, fo
   const st = shipState(status, info, pr.data?.forge ?? workspace.repo?.forge);
   const words = forgeWords(st.forge);
   const { stage, dirty, unpushed, merged } = st;
+  // Polled: a refresh is no news, one that failed is.
+  const prNote = pr.error && <RefreshNote query={pr} />;
   const prBlocked = dirty ? `Commit ${status.files.length === 1 ? "the change" : `${status.files.length} files`} first` : unpushed ? `Push ${status.branch ?? "the branch"} first` : st.blocked;
 
   useEffect(() => {
@@ -166,7 +170,7 @@ export function ShipPanel({ hostId, workspace, cwd, status, pr, agents, diff, fo
       />
       <PushCard hostId={hostId} cwd={cwd} status={status} unpushed={unpushed} dirty={dirty} onPushed={() => (onChanged(), pr.reload())} active={stage === 1} />
       {info ? (
-        <PrCard hostId={hostId} cwd={cwd} workspace={workspace} defaultBranch={status.defaultBranch} pr={info} words={words} loading={pr.loading} onMerged={() => (pr.reload(), onChanged())} active={stage === 3} />
+        <PrCard hostId={hostId} cwd={cwd} workspace={workspace} defaultBranch={status.defaultBranch} pr={info} words={words} loading={pr.loading} note={prNote} onMerged={() => (pr.reload(), onChanged())} active={stage === 3} />
       ) : st.blocked && !dirty && !unpushed ? (
         <DefaultBranchCard hostId={hostId} cwd={cwd} reason={st.blocked} words={words} />
       ) : (
@@ -178,8 +182,10 @@ export function ShipPanel({ hostId, workspace, cwd, status, pr, agents, diff, fo
           diff={diff}
           lastCommit={lastCommit}
           blockedReason={prBlocked}
-          error={pr.error?.message}
+          error={pr.data ? undefined : pr.error?.message}
+          note={prNote}
           words={words}
+          onRetry={pr.reload}
           onCreated={pr.reload}
           active={stage === 2}
         />
@@ -353,7 +359,8 @@ function CommitCard({ hostId, cwd, dirty, files, patch, agents, onCommitted, act
     try {
       const r = await core.host(hostId).call("git.commit", { cwd, message: message.trim(), all });
       toast({ title: `Committed ${r.sha.slice(0, 7)}`, description: r.summary, status: "done", duration: 3500 });
-      clearMessage();
+      // the next message, written while this one was on its way, stays
+      if (drafts.get(msgKey) === message) clearMessage();
       onCommitted(r.summary);
     } catch (e) {
       const d = describeError(e);
@@ -379,7 +386,7 @@ function CommitCard({ hostId, cwd, dirty, files, patch, agents, onCommitted, act
             aria-label="Commit message"
             disabled={!!asking}
             onKeyDown={(e) => {
-              if (e.key === "Enter" && (e.ctrlKey || e.metaKey) && message.trim()) {
+              if (e.key === "Enter" && (e.ctrlKey || e.metaKey) && message.trim() && !busy) {
                 e.preventDefault();
                 void commit();
               }
@@ -584,7 +591,9 @@ function CreatePrCard({
   lastCommit,
   blockedReason,
   error,
+  note,
   words,
+  onRetry,
   onCreated,
   active,
 }: {
@@ -594,9 +603,13 @@ function CreatePrCard({
   diff?: GitDiffResult;
   lastCommit?: string;
   blockedReason?: string;
+  /** Whether the branch has one couldn't be asked. */
   error?: string;
+  /** The last answer is old. */
+  note: ReactNode;
   /** The repository's forge's words (GitLab: a merge request). */
   words: ForgeWords;
+  onRetry: () => void;
   onCreated: () => void;
   active: boolean;
 }) {
@@ -662,16 +675,20 @@ function CreatePrCard({
   return (
     <Section icon={<GitPullRequest />} title={words.label} active={active} meta={status.defaultBranch ? `into ${status.defaultBranch}` : undefined} stage={2}>
       {error ? (
-        <p className="flex items-start gap-2 text-xs text-mute">
+        <div className="flex items-start gap-2 text-xs text-mute">
           <TriangleAlert className="mt-px size-3.5 shrink-0 text-warn" />
-          {error}
-        </p>
+          <p className="min-w-0 flex-1">{error}</p>
+          <Button size="sm" variant="ghost" onClick={onRetry} className="-my-1.5 shrink-0">
+            Retry
+          </Button>
+        </div>
       ) : blockedReason ? (
         <p className="text-xs text-mute">
           {blockedReason}, then open the {words.noun} here.
         </p>
       ) : (
         <div className="flex flex-col gap-2">
+          {note}
           <Input value={title} onChange={(e) => setTitle(e.target.value)} onKeyDown={onSendKey} placeholder={`${words.short} title`} aria-label={`${words.short} title`} />
           <Textarea
             value={body}
@@ -763,6 +780,7 @@ function PrCard({
   pr,
   words: repoWords,
   loading,
+  note,
   onMerged,
   active,
 }: {
@@ -774,6 +792,8 @@ function PrCard({
   /** The repository's forge's words; the pull request's own forge wins. */
   words: ForgeWords;
   loading: boolean;
+  /** What shows is old. */
+  note: ReactNode;
   onMerged: () => void;
   active: boolean;
 }) {
@@ -821,6 +841,7 @@ function PrCard({
           <span className="flex-1 text-sm font-semibold group-hover:underline">{pr.title}</span>
           <ExternalLink className="mt-0.5 size-3.5 shrink-0 text-mute" />
         </button>
+        {note}
         {pr.checks && <ChecksBar checks={pr.checks} />}
         {!merged && !closed && <FixActions hostId={hostId} cwd={cwd} workspace={workspace} pr={pr} defaultBranch={defaultBranch} />}
         {!merged && !closed && (
@@ -862,7 +883,9 @@ function PrCard({
  * branch that ships elsewhere can be finished too; once the PR is merged it's the glowing next step.
  */
 function DoneCard({ hostId, workspace, agents, merged, words }: { hostId: string; workspace: Workspace; agents: Agent[]; merged: boolean; words: ForgeWords }) {
-  const [busy, setBusy] = useState<"done" | "remove" | null>(null);
+  const [running, setRunning] = useState<"done" | "remove" | null>(null);
+  // the removal may have been asked for elsewhere (the sidebar, the board)
+  const busy = useGoingAway(hostId, workspace.worktree?.path) ? "remove" : running;
   const live = agents.filter((a) => !a.archived);
   const keys = live.map((a) => agentKey(hostId, a.id));
   const first = agents[0];
@@ -870,13 +893,13 @@ function DoneCard({ hostId, workspace, agents, merged, words }: { hostId: string
   if (!merged && live.length === 0 && !workspace.worktree) return null;
 
   const run = async (kind: "done" | "remove") => {
-    setBusy(kind);
+    setRunning(kind);
     try {
       if (kind === "done") await archiveWithUndo(keys);
       else if (removeKey) await markDoneAndRemove(removeKey);
       else await removeWorktree(hostId, workspace);
     } finally {
-      setBusy(null);
+      setRunning(null);
     }
   };
   const actions = (

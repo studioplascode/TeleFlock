@@ -49,7 +49,7 @@ pub enum Target {
     MacOs,
 }
 
-/// Why a Linux copy can't update itself (shown in Settings → Updates).
+/// Why a Linux copy can't update itself (shown in Settings → Updates and help).
 pub const LINUX_PACMAN: &str = "Installed with pacman: update TeleFlock with your package manager (AUR: teleflock-bin).";
 pub const LINUX_OTHER: &str =
     "This copy can't update itself. Install the .deb or the AppImage from GitHub releases to get automatic updates.";

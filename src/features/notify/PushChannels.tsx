@@ -1,22 +1,21 @@
 import { BellRing, EyeOff, Pencil, Plus, Send, Trash2, Webhook } from "lucide-react";
 import { useState } from "react";
-import { Button, Chip, formatAge, IconButton, Switch, toast, useNow } from "@/design";
+import { Button, Chip, formatAge, IconButton, toast, useNow } from "@/design";
 import { core } from "@/core";
 import type { NotifyConfig, PushChannel, PushChannelSave, PushKind } from "@/core/gen";
+import { useChange, useHostScope, useHostSetting } from "@/features/settings/host";
+import { HostSwitch, SettingRow, Unknown } from "@/features/settings/parts";
 import { errorHint, errorMessage } from "@/features/shell/errors";
 import { haptic } from "@/features/shell/haptics";
 import { openSheet } from "@/features/shell/sheets";
-import { kindsLabel, PUSH_KIND_LABEL, PUSH_WHEN_SHORT } from "./alerts";
+import { kindsLabel, PUSH_KIND_LABEL, PUSH_WHEN_SHORT, pushKinds } from "./alerts";
 import { PushChannelForm } from "./PushChannelForm";
-
-/** Runs a host mutation, takes the config it answers with and toasts a failure; resolves whether it worked. */
-export type Mutate = (run: () => Promise<NotifyConfig>) => Promise<boolean>;
 
 const KIND_ICON: Record<PushKind, typeof Send> = { ntfy: BellRing, pushover: Send, webhook: Webhook };
 
-/** The non-secret fields of a channel: saving only these keeps every stored secret. */
+/** The non-secret fields of a service: saving only these keeps every stored secret. */
 function plainFields(c: PushChannel, patch: Partial<PushChannelSave>): PushChannelSave {
-  return { id: c.id, kind: c.kind, name: c.name, enabled: c.enabled, when: c.when, kinds: c.kinds, private: c.private, ...patch };
+  return { id: c.id, kind: c.kind, name: c.name, enabled: c.enabled, when: c.when, kinds: pushKinds(c.kinds), private: c.private, ...patch };
 }
 
 function LastResult({ last }: { last: NonNullable<PushChannel["last"]> }) {
@@ -34,9 +33,11 @@ function LastResult({ last }: { last: NonNullable<PushChannel["last"]> }) {
   );
 }
 
-function ChannelRow({ hostId, channel, busy, mutate, onConfig }: { hostId: string; channel: PushChannel; busy: boolean; mutate: Mutate; onConfig: (c: NotifyConfig) => void }) {
+function ServiceRow({ hostId, channel, put }: { hostId: string; channel: PushChannel; put(config: NotifyConfig): void }) {
   const [testing, setTesting] = useState(false);
   const [confirming, setConfirming] = useState(false);
+  const [removing, setRemoving] = useState(false);
+  const enabled = useChange(channel.enabled, channel.name);
   const Icon = KIND_ICON[channel.kind];
 
   const test = () => {
@@ -59,15 +60,33 @@ function ChannelRow({ hostId, channel, busy, mutate, onConfig }: { hostId: strin
       .finally(() => {
         setTesting(false);
         // the host recorded the result: show it
-        core.host(hostId).call("notify.config", {}).then(onConfig, () => {});
+        core.host(hostId).call("notify.config", {}).then(put, () => {});
       });
+  };
+
+  const remove = () => {
+    setRemoving(true);
+    core
+      .host(hostId)
+      .call("notify.removeChannel", { id: channel.id })
+      .then(
+        (config) => {
+          put(config);
+          toast({ title: `Removed “${channel.name}”`, status: "done" });
+        },
+        (err: unknown) => {
+          haptic("warning");
+          setRemoving(false);
+          toast({ title: `Couldn't remove “${channel.name}”: ${errorMessage(err)}`, description: errorHint(err), status: "error" });
+        },
+      );
   };
 
   const edit = () =>
     openSheet({
       title: `Edit ${channel.name}`,
       description: `${PUSH_KIND_LABEL[channel.kind]} · ${channel.target}`,
-      content: <PushChannelForm hostId={hostId} initial={channel} onSaved={onConfig} />,
+      content: <PushChannelForm hostId={hostId} initial={channel} onSaved={put} />,
     });
 
   return (
@@ -78,7 +97,7 @@ function ChannelRow({ hostId, channel, busy, mutate, onConfig }: { hostId: strin
       <div className="min-w-0 flex-1 basis-52">
         <div className="flex items-center gap-2">
           <span className="truncate text-sm font-bold text-ink">{channel.name}</span>
-          {!channel.enabled && <Chip className="h-5 text-2xs">Off</Chip>}
+          {enabled.shown === false && <Chip className="h-5 text-2xs">Off</Chip>}
         </div>
         <div className="truncate font-mono text-xs text-mute" title={channel.target}>
           {channel.target}
@@ -96,34 +115,19 @@ function ChannelRow({ hostId, channel, busy, mutate, onConfig }: { hostId: strin
         </div>
         <div className="mt-1 min-h-4">{channel.last ? <LastResult last={channel.last} /> : <span className="text-xs text-mute-2">Nothing sent yet</span>}</div>
       </div>
-      <Switch
-        checked={channel.enabled}
-        disabled={busy}
+      <HostSwitch
+        on={enabled.shown}
         label={`${channel.name} enabled`}
-        onCheckedChange={(enabled) => {
-          haptic("tick");
-          void mutate(() => core.host(hostId).call("notify.saveChannel", plainFields(channel, { enabled })));
-        }}
+        onChange={(on) => enabled.change(on, async () => put(await core.host(hostId).call("notify.saveChannel", plainFields(channel, { enabled: on }))))}
       />
       <div className="flex w-full shrink-0 items-center justify-end gap-1.5 sm:w-auto">
         {confirming ? (
           <>
             <span className="text-xs text-mute">Remove “{channel.name}”?</span>
-            <Button
-              size="sm"
-              variant="danger"
-              loading={busy}
-              onClick={() =>
-                void mutate(() => core.host(hostId).call("notify.removeChannel", { id: channel.id })).then((ok) => {
-                  if (!ok) return;
-                  setConfirming(false);
-                  toast({ title: `Removed “${channel.name}”`, status: "done" });
-                })
-              }
-            >
+            <Button size="sm" variant="danger" loading={removing} onClick={remove}>
               Remove
             </Button>
-            <Button size="sm" variant="ghost" onClick={() => setConfirming(false)}>
+            <Button size="sm" variant="ghost" disabled={removing} onClick={() => setConfirming(false)}>
               Keep
             </Button>
           </>
@@ -145,41 +149,47 @@ function ChannelRow({ hostId, channel, busy, mutate, onConfig }: { hostId: strin
   );
 }
 
-/** A host's push channels: the list with enable, test, edit and remove, and Add channel. */
-export function PushChannels({ hostId, config, busy, mutate, onConfig }: { hostId: string; config: NotifyConfig; busy: boolean; mutate: Mutate; onConfig: (c: NotifyConfig) => void }) {
+/** A host's push services (`NotifyConfig.channels`): the list with enable, test, edit and remove, and Add. */
+export function PushServices() {
+  const { id } = useHostScope();
+  const { value, error, put } = useHostSetting("notify.config");
+  const add = () =>
+    openSheet({
+      title: "Add a push service",
+      description: "A way for this host to reach you when no app is looking.",
+      content: <PushChannelForm hostId={id} onSaved={put} />,
+    });
+  const channels = value?.channels;
   return (
-    <div className="py-3 last:pb-1">
-      <div className="flex flex-wrap items-center gap-x-4 gap-y-2">
-        <div className="min-w-0 flex-1 basis-56">
-          <div className="text-sm font-bold text-ink">Push channels</div>
-          <div className="text-xs text-mute">
-            Reach you with no app open: ntfy, Pushover or your own webhook. ntfy also clears a notification once you read it on any device; Pushover can't take one back. Secrets stay on the host, owner-only, and are never shown again.
-          </div>
-        </div>
-        <Button
-          size="sm"
-          variant="secondary"
-          icon={<Plus />}
-          onClick={() =>
-            openSheet({
-              title: "Add a push channel",
-              description: "A way for this host to reach you when no app is looking.",
-              content: <PushChannelForm hostId={hostId} onSaved={onConfig} />,
-            })
-          }
-        >
-          Add channel
-        </Button>
-      </div>
-      {config.channels.length === 0 ? (
-        <p className="pt-2 text-sm text-mute-2">No push channels. Without one, an alert only reaches an app that is connected to this host.</p>
-      ) : (
-        <ul className="mt-1 flex flex-col divide-y divide-line">
-          {config.channels.map((c) => (
-            <ChannelRow key={c.id} hostId={hostId} channel={c} busy={busy} mutate={mutate} onConfig={onConfig} />
-          ))}
-        </ul>
-      )}
-    </div>
+    <SettingRow
+      id="pushServices"
+      help={
+        <>
+          <p>ntfy also takes a notification back once you read it on any device; Pushover can't.</p>
+          <p>Keys and tokens stay on the host, in a file only its owner can read, and are never shown again.</p>
+        </>
+      }
+      below={
+        channels === undefined ? (
+          error ? (
+            <p className="text-xs text-error">Couldn't read it: {error}</p>
+          ) : (
+            <Unknown className="h-8 w-full rounded-md" />
+          )
+        ) : channels.length === 0 ? (
+          <p className="text-xs text-mute-2">None yet: an alert only reaches an app that is connected to this host.</p>
+        ) : (
+          <ul className="flex flex-col divide-y divide-line">
+            {channels.map((c) => (
+              <ServiceRow key={c.id} hostId={id} channel={c} put={put} />
+            ))}
+          </ul>
+        )
+      }
+    >
+      <Button size="sm" variant="secondary" icon={<Plus />} onClick={add}>
+        Add
+      </Button>
+    </SettingRow>
   );
 }

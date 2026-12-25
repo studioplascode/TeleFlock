@@ -127,7 +127,8 @@ export interface AskQuestionSpec {
 
 export type Step =
   | { t: "user"; text: string; author?: string; steering?: boolean; synthetic?: boolean; images?: ImageRef[] }
-  | { t: "think"; ms: number; text: string }
+  /** `unseen`: nothing of the thought comes before it is over, then the whole reply at once. */
+  | { t: "think"; ms: number; text: string; unseen?: boolean }
   | { t: "say"; text: string }
   | { t: "tool"; spec: ToolSpec }
   | { t: "todo"; task: string; status: "pending" | "inProgress" | "completed" | "abandoned" | "blocked" }
@@ -690,6 +691,12 @@ const PLAN = `# Plan: offline snapshot cache
 3. **UI**: desaturate stale cards and shimmer while reconnecting; show "last seen".
 4. **Tests**: cache round-trip, stale→live transition, corrupt cache ignored.
 
+One file per host, written whole and renamed into place:
+
+\`\`\`json
+{ "schema": 2, "host": "forge", "savedAt": "2026-10-02T08:14:55Z", "revision": 4182, "agents": { "kanban": { "state": "working" } } }
+\`\`\`
+
 Risks: cache size with large boards (cap 2 MB), clock skew in "last seen".`;
 
 /** Questions the director injects so the Needs-you lane keeps cycling through every dialog kind. */
@@ -833,6 +840,12 @@ export function replyTurn(
   // tf-hostd's message for a secret the user sent: noted, used later from its file.
   if (text.startsWith("TeleFlock: the user sent you a secret")) return [think("Noting where the secret is. I'll hand the file to the one command that needs it and never print it.", 1500), say("Got it. I'll read it from its file only inside the command that needs it, never in the chat.")];
   if (/\b(secret|password|passphrase|token|credentials?|api[ -]?key|registry|log ?in)\b/.test(t)) return secretTurn(ctx);
+  // Some models show nothing of their thoughts, then send all of the reply at once.
+  if (/\bthink\b/.test(t))
+    return [
+      { t: "think", ms: 24_000, unseen: true, text: "Two ways to do this. The first is simpler, but it holds the lock across the network call; the second doesn't, and costs one more field. Checking whether anything reads that field while it is stale… nothing does." },
+      say("Take the second way: copy what you need, **drop the lock**, then make the call. One more field, and no request ever waits behind a slow host. Nothing reads the field while it is stale, so no second lock either."),
+    ];
   if (/\b(why|what|how|explain)\b|\?$/.test(t)) {
     return [
       think("Looking at the relevant code before answering.", 2600),

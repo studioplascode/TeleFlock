@@ -391,6 +391,9 @@ async fn run(ctx: &Arc<Ctx>, job: &Arc<Job>, src: &MoveCheck, plan: &Plan, undo:
     if placed == ompcli::Placed::Forked {
         job.note("This host had another copy of this session that went its own way: the moved one continues as a fork of it.".into());
     }
+    if let Some(note) = &src.note {
+        ctx.state.note_arrives(&file, note.clone());
+    }
     job.step("unpack", MoveStepState::Done, None);
     check_abort(job)?;
     job.step("start", MoveStepState::Running, None);

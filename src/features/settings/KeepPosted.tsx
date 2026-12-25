@@ -3,12 +3,9 @@ import { BellOff, BellRing } from "lucide-react";
 import { useEffect, useState } from "react";
 import { Button, cn, isAndroid, isTauri, Switch, toast } from "@/design";
 import { useSettings } from "@/core";
-import type { Settings } from "@/core/gen";
 import { useAppInfo } from "@/features/hosts/appInfo";
-import { bringIntoView } from "@/features/refusal/focus";
-import { errorHint, errorMessage } from "@/features/shell/errors";
-import { haptic } from "@/features/shell/haptics";
-import { Row } from "./parts";
+import { errorMessage } from "@/features/shell/errors";
+import { Row, saveSettings, SettingRow } from "./parts";
 
 /*
  * Keep me posted (`Settings.keepPosted`, `capabilities.keepPosted`: Android). On: TeleFlock stays connected in
@@ -17,21 +14,14 @@ import { Row } from "./parts";
  * tile and the notification's Stop change it too; the core then sends the new settings.
  */
 
-/** Anchor of Settings → Alerts from your hosts, where the push channels are. */
-export const HOST_ALERTS_ID = "settings-host-alerts";
-
 /** Turns Keep me posted on or off from the Flock header, saying what that means. */
 function setKeepPosted(on: boolean): void {
-  haptic("tick");
   toast(
     on
       ? { title: "Keeping you posted", description: "Stays connected in the background so agents can reach you; Android shows a silent notification.", status: "done" }
       : { title: "Not keeping you posted", description: "TeleFlock disconnects 30 s after you leave it, and reconnects when you're back." },
   );
-  useSettings
-    .getState()
-    .update({ keepPosted: on })
-    .catch((err: unknown) => toast({ title: `Couldn't save: ${errorMessage(err)}`, description: errorHint(err), status: "error" }));
+  saveSettings({ keepPosted: on });
 }
 
 /**
@@ -60,37 +50,24 @@ export function KeepPostedToggle() {
   );
 }
 
-/** Settings → This device: Keep me posted, where alerts come from while it's off, and Android's battery optimisation while it's on. */
-export function KeepPostedRows({ update }: { update: (patch: Partial<Settings>) => void }) {
+/** Settings → Notifications: Keep me posted, and Android's battery optimisation while it's on. */
+export function KeepPostedRows() {
   const info = useAppInfo();
   const on = useSettings((s) => s.keepPosted);
   if (!info?.capabilities.keepPosted) return null;
   return (
     <>
-      <Row
-        label="Keep me posted"
-        htmlFor="tf-keep-posted"
-        description={
+      <SettingRow
+        id="keepPosted"
+        help={
           <>
-            <span className="block">
-              On: TeleFlock stays connected in the background so agents' alerts reach you while it's closed (Android shows a silent notification meanwhile). Off: connections end 30 s after you leave TeleFlock and
-              resume when you're back.
-            </span>
-            <span className="mt-1 block">
-              With it off, alerts reach you while TeleFlock is closed only through your hosts' push channels: ntfy, Pushover or a webhook.{" "}
-              <button
-                type="button"
-                className="font-bold text-accent-hi underline decoration-accent-hi/40 underline-offset-2 focus-ring"
-                onClick={() => bringIntoView(document.getElementById(HOST_ALERTS_ID))}
-              >
-                Set up push channels
-              </button>
-            </span>
+            <p>On: TeleFlock stays connected in the background, and Android shows a silent notification meanwhile.</p>
+            <p>Off: connections end 30 seconds after you leave TeleFlock and resume when you're back. Until then only a host's push services reach you.</p>
           </>
         }
       >
-        <Switch id="tf-keep-posted" checked={on} onCheckedChange={(keepPosted) => update({ keepPosted })} label="Keep me posted" />
-      </Row>
+        <Switch checked={on} onCheckedChange={(keepPosted) => saveSettings({ keepPosted })} label="Keep me posted" />
+      </SettingRow>
       {on && isTauri() && isAndroid && <BatteryRow />}
     </>
   );
@@ -114,10 +91,7 @@ function BatteryRow() {
   }, []);
   if (exempt === null) return null;
   return (
-    <Row
-      label="Battery optimisation"
-      description={exempt ? "Exempt: Android lets TeleFlock keep you posted without stopping it." : "Android may stop TeleFlock while it keeps you posted. Exempt it so alerts keep arriving."}
-    >
+    <Row label="Battery optimisation" about={exempt ? "Android leaves TeleFlock running in the background." : "Android may stop TeleFlock in the background. Exempt it, so alerts keep arriving."}>
       {exempt ? (
         <span className="text-sm font-bold text-done">Exempt</span>
       ) : (

@@ -9,6 +9,7 @@ import { rememberShip } from "@/features/board/shipMemo";
 import { inChatsDir } from "@/features/chats/model";
 import { MobileHeader } from "@/features/shell/MobileHeader";
 import { tildify } from "../workspace/shared/paths";
+import { RefreshNote } from "../workspace/shared/RefreshNote";
 import { useHostQuery } from "../workspace/shared/useHostQuery";
 import { WorkspaceActionsMenu } from "../workspace/workspaceActions";
 import { FanOutSiblings } from "./FanOutSiblings";
@@ -100,8 +101,9 @@ export function ReviewView({ hostId, workspaceId, file }: { hostId: string; work
   const fileFilterKey = cwd ? draftKey("review.fileFilter", hostId, cwd) : undefined;
   const working = agents.filter((a) => a.column === "running");
 
-  const status = useHostQuery(hostId, "git.status", cwd ? { cwd } : null);
-  const diff = useHostQuery(hostId, "git.diff", cwd ? { cwd } : null);
+  // Opened again, Review shows what it last had at once, while the host reads the worktree anew.
+  const status = useHostQuery(hostId, "git.status", cwd ? { cwd } : null, { keep: true });
+  const diff = useHostQuery(hostId, "git.diff", cwd ? { cwd } : null, { keep: true });
   const pr = usePrStatus(hostId, cwd);
   const reload = useCallback(() => {
     status.reload();
@@ -110,9 +112,12 @@ export function ReviewView({ hostId, workspaceId, file }: { hostId: string; work
 
   // Refresh when an agent in this workspace finishes a turn (it probably edited files).
   const turns = agents.reduce((n, a) => n + a.turns, 0);
+  const asked = useRef({ cwd, turns });
   useEffect(() => {
-    if (turns > 0) reload();
-  }, [turns, reload]);
+    const was = asked.current;
+    asked.current = { cwd, turns };
+    if (was.cwd === cwd && was.turns !== turns) reload();
+  }, [cwd, turns, reload]);
 
   const parsed = useMemo(() => (diff.data ? mergeFiles(parsePatch(diff.data.patch), diff.data.files) : []), [diff.data]);
   const review = useDiffReview(parsed, mobile);
@@ -247,8 +252,10 @@ export function ReviewView({ hostId, workspaceId, file }: { hostId: string; work
   const base = diff.data?.base ?? status.data?.base;
   const refreshing = status.loading || diff.loading;
   const hasFiles = files.length > 0;
+  // Status and diff are asked for together: one note for both.
+  const refreshNote = <RefreshNote query={{ ...(status.error && !diff.error ? status : diff), loading: refreshing, reload }} />;
 
-  const diffArea = diff.error ? (
+  const diffArea = diff.error && !diff.data ? (
     <div className="grid h-full place-items-center rounded-lg bg-bg-deep/60 p-6 shadow-[inset_0_0_0_1px_var(--color-line)]">
       <EmptyState
         icon={<TriangleAlert className="text-warn" />}
@@ -313,6 +320,7 @@ export function ReviewView({ hostId, workspaceId, file }: { hostId: string; work
             <span className="flex-1" />
             {hasFiles && <ViewedProgress done={viewed.size} total={files.length} />}
           </div>
+          {refreshNote}
           {diff.data?.truncated && <Chip tone="needs-you">Patch truncated: very large diff</Chip>}
           <FanOutSiblings hostId={hostId} workspaceId={workspaceId} />
           <AnimatePresence>{working.length > 0 && <LiveBanner hostId={hostId} working={working} compact />}</AnimatePresence>
@@ -402,6 +410,7 @@ export function ReviewView({ hostId, workspaceId, file }: { hostId: string; work
               </span>
             )}
             {diff.data?.truncated && <Chip tone="needs-you">patch truncated</Chip>}
+            {refreshNote}
           </div>
           {!shipRail && (
             <div className="flex min-w-0 items-center gap-2">

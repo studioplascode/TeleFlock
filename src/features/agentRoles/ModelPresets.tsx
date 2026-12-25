@@ -50,7 +50,7 @@ async function writePresets(list: ModelPreset[]): Promise<boolean> {
 export async function savePresetAs(fields: PresetFields, models: readonly ModelInfo[]): Promise<ModelPreset | null> {
   const saved = useSettings.getState().modelPresets;
   if (saved.length >= MAX_PRESETS) {
-    toast({ title: `At most ${MAX_PRESETS} model presets`, description: "Delete one in Settings → Model presets first.", status: "error" });
+    toast({ title: `At most ${MAX_PRESETS} model presets`, description: "Delete one in Settings → New agents first.", status: "error" });
     return null;
   }
   const key = draftKey("modelPreset.saveAs");
@@ -182,7 +182,7 @@ export function ModelPresetsSection({ hostId, value, onApply, session = false }:
   };
 
   const saveWhy = full
-    ? `At most ${MAX_PRESETS} presets: delete one in Settings → Model presets`
+    ? `At most ${MAX_PRESETS} presets: delete one in Settings → New agents`
     : nothingToSave
       ? "Set a model or roles first"
       : active

@@ -20,6 +20,7 @@ import { agentKey, core, type HostNotification, markNotificationsRead, navigate,
 import type { Notification, NotifyAction, NotifyKind } from "@/core/gen";
 import { blockedAction } from "@/features/browser/actions";
 import { VIEWS } from "@/features/shell/vocab";
+import { byOption, give } from "@/features/inbox/given";
 import { errorHint, errorMessage } from "@/features/shell/errors";
 import { haptic } from "@/features/shell/haptics";
 import { openNotification } from "./openNotification";
@@ -28,7 +29,6 @@ export const KIND_STATUS: Record<NotifyKind, Status> = {
   needs: "needs-you",
   finished: "review",
   error: "error",
-  quiet: "idle",
   info: "done",
   presented: "review",
 };
@@ -36,29 +36,35 @@ export const KIND_STATUS: Record<NotifyKind, Status> = {
 /** Updates shown before the list hands over to Activity ("N more in Activity →"). */
 const UPDATES_LIMIT = 20;
 
-/** Answer a pending request straight from a notification action. */
-export function runAnswer(n: Notification & { hostId: string }, action: NotifyAction): Promise<void> {
+/**
+ * Answers a pending request straight from a notification action: its question counts as answered on every answer surface
+ * meanwhile. Resolves whether the answer got through; an action without one opens the notification.
+ */
+export function runAnswer(n: Notification & { hostId: string }, action: NotifyAction): Promise<boolean> {
   if (!action.answer || !n.requestId) {
     openNotification(n);
-    return Promise.resolve();
+    return Promise.resolve(false);
   }
   haptic("success");
-  return core
+  const sent = core
     .host(n.hostId)
     .call("agent.answer", { agentId: n.agentId, requestId: n.requestId, answer: action.answer })
     .then(
       () => {
         toast({ title: `Answered “${action.label}”`, description: n.title, status: "done" });
+        return true;
       },
       (err: unknown) => {
         haptic("warning");
         toast({ title: `Couldn't answer: ${errorMessage(err)}`, description: errorHint(err), status: "error", action: blockedAction(err) });
+        return false;
       },
     );
+  return give(agentKey(n.hostId, n.agentId), { requestId: n.requestId, by: byOption(action.id), label: action.label, goesOn: false }, sent);
 }
 
 /**
- * Inbox "Updates": unread notifications, newest first (finished, presented documents, errors, quiet, info, and any
+ * Inbox "Updates": unread notifications, newest first (finished, presented documents, errors, info, and any
  * needs-you ping whose agent no longer waits in "Needs you", which already shows the live ones).
  * `keep` holds ids that stay listed after they turn read (the bell, while it is open).
  */
@@ -142,9 +148,9 @@ function Item({ n, index, onOpen }: { n: HostNotification; index: number; onOpen
                   disabled={busy !== null}
                   onClick={() => {
                     setBusy(a.id);
-                    void runAnswer(n, a).then(() => {
+                    void runAnswer(n, a).then((ok) => {
                       setBusy(null);
-                      setAnswered(a.label);
+                      if (ok) setAnswered(a.label);
                     });
                   }}
                 >
@@ -185,7 +191,7 @@ export function UpdatesList({ items, limit = UPDATES_LIMIT, onNavigate, classNam
     return (
       <div className={cn("flex flex-col items-center gap-2 px-4 py-8 text-center text-sm text-mute", className)}>
         <BellOff className="size-6 text-mute-2" />
-        <span>No unread updates. Finished turns, errors and quiet agents show up here.</span>
+        <span>No unread updates. Finished turns, documents and errors show up here.</span>
         <button
           type="button"
           onClick={() => {

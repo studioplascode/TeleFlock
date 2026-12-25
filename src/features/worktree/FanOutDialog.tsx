@@ -1,11 +1,10 @@
 import { AnimatePresence, motion } from "motion/react";
 import { ArrowLeft, ArrowRight, Check, GitBranch, LayoutDashboard, Plus, RotateCcw, ShieldAlert, Sparkles, Split, Trash2, Trophy, X } from "lucide-react";
 import { useEffect, useRef, useState } from "react";
-import { core, draftKey, drafts, navigate, suggestBranch, useAiNaming, useAiSuggestion, useDraft, useDraftState, useHostIds, useHostState, useHosts, useSettings } from "@/core";
-import type { AgentSpec, AgentTemplate, AutoAnswer, BestOf, Started, ThinkingLevel, WorktreeCreateParams } from "@/core/gen";
+import { draftKey, drafts, suggestBranch, useAiNaming, useAiSuggestion, useDraft, useDraftState, useHostIds, useHostState, useHosts, useSettings } from "@/core";
+import type { AgentSpec, AgentTemplate, AutoAnswer, ThinkingLevel } from "@/core/gen";
 import { THINKING_LEVELS } from "@/features/ompSettings/model";
-import { Button, Chip, Field, IconButton, Input, Select, type SelectOption, SegmentedControl, Shimmer, Switch, Textarea, cn, spring, toast, useIsMobile } from "@/design";
-import { useBoard } from "@/features/board/boardStore";
+import { Button, Chip, Field, IconButton, Input, Select, type SelectOption, SegmentedControl, Shimmer, Switch, Textarea, cn, spring, useIsMobile } from "@/design";
 import { ACTIONS } from "@/features/shell/vocab";
 import { AgentRolesSection, rolesSummaryChip } from "@/features/agentRoles/AgentRolesSection";
 import { ModelPresetsSection } from "@/features/agentRoles/ModelPresets";
@@ -18,6 +17,8 @@ import { useModelCatalog } from "../workspace/shared/AgentFields";
 import { CommandPreview, type PreviewLine } from "../workspace/shared/CommandPreview";
 import { herdrArgv } from "../workspace/shared/commands";
 import { classifyHerdrError, describeError } from "../workspace/shared/errors";
+import { LeaveActions, LeaveHint } from "../workspace/shared/LaunchProgress";
+import { dropLaunch, hostName, nth, useLaunchBack, useLaunchForm, useNamesTaken } from "../workspace/shared/launches";
 import { AGENT_NAME_MAX, basename, clipName, shellQuote, tildify } from "../workspace/shared/paths";
 import { ResponsiveDialog } from "../workspace/shared/ResponsiveDialog";
 import { templateSummary } from "../workspace/shared/templates";
@@ -25,8 +26,8 @@ import { slugFromPrompt, slugify } from "../workspace/shared/slug";
 import { useDialogSession } from "../workspace/shared/useDialogSession";
 import { useHostQuery } from "../workspace/shared/useHostQuery";
 import { baseOptions, baseParam, fetchPreview, shownBase } from "./base";
-import { BEST, bestOfLine, joining, judgeName, runningVariants, unjudged } from "./bestOf";
-import { cancelBestOf } from "./BestOfChip";
+import { BEST, bestOfLine, judgeName } from "./bestOf";
+import { type BestState, cancelBest, compareRunning, type FanOutSent, joinsOf, launchFanOut, MIN_VARIANTS, openFanOut, registerBest, retryFanOut, type Row, type RowPhase } from "./fanOutLaunch";
 import { FolderBrowser, type FolderPick } from "./FolderBrowser";
 import { StepRail } from "./StepRail";
 
@@ -40,7 +41,6 @@ export function parseFanOutBranch(branch: string | undefined): { slug: string; v
 }
 
 const STEPS = ["Repository", "Task & variants", "Launch"] as const;
-const MIN_VARIANTS = 2;
 const MAX_VARIANTS = 5;
 /** Variant keys: short enough that `<slug>-<key>` keeps a useful slug within herdr's 32-char names. */
 const MAX_KEY = 16;
@@ -54,22 +54,6 @@ interface BestChoice {
   thinking: ThinkingLevel | "default";
 }
 const NO_BEST: BestChoice = { on: false, model: DEFAULT, thinking: DEFAULT };
-
-/** What the best of needs, fixed at launch (the drafts clear once every variant runs). */
-interface BestPlan {
-  task: string;
-  base?: string;
-  judge: AgentSpec;
-}
-/** The best of on the launch step: waiting for the variants to launch, being registered, registered, or refused. */
-interface BestState {
-  phase: "waiting" | "registering" | "registered" | "failed";
-  error?: string;
-  /** tf-hostd's answer: the best of as it recorded it (waiting, or one recorded earlier as it is now). */
-  best?: BestOf;
-  /** Variants sent that it does not compare (its judge started before they ran). */
-  left?: string[];
-}
 
 interface Variant {
   id: number;
@@ -106,17 +90,6 @@ function dedupeKeys(vs: Variant[], templates: readonly AgentTemplate[]): Variant
   });
 }
 
-type RowPhase = "queued" | "creating" | "starting" | "running" | "failed";
-interface Row {
-  key: string;
-  phase: RowPhase;
-  started?: Started;
-  path?: string;
-  error?: { title: string; hint?: string; untrusted: boolean };
-  /** What the variant runs (`provider/id`, `@role`; absent: the host default), for the best of's judge. */
-  model?: string;
-}
-
 /** Mounted once by the shell; renders while `useUi().dialog.kind === "fanOut"`. */
 export function FanOutDialog() {
   const { open, payload, gen, close } = useDialogSession("fanOut");
@@ -143,38 +116,38 @@ function FanOut({
   const hostIds = useHostIds();
   const profiles = useHosts((s) => s.profiles);
   const templates = useSettings((s) => s.templates);
-  const [hostId, setHostId] = useState<string | undefined>(initialHostId ?? hostIds[0]);
+  // A task handed over is another one, unless it is the one on its way.
+  const back = useLaunchBack<FanOutSent, null>(
+    "fanOut",
+    (l) => (!initialHostId || l.hostId === initialHostId) && (!initialCwd || l.form.repo.path === initialCwd) && (!initialPrompt || l.form.task === initialPrompt.trim()),
+  );
+  const [hostId, setHostId] = useState<string | undefined>(back?.hostId ?? initialHostId ?? hostIds[0]);
   const host = useHostState(hostId ?? "");
   const home = host?.info.home;
   const decides = hostDecides(host?.info);
   const takesRoles = hostTakesRoles(host?.info);
   const catalog = useModelCatalog(hostId);
-  const hostName = profiles.find((p) => p.id === hostId)?.name ?? hostId ?? "this host";
   const bestOfHost = host?.info.bestOf === true;
 
-  const [step, setStep] = useState(initialCwd ? 1 : 0);
-  const [repo, setRepo] = useState<FolderPick | null>(initialCwd ? { path: initialCwd } : null);
+  const [setupStep, setStep] = useState(back || initialCwd ? 1 : 0);
+  const [repo, setRepo] = useState<FolderPick | null>(back?.form.repo ?? (initialCwd ? { path: initialCwd } : null));
   // task, name and variants persist per host + repository until every variant has launched
-  const scope = [hostId ?? "", repo?.path ?? ""] as const;
-  const [prompt, setPrompt, clearPrompt] = useDraft(draftKey("fanOut.prompt", ...scope));
-  const [slug, setSlug, clearSlug] = useDraft(draftKey("fanOut.slug", ...scope));
+  const at = (scope: string) => draftKey(scope, hostId ?? "", repo?.path ?? "");
+  const place = at("fanOut");
+  const { n, slot, launch, another } = useLaunchForm(open, place, (i) => !!(drafts.get(nth(at("fanOut.prompt"), i)) || drafts.get(nth(at("fanOut.slug"), i))), back);
+  const promptKey = nth(at("fanOut.prompt"), n);
+  const slugKey = nth(at("fanOut.slug"), n);
+  const variantsKey = nth(at("fanOut.variants"), n);
+  const [prompt, setPrompt] = useDraft(promptKey);
+  const [slug, setSlug] = useDraft(slugKey);
   const slugTouched = slug !== "";
-  const [base, setBase] = useState("");
-  const [trust, setTrust] = useState(false);
-  const [variants, setVariants, clearVariants] = useDraftState<Variant[]>(draftKey("fanOut.variants", ...scope), []);
-  const [rows, setRows] = useState<Row[] | null>(null);
+  const [base, setBase] = useState(back?.form.picked ?? "");
+  const [variants, setVariants] = useDraftState<Variant[]>(variantsKey, []);
   const [nextId, setNextId] = useState(1);
-  /** The fan-out name at launch: the rows and the board filter keep it after the drafts clear. */
-  const [launchedSlug, setLaunchedSlug] = useState("");
   // "Use the best of these" and the judge's model: remembered per host, across fan-outs.
   const [best, setBest] = useDraftState<BestChoice>(draftKey("fanOut.bestOf", hostId ?? ""), NO_BEST);
   const bestOn = best.on && bestOfHost;
-  const [bestPlan, setBestPlan] = useState<BestPlan | null>(null);
-  const [bestState, setBestState] = useState<BestState>({ phase: "waiting" });
-  /** The `fanout.bestOf` call in flight (null: none). */
-  const bestCall = useRef<Promise<string | null> | null>(null);
-  /** The variant keys the last `fanout.bestOf` sent: a variant retried after Compare is sent once more, to join. */
-  const [bestSent, setBestSent] = useState<string[]>([]);
+  const step = launch ? 2 : setupStep;
 
   // A task handed over by the caller (New worktree's "Try N approaches", Dispatch) replaces the stored
   // one, and follows the user (with their edits) to whichever repository they pick.
@@ -190,7 +163,7 @@ function FanOut({
   // Seed 3 variants from the first templates, topped up with distinct catalog models (once a repo
   // is picked, so the seed lands in its draft; never after launch, when the drafts get cleared).
   const seeded = variants.length > 0;
-  const canSeed = !!repo && rows === null;
+  const canSeed = open && !!repo && !launch;
   useEffect(() => {
     if (seeded || !canSeed || (!templates.length && !catalog)) return;
     const vs: Variant[] = templates.slice(0, 3).map((t, i) => ({ id: i + 1, key: "", keyTouched: false, templateId: t.id, model: t.model ?? DEFAULT, thinking: t.thinking ?? DEFAULT, plan: t.plan }));
@@ -216,7 +189,7 @@ function FanOut({
   const aiFull = aiKey && aiSlugRaw.value ? slugify(aiSlugRaw.value, 40) : "";
   const aiSlug = aiFull.length <= 24 ? aiFull : aiFull.slice(0, 25).replace(/-?[^-]*$/, "");
   const effSlug = slugTouched ? slugify(slug, 24) : aiSlug || slugFromPrompt(prompt);
-  const takenNames = host?.agents.map((a) => a.name) ?? [];
+  const takenNames = useNamesTaken(hostId ?? "", slot);
   const existingBranches = new Set(branches.data?.branches.map((b) => b.name));
   const branchOf = (v: Variant) => `${FANOUT_PREFIX}${effSlug}/${v.key}`;
   // herdr agent names stay ≤ 32: the slug gives way (at a word boundary), the variant key never does; they start with a
@@ -236,7 +209,6 @@ function FanOut({
   const setupValid = !!prompt.trim() && !!effSlug && variants.length >= MIN_VARIANTS && variantErrors.every((e) => !e);
   const valid = [!!repo && !!hostId, setupValid, setupValid];
   const maxReachable = valid[0] ? (valid[1] ? 2 : 1) : 0;
-  const launched = rows !== null;
 
   const updateVariant = (id: number, patch: Partial<Variant>) => setVariants((vs) => dedupeKeys(vs.map((v) => (v.id === id ? { ...v, ...patch } : v)), templates));
   const addVariant = () => {
@@ -274,151 +246,53 @@ function FanOut({
     thinking: best.thinking === DEFAULT ? undefined : best.thinking,
     plan: false,
   });
-  const paramsOf = (v: Variant, trustRepo: boolean): WorktreeCreateParams | null =>
-    repo
-      ? {
-          cwd: repo.path,
-          branch: branchOf(v),
-          base: baseParam(branches.data, base),
-          label: nameOf(v),
-          existing: false,
-          trust: trustRepo,
-          agent: specOf(v),
-        }
-      : null;
-
-  const setRow = (key: string, patch: Partial<Row>) => setRows((rs) => rs?.map((r) => (r.key === key ? { ...r, ...patch } : r)) ?? rs);
-
-  const createOne = async (v: Variant, trustRepo: boolean) => {
-    const p = paramsOf(v, trustRepo);
-    if (!p || !hostId) return;
-    setRow(v.key, { phase: "creating", error: undefined });
-    try {
-      const created = await core.host(hostId).call("worktree.create", p);
-      setRow(v.key, { phase: created.agent ? "starting" : "running", started: created.agent, path: created.path });
-    } catch (e) {
-      const f = classifyHerdrError(e);
-      setRow(v.key, { phase: "failed", error: { ...describeError(e), untrusted: f.kind === "untrusted" } });
-    }
+  const start = () => {
+    if (!setupValid || launch || !hostId || !repo) return;
+    const forkFrom = baseParam(branches.data, base);
+    launchFanOut(
+      { hostId, place, n, dialog: { kind: "fanOut", hostId, cwd: repo.path }, drafts: [promptKey, slugKey, variantsKey] },
+      {
+        repo,
+        slug: effSlug,
+        task,
+        picked: base,
+        base: forkFrom,
+        trust: false,
+        rows: variants.map((v) => ({
+          key: v.key,
+          phase: "queued",
+          params: { cwd: repo.path, branch: branchOf(v), base: forkFrom, label: nameOf(v), existing: false, trust: false, agent: specOf(v) },
+          model: v.model === DEFAULT ? undefined : v.model,
+        })),
+        best: bestOn ? { judge: judgeSpec(), phase: "waiting", sent: [] } : null,
+        known: new Set(host?.workspaces.map((w) => w.id)),
+        handoff,
+      },
+    );
   };
 
-  const launch = () => {
-    if (!setupValid || launched) return;
-    setStep(2);
-    setLaunchedSlug(effSlug);
-    setRows(variants.map((v) => ({ key: v.key, phase: "queued", model: v.model === DEFAULT ? undefined : v.model })));
-    setBestPlan(bestOn ? { task, base: baseParam(branches.data, base), judge: judgeSpec() } : null);
-    // Staggered so the rows visibly start one after another (and herdr isn't hit all at once).
-    variants.forEach((v, i) => window.setTimeout(() => void createOne(v, trust), i * 180));
-  };
-
-  const retryFailed = (trustRepo: boolean) => {
-    if (trustRepo) setTrust(true);
-    variants.forEach((v) => rows?.find((r) => r.key === v.key)?.phase === "failed" && void createOne(v, trustRepo || trust));
-  };
-
-  // starting → running once the new agent shows up in host state.
-  const agents = host?.agents;
-  useEffect(() => {
-    if (!rows || !agents) return;
-    for (const r of rows) {
-      if (r.phase !== "starting" || !r.started) continue;
-      const started = r.started;
-      const agent = agents.find((a) => (started.agentId && a.id === started.agentId) || a.paneId === started.paneId);
-      if (agent) setRow(r.key, { phase: "running", started: { ...started, agentId: agent.id } });
-    }
-  }, [rows, agents]);
-
-  const done = !!rows && rows.every((r) => r.phase === "running" || r.phase === "failed");
-  const ok = rows?.filter((r) => r.phase === "running").length ?? 0;
-  const failed = rows?.filter((r) => r.phase === "failed") ?? [];
-
-  /**
-   * Registers the best of over the variants running now (`fanout.bestOf`): first over all of them (or the ones running,
-   * on Compare), then again whenever variants retried after Compare run too, which tf-hostd adds to the best of while it
-   * waits. The error, or null once registered; the row shows what tf-hostd answered.
-   */
-  const registerBest = (): Promise<string | null> => {
-    if (bestCall.current) return bestCall.current;
-    if (!bestPlan || !hostId || !repo || !rows) return Promise.resolve(null);
-    const running = runningVariants(rows, launchedSlug);
-    setBestSent(running.map((v) => v.key));
-    setBestState((s) => ({ ...s, phase: "registering", error: undefined }));
-    const call = core
-      .host(hostId)
-      .call("fanout.bestOf", { cwd: repo.path, slug: launchedSlug, task: bestPlan.task, base: bestPlan.base, variants: running, trust, judge: bestPlan.judge })
-      .then(
-        (best) => {
-          setBestState({ phase: "registered", best, left: unjudged(running, best) });
-          return null;
-        },
-        (e: unknown) => {
-          const error = describeError(e).title;
-          // A join refused (its judge is starting now) leaves the recorded best of without the retried variants.
-          setBestState((s) => (s.best ? { ...s, phase: "registered", error, left: unjudged(running, s.best) } : { phase: "failed", error }));
-          return error;
-        },
-      )
-      .finally(() => {
-        bestCall.current = null;
-      });
-    bestCall.current = call;
-    return call;
-  };
-  // Every variant runs: the best of registers. With some failed it waits: retry them, or compare the ones running.
-  useEffect(() => {
-    if (bestPlan && done && failed.length === 0 && ok >= MIN_VARIANTS && bestState.phase === "waiting") void registerBest();
-  }, [done, failed.length, ok]); // eslint-disable-line react-hooks/exhaustive-deps
-  // After Compare, variants retried meanwhile that run now join the waiting best of (each one sent once).
-  const joins = bestPlan && rows ? joining(runningVariants(rows, launchedSlug), bestState.best).filter((v) => !bestSent.includes(v.key)) : [];
-  useEffect(() => {
-    if (joins.length > 0 && bestState.phase === "registered") void registerBest();
-  }, [joins.length, bestState.phase]); // eslint-disable-line react-hooks/exhaustive-deps
-  const cancelBest = () => {
-    const best = bestState.best;
-    if (!hostId || !best) return;
-    void cancelBestOf(hostId, best).then((b) => b && setBestState((s) => ({ ...s, best: b })));
-  };
-
-  /**
-   * Every way out (the board button, Esc, ✕, the backdrop): a best of still waiting on failed variants registers over
-   * the ones running, as its row says, variants retried after Compare join it, and one being registered finishes; a
-   * refusal then shows as a toast.
-   */
-  const leave = () => {
-    const pending =
-      bestPlan && done && ok >= MIN_VARIANTS && (bestState.phase === "waiting" || joins.length > 0) ? registerBest() : bestState.phase === "registering" ? bestCall.current : null;
-    const slug = launchedSlug;
-    void pending?.then((error) => error && toast({ title: `Best of ${slug} not started`, description: error, status: "error" }));
-    onClose();
-  };
-  const openBoard = () => {
-    useBoard.getState().setQ(launchedSlug);
-    leave();
-    navigate({ name: "board" });
-  };
-  // The Dispatch draft the task came from is out once a variant got it (the fan-out keeps its own until all run).
-  const handedOut = done && ok > 0;
-  useEffect(() => {
-    if (handedOut && handoff && drafts.get(handoff.draftKey) === handoff.text) drafts.clear(handoff.draftKey);
-  }, [handedOut]); // eslint-disable-line react-hooks/exhaustive-deps
-  // All good: hold the finished state for a beat (the best of registered too), then land on the board filtered to the
-  // siblings, the judge's branch included once it starts. Keyed on the outcome only, so host-state patches arriving
-  // meanwhile don't restart the timer.
-  const allRunning = done && failed.length === 0 && ok > 0;
+  const sent = launch?.form;
+  const done = launch !== undefined && launch.phase !== "working";
+  const ok = sent?.rows.filter((r) => r.phase === "running").length ?? 0;
+  const failed = sent?.rows.filter((r) => r.phase === "failed") ?? [];
+  const allRunning = launch?.phase === "started";
   // Settled once tf-hostd answered that it waits; any other answer (its judge started already, cancelled) stays to be read.
-  const bestSettled = !bestPlan || (bestState.phase === "registered" && bestState.best?.status === "waiting" && joins.length === 0);
+  const bestSettled = !sent?.best || (sent.best.phase === "registered" && sent.best.best?.status === "waiting" && joinsOf(sent).length === 0);
+
+  const openBoard = () => {
+    if (!sent) return;
+    compareRunning(slot);
+    dropLaunch(slot);
+    openFanOut(sent.slug);
+  };
+  // All good: hold the finished state for a beat (the best of registered too), then land on the board filtered to the
+  // siblings. Keyed on the outcome only, so host-state patches arriving meanwhile don't restart the timer.
+  const landing = open && allRunning && bestSettled;
   useEffect(() => {
-    if (!allRunning) return;
-    clearPrompt();
-    clearSlug();
-    clearVariants();
-  }, [allRunning]); // eslint-disable-line react-hooks/exhaustive-deps
-  useEffect(() => {
-    if (!allRunning || !bestSettled) return;
+    if (!landing) return;
     const t = window.setTimeout(openBoard, 1400);
     return () => window.clearTimeout(t);
-  }, [allRunning, bestSettled]); // eslint-disable-line react-hooks/exhaustive-deps
+  }, [landing]); // eslint-disable-line react-hooks/exhaustive-deps
 
   const session = host?.info.herdrSession;
   const fetchLine = fetchPreview(branches.data, baseRef, "many");
@@ -439,7 +313,6 @@ function FanOut({
             "--label",
             shellQuote(nameOf(v)),
             "--no-focus",
-            trust && "--trust-repository",
           ),
           note: [nameOf(v), v.model === DEFAULT ? "default model" : v.model, v.thinking !== DEFAULT && v.thinking, v.plan && "plan", takesRoles && overridesSummary(v.roleModels, v.fallbackChains)].filter(Boolean).join(" · "),
         })),
@@ -459,7 +332,6 @@ function FanOut({
                   "--label",
                   shellQuote(`${effSlug}-${BEST}`),
                   "--no-focus",
-                  trust && "--trust-repository",
                 ),
                 note: [
                   `best of: once every variant is done, tf-hostd starts ${judgeAgent} here (-2… when taken), from the commit ${baseRef} is at when the variants start`,
@@ -486,28 +358,51 @@ function FanOut({
   const thinkingOptions: SelectOption[] = [{ value: DEFAULT, label: "Default" }, ...THINKING_LEVELS.map((l) => ({ value: l, label: l }))];
   const baseChoices = baseOptions(branches.data);
 
-  const footer = (
+  const footer = launch?.phase === "working" ? (
     <div className="flex w-full items-center gap-2">
-      {step > 0 && !launched && (
+      <LeaveActions
+        onLeave={onClose}
+        another="Start another"
+        onAnother={() => {
+          another();
+          setStep(1);
+        }}
+      />
+    </div>
+  ) : (
+    <div className="flex w-full items-center gap-2">
+      {step > 0 && !launch && (
         <Button variant="ghost" icon={<ArrowLeft />} onClick={() => setStep(step - 1)}>
           Back
         </Button>
       )}
+      {done && ok === 0 && (
+        <Button
+          variant="ghost"
+          icon={<ArrowLeft />}
+          onClick={() => {
+            dropLaunch(slot);
+            setStep(1);
+          }}
+        >
+          Back
+        </Button>
+      )}
       {!mobile && <span className="flex-1" />}
-      {!launched ? (
+      {!launch ? (
         step === 0 ? (
           <Button variant="primary" trailing={<ArrowRight />} disabled={!valid[0]} onClick={() => setStep(1)} className={mobile ? "flex-1" : undefined}>
             {repo ? `Continue with ${basename(repo.path)}` : "Continue"}
           </Button>
         ) : (
-          <Button variant="primary" icon={<Split />} disabled={!setupValid} onClick={launch} className={mobile ? "flex-1" : undefined}>
+          <Button variant="primary" icon={<Split />} disabled={!setupValid} onClick={start} className={mobile ? "flex-1" : undefined}>
             Launch {variants.length} agents
           </Button>
         )
-      ) : done ? (
+      ) : (
         <>
           {failed.length > 0 && (
-            <Button icon={<RotateCcw />} onClick={() => retryFailed(false)}>
+            <Button icon={<RotateCcw />} onClick={() => retryFanOut(slot, false)}>
               Retry {failed.length} failed
             </Button>
           )}
@@ -515,8 +410,6 @@ function FanOut({
             {ok === 0 ? "Nothing launched" : `Open the ${ok} on the board`}
           </Button>
         </>
-      ) : (
-        <Shimmer className="text-xs font-semibold">Launching {rows?.length} agents…</Shimmer>
       )}
     </div>
   );
@@ -524,7 +417,7 @@ function FanOut({
   return (
     <ResponsiveDialog
       open={open}
-      onOpenChange={(o) => !o && (!launched || done) && leave()}
+      onOpenChange={(o) => !o && onClose()}
       title="Fan out"
       description={repo && step > 0 ? <span className="font-mono">{tildify(repo.path, home)}</span> : ACTIONS.fanOut.description}
       icon={<Split />}
@@ -533,7 +426,7 @@ function FanOut({
       footer={footer}
     >
       <div className="flex flex-col gap-5 md:min-h-[min(480px,calc(100dvh-264px))]">
-        <StepRail steps={STEPS} current={step} reachable={launched ? step : maxReachable} onJump={(i) => !launched && setStep(i)} />
+        <StepRail steps={STEPS} current={step} reachable={launch ? step : maxReachable} onJump={(i) => !launch && setStep(i)} />
         <AnimatePresence mode="popLayout" initial={false}>
           <motion.div key={step} initial={{ opacity: 0, x: 24 }} animate={{ opacity: 1, x: 0 }} exit={{ opacity: 0, x: -24 }} transition={spring.smooth} className="flex flex-col gap-4">
             {step === 0 && hostId && (
@@ -721,7 +614,7 @@ function FanOut({
                             <span className="font-mono">{effSlug ? `${FANOUT_PREFIX}${effSlug}/${BEST}` : `${FANOUT_PREFIX}<name>/${BEST}`}</span>, which you review like any worktree.
                           </>
                         ) : (
-                          `Update TeleFlock on ${hostName} to have a judge agent compare the variants and keep the best.`
+                          `Update TeleFlock on ${hostId ? hostName(hostId) : "this host"} to have a judge agent compare the variants and keep the best.`
                         )}
                       </span>
                     </span>
@@ -745,31 +638,32 @@ function FanOut({
               </>
             )}
 
-            {step === 2 && rows && (
+            {step === 2 && launch && sent && (
               <div className="flex flex-col gap-2" role="status" aria-live="polite">
-                {rows.map((r, i) => (
-                  <LaunchRow key={r.key} row={r} index={i} name={`${launchedSlug}-${r.key}`} home={home} />
+                {sent.rows.map((r, i) => (
+                  <LaunchRow key={r.key} row={r} index={i} name={`${sent.slug}-${r.key}`} home={home} />
                 ))}
-                {bestPlan && (
+                {sent.best && (
                   <BestOfRow
-                    state={bestState}
-                    index={rows.length}
-                    branch={`${FANOUT_PREFIX}${launchedSlug}/${BEST}`}
+                    state={sent.best}
+                    index={sent.rows.length}
+                    branch={`${FANOUT_PREFIX}${sent.slug}/${BEST}`}
                     done={done}
                     running={ok}
                     failed={failed.length}
-                    retrying={rows.filter((r) => r.phase !== "running" && r.phase !== "failed").length}
-                    onRegister={() => void registerBest()}
-                    onCancel={cancelBest}
+                    retrying={sent.rows.length - ok - failed.length}
+                    onRegister={() => registerBest(slot)}
+                    onCancel={() => cancelBest(slot)}
                   />
                 )}
-                {failed.some((r) => r.error?.untrusted) && (
+                {!done && <LeaveHint hostId={launch.hostId} />}
+                {done && failed.some((r) => classifyHerdrError(r.error).kind === "untrusted") && (
                   <div className="flex flex-wrap items-center gap-3 rounded-lg bg-warn/8 p-3 text-xs shadow-[inset_0_0_0_1px_color-mix(in_srgb,var(--color-warn)_35%,transparent)]">
                     <ShieldAlert className="size-4 text-warn" />
                     <span className="min-w-0 flex-1">
                       git refuses this repository (“dubious ownership”). Trusting it passes <code className="font-mono">-c safe.directory</code> to herdr's git commands only.
                     </span>
-                    <Button size="sm" variant="primary" onClick={() => retryFailed(true)}>
+                    <Button size="sm" variant="primary" onClick={() => retryFanOut(slot, true)}>
                       Trust & retry
                     </Button>
                   </div>
@@ -777,7 +671,7 @@ function FanOut({
                 <AnimatePresence>
                   {allRunning && bestSettled && (
                     <motion.p initial={{ opacity: 0, y: 6 }} animate={{ opacity: 1, y: 0 }} transition={spring.bouncy} className="flex items-center justify-center gap-2 pt-2 text-sm font-bold text-done">
-                      <Check className="size-4" /> All {ok} agents are running{bestState.best?.status === "waiting" ? ", the best of waits for them" : ""}. Opening the board…
+                      <Check className="size-4" /> All {ok} agents are running{sent.best?.best?.status === "waiting" ? ", the best of waits for them" : ""}. Opening the board…
                     </motion.p>
                   )}
                 </AnimatePresence>
@@ -887,6 +781,7 @@ const PHASES: { phase: RowPhase; label: string; at: number }[] = [
 function LaunchRow({ row, index, name, home }: { row: Row; index: number; name: string; home?: string }) {
   const meta = PHASES.find((p) => p.phase === row.phase);
   const failed = row.phase === "failed";
+  const why = row.lost ? { title: "No answer: it may still come up", hint: undefined } : describeError(row.error);
   const live = row.phase === "creating" || row.phase === "starting";
   return (
     <motion.div
@@ -911,8 +806,8 @@ function LaunchRow({ row, index, name, home }: { row: Row; index: number; name: 
         <span className="flex min-w-0 flex-1 flex-col">
           <span className="truncate font-mono text-sm font-bold">{name}</span>
           {failed ? (
-            <span className="truncate text-2xs text-error" title={row.error?.hint}>
-              {row.error?.title}
+            <span className="truncate text-2xs text-error" title={why.hint}>
+              {why.title}
             </span>
           ) : live ? (
             <Shimmer className="text-2xs font-semibold">{meta?.label}…</Shimmer>

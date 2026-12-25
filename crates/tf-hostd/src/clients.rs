@@ -18,6 +18,7 @@ use async_compression::tokio::bufread::ZstdDecoder;
 use async_compression::tokio::write::ZstdEncoder;
 use tokio::io::{AsyncBufRead, AsyncBufReadExt, AsyncRead, AsyncWrite, AsyncWriteExt, BufReader, ReadBuf};
 use tokio::sync::Notify;
+use tokio::time::Instant;
 use tokio_util::sync::CancellationToken;
 use tracing::{debug, info, warn};
 
@@ -40,6 +41,8 @@ const SILENCE: Duration = Duration::from_secs(45);
 /// Client silence is counted in steps of at most this much of the daemon's own running time
 /// (`read_or_silence`).
 const SILENCE_STEP: Duration = Duration::from_secs(5);
+/// A request that took longer than this to answer is logged: what somebody waited for, and how long.
+const SLOW: Duration = Duration::from_secs(2);
 /// Outbound batches are written in steps of this size, each within [`SILENCE`]: a large batch over
 /// a slow connection takes longer than that in all, and dropping the client only makes it
 /// reconnect and ask for the same again.
@@ -406,7 +409,15 @@ pub async fn serve(daemon: Arc<Daemon>, read: BoxRead, mut write: BoxWrite) {
                 let ctx = ctx.clone();
                 let client = client.clone();
                 tokio::spawn(async move {
+                    let asked = Instant::now();
+                    // A request that asks to wait for something is not slow for doing so.
+                    let waits = params.get("waitMs").and_then(serde_json::Value::as_u64).map_or(Duration::ZERO, Duration::from_millis);
                     let res = dispatch_req(&ctx, &method, params, &client).await;
+                    let took = asked.elapsed();
+                    if took > SLOW + waits {
+                        let outcome = res.as_ref().map_or_else(|e| e.code.as_str(), |_| "ok");
+                        info!(client = %client.id(), %method, ms = took.as_millis() as u64, outcome, "slow request");
+                    }
                     let msg = match res {
                         Ok(result) => ServerMsg::Res { id, result: Some(result), error: None },
                         Err(error) => {

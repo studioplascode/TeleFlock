@@ -17,7 +17,8 @@ import { commonWordsOnly } from "./dictionaryCommon";
  *   `@src/core/draftSlots.ts`). Rambler is told so, a fill that does it anyway is put back, and a word that would make
  *   the same replacement goes.
  * In localStorage (`tf.dictation.words`, version 1, checked on every read; the demo keeps its own key), at most
- * `WORDS_MAX` entries. It leaves the device only inside the hotwords and Rambler's context.
+ * `WORDS_MAX` entries. It leaves the device only inside the hotwords and Rambler's context, and, where the person turned
+ * settings sync on, to their own host and other devices (`mergeShared`).
  */
 
 export const WORDS_MAX = 300;
@@ -621,6 +622,36 @@ export function forgetEntry(key: string): void {
 /** A deleted entry back as it was (the delete's Undo), unless the same one came back meanwhile. */
 export function restoreEntry(e: WordsEntry): void {
   update((w) => (w.entries.some((x) => entryKey(x) === entryKey(e)) ? w : { ...w, entries: [e, ...w.entries] }));
+}
+
+/** What an entry says, without what this device alone counts (`used`, `at`): what the person's other devices get of it (settings sync). */
+export type SharedEntry = Omit<WordEntry, "used" | "at"> | Omit<KeepEntry, "at">;
+
+/** An entry's name among the person's devices, its `entryKey` spelled out: `word:Rambler→rambla`. The arrow is in no entry (`cleanSide`). */
+export function sharedKey(e: WordsEntry): string {
+  return `${e.kind}:${entryKey(e).slice(2).replaceAll("\u0001", "→")}`;
+}
+
+/**
+ * Takes entries as another device has them (checked like stored ones; how often they were used here stays), and drops the
+ * ones named `gone` (`sharedKey`). A full list takes no new one: it would push out one of this device's.
+ */
+export function mergeShared(shared: readonly unknown[], gone: readonly string[]): void {
+  update((w, now) => {
+    let entries = w.entries.filter((e) => !gone.includes(sharedKey(e)));
+    for (const x of shared) {
+      const e = typeof x === "object" && x !== null ? entryOf({ ...x, at: now }) : null;
+      if (!e) continue;
+      const known = entries.find((y) => entryKey(y) === entryKey(e));
+      if (!known) {
+        if (entries.length < WORDS_MAX) entries = [e, ...entries];
+        continue;
+      }
+      const next = { ...e, at: known.at, ...(isWord(known) ? { used: known.used } : {}) };
+      entries = entries.map((y) => (y === known ? next : y));
+    }
+    return { ...w, entries };
+  });
 }
 
 /** Clear all: every entry goes; the switch stays as it is. */

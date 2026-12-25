@@ -80,6 +80,8 @@ pub struct NotifyStyle { pub sound: bool, pub silent: bool /* quiet hours */, pu
   failures go to `reconnecting` (backoff 1, 2, 4 … 30 s + jitter, `attempt`, `nextRetryAt`; reset after
   60 s online) or `error` for permanent failures (unsupported arch, version mismatch, host key mismatch).
   `hosts.connect` / `resume()` retry immediately; `hosts.disconnect` → `offline` and closes the host's tunnels.
+* A host that stopped answering shows in `ConnStatus.silentSince` within seconds: a request waits, no
+  byte came for 1.5 s, and the ping sent then (or any other) got none for 2 s. The next byte clears it.
 * Liveness: a ping every 15 s; the link closes once nothing at all arrived since a ping sent 30 s ago.
   A ping tick that comes a whole period late (system sleep, a stopped app) pings first and judges
   nothing sent before it, so waking from sleep keeps a healthy link. `resume(Resume::Focus)` checks
@@ -113,10 +115,13 @@ pub struct NotifyStyle { pub sound: bool, pub silent: bool /* quiet hours */, pu
   answer if the pending request accepts it, else `agent.prompt`; otherwise emits `OpenPage` (an
   `open:<page>` action), `OpenPresented` (an `open:presented/…` action: the agent's session with
   that document) or `OpenAgent`. Reconnects (≤ 30 s) when the host is offline.
-* Notifications: every hostd `notify` is emitted as `AppEvent::Notify`; the OS gets it when the kind
-  is enabled (`needs`→notifyNeeds, `finished`→notifyFinished, `error`/`quiet`→notifyErrors,
-  `presented`→notifyPresented, absent = on); during quiet hours `style.silent = true`,
-  `style.sound = false`. A `notify` with an id already held (hostd merged a newer version of a
+* Notifications: every hostd `notify` is emitted as `AppEvent::Notify` (the `quiet` kind of hosts before
+  0.10.2 is dropped); the OS gets it when this device alerts for it (`settings::alert_kinds`:
+  `needs`→notifyNeeds, `finished`→notifyFinished, `error`→notifyErrors, `presented`→notifyPresented,
+  absent = on, `info` on computers only; a phone alerts for nothing that doesn't wait for the user unless
+  its kind is switched on, `Notification::wanted`). A phone's finished turns and documents are switched
+  off once, at the first start of 0.10.2 (`settings::quiet_phone`). During quiet hours
+  `style.silent = true`, `style.sound = false`. A `notify` with an id already held (hostd merged a newer version of a
   presented document into it) changes it in place: emitted with `alert: false`, not posted again.
   The hello asks for `notifyKinds`: a kind this core does not know reads as `info`.
 * Deploy: `uname -sm` → triple; upload `<home>/bin/tf-hostd`, `<home>/ext/teleflock-bridge.ts`,

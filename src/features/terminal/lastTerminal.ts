@@ -2,6 +2,7 @@ import { create } from "zustand";
 import { createJSONStorage, persist } from "zustand/middleware";
 import { agentKey, getAgentViews, getWorkspacesSnapshot, type Route, routeToHash, useRoute } from "@/core";
 import { deviceStorage } from "@/core/deviceStorage";
+import type { Split } from "@/core/gen";
 
 /** A terminal target on one host: an agent's pane (preferred, survives pane restarts) or a bare pane. */
 export interface TermSpot {
@@ -17,7 +18,7 @@ interface LastTerminalState {
   lastSession: { hostId: string; agentId: string } | null;
   /** Route key the Terminal tab itself opened: that screen is the tab's root (no back chevron). */
   tabRoot: string | null;
-  /** "New shell" picked in the phone chooser (not persisted): `#/terminal/<host>?shell=<nonce>` shows it. */
+  /** The last "New shell" asked for (`openNewShell`; not persisted): `#/terminal/<host>?shell=<nonce>` shows it. */
   shell: ShellRequest | null;
   remember(spot: TermSpot): void;
   rememberSession(hostId: string, agentId: string): void;
@@ -30,7 +31,10 @@ export interface ShellRequest {
   hostId: string;
   workspaceId: string | null;
   cwd: string | null;
+  split: Split;
   nonce: number;
+  /** Its pane, once the host made it: coming back to the entry shows that one instead of making another. */
+  paneId?: string;
 }
 
 export const useLastTerminal = create<LastTerminalState>()(
@@ -58,8 +62,11 @@ export function terminalRouteKey(r: { hostId: string; agentId?: string; paneId?:
   return `${r.hostId}|${r.paneId ?? ""}|${r.agentId ?? ""}`;
 }
 
-/** The phone chooser's "New shell": a pushed entry on the bare terminal route, so Back returns to the chooser. */
-export function openNewShell(req: Omit<ShellRequest, "nonce">): void {
+/**
+ * "New shell" of a workspace's menu and of the phone chooser: the terminal view at once, which has the host make the shell.
+ * A pushed entry on the bare terminal route, so Back returns to where it was asked for.
+ */
+export function openNewShell(req: Omit<ShellRequest, "nonce" | "paneId">): void {
   const nonce = Date.now();
   useLastTerminal.getState().setShell({ ...req, nonce });
   window.location.hash = `${routeToHash({ name: "terminal", hostId: req.hostId })}?shell=${nonce}`;

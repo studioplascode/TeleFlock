@@ -1,4 +1,4 @@
-import type { AskStep, NeedsKind, NeedsOption, NeedsYou } from "@/core/gen";
+import type { Answer, AskStep, NeedsKind, NeedsOption, NeedsYou } from "@/core/gen";
 
 /** Ids of the two synthetic options an option-less confirm gets. */
 const CONFIRM_ID = "__confirm";
@@ -75,6 +75,16 @@ export function formControls(step: AskStep | undefined): FormControls | undefine
 /** Whether dismissing asks first: it would throw answers away. Never one tap or key for that. */
 export function dismissAsks(c: FormControls | undefined): boolean {
   return !!c && c.form && c.answered > 0;
+}
+
+/**
+ * Whether the ask goes on with another question of its form after this answer: Back, or an answer (a skip too) to one
+ * that isn't the last. A cancel, a decline, "send answers so far" and a chat end it.
+ */
+export function askGoesOn(step: AskStep | undefined, answer: Partial<Answer>): boolean {
+  if (answer.back) return true;
+  if (!step || answer.cancel || answer.finish || answer.decline || answer.chat) return false;
+  return step.index + 1 < step.total;
 }
 
 /** `1 answer`, `18 answers`. */

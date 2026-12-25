@@ -85,7 +85,7 @@ export type MotionLevel = "reduced" | "calm" | "full";
 
 /**
  * html[data-motion]: "reduced" (nothing loops), "calm" (default: the screen holds still; what needs
- * you pulses briefly when it arrives, changes animate once) or "full" (Settings → Motion → Lively:
+ * you pulses briefly when it arrives, changes animate once) or "full" (Settings → Appearance → Animation → Lively:
  * every glow, breath, orbit and the drifting ambient background).
  */
 export function motionAttribute(preference: MotionPreference, systemReduced: boolean): MotionLevel {

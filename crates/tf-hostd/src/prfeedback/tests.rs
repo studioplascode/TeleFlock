@@ -1,7 +1,6 @@
-//! PR feedback: who is trusted and what auto-send takes, its rounds and their cap, what the app sees
-//! and when an agent asks the user; GitHub's feeds and lists read conditionally from a scripted API;
-//! the message the agent gets; and a delivery that reaches a scripted agent bridge once, or is put
-//! back when it can't go.
+//! PR feedback: who is trusted and what auto-send takes, its rounds and their cap, and what the app
+//! sees; GitHub's feeds and lists read conditionally from a scripted API; the message the agent
+//! gets; and a delivery that reaches a scripted agent bridge once, or is put back when it can't go.
 
 use std::collections::HashMap;
 use std::sync::Mutex;
@@ -145,7 +144,7 @@ fn auto_send_takes_only_writers_and_listed_bots_while_the_agent_runs() {
 }
 
 #[test]
-fn past_its_rounds_auto_send_holds_feedback_and_the_card_asks() {
+fn past_its_rounds_auto_send_holds_feedback_for_the_user() {
     let mut d = store(true);
     for round in 1..=2u32 {
         let id = format!("rc:{round}");
@@ -166,9 +165,8 @@ fn past_its_rounds_auto_send_holds_feedback_and_the_card_asks() {
         let ids: Vec<String> = ready.iter().map(|i| i.id.clone()).collect();
         d.sent(&ids, false, NOW);
         assert_eq!(d.pull(&key(42)).unwrap().rounds, round);
-        assert!(d.needs("default").is_empty());
     }
-    // Round 3 is past the cap of 2: it waits, held, and ana's card asks.
+    // Round 3 is past the cap of 2: it waits, held.
     let a = d.admit(
         &key(42),
         vec![found("rc:3", "coderabbitai[bot]", false, NOW + 3)],
@@ -182,15 +180,7 @@ fn past_its_rounds_auto_send_holds_feedback_and_the_card_asks() {
         waiting(&d),
         vec![("coderabbitai[bot]".into(), true, false, true)]
     );
-    let needs = d.needs("default");
-    let ana = needs.get("ana").expect("ana asks");
-    assert_eq!(ana.stopped, vec![(key(42), 2, 2, false)]);
-    let (question, _) = message::needs_words(ana);
-    assert_eq!(
-        question,
-        "Auto-send stopped after 2 rounds on #42. Send this comment to the agent?"
-    );
-    // The user sends it: the count starts over, nothing is held, the card stops asking.
+    // The user sends it: the count starts over, nothing is held.
     let ids: Vec<String> = d
         .waiting("default", "ana", &[])
         .iter()
@@ -198,7 +188,6 @@ fn past_its_rounds_auto_send_holds_feedback_and_the_card_asks() {
         .collect();
     d.sent(&ids, true, NOW);
     assert_eq!(d.pull(&key(42)).unwrap().rounds, 0);
-    assert!(d.needs("default").is_empty());
     let a = d.admit(
         &key(42),
         vec![found("rc:4", "coderabbitai[bot]", false, NOW + 4)],
@@ -226,10 +215,6 @@ fn paused_auto_send_holds_until_resumed() {
             .is_empty()
     );
     assert_eq!(waiting(&d), vec![("alice".into(), true, false, true)]);
-    assert_eq!(
-        d.needs("default")["ana"].stopped,
-        vec![(key(42), 0, 2, true)]
-    );
     d.pause(&key(42), false, true).unwrap();
     assert_eq!(
         d.auto_ready("default", "ana", NOW, store::BATCH_MS).len(),
@@ -1382,45 +1367,6 @@ fn send_answer(agent: &str, request_id: &str) -> AnswerParams {
     }
 }
 
-#[cfg(unix)]
-/// The Needs-you card's Send all sends what the card showed: once more feedback waits, an answer
-/// to the card as it was is refused and nothing goes; the card as it is now sends both.
-#[tokio::test(flavor = "multi_thread")]
-async fn a_needs_you_card_sends_what_it_showed_or_nothing() {
-    let (ctx, mut ext, svc, app, _td, _dir) = delivery_lab().await;
-    svc.with(|d| d.items[0].held = true);
-    let shown = card_request(ANA, &svc.read(|d| d.card("lab", ANA)));
-    svc.with(|d| {
-        d.admit(
-            &key(42),
-            vec![found("rc:2", "bob", true, NOW + 1)],
-            me(),
-            true,
-            NOW,
-        )
-    });
-    let e = answer(&ctx, send_answer(ANA, &shown), &app)
-        .await
-        .unwrap_err();
-    assert_eq!(e.code, "not_found");
-    assert!(e.message.contains("changed"), "{}", e.message);
-    assert!(no_follow_up(&mut ext).await, "an out-of-date card sent");
-    assert_eq!(svc.read(|d| d.waiting("lab", ANA, &[])).len(), 2);
-    let now = card_request(ANA, &svc.read(|d| d.card("lab", ANA)));
-    assert_ne!(now, shown);
-    let sent = tokio::spawn({
-        let (ctx, app) = (ctx.clone(), app.clone());
-        async move { answer(&ctx, send_answer(ANA, &now), &app).await }
-    });
-    let req = ext.recv_req().await;
-    let text = req["params"]["text"].as_str().unwrap().to_string();
-    assert!(text.contains("@alice") && text.contains("@bob"), "{text}");
-    ext.ok(&req, json!({ "steering": [], "followUp": [text] }))
-        .await;
-    sent.await.unwrap().unwrap();
-    assert!(svc.read(|d| d.waiting("lab", ANA, &[])).is_empty());
-}
-
 /// The forge's one-line fields (author, path, link, access) reach the agent's terminal on one line
 /// without control characters, in the item's line and in the list of what didn't fit alike.
 #[test]
@@ -1707,6 +1653,7 @@ async fn auto_delivery_never_resumes_or_revives() {
         text: text.into(),
         images: Vec::new(),
         delivery: Delivery::FollowUp,
+        send_id: None,
     };
     assert!(ctx.state.set_archived(ANA, true));
     ctx.state.rebuild_with(None);
@@ -1737,9 +1684,7 @@ async fn auto_delivery_never_resumes_or_revives() {
 }
 
 #[cfg(unix)]
-/// Finding 10 and the card: a Needs-you card sends the trusted feedback auto-send held back, never
-/// an outsider's (a card's notification is a one-tap answer); a notification's Send never sends
-/// an outsider's either.
+/// Finding 10: a notification's Send, a one-tap answer, never sends an outsider's comment.
 #[tokio::test(flavor = "multi_thread")]
 async fn one_tap_answers_never_send_an_outsiders_comment() {
     let (ctx, mut ext, svc, app, _td, _dir) = delivery_lab().await;
@@ -1747,9 +1692,7 @@ async fn one_tap_answers_never_send_an_outsiders_comment() {
         d.items[0].held = true;
         d.admit(&key(42), vec![found("ic:7", "drive-by", false, NOW + 1)], me(), true, NOW);
     });
-    let card = svc.read(|d| d.card("lab", ANA));
-    assert_eq!(card.iter().map(|i| i.author.as_str()).collect::<Vec<_>>(), ["alice"]);
-    // The outsider's comment announced alone: its notification can't send it.
+    // Announced alone: its notification can't send it.
     let batch = "n-test";
     svc.with(|d| {
         let ids: Vec<String> = d.items.iter().filter(|i| !i.trusted).map(|i| i.id.clone()).collect();

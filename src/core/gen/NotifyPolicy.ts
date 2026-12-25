@@ -12,7 +12,7 @@ export type NotifyPolicy = {
  */
 route: boolean, 
 /**
- * Seconds a needs-you, error or stall notification may stay unseen before it also alerts
- * the escalation devices. 0: never.
+ * Seconds a notification that waits for the user (`Notification::waits_for_user`) may stay
+ * unseen before it also alerts the escalation devices. 0: never.
  */
 escalateAfterS: number, escalateTo: EscalateTo, };

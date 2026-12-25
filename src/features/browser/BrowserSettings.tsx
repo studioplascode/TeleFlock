@@ -1,10 +1,11 @@
-import { Globe, X } from "lucide-react";
+import { X } from "lucide-react";
 import { useCallback, useEffect, useRef, useState } from "react";
 import { core, useBrowser } from "@/core";
 import type { BrowserClearWhat, BrowserConfig, BrowserMicrosoftSignIn, BrowserStatus } from "@/core/gen";
 import { formatBytes } from "@/core/upload";
-import { Button, cn, isAndroid, Select, Spinner, Switch } from "@/design";
-import { CommitInput, Row, Section } from "@/features/settings/parts";
+import { Button, cn, Select, Spinner, Switch } from "@/design";
+import { RecordingsSection } from "@/features/recording/RecordingsSettings";
+import { CommitInput, More, Row, Section, SettingRow } from "@/features/settings/parts";
 import { browserCall, cancelInstall, chooseOwnBrowser, clearBrowsingDataConfirmed, installEngine, ownBrowserLabel, revealProfile, startBrowser, stopBrowser } from "./actions";
 
 type ConfigPatch = Partial<Pick<BrowserConfig, "enginePath" | "headed" | "cap" | "shareTabs">> & { microsoftSignIn?: boolean };
@@ -68,52 +69,66 @@ function useBrowserConfig(status: BrowserStatus) {
   return { config, save };
 }
 
-/** Settings → Browser: the TeleFlock Browser's engine, profile, window, what agents may use and how many. Desktop only. */
-export function BrowserSettings({ index }: { index: number }) {
+/** Settings → Browser (computers): the TeleFlock Browser, what agents may use of it, its recordings, then its engine and data. */
+export function BrowserPage() {
   const status = useBrowser();
-  if (isAndroid) return null;
+  if (status) return <BrowserSections status={status} />;
   return (
-    <Section index={index} icon={<Globe />} title="Browser" description="Your own browser inside TeleFlock, signed in as you. Agents use it only when you let them.">
-      {status ? (
-        <BrowserRows status={status} />
-      ) : (
-        <Row label="No browser in this app core" description="This TeleFlock app core came before the browser (it arrived with 0.9.0). Update TeleFlock to use it.">
-          {null}
-        </Row>
-      )}
+    <Section>
+      <SettingRow id="teleflockBrowser" about="This TeleFlock is too old for it: the browser came with 0.9.0. Update the app to use it." />
     </Section>
   );
 }
 
-function BrowserRows({ status }: { status: BrowserStatus }) {
+function BrowserSections({ status }: { status: BrowserStatus }) {
   const { config, save } = useBrowserConfig(status);
   return (
     <>
-      <StateRow status={status} headedByDefault={config?.headed ?? false} />
+      <Section>
+        <StateRow status={status} headedByDefault={config?.headed ?? false} />
+        {config && (
+          <SettingRow id="browserWindow">
+            <Switch label="Open in its own window" checked={config.headed} onCheckedChange={(headed) => void save({ headed })} />
+          </SettingRow>
+        )}
+      </Section>
       {config && (
-        <>
-          <EngineRow status={status} config={config} save={save} />
-          <DownloadRow status={status} config={config} />
-        </>
-      )}
-      <PathRow label="Profile" path={status.profileDir} description="Cookies, logins and history live here." action={<ShowProfile />} />
-      {status.downloadDir && <PathRow label="Downloads" path={status.downloadDir} description="Where files downloaded in the browser go." />}
-      {config && (
-        <>
-          <Row label="Open in its own window" htmlFor="tf-browser-headed" description="Start the browser in a window of its own instead of only inside TeleFlock. Some sign-ins and passkeys need it. Applies the next time the app starts it.">
-            <Switch id="tf-browser-headed" label="Open in its own window" checked={config.headed} onCheckedChange={(headed) => void save({ headed })} />
-          </Row>
-          <Row label="Agents can use your tabs" htmlFor="tf-browser-share-tabs" description="Besides the tabs they open and the ones you lend them, agents you let use the browser can see your open tabs and browse in them, but not close them. To keep a tab on its page, lock it for agents in the browser's toolbar.">
-            <Switch id="tf-browser-share-tabs" label="Agents can use your tabs" checked={config.shareTabs} onCheckedChange={(shareTabs) => void save({ shareTabs })} />
-          </Row>
-          <Row label="Agents at once" htmlFor="tf-browser-cap" description="How many agents can use the browser together. More wait until one is detached, or until you allow them anyway.">
+        <Section title="Agents in your browser" about="Only the ones you let in.">
+          <SettingRow id="browserTabs" help={<p>They also have the tabs they open and the ones you lend them. To keep a tab on its page, lock it for agents in the browser's toolbar.</p>}>
+            <Switch label="Agents can use your tabs" checked={config.shareTabs} onCheckedChange={(shareTabs) => void save({ shareTabs })} />
+          </SettingRow>
+          <SettingRow id="browserAgents" htmlFor="tf-browser-cap">
             <Select id="tf-browser-cap" className="w-24" value={String(config.cap)} onValueChange={(v) => void save({ cap: Number(v) })} options={CAPS} />
-          </Row>
-          {config.microsoftSignIn && <MicrosoftSignInRow state={config.microsoftSignIn} save={save} />}
-        </>
+          </SettingRow>
+        </Section>
       )}
-      <ClearRow />
+      <RecordingsSection />
+      {/* Without a browser to run, or with a blocked one, choosing it is what the page is for. */}
+      <More settings={["browserEngine", "browserDownload", "browserProfile", "browserDownloads", "browserClear"]} start={!status.engine || !!status.blocked}>
+        {config && (
+          <>
+            <EngineRow status={status} config={config} save={save} />
+            <DownloadRow status={status} config={config} />
+          </>
+        )}
+        <SettingRow id="browserProfile" about={<Path path={status.profileDir} />} help={<p>Cookies, logins and history live here.</p>}>
+          <Button size="sm" onClick={() => void revealProfile()}>
+            Show in folder
+          </Button>
+        </SettingRow>
+        {status.downloadDir && <SettingRow id="browserDownloads" about={<Path path={status.downloadDir} />} help={<p>Where files downloaded in the browser go.</p>} />}
+        {config?.microsoftSignIn && <MicrosoftSignInRow state={config.microsoftSignIn} save={save} />}
+        <ClearRow />
+      </More>
     </>
+  );
+}
+
+function Path({ path }: { path: string }) {
+  return (
+    <span className="block truncate font-mono text-2xs" title={path}>
+      {path}
+    </span>
   );
 }
 
@@ -135,24 +150,13 @@ function MicrosoftSignInRow({ state, save }: { state: BrowserMicrosoftSignIn; sa
   const note = microsoftSignInNote(state);
   const fixed = state.decidedBy === "organization" || !!state.unavailable;
   return (
-    <Row
-      label="Sign in to Microsoft with your Windows account"
-      htmlFor="tf-browser-microsoft-sign-in"
-      description={
-        <>
-          <span className="block">Microsoft sites sign in with the account you use on Windows, and agents you let use the browser then sign in to them as you, without asking. Applies the next time the app starts it.</span>
-          {note && <span className="block">{note}</span>}
-        </>
-      }
+    <SettingRow
+      id="browserMicrosoft"
+      about={note ?? undefined}
+      help={<p>Microsoft's sites then use the account you use on Windows. Agents you let use the browser are signed in to them as you, without asking. Applies the next time the browser starts.</p>}
     >
-      <Switch
-        id="tf-browser-microsoft-sign-in"
-        label="Sign in to Microsoft with your Windows account"
-        checked={fixed ? state.active : state.on}
-        disabled={fixed}
-        onCheckedChange={(on) => void save({ microsoftSignIn: on })}
-      />
-    </Row>
+      <Switch label="Sign in to Microsoft with your Windows account" checked={fixed ? state.active : state.on} disabled={fixed} onCheckedChange={(on) => void save({ microsoftSignIn: on })} />
+    </SettingRow>
   );
 }
 
@@ -170,29 +174,27 @@ function StateRow({ status, headedByDefault }: { status: BrowserStatus; headedBy
   // The organization's policy blocked the engine at the last start: what is left (the core's message).
   const block = blocked && (state === "error" || (state === "running" && blocked.fallback === "switched")) ? blocked : undefined;
   const installing = !!status.install && !status.install.error;
-  const label =
+  const engineText = engine ? `${engine.builtin ? "TeleFlock's own, Chrome for Testing" : engine.name}${engine.version ? ` ${engine.version}` : ""}` : undefined;
+  const now =
     state === "off"
-      ? "Off"
+      ? (engineText ?? "No browser found yet: pick or download one below.")
       : state === "starting"
         ? "Starting…"
         : state === "running"
-          ? status.headed
-            ? "Running in its own window"
-            : "Running"
-          : block
-            ? "Blocked by your organization"
-            : `Stopped${status.message ? `: ${status.message}` : ""}`;
-  const engineText = engine ? `${engine.builtin ? "TeleFlock's browser, Chrome for Testing" : engine.name}${engine.version ? ` ${engine.version}` : ""}` : "No browser engine found yet. Pick or download one below.";
-  const description = block ? (
+          ? `Running${status.headed ? " in its own window" : ""}${engineText ? `: ${engineText}` : ""}`
+          : `Stopped${status.message ? `: ${status.message}` : ""}`;
+  const about = block ? (
     <>
-      {state === "running" && <span className="block">{engineText}</span>}
-      <span className="block">{status.message}</span>
+      {state === "running" && <span className="block">{now}</span>}
+      <span className="block">
+        <b className="text-ink-2">Blocked by your organization.</b> {status.message}
+      </span>
     </>
   ) : (
-    engineText
+    now
   );
   return (
-    <Row label={label} description={description}>
+    <SettingRow id="teleflockBrowser" about={about} help={<p>Your own browser inside TeleFlock, signed in as you. It keeps its tabs and logins between restarts. Agents use it only when you let them.</p>}>
       {state === "starting" && <Spinner size={16} label="Starting" />}
       {state === "off" && (
         <>
@@ -221,7 +223,7 @@ function StateRow({ status, headedByDefault }: { status: BrowserStatus; headedBy
           Start it again
         </Button>
       )}
-    </Row>
+    </SettingRow>
   );
 }
 
@@ -279,23 +281,22 @@ function EngineRow({ status, config, save }: { status: BrowserStatus; config: Br
 
   return (
     <>
-      <Row
-        label="Engine"
+      <SettingRow
+        id="browserEngine"
         htmlFor="tf-browser-engine"
         wide
-        description={
-          <>
-            <span className="block">{differs ? "Applies when the browser restarts." : "Applies the next time the browser starts."}</span>
-            {effectiveBlocked && <span className="block">Your organization blocked remote control of it when it last started; starting it tries again.</span>}
-            {effective ? (
-              <span className="block truncate font-mono text-2xs text-mute-2" title={effective}>
-                {effective}
-              </span>
-            ) : (
-              <span className="block">No Chromium-based browser found on this computer. Download TeleFlock's browser below or pick another program.</span>
-            )}
-          </>
+        about={
+          differs ? (
+            "Used once the browser restarts."
+          ) : effectiveBlocked ? (
+            "Your organization blocked remote control of it when it last started; starting it tries again."
+          ) : effective ? (
+            <Path path={effective} />
+          ) : (
+            "None found on this computer: download TeleFlock's own below, or pick another program."
+          )
         }
+        help={<p>Any browser built on Chromium works. A change applies the next time the browser starts.</p>}
       >
         {differs && (
           <Button size="sm" loading={restarting} onClick={() => void restart()}>
@@ -303,9 +304,9 @@ function EngineRow({ status, config, save }: { status: BrowserStatus; config: Br
           </Button>
         )}
         <Select id="tf-browser-engine" className="w-60" value={picked} onValueChange={(v) => void choose(v)} options={options} />
-      </Row>
+      </SettingRow>
       {picked === OTHER && (
-        <Row label="Program path" htmlFor="tf-browser-engine-path" description="The full path of a Chromium-based browser. Saved when you leave the field or press Enter." wide>
+        <Row label="Program path" htmlFor="tf-browser-engine-path" about="The full path of a Chromium-based browser." wide>
           <CommitInput id="tf-browser-engine-path" className="w-80 font-mono" value={custom ? (enginePath ?? "") : ""} placeholder="/usr/bin/chromium" onCommit={(v) => void commitPath(v)} />
         </Row>
       )}
@@ -326,14 +327,15 @@ function DownloadRow({ status, config }: { status: BrowserStatus; config: Browse
     }
   };
 
-  if (!download.available) return <Row label="TeleFlock's browser" description="There is no Chrome for Testing build for this computer. Pick an installed browser above." children={null} />;
+  if (!download.available) return <SettingRow id="browserDownload" about="There is none for this computer: pick an installed browser above." />;
   if (install && !install.error) {
     const pct = install.progress == null ? null : Math.max(0, Math.min(100, Math.round(install.progress)));
     return (
-      <Row
-        label="Downloading TeleFlock's browser"
-        description={
-          <span className="mt-1.5 flex items-center gap-2">
+      <SettingRow
+        id="browserDownload"
+        about="Downloading…"
+        below={
+          <span className="flex items-center gap-2 text-xs text-mute">
             <span role="progressbar" aria-valuemin={0} aria-valuemax={100} aria-valuenow={pct ?? undefined} className="h-1.5 flex-1 overflow-hidden rounded-full bg-tile-4">
               <span className={cn("block h-full rounded-full bg-omp transition-[width] duration-300", pct == null && "w-1/4 animate-pulse")} style={pct == null ? undefined : { width: `${pct}%` }} />
             </span>
@@ -345,54 +347,33 @@ function DownloadRow({ status, config }: { status: BrowserStatus; config: Browse
         <Button size="sm" variant="ghost" icon={<X />} onClick={() => void cancelInstall()}>
           Cancel
         </Button>
-      </Row>
+      </SettingRow>
     );
   }
   if (install?.error) {
     return (
-      <Row label="Couldn't download TeleFlock's browser" description={install.error}>
+      <SettingRow id="browserDownload" about={`The download failed: ${install.error}`}>
         <Button size="sm" loading={starting} onClick={() => void download_()}>
           Retry
         </Button>
-      </Row>
+      </SettingRow>
     );
   }
-  if (download.installed) return <Row label="TeleFlock's browser is downloaded" description={`Chrome for Testing ${download.version}, in the engine list above.`} children={null} />;
+  if (download.installed) return <SettingRow id="browserDownload" about={`Downloaded: Chrome for Testing ${download.version}, in the list above.`} />;
   return (
-    <Row
-      label="TeleFlock's browser"
-      description={`Chrome for Testing ${download.version}, a browser made for automation that TeleFlock keeps: for when your organization blocks remote control of your browser, or you have none. ${download.size != null ? formatBytes(download.size) : "About 200 MB"}; it appears in the engine list once downloaded.`}
+    <SettingRow
+      id="browserDownload"
+      help={
+        <p>
+          Chrome for Testing {download.version}, a browser made for automation that TeleFlock keeps: for when your organization blocks remote control of yours, or you have none. {download.size != null ? formatBytes(download.size) : "About 200 MB"}; it
+          appears in the list above once downloaded.
+        </p>
+      }
     >
       <Button size="sm" loading={starting} onClick={() => void download_()}>
         Download
       </Button>
-    </Row>
-  );
-}
-
-function PathRow({ label, path, description, action }: { label: string; path: string; description: string; action?: React.ReactNode }) {
-  return (
-    <Row
-      label={label}
-      description={
-        <>
-          <span className="block">{description}</span>
-          <span className="block truncate font-mono text-2xs text-mute-2" title={path}>
-            {path}
-          </span>
-        </>
-      }
-    >
-      {action}
-    </Row>
-  );
-}
-
-function ShowProfile() {
-  return (
-    <Button size="sm" onClick={() => void revealProfile()}>
-      Show in folder
-    </Button>
+    </SettingRow>
   );
 }
 
@@ -407,7 +388,7 @@ function ClearRow() {
     }
   };
   return (
-    <Row label="Clear browsing data" description="Cookies sign you out of every site here. The cache is only cached files; logins stay. Everything removes logins, history, site data and settings." wide>
+    <SettingRow id="browserClear" help={<p>The cache is only cached files: logins stay. Everything removes logins, history, site data and settings.</p>} wide>
       <Button size="sm" loading={busy === "cookies"} disabled={busy != null} onClick={() => void clear("cookies")}>
         Cookies
       </Button>
@@ -417,6 +398,6 @@ function ClearRow() {
       <Button variant="danger" size="sm" loading={busy === "everything"} disabled={busy != null} onClick={() => void clear("everything")}>
         Everything
       </Button>
-    </Row>
+    </SettingRow>
   );
 }

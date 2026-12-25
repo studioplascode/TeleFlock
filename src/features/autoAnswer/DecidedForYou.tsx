@@ -1,9 +1,9 @@
 import { ArrowUpRight, Ban, Check, CheckCheck, PenLine, Send } from "lucide-react";
 import { motion } from "motion/react";
 import { type KeyboardEvent, type RefObject, useEffect, useId, useMemo, useRef, useState } from "react";
-import { agentKey, useCore, useHosts } from "@/core";
+import { agentKey, draftKey, useCore, useDraftState, useHosts } from "@/core";
 import type { Agent } from "@/core/gen";
-import { AgentGlyph, AnimatePresence, Badge, BottomSheet, Button, cn, formatAge, Input, useNow } from "@/design";
+import { AgentGlyph, AnimatePresence, Badge, BottomSheet, Button, cn, formatAge, Input, Spinner, useNow } from "@/design";
 import { openAgent } from "@/features/board/agentActions";
 import { openPastSessions } from "@/features/history/PastSessionsDialog";
 import { HostBadge } from "@/features/hosts/HostBadge";
@@ -109,6 +109,8 @@ function DecisionRow({ d, index, mobile, flash }: { d: HostDecision; index: numb
   const hostName = useHosts((s) => s.profiles.find((p) => p.id === d.hostId)?.name ?? d.hostId);
   const pending = useDecisionPending(d);
   const [changing, setChanging] = useState(false);
+  /** What is on its way is a changed answer, not Looks good. */
+  const [telling, setTelling] = useState(false);
   const reasonId = useId();
   const name = agent?.name ?? d.agentName;
   const ended = !agent || !!agent.parked;
@@ -180,7 +182,7 @@ function DecisionRow({ d, index, mobile, flash }: { d: HostDecision; index: numb
       )}
       <p className="pl-5.5 text-2xs font-semibold text-mute-2">{decisionMeta(d)}</p>
       <div className={cn("flex flex-wrap items-center gap-1.5 border-t border-line", mobile ? "-mb-1 pt-2" : "pt-2.5")}>
-        <Button size="sm" variant="secondary" icon={<Check />} loading={pending && !changing} disabled={pending} onClick={() => void reviewDecisions([d])}>
+        <Button size="sm" variant="secondary" icon={<Check />} loading={pending && !telling} disabled={pending} onClick={() => void reviewDecisions([d])}>
           Looks good
         </Button>
         <Button size="sm" variant="ghost" icon={<ArrowUpRight />} onClick={open} aria-label={agent ? `Open ${name}'s session` : `Open ${name}'s past session`}>
@@ -190,13 +192,13 @@ function DecisionRow({ d, index, mobile, flash }: { d: HostDecision; index: numb
           <Button
             size="sm"
             variant="ghost"
-            icon={<PenLine />}
-            aria-disabled={block !== null || pending || undefined}
+            icon={telling ? <Spinner size={14} /> : <PenLine />}
+            aria-disabled={block !== null || (pending && !telling) || undefined}
             aria-describedby={block ? reasonId : undefined}
             aria-expanded={block ? undefined : changing}
-            onClick={() => block === null && !pending && setChanging((c) => !c)}
+            onClick={() => block === null && (!pending || telling) && setChanging((c) => !c)}
           >
-            Change answer
+            {telling ? `Telling ${name}…` : "Change answer"}
           </Button>
         )}
         {!d.declined && block && (
@@ -205,7 +207,9 @@ function DecisionRow({ d, index, mobile, flash }: { d: HostDecision; index: numb
           </span>
         )}
       </div>
-      {!d.declined && agent && block === null && (changing || mobile) && <ChangeAnswer d={d} agent={agent} mobile={mobile} open={changing} onClose={() => setChanging(false)} />}
+      {!d.declined && agent && block === null && (changing || mobile) && (
+        <ChangeAnswer d={d} agent={agent} mobile={mobile} open={changing} onClose={() => setChanging(false)} onTelling={setTelling} />
+      )}
     </motion.article>
   );
 }
@@ -214,26 +218,46 @@ function DecisionRow({ d, index, mobile, flash }: { d: HostDecision; index: numb
  * Change answer: the question's options (radio for one, checkboxes for several) and an "Other"
  * field, starting from what was sent; Send stays off until the choice differs from it. Inline on
  * a computer, a bottom sheet on phones. Send tells the agent (`changeDecisionAnswer`), then marks
- * the decision reviewed.
+ * the decision reviewed; it can be closed meanwhile, and the choice is kept until the agent was told.
  */
-function ChangeAnswer({ d, agent, mobile, open, onClose }: { d: HostDecision; agent: Pick<Agent, "id" | "name">; mobile: boolean; open: boolean; onClose: () => void }) {
+function ChangeAnswer({
+  d,
+  agent,
+  mobile,
+  open,
+  onClose,
+  onTelling,
+}: {
+  d: HostDecision;
+  agent: Pick<Agent, "id" | "name">;
+  mobile: boolean;
+  open: boolean;
+  onClose: () => void;
+  onTelling: (on: boolean) => void;
+}) {
   const sent = useMemo(() => sentChoice(d), [d]);
-  const [labels, setLabels] = useState<string[]>(sent.labels);
-  const [other, setOther] = useState(sent.text ?? "");
-  const [otherOn, setOtherOn] = useState(!d.multi && sent.labels.length === 0 && !!sent.text);
+  const [{ labels, other, otherOn }, setChange, clearChange] = useDraftState(draftKey("decision.change", d.hostId, d.id), {
+    labels: sent.labels,
+    other: sent.text ?? "",
+    otherOn: !d.multi && sent.labels.length === 0 && !!sent.text,
+  });
   const pending = useDecisionPending(d);
   const group = useId();
   const otherRef = useRef<HTMLInputElement>(null);
   const choice: AnswerChoice = d.multi ? { labels, text: other } : otherOn ? { labels: [], text: other } : { labels: labels.slice(0, 1) };
   const changed = choiceChanged(d, choice);
   const send = () => {
-    if (changed && !pending) void changeDecisionAnswer(d, agent, choice).then((ok) => ok && onClose());
+    if (!changed || pending) return;
+    onTelling(true);
+    void changeDecisionAnswer(d, agent, choice).then((ok) => {
+      onTelling(false);
+      if (!ok) return;
+      clearChange();
+      onClose();
+    });
   };
-  const pick = (label: string, on: boolean) => {
-    setOtherOn(false);
-    if (!d.multi) setLabels([label]);
-    else setLabels(d.options.map((o) => o.label).filter((l) => (l === label ? on : labels.includes(l))));
-  };
+  const pick = (label: string, on: boolean) =>
+    setChange((c) => ({ ...c, otherOn: false, labels: d.multi ? d.options.map((o) => o.label).filter((l) => (l === label ? on : c.labels.includes(l))) : [label] }));
   const row = (on: boolean) => cn("flex cursor-pointer items-start gap-2.5 rounded-md px-2.5 py-2 transition-colors", on ? "bg-accent/14 shadow-[inset_0_0_0_1px_color-mix(in_srgb,var(--color-accent)_45%,transparent)]" : "hover:bg-ink/5");
   const input = "focus-ring mt-0.5 size-4 shrink-0 accent-accent";
 
@@ -264,7 +288,7 @@ function ChangeAnswer({ d, agent, mobile, open, onClose }: { d: HostDecision; ag
             name={group}
             checked={otherOn}
             onChange={() => {
-              setOtherOn(true);
+              setChange((c) => ({ ...c, otherOn: true }));
               otherRef.current?.focus();
             }}
             className={input}
@@ -276,8 +300,8 @@ function ChangeAnswer({ d, agent, mobile, open, onClose }: { d: HostDecision; ag
         ref={otherRef}
         value={other}
         onChange={(e) => {
-          setOther(e.target.value);
-          if (!d.multi) setOtherOn(e.target.value.trim() !== "" || otherOn);
+          const text = e.target.value;
+          setChange((c) => ({ ...c, other: text, otherOn: !d.multi && (text.trim() !== "" || c.otherOn) }));
         }}
         onKeyDown={(e) => {
           if (e.key === "Enter" && !e.nativeEvent.isComposing) {
@@ -302,8 +326,8 @@ function ChangeAnswer({ d, agent, mobile, open, onClose }: { d: HostDecision; ag
     </Button>
   );
   const cancel = (
-    <Button variant="ghost" size={mobile ? "md" : "sm"} disabled={pending} onClick={onClose} className={mobile ? "flex-1" : undefined}>
-      Cancel
+    <Button variant="ghost" size={mobile ? "md" : "sm"} onClick={onClose} className={mobile ? "flex-1" : undefined}>
+      {pending ? "Close" : "Cancel"}
     </Button>
   );
 
@@ -311,7 +335,7 @@ function ChangeAnswer({ d, agent, mobile, open, onClose }: { d: HostDecision; ag
     return (
       <BottomSheet
         open={open}
-        onOpenChange={(o) => !o && !pending && onClose()}
+        onOpenChange={(o) => !o && onClose()}
         title={`Change ${agent.name}'s answer`}
         description={d.question}
         autoFocus={false}
@@ -330,7 +354,7 @@ function ChangeAnswer({ d, agent, mobile, open, onClose }: { d: HostDecision; ag
     );
   }
   const onKeyDown = (e: KeyboardEvent<HTMLDivElement>) => {
-    if (e.key !== "Escape" || pending) return;
+    if (e.key !== "Escape") return;
     e.stopPropagation();
     onClose();
   };

@@ -564,6 +564,7 @@ pub async fn check(ctx: &Ctx, agent_id: &str, network: bool) -> Result<(MoveChec
         role_models: own.role_models,
         fallback_chains: own.fallback_chains,
         auto_answer: crate::autoanswer::own(ctx, agent_id),
+        note: ctx.state.agent(agent_id).and_then(|a| a.note),
         parked: s.parked.is_some(),
         omp_version,
         issues,

@@ -1,4 +1,4 @@
-//! tf-hostd's own background work below the agents' (architecture §3.36, the Cleanup page's
+//! tf-hostd's own background work below the agents' (architecture §3.35, the Cleanup page's
 //! background scans of §3.17): the opposite of what [`super`] does for TeleFlock's connection.
 //!
 //! A background scan runs its tasks under a flag ([`scope`]) that a Rescan clears midway: the scan

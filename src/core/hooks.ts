@@ -161,6 +161,11 @@ export function useHostStale(hostId: string): boolean {
   return useCore((s) => s.hosts[hostId] !== undefined && s.status[hostId]?.phase !== "online");
 }
 
+/** Since when a connected host has not answered (`ConnStatus.silentSince`); undefined while it does. */
+export function useHostSilence(hostId: string): number | undefined {
+  return useCore((s) => (s.status[hostId]?.phase === "online" ? s.status[hostId]?.silentSince : undefined));
+}
+
 export function useWorkspaces(hostId: string): Workspace[] {
   return useCore((s) => s.hosts[hostId]?.state.workspaces ?? EMPTY_ARR);
 }
@@ -211,7 +216,7 @@ function matches(a: AgentView, f: AgentFilter, q: string): boolean {
   if (f.repo && a.repo !== f.repo) return false;
   if (f.kind && a.kind !== f.kind) return false;
   if (q) {
-    const hay = `${a.name} ${a.title} ${a.repo ?? ""} ${a.branch ?? ""} ${a.kind} ${a.live.line ?? ""}`.toLowerCase();
+    const hay = `${a.name} ${a.title} ${a.repo ?? ""} ${a.branch ?? ""} ${a.kind} ${a.live.line ?? ""} ${a.note?.text ?? ""}`.toLowerCase();
     if (!q.split(/\s+/).every((t) => hay.includes(t))) return false;
   }
   return true;

@@ -6,8 +6,7 @@ use crate::Millis;
 use crate::model::NeedsYou;
 
 /// `NeedsYou.requestId` of a suggested reply: `reply:<turn>`. `agent.answer` sends the chosen
-/// option's label (or `Answer.text`, the user's own words) to the agent as a message. Decide for me
-/// never answers it.
+/// option's label (or `Answer.text`, the user's own words) to the agent as a message.
 pub const REPLY_REQUEST_PREFIX: &str = "reply:";
 
 /// The request is a suggested reply ([`REPLY_REQUEST_PREFIX`]), not a dialog of omp's.
@@ -32,8 +31,8 @@ wire_struct! {
     /// turn.
     pub struct TurnReplies {
         pub kind: ReplyKind,
-        /// The model is sure the message waits for the user's answer: the card is in Needs you and
-        /// `Agent.needs` is `ask`. Otherwise the card stays in Review, with the replies on it.
+        /// `false` (hosts ≥ 0.10.2): replies are an offer on a card that rests in Review, whatever
+        /// the message asks. Apps before 0.10.2 expect the field; `true` meant Needs you there.
         pub sure: bool,
         /// The question and its replies as an ask: kind `ask`, `requestId` `reply:<turn>`, one option
         /// per reply (its label is exactly the message sent), `allowOther` for the user's own words

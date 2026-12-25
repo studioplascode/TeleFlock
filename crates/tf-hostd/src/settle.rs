@@ -289,16 +289,16 @@ async fn follow_file(inner: &Arc<Inner>, session: &Arc<OmpSession>, path: &Path,
         Poll::Idle => Some(tail),
         Poll::Appended { entries, offset } => {
             let now = now_ms();
-            let (update, usage) = {
+            let (update, absorbed) = {
                 let mut st = session.lock();
                 if session.is_closed() || !following_locked(&st) {
                     return None;
                 }
-                let update = feed::apply_appended(&mut st.replica, entries, offset, now);
-                let usage = session.absorb(&mut st, &update);
-                (update, usage)
+                let mut update = feed::apply_appended(&mut st.replica, entries, offset, now);
+                let absorbed = session.absorb(&mut st, &mut update);
+                (update, absorbed)
             };
-            omp::publish(inner, session, &update, usage, now, false).await;
+            omp::publish(inner, session, &update, absorbed, now, false).await;
             Some(tail)
         }
         // Rewritten (a full rewrite) or gone (a `/move`): read it again from the start next time.
@@ -324,13 +324,14 @@ fn omp_says_busy(inner: &Inner, session_id: &str) -> bool {
 }
 
 /// Reads what the watchdog judges by: the copy (under the session lock) and omp's other words.
-/// `None` while the copy has nothing to judge (not loaded yet, or ended).
+/// `None` while the copy has nothing to judge (not loaded yet, ended, or about to be replaced by
+/// everything its source has).
 fn observe(inner: &Inner, session: &OmpSession, newest: Option<&Newest>) -> Option<Seen> {
     // Read before the session lock (each takes a lock of its own).
     let bridge_idle = inner.bridge.by_session(&session.session_id).map(|b| b.state.idle);
     let registry_idle = inner.room_of(&session.session_id).and_then(|r| r.busy).map(|busy| !busy);
     let st = session.lock();
-    if st.replica.header().is_none() || st.replica.ended() || session.is_closed() {
+    if st.replica.header().is_none() || st.replica.ended() || session.is_closed() || session.is_loading() {
         return None;
     }
     let (plane, guest) = match &st.transport {
@@ -409,9 +410,11 @@ async fn rebuild(inner: &Arc<Inner>, session: &Arc<OmpSession>, path: Option<&Pa
     }
 }
 
-/// Rebuilds `session`'s copy from omp's session file at `path` ([`feed::rebuild`]) and hands its
-/// subscribers the result. `streaming`: omp says a turn runs.
+/// Rebuilds `session`'s copy from omp's session file at `path` ([`feed::rebuild`], beside the one that
+/// serves it: [`omp::load_aside`]) and hands its subscribers the result, unless a live source sent
+/// everything it has meanwhile: that is newer. `streaming`: omp says a turn runs.
 pub(crate) async fn rebuild_from_file(inner: &Arc<Inner>, session: &Arc<OmpSession>, path: &Path, streaming: bool) -> Result<JournalTail, String> {
+    let began = Instant::now();
     omp::load_notes(inner, session).await;
     let file = path.to_path_buf();
     // `stat` first: never open anything but a regular file (a FIFO would block the read for good).
@@ -423,19 +426,31 @@ pub(crate) async fn rebuild_from_file(inner: &Arc<Inner>, session: &Arc<OmpSessi
         return Err("the session file is gone".into());
     }
     let cwd = inner.bridge.by_session(&session.session_id).map(|b| b.cwd);
+    let session_id = session.session_id.clone();
     let now = now_ms();
-    let (update, usage, tail) = {
+    let (loaded, tail) = omp::load_aside(session, move |replica| {
+        let cwd = cwd.or_else(|| replica.header().map(|h| h.cwd.clone())).unwrap_or_default();
+        let (mut update, mut tail) = feed::rebuild(replica, read, &feed::Origin { session_id, cwd }, streaming, now);
+        // What omp wrote while that was applied.
+        while let Poll::Appended { entries, offset } = tail.poll() {
+            feed::merge(&mut update, feed::apply_appended(replica, entries, offset, now));
+        }
+        (update, tail)
+    })
+    .await?;
+    let (update, absorbed) = {
         let mut st = session.lock();
         if session.is_closed() {
             return Err("the session ended".into());
         }
-        let cwd = cwd.or_else(|| st.replica.header().map(|h| h.cwd.clone())).unwrap_or_default();
-        let origin = feed::Origin { session_id: session.session_id.clone(), cwd };
-        let (update, tail) = feed::rebuild(&mut st.replica, read, &origin, streaming, now);
-        let usage = session.absorb(&mut st, &update);
-        (update, usage, tail)
+        if st.settle.resynced_since(began) {
+            return Err("its live source sent it whole meanwhile".into());
+        }
+        let mut update = loaded.take_over(&mut st);
+        let absorbed = session.absorb(&mut st, &mut update);
+        (update, absorbed)
     };
-    omp::publish(inner, session, &update, usage, now, true).await;
+    omp::publish(inner, session, &update, absorbed, now, true).await;
     Ok(tail)
 }
 

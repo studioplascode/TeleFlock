@@ -3,8 +3,8 @@
 //! reads got to, the issues agents were started from with what each agent has of their comments,
 //! and the feedback it found (handled feedback without its text). Every decision about a piece of
 //! feedback is made here, without I/O: who may be trusted, whose a comment written with the
-//! shared account is, what is new to an agent, whether auto-send takes it or the user decides,
-//! what the app sees and what a Needs-you card asks.
+//! shared account is, what is new to an agent, whether auto-send takes it or the user decides, and
+//! what the app sees.
 
 use std::collections::{HashMap, HashSet};
 use std::path::Path;
@@ -566,16 +566,6 @@ pub struct Owner {
     pub presented: bool,
     pub title: Option<String>,
     pub url: Option<String>,
-}
-
-/// What the Needs-you card of an agent says: its held feedback and everything else waiting.
-#[derive(Debug, Clone, PartialEq)]
-pub struct NeedsOf {
-    pub since: Millis,
-    /// Pull requests (issues) whose auto-send stopped, with their round count and cap, and whether
-    /// the user paused it.
-    pub stopped: Vec<(PullKey, u32, u32, bool)>,
-    pub waiting: Vec<Item>,
 }
 
 /// What [`StoreData::sent`] changed, to take it back.
@@ -1703,15 +1693,6 @@ impl StoreData {
         out
     }
 
-    /// What the Needs-you card of `agent_id` in `session` sends ([`Self::needs`]): none when it
-    /// doesn't ask.
-    pub fn card(&self, session: &str, agent_id: &str) -> Vec<Item> {
-        self.needs(session)
-            .remove(agent_id)
-            .map(|n| n.waiting)
-            .unwrap_or_default()
-    }
-
     /// Items of agents that are no longer on their session's board (`gone`) are put aside; handled
     /// items keep no text and go after [`KEEP_HANDLED_MS`], and the list keeps at most
     /// [`ITEMS_MAX`]; put-aside counts of gone agents, or older than [`ASIDE_KEEP_MS`], go.
@@ -1884,59 +1865,6 @@ impl StoreData {
             self.rev += 1;
         }
         late
-    }
-
-    /// The agents of `session` whose card asks the user: something of theirs is held (auto-send
-    /// stopped), with the rest of their trusted feedback that waits. Comments from outside the
-    /// repository (and another agent's) are never on the card: its answer, a notification's
-    /// button among them, sends without the user reading them; they wait in the strip and the
-    /// Inbox. Nor what waits hidden.
-    pub fn needs(&self, session: &str) -> HashMap<String, NeedsOf> {
-        let mut out: HashMap<String, NeedsOf> = HashMap::new();
-        if !self.enabled {
-            return out;
-        }
-        let on_card = |i: &Item| {
-            i.status == Status::Waiting
-                && i.session == session
-                && i.trusted
-                && !i.own_post
-                && self.shows(i)
-                && !self.away(i)
-        };
-        let held: HashSet<&str> = self
-            .items
-            .iter()
-            .filter(|i| i.held && on_card(i))
-            .map(|i| i.agent_id.as_str())
-            .collect();
-        for i in self
-            .items
-            .iter()
-            .filter(|i| held.contains(i.agent_id.as_str()) && on_card(i))
-        {
-            let n = out.entry(i.agent_id.clone()).or_insert_with(|| NeedsOf {
-                since: i.found_at,
-                stopped: Vec::new(),
-                waiting: Vec::new(),
-            });
-            n.since = n.since.min(i.found_at);
-            if i.held && !n.stopped.iter().any(|s| s.0 == i.key()) {
-                let (rounds, max, paused) = match (
-                    self.thread_state(&i.thread()),
-                    self.settings(i.forge, &i.repo),
-                ) {
-                    (Some((rounds, paused)), Some(s)) => (rounds, s.max_rounds, paused),
-                    _ => (0, PR_FEEDBACK_ROUNDS, false),
-                };
-                n.stopped.push((i.key(), rounds, max, paused));
-            }
-            n.waiting.push(i.clone());
-        }
-        for n in out.values_mut() {
-            n.waiting.sort_by_key(|i| i.at);
-        }
-        out
     }
 
     // ───────────────────────────── issues ─────────────────────────────
@@ -2602,8 +2530,8 @@ fn goes_at<'a>(
 }
 
 /// A waiting item of a thread the user paused or resumed. Paused: what auto-send took waits for
-/// the user at once, held (the card asks). Resumed: what it held goes on as the next round when
-/// auto-send may take it (`take`: its agent is live and auto-send on), else it waits.
+/// the user at once, held. Resumed: what it held goes on as the next round when auto-send may take
+/// it (`take`: its agent is live and auto-send on), else it waits.
 fn hold_or_resume(i: &mut Item, paused: bool, take: bool) {
     if paused && i.auto {
         i.auto = false;
@@ -2655,21 +2583,6 @@ fn check_repo_set(set: &PrFeedbackRepoSet) -> Result<(), ApiError> {
         }
     }
     Ok(())
-}
-
-/// What a Needs-you card sends, in a word (its items' ids, hashed): the card's request id carries
-/// it, so an answer sends what the card showed or nothing.
-pub fn card_tag(items: &[Item]) -> String {
-    use std::hash::Hasher as _;
-    let mut ids: Vec<&str> = items.iter().map(|i| i.id.as_str()).collect();
-    ids.sort_unstable();
-    let mut h = twox_hash::XxHash64::with_seed(0);
-    for id in ids {
-        h.write(id.as_bytes());
-        // Never in UTF-8: ids can't run into each other.
-        h.write(&[0xff]);
-    }
-    format!("{:016x}", h.finish())
 }
 
 /// `s` cut to `max` characters (on a character boundary).

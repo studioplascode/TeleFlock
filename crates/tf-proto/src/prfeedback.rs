@@ -8,8 +8,8 @@
 //! Edit · Dismiss), a parked or Done one as an Inbox item and a notification with Revive & address
 //! (the agent resumes with the comments). Per repository, auto-send hands feedback from people with
 //! write access and from allow-listed bots to the agent as follow-ups by itself, for a few rounds
-//! per pull request; past them the feedback waits and the agent's card asks the user (Needs you).
-//! Anything else needs the user's tap and reaches the agent marked untrusted.
+//! per pull request; past them the feedback waits for the user's Send. Anything else needs the
+//! user's tap and reaches the agent marked untrusted. Feedback never puts its agent in Needs you.
 //!
 //! The issues agents were started from (`AgentSpec.issues`, an automation's issue event) are
 //! followed the same way, per repository (`issues`): comments written after the agent got the
@@ -95,8 +95,8 @@ wire_struct! {
         pub url: String,
         /// When it was written (the forge's clock).
         pub at: Millis,
-        /// It waits because auto-send stopped for its pull request (the round cap, or paused): while
-        /// its agent rests, the agent's card asks the user (Needs you).
+        /// It waits for the user because auto-send stopped for its pull request (the round cap, or
+        /// paused).
         #[serde(default, skip_serializing_if = "std::ops::Not::not")]
         #[ts(as = "Option<bool>", optional)]
         pub held: bool,

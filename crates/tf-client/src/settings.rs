@@ -26,6 +26,7 @@ pub fn default_settings(device_name: String) -> Settings {
         notify_finished: true,
         notify_errors: true,
         notify_presented: None,
+        phone_alerts_set: None,
         notify_sound: true,
         quiet_start: None,
         quiet_end: None,
@@ -55,6 +56,22 @@ pub fn migrate(v: &mut serde_json::Value) {
         && !o.contains_key("keepPosted")
     {
         o.insert("keepPosted".into(), serde_json::Value::Bool(old.as_bool().unwrap_or(false)));
+    }
+}
+
+/// The TeleFlock app on a phone (or an Android tablet).
+fn is_phone(platform: &str) -> bool {
+    matches!(platform, "android" | "ios")
+}
+
+/// A phone alerts only for what needs the user: "Finished turns" and "Presented documents" go off
+/// once, on one that ran TeleFlock before 0.10.2 as on a new one. What the user switches on after
+/// that stays; computers keep what they have.
+pub fn quiet_phone(s: &mut Settings, platform: &str) {
+    if is_phone(platform) && s.phone_alerts_set != Some(true) {
+        s.notify_finished = false;
+        s.notify_presented = Some(false);
+        s.phone_alerts_set = Some(true);
     }
 }
 
@@ -224,15 +241,20 @@ pub fn local_minutes_now() -> u16 {
     (now.hour() * 60 + now.minute()) as u16
 }
 
-/// Whether a notification of `kind` should reach the OS at all.
-pub fn wants(s: &Settings, kind: NotifyKind) -> bool {
-    match kind {
-        NotifyKind::Needs => s.notify_needs,
-        NotifyKind::Finished => s.notify_finished,
-        NotifyKind::Error | NotifyKind::Quiet => s.notify_errors,
-        NotifyKind::Presented => s.notify_presented != Some(false),
-        NotifyKind::Info => true,
-    }
+/// The kinds this device alerts for (`Notification::wanted`), for its own system notifications and
+/// for the hosts that pick whom to alert (`Presence::alerts`). News without a switch of its own
+/// (automations, decisions made for the user, herdr) alerts on computers only.
+pub fn alert_kinds(s: &Settings, platform: &str) -> Vec<NotifyKind> {
+    [
+        (NotifyKind::Needs, s.notify_needs),
+        (NotifyKind::Finished, s.notify_finished),
+        (NotifyKind::Error, s.notify_errors),
+        (NotifyKind::Presented, s.notify_presented != Some(false)),
+        (NotifyKind::Info, !is_phone(platform)),
+    ]
+    .into_iter()
+    .filter_map(|(kind, on)| on.then_some(kind))
+    .collect()
 }
 
 /// The user muted this agent (`settings.mutedAgents` holds `<hostId>::<agentId>` keys).
@@ -350,14 +372,39 @@ mod tests {
 
     #[test]
     fn kinds() {
+        use NotifyKind::*;
         let mut s = default_settings("d".into());
-        s.notify_finished = false;
-        assert!(!wants(&s, NotifyKind::Finished));
-        assert!(wants(&s, NotifyKind::Needs));
         // Presented documents: on unless switched off (settings files before 0.9.1 lack the key).
-        assert!(wants(&s, NotifyKind::Presented));
+        assert_eq!(alert_kinds(&s, "windows"), [Needs, Finished, Error, Presented, Info]);
+        s.notify_finished = false;
         s.notify_presented = Some(false);
-        assert!(!wants(&s, NotifyKind::Presented));
+        assert_eq!(alert_kinds(&s, "windows"), [Needs, Error, Info]);
+        assert_eq!(alert_kinds(&s, "android"), [Needs, Error], "other news never alerts a phone");
+        s.notify_errors = false;
+        assert_eq!(alert_kinds(&s, "macos"), [Needs, Info]);
+    }
+
+    /// Phones alert only for what needs the user, moved there once: also one whose user had
+    /// finished turns on, and never again after they switched them back on.
+    #[test]
+    fn phones_go_quiet_once_and_keep_what_the_user_switches_on_after() {
+        let load = |saved: serde_json::Value, platform: &str| {
+            let mut s: Settings = serde_json::from_value(saved).unwrap();
+            quiet_phone(&mut s, platform);
+            s
+        };
+        // As 0.10.1 saved them.
+        let mut old = default_settings("pixel".into());
+        old.notify_presented = Some(true);
+        let old = serde_json::to_value(old).unwrap();
+        assert!(old.get("phoneAlertsSet").is_none());
+        let mut phone = load(old.clone(), "android");
+        assert_eq!((phone.notify_needs, phone.notify_errors, phone.notify_finished, phone.notify_presented), (true, true, false, Some(false)));
+        phone.notify_finished = true;
+        let next_start = load(serde_json::to_value(&phone).unwrap(), "android");
+        assert_eq!((next_start.notify_finished, next_start.notify_presented), (true, Some(false)));
+        // A computer keeps what it has.
+        assert_eq!(serde_json::to_value(load(old.clone(), "windows")).unwrap(), old);
     }
 
     fn preset(id: &str, name: &str) -> ModelPreset {

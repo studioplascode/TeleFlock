@@ -5,6 +5,7 @@ import { QuickCaptureBridge } from "@/features/capture/QuickCaptureBridge";
 import { NewAgentDialog } from "@/features/workspace/NewAgentDialog";
 import { MoveDialog } from "@/features/move/MoveDialog";
 import { DecideDialog } from "@/features/autoAnswer/DecideDialog";
+import { NoteDialog } from "@/features/notes/NoteDialog";
 import { BeforeYouGo } from "@/features/beforeYouGo/BeforeYouGo";
 import { QueueAllDialog } from "@/features/board/QueueAllDialog";
 import { NewWorktreeDialog } from "@/features/worktree/NewWorktreeDialog";
@@ -18,6 +19,7 @@ import { useNotifyBridge } from "@/features/notify/useNotifyBridge";
 import { usePresenceReporter } from "@/features/notify/usePresenceReporter";
 import { CommandPalette } from "@/features/palette/CommandPalette";
 import { startPowerSource } from "@/features/settings/power";
+import { startSettingsSync } from "@/features/settings/sync";
 import { ArtifactOverlay } from "@/features/session/artifacts/ArtifactOverlay";
 import { useResumeKeys } from "@/features/session/resume/useResumeKeys";
 import { AgentChatOverlay } from "@/features/session/irc/boardUi";
@@ -44,6 +46,7 @@ function GlobalOverlays() {
       <NewAgentDialog />
       <MoveDialog />
       <DecideDialog />
+      <NoteDialog />
       <QueueAllDialog />
       <BeforeYouGo />
       <PastSessionsDialog />
@@ -93,6 +96,7 @@ function Frame() {
   const mood = useGlobalMood();
   const focus = useUi((s) => s.focusMode);
   useMotionSettingSync();
+  useEffect(startSettingsSync, []);
   useNotifyBridge();
   usePresenceReporter();
   useAutoUpdate();

@@ -32,6 +32,3 @@ export const LANES: readonly LaneMeta[] = LANE_ORDER.map((column) => ({
 }));
 
 export const LANE_BY_COLUMN: Record<Column, LaneMeta> = Object.fromEntries(LANES.map((l) => [l.column, l])) as Record<Column, LaneMeta>;
-
-/** Agents with no events for this long while working get the quiet/flatline treatment (spec §4). */
-export const QUIET_AFTER_MS = 90_000;

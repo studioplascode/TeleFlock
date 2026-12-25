@@ -59,8 +59,9 @@ pub fn path(home: &Path) -> PathBuf {
 }
 
 /// Loads the file; a missing one is the defaults, an unreadable one too (logged, contents never).
+/// Channels saved before 0.10.2 come without `quiet`, a kind that is no longer sent.
 pub fn load(path: &Path) -> NotifyFile {
-    match std::fs::read(path) {
+    let mut file = match std::fs::read(path) {
         Ok(bytes) => serde_json::from_slice(&bytes).unwrap_or_else(|e| {
             // Never `{e}`: serde quotes the offending value, which may be a secret.
             warn!("{}: unreadable ({:?} error at line {}); using the defaults until the next change", path.display(), e.classify(), e.line());
@@ -71,7 +72,11 @@ pub fn load(path: &Path) -> NotifyFile {
             warn!("{}: {e}; using the defaults", path.display());
             NotifyFile::default()
         }
+    };
+    for c in &mut file.channels {
+        c.kinds.retain(|k| *k != NotifyKind::Quiet);
     }
+    file
 }
 
 pub fn save(path: &Path, file: &NotifyFile) -> Result<(), ApiError> {
@@ -112,7 +117,8 @@ pub fn save_channel(channels: &mut Vec<StoredChannel>, s: PushChannelSave, new_i
     let keep = prev.as_ref().filter(|p| p.kind == s.kind);
     let mut kinds: Vec<NotifyKind> = Vec::new();
     for k in s.kinds {
-        if !kinds.contains(&k) {
+        // An app before 0.10.2 still sends `quiet`.
+        if !kinds.contains(&k) && k != NotifyKind::Quiet {
             kinds.push(k);
         }
     }
@@ -346,7 +352,7 @@ mod tests {
             name: " ".into(),
             enabled: true,
             when: PushWhen::Offline,
-            kinds: vec![NotifyKind::Needs, NotifyKind::Needs, NotifyKind::Error],
+            kinds: vec![NotifyKind::Needs, NotifyKind::Needs, NotifyKind::Error, NotifyKind::Quiet],
             private: false,
             url: None,
             token: None,
@@ -366,7 +372,7 @@ mod tests {
         let v = chans[0].view();
         assert_eq!((v.name.as_str(), v.target.as_str()), ("ntfy", "ntfy.sh · topic tf-…9z"));
         assert_eq!(v.saved, ["url", "token"]);
-        assert_eq!(v.kinds, [NotifyKind::Needs, NotifyKind::Error], "deduplicated");
+        assert_eq!(v.kinds, [NotifyKind::Needs, NotifyKind::Error], "deduplicated, without the quiet agent of older apps");
         let json = serde_json::to_string(&v).unwrap();
         assert!(!json.contains("secret-topic") && !json.contains("tk_abcdef"), "{json}");
 
@@ -441,6 +447,10 @@ mod tests {
         save_channel(&mut f.channels, s, || "w".into()).unwrap();
         save(&p, &f).unwrap();
         assert_eq!(load(&p), f);
+        // As 0.10.1 saved it.
+        f.channels[0].kinds.push(NotifyKind::Quiet);
+        save(&p, &f).unwrap();
+        assert_eq!(load(&p).channels[0].kinds, [NotifyKind::Needs, NotifyKind::Error]);
         #[cfg(unix)]
         {
             use std::os::unix::fs::PermissionsExt;

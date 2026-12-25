@@ -1,12 +1,14 @@
 import { FolderOpen, MessagesSquare, RotateCw, Trash2 } from "lucide-react";
-import { useCallback, useEffect, useState } from "react";
-import { agentKey, core, navigate, toApiError, useAgent, useCore, useHosts } from "@/core";
+import { useEffect, useRef, useState } from "react";
+import { agentKey, navigate, useAgent, useCore } from "@/core";
 import { hostTakesChats, isChat } from "@/core/chats";
-import type { ApiError, ChatFolder, ChatFolders } from "@/core/gen";
+import type { ChatFolder, ChatFolders } from "@/core/gen";
 import { formatBytes } from "@/core/upload";
 import { Button, Chip, Skeleton, Tile, Tooltip, cn, formatAge, useNow } from "@/design";
 import type { Status } from "@/design/tokens";
 import { basename, tildify } from "@/features/workspace/shared/paths";
+import { RefreshNote } from "@/features/workspace/shared/RefreshNote";
+import { type HostQuery, useHostQuery } from "@/features/workspace/shared/useHostQuery";
 import { deleteChat } from "./actions";
 import { type ChatCardState, chatCardState, chatRowAction, chatsSection, keptOf } from "./model";
 
@@ -24,56 +26,33 @@ const CARD: Record<ChatCardState, { label: string; tone: "neutral" | Status; abo
   none: { label: "No card", tone: "neutral", about: "No card on the board uses this folder any more" },
 };
 
-interface ChatList {
-  data?: ChatFolders;
-  error?: ApiError;
-  /** The host's daemon predates chats (`unknown_method`). */
-  outdated: boolean;
-  /** The host isn't online: asked once it is. */
-  waiting: boolean;
-  reload(): void;
-}
-
 /**
  * `chat.list` of one host: asked when the page shows it, whenever a chat starts or goes on that host
- * (its chat cards change), every 2 min while the page is visible, and after a delete.
+ * (its chat cards change), every 2 min while the page is visible, and after a delete. `outdated`: its daemon predates
+ * chats (`unknown_method`).
  */
-function useChatFolders(hostId: string, enabled: boolean): ChatList {
-  const online = useHosts((h) => h.status[hostId]?.phase === "online");
+function useChatFolders(hostId: string, enabled: boolean): HostQuery<ChatFolders> & { outdated: boolean } {
+  const q = useHostQuery(hostId, "chat.list", enabled ? {} : null, { keep: true });
+  const { reload } = q;
+  const outdated = q.error?.code === "unknown_method";
   const chatIds = useCore((s) =>
     (s.hosts[hostId]?.state.agents ?? [])
       .filter(isChat)
       .map((a) => a.id)
       .join("\n"),
   );
-  const [state, setState] = useState<{ hostId?: string; data?: ChatFolders; error?: ApiError }>({});
-  const [ask, setAsk] = useState(0);
-
+  const listed = useRef({ hostId, chatIds });
   useEffect(() => {
-    if (!enabled || !online) return;
-    let live = true;
-    core
-      .host(hostId)
-      .call("chat.list", {})
-      .then(
-        (data) => live && setState({ hostId, data }),
-        (e: unknown) => live && setState((s) => ({ hostId, data: s.hostId === hostId ? s.data : undefined, error: toApiError(e) })),
-      );
-    return () => {
-      live = false;
-    };
-  }, [hostId, enabled, online, chatIds, ask]);
-
-  const current = state.hostId === hostId;
-  const outdated = current && state.error?.code === "unknown_method";
+    const was = listed.current;
+    listed.current = { hostId, chatIds };
+    if (was.hostId === hostId && was.chatIds !== chatIds) reload();
+  }, [hostId, chatIds, reload]);
   useEffect(() => {
     if (!enabled || outdated) return;
-    const timer = setInterval(() => document.visibilityState === "visible" && setAsk((n) => n + 1), POLL_MS);
+    const timer = setInterval(() => document.visibilityState === "visible" && reload(), POLL_MS);
     return () => clearInterval(timer);
-  }, [enabled, outdated]);
-
-  const reload = useCallback(() => setAsk((n) => n + 1), []);
-  return { data: current ? state.data : undefined, error: current ? state.error : undefined, outdated, waiting: !online, reload };
+  }, [enabled, outdated, reload]);
+  return { ...q, outdated };
 }
 
 /** One chat folder: its card's state, title, folder, what keeps it, size and age, and its Delete. */
@@ -139,7 +118,7 @@ function ChatRow({ hostId, row, home, now, removing, onDelete }: { hostId: strin
             }
           >
             <span>
-              <Button size="sm" variant="danger" icon={<Trash2 />} disabled={removing} onClick={onDelete}>
+              <Button size="sm" variant="danger" icon={<Trash2 />} loading={removing} onClick={onDelete}>
                 Delete
               </Button>
             </span>
@@ -187,7 +166,8 @@ export function ChatCleanup({ hostId, hostName, home }: { hostId: string; hostNa
   const chats = q.data?.chats ?? [];
   const bytes = chats.reduce((n, c) => n + c.bytes, 0);
   let body;
-  if (!q.data && q.error)
+  if (!q.data && q.waiting) body = <Tile className="px-4 py-3 text-xs text-mute max-md:px-3.5">{hostName}'s chat folders show here once it is connected.</Tile>;
+  else if (!q.data && q.error)
     body = (
       <Tile className="flex flex-wrap items-center gap-3 px-4 py-3 text-xs text-error/90 max-md:px-3.5">
         <span className="min-w-0 flex-1">{q.error.hint ? `${q.error.message} · ${q.error.hint}` : q.error.message}</span>
@@ -196,7 +176,6 @@ export function ChatCleanup({ hostId, hostName, home }: { hostId: string; hostNa
         </Button>
       </Tile>
     );
-  else if (!q.data && q.waiting) body = <Tile className="px-4 py-3 text-xs text-mute max-md:px-3.5">{hostName}'s chat folders show here once it is connected.</Tile>;
   else if (!q.data) body = <Skeleton className="h-[72px] rounded-tile" />;
   else if (chats.length === 0) body = <Tile className="px-4 py-3 text-xs text-mute max-md:px-3.5">No chat folders on {hostName}.</Tile>;
   else
@@ -217,6 +196,7 @@ export function ChatCleanup({ hostId, hostName, home }: { hostId: string; hostNa
           <MessagesSquare className="size-4 text-mute" aria-hidden /> Chats
         </h2>
         {q.data && <span className="min-w-0 truncate font-mono text-2xs text-mute-2">{tildify(q.data.dir, home)}</span>}
+        <RefreshNote query={q} />
         {chats.length > 0 && (
           <span className="ml-auto text-2xs text-mute">
             {chats.length} folder{chats.length === 1 ? "" : "s"} · {formatBytes(bytes)}

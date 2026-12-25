@@ -4,8 +4,8 @@ import { useCore } from "@/core";
 import { priorityLine } from "./priority";
 
 /**
- * One plain line on the host card: what this host's tf-hostd runs above the agents' work so the
- * host stays responsive while they load it (`HostInfo.priority`), and why something is not.
+ * One plain line on the host card: what this host's tf-hostd runs above what the agents run, so the
+ * host stays responsive while that loads it (`HostInfo.priority`), and why something is not.
  * Hidden for hosts whose tf-hostd predates it.
  */
 export function PriorityRow({ hostId }: { hostId: string }) {

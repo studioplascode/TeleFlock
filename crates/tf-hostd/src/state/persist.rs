@@ -43,13 +43,15 @@ pub struct SessionData {
     /// Agents removed because their omp session file was deleted, and deleted chats
     /// (`chat.delete`, §3.31); newest first, capped.
     pub pruned: Vec<PrunedAgent>,
+    /// The user's notes on agents, and whose they are.
+    pub notes: Vec<super::agent_notes::StoredNote>,
 }
 
 impl SessionData {
-    /// A copy without the activity ring (up to [`ACTIVITY_CAP`] events), for readers that never
-    /// look at it: the board rebuild runs several times a second while agents stream.
+    /// A copy without the activity ring (up to [`ACTIVITY_CAP`] events) and the notes, for readers
+    /// that never look at them: the board rebuild runs several times a second while agents stream.
     pub fn without_activity(&self) -> SessionData {
-        let SessionData { archived, archived_sessions, turns, first_seen, activity: _, parked, pruned } = self;
+        let SessionData { archived, archived_sessions, turns, first_seen, activity: _, parked, pruned, notes: _ } = self;
         SessionData {
             archived: archived.clone(),
             archived_sessions: archived_sessions.clone(),
@@ -58,6 +60,7 @@ impl SessionData {
             activity: VecDeque::new(),
             parked: parked.clone(),
             pruned: pruned.clone(),
+            notes: Vec::new(),
         }
     }
 }

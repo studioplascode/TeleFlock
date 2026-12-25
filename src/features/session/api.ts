@@ -1,6 +1,7 @@
 import { useEffect, useState } from "react";
-import { core, type DraftImage, pulseBus, toApiError, useIsMuted, useSettings } from "@/core";
+import { agentKey, core, type DraftImage, pulseBus, showAtOnce, toApiError, useIsMuted, useSettings } from "@/core";
 import type { Agent, HostMethods } from "@/core/gen";
+import type { AgentPatch, MetaPatch } from "@/core/store/expected";
 import { type Status, toast } from "@/design";
 
 export function errorText(e: unknown): { title: string; hint?: string } {
@@ -10,15 +11,25 @@ export function errorText(e: unknown): { title: string; hint?: string } {
 
 export type CallResult<T> = { ok: true; value: T } | { ok: false; value?: undefined };
 
+export interface HostCallOptions {
+  /** Toast once it went through. */
+  success?: string;
+  /** Title of the toast when it didn't. */
+  failure?: string;
+  /** What the call changes on the agent its `params` name: shown at once, taken back when the call fails (`showAtOnce`). */
+  now?: { agent?: AgentPatch; meta?: MetaPatch };
+}
+
 /** Host call that reports failures as an error toast (honest state: never swallow). */
 export async function hostCall<M extends keyof HostMethods>(
   hostId: string,
   method: M,
   params: HostMethods[M]["params"],
-  opts: { success?: string; failure?: string } = {},
+  opts: HostCallOptions = {},
 ): Promise<CallResult<HostMethods[M]["result"]>> {
   try {
-    const value = await core.host(hostId).call(method, params);
+    const call = core.host(hostId).call(method, params);
+    const value = await (opts.now && "agentId" in params ? showAtOnce(agentKey(hostId, String(params.agentId)), opts.now, call) : call);
     if (opts.success) toast({ title: opts.success, status: "done", duration: 2600 });
     return { ok: true, value };
   } catch (e) {

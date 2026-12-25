@@ -26,6 +26,48 @@ pub(crate) fn arm(text: &str) {
     IDLE.store(false, Ordering::Relaxed);
 }
 
+/// A load of a session held where it applies the session ([`crate::omp::load_aside`]), until this
+/// drops.
+#[cfg(test)]
+pub(crate) struct HeldLoad {
+    reached: std::sync::Arc<AtomicBool>,
+    _let_go: std::sync::mpsc::Sender<()>,
+}
+
+#[cfg(test)]
+impl HeldLoad {
+    pub(crate) fn reached(&self) -> bool {
+        self.reached.load(Ordering::Relaxed)
+    }
+}
+
+#[cfg(test)]
+type Hold = (String, std::sync::Arc<AtomicBool>, std::sync::mpsc::Receiver<()>);
+#[cfg(test)]
+static HOLDS: Mutex<Vec<Hold>> = Mutex::new(Vec::new());
+
+/// Holds the next load of `session`.
+#[cfg(test)]
+pub(crate) fn hold_load(session: &str) -> HeldLoad {
+    let (let_go, held) = std::sync::mpsc::channel();
+    let reached = std::sync::Arc::new(AtomicBool::new(false));
+    HOLDS.lock().unwrap_or_else(|p| p.into_inner()).push((session.to_owned(), reached.clone(), held));
+    HeldLoad { reached, _let_go: let_go }
+}
+
+/// Waits here while a test holds this load of `session`.
+#[cfg(test)]
+pub(crate) fn wait_if_held(session: &str) {
+    let hold = {
+        let mut holds = HOLDS.lock().unwrap_or_else(|p| p.into_inner());
+        holds.iter().position(|(s, ..)| s == session).map(|i| holds.remove(i))
+    };
+    if let Some((_, reached, held)) = hold {
+        reached.store(true, Ordering::Relaxed);
+        let _ = held.recv();
+    }
+}
+
 /// `frame` is where an armed freeze goes off (each one once).
 pub(crate) fn freezes(frame: &HostFrame) -> bool {
     if IDLE.load(Ordering::Relaxed) {

@@ -115,6 +115,9 @@ pub fn agent_line(a: &Agent, me: &str, now: Millis) -> String {
     {
         out.push_str(&format!(" · now: {}", clip(line, 80)));
     }
+    if let Some(n) = &a.note {
+        out.push_str(&format!(" · the user's note: {}", clip(&n.text.replace('\n', " / "), 120)));
+    }
     out
 }
 
@@ -144,6 +147,9 @@ pub fn board(agents: &[&Agent], me: &str, host: &str, total: usize, now: Millis)
 pub fn agent_detail(a: &Agent, ws: Option<&Workspace>, me: &str, now: Millis, tz: &TimeZone) -> String {
     let mut out = format!("{}{} (id {}) — {} since {}", a.name, if a.id == me { " (you)" } else { "" }, a.id, column_word(a), when(a.state_since, now, tz));
     out.push_str(&format!("\nTask: {}", clip(&a.title, 300)));
+    if let Some(n) = &a.note {
+        out.push_str(&format!("\nThe user's note on it ({}): {}", when(n.at, now, tz), n.text.replace('\n', " / ")));
+    }
     let place = if a.chat {
         format!("a chat (folder {})", a.cwd.as_deref().unwrap_or("?"))
     } else {

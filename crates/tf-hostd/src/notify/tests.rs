@@ -55,11 +55,16 @@ fn client(id: &str, device: &str, presence: bool) -> ClientHandle {
 }
 
 fn presence(state: PresenceState, device: DeviceKind) -> Presence {
-    Presence { state, device, input_at: Some(1), os_notifications: true }
+    Presence { state, device, input_at: Some(1), os_notifications: true, alerts: None }
+}
+
+/// A phone as 0.10.2 reports it: it alerts for questions and errors that wait for the user.
+fn phone_presence(state: PresenceState) -> Presence {
+    Presence { alerts: Some(vec![NotifyKind::Needs, NotifyKind::Error]), ..presence(state, DeviceKind::Phone) }
 }
 
 fn note(id: &str, kind: NotifyKind) -> Notification {
-    Notification { id: id.into(), at: 1_000, kind, agent_id: String::new(), title: format!("{id} title"), body: format!("{id} body"), request_id: None, actions: vec![] }
+    Notification { id: id.into(), at: 1_000, kind, agent_id: String::new(), title: format!("{id} title"), body: format!("{id} body"), request_id: None, actions: vec![], waits: None }
 }
 
 /// What a client was sent since the last call.
@@ -181,7 +186,7 @@ async fn escalation_to_all_and_without_a_phone() {
     }
     lab.n.presence_changed(&desk, presence(PresenceState::Active, DeviceKind::Desktop));
     lab.n.presence_changed(&laptop, presence(PresenceState::Idle, DeviceKind::Desktop));
-    lab.n.post(&lab.state, "lab", &[desk.clone(), laptop.clone()], note("n1", NotifyKind::Quiet), None);
+    lab.n.post(&lab.state, "lab", &[desk.clone(), laptop.clone()], note("n1", NotifyKind::Error), None);
     drain(&laptop);
     tokio::time::sleep(Duration::from_secs(11)).await;
     assert_eq!(drain(&laptop), [ServerMsg::NotifyAlert { id: "n1".into() }], "no phone connected: every other device");
@@ -369,6 +374,93 @@ fn presented(id: &str, agent: &str, slug: &str, version: u32, at: i64) -> Notifi
         body: format!("HTML page · version {version}"),
         request_id: None,
         actions: vec![tf_proto::NotifyAction::open_presented(&format!("presented/{slug}-v{version}.html"))],
+        waits: None,
+    }
+}
+
+/// A phone whose settings leave only what waits for the user: a finished turn and other news reach
+/// it silently, whoever is where, and a question or a test at once.
+#[tokio::test(start_paused = true)]
+async fn a_phone_is_alerted_only_for_what_waits_for_the_user() {
+    let lab = lab(policy(60, EscalateTo::Phones)).await;
+    let phone = app("c1", "Pixel");
+    lab.n.client_attached("lab", &phone);
+    let sinks = [phone.clone()];
+    for state in [PresenceState::Active, PresenceState::Idle] {
+        lab.n.presence_changed(&phone, phone_presence(state));
+        for n in [note("n1", NotifyKind::Finished), note("n2", NotifyKind::Info), Notification { waits: Some(false), ..note("n3", NotifyKind::Error) }] {
+            lab.n.post(&lab.state, "lab", &sinks, n, None);
+        }
+        assert_eq!(alert_of(&drain(&phone)), [Some(false); 3], "{state:?}: listed");
+        lab.n.post(&lab.state, "lab", &sinks, note("n4", NotifyKind::Needs), None);
+        assert_eq!(alert_of(&drain(&phone)), [Some(true)], "{state:?}");
+        let r = lab.n.test(&lab.state, "lab", NotifyTestParams { channel_id: None, escalate: false }).await.unwrap();
+        assert_eq!((r.alerted, alert_of(&drain(&phone))), (vec!["Pixel".to_string()], vec![Some(true)]));
+        lab.n.notify_read(&phone, vec!["n4".into()]);
+    }
+    tokio::time::sleep(Duration::from_secs(600)).await;
+    assert!(drain(&phone).is_empty(), "nor do they escalate");
+}
+
+/// An agent's error reaches a phone and the push channels only once the agent stands still with
+/// nothing to bring it on; a computer hears of it at once, as ever.
+#[tokio::test(start_paused = true)]
+async fn an_error_alerts_the_phone_once_the_agent_stands_still() {
+    use tf_herdr::{AgentInfo, AgentStatus, Snapshot};
+    let lab = lab(policy(0, EscalateTo::Phones)).await;
+    channel(&lab, PushKind::Ntfy, PushWhen::Always, Some("https://ntfy.sh/tf-lab-errors"));
+    let (desk, phone) = (app("c1", "Desk"), app("c2", "Pixel"));
+    for c in [&desk, &phone] {
+        lab.n.client_attached("lab", c);
+    }
+    lab.n.presence_changed(&desk, presence(PresenceState::Idle, DeviceKind::Desktop));
+    lab.n.presence_changed(&phone, phone_presence(PresenceState::Idle));
+    let board = |ana: AgentStatus, ben: AgentStatus| {
+        let agent = |id: &str, pane: &str, status| AgentInfo { pane_id: pane.into(), terminal_id: id.into(), name: Some(id.into()), agent: Some("omp".into()), agent_status: status, ..Default::default() };
+        lab.state.rebuild_with(Some(Snapshot { agents: vec![agent("ana", "w1:p1", ana), agent("ben", "w1:p2", ben)], ..Default::default() }));
+    };
+    let failed = |id: &str, agent: &str| Notification { agent_id: agent.into(), ..note(id, NotifyKind::Error) };
+    board(AgentStatus::Idle, AgentStatus::Idle);
+    let sinks = [desk.clone(), phone.clone()];
+    lab.n.post(&lab.state, "lab", &sinks, failed("n1", "ana"), None);
+    lab.n.post(&lab.state, "lab", &sinks, failed("n2", "ben"), None);
+    assert_eq!((alert_of(&drain(&desk)), alert_of(&drain(&phone))), (vec![Some(true); 2], vec![Some(false); 2]));
+    settle().await;
+    assert!(taken(&lab).is_empty(), "nothing leaves the host yet");
+
+    // omp tried ben's request again and it works; ana stands still.
+    board(AgentStatus::Idle, AgentStatus::Working);
+    tokio::time::sleep(ERROR_SETTLES).await;
+    let sent = drain(&phone);
+    assert_eq!(sent.len(), 2, "{sent:?}");
+    assert!(matches!(&sent[0], ServerMsg::Notify { notification, alert: Some(false) } if notification.id == "n1" && notification.waits == Some(true)), "{sent:?}");
+    assert_eq!(sent[1], ServerMsg::NotifyAlert { id: "n1".into() });
+    assert!(!drain(&desk).iter().any(|m| matches!(m, ServerMsg::NotifyAlert { .. })), "the computer alerted already");
+    settle().await;
+    let pushed: Vec<_> = taken(&lab).into_iter().map(|(_, _, b)| (b["title"].clone(), b["priority"].clone())).collect();
+    assert_eq!(pushed, [(Value::from("n1 title"), Value::from(4))]);
+    tokio::time::sleep(Duration::from_secs(600)).await;
+    assert!(drain(&phone).is_empty() && taken(&lab).is_empty(), "once");
+}
+
+/// What brings a stopped agent on without the user: omp's own retry, and auto-resume as long as it
+/// means to.
+#[test]
+fn an_agent_goes_on_while_omp_or_auto_resume_does() {
+    let with = |omp: Option<Value>, resume: Option<(&str, bool)>| {
+        let mut v = serde_json::to_value(agent("review", None)).unwrap();
+        if let Some(retry) = omp {
+            v["omp"] = serde_json::json!({ "link": "live", "bridge": true, "fast": false, "mode": "normal", "queue": { "steering": [], "followUp": [] }, "retry": retry });
+        }
+        if let Some((status, root)) = resume {
+            v["autoResume"] = serde_json::json!({ "status": status, "kind": "usageLimit", "reason": "limit", "since": 1, "attempts": 0, "root": root, "subagentIds": [] });
+        }
+        serde_json::from_value::<tf_proto::Agent>(v).unwrap()
+    };
+    assert!(!goes_on(&with(None, None)));
+    assert!(goes_on(&with(Some(serde_json::json!({ "kind": "overloaded", "attempt": 1, "maxAttempts": 10, "since": 1, "retryAt": 2, "error": "529" })), None)), "omp retries");
+    for (status, root, goes) in [("waiting", true, true), ("resuming", true, true), ("manual", true, false), ("waiting", false, false)] {
+        assert_eq!(goes_on(&with(None, Some((status, root)))), goes, "{status} root: {root}");
     }
 }
 
@@ -498,7 +590,14 @@ fn causes_that_still_hold() {
     assert!(!still_relevant(Some(&archived), &n));
     n.kind = NotifyKind::Error;
     assert!(still_relevant(Some(&agent("review", None)), &n) && !still_relevant(Some(&agent("running", None)), &n));
-    n.kind = NotifyKind::Quiet;
-    assert!(still_relevant(Some(&agent("running", None)), &n) && !still_relevant(Some(&agent("review", None)), &n));
+    // Ended by itself, its card waits for Continue; closed by Mark done it asks nothing.
+    n = Notification { kind: NotifyKind::Info, waits: Some(true), request_id: None, ..n };
+    let parked = |ended: Value| {
+        let mut v = serde_json::to_value(agent("review", None)).unwrap();
+        v["parked"] = serde_json::json!({ "at": 1, "sessionFile": "/s.jsonl", "ended": ended });
+        serde_json::from_value::<tf_proto::Agent>(v).unwrap()
+    };
+    assert!(still_relevant(Some(&parked(serde_json::json!({ "at": 1, "cause": "ompCrashed", "reason": "omp crashed", "turn": "working" }))), &n));
+    assert!(!still_relevant(Some(&parked(Value::Null)), &n));
     assert!(still_relevant(None, &note("host-level", NotifyKind::Error)));
 }

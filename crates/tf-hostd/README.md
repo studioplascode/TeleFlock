@@ -162,8 +162,9 @@ while nothing is in it (`undo_chat_launch`).
   waits ≤ 6 s and otherwise answers `pending`.
 - **Notifications that find you** (`notify/`, §3.21): `Notifier` (daemon-wide, `ctx.notify`) keeps every app
   past its hello with its `presence`; the state store's `notify` hands notifications to `Notifier::post`,
-  which marks them `alert` for the device in use (else the phones), arms escalation for unseen needs-you,
-  error and stall notifications (`notifyAlert`; push channels set to `unseen`), retracts reads on the other
+  which marks them `alert` for the device in use (else the phones; never one whose own settings say no),
+  holds an agent's error back from phones and push channels until the agent stands still, arms escalation
+  for what waits for the user and nobody saw (`notifyAlert`; push channels set to `unseen`), retracts reads on the other
   apps (`notifyDone`) and pushes to the channels in `<home>/notify.json` (ntfy, Pushover, webhook;
   `curl -q -K -`, secrets on stdin; burst 5, then one per 20 s, the rest as one summary). With a channel on,
   `notify::start` (daemon start) opens the known sessions so pushes go out before any app connects.
@@ -257,7 +258,7 @@ while nothing is in it (`undo_chat_launch`).
   `idleMinutes` (live handoff, else stop + start; `idle.rs` lists what blocks). Servers TeleFlock starts read
   `<home>/herdr-config.toml` (`HERDR_CONFIG_PATH`: the user's config with `resume_agents_on_restore = false`).
   `subscribe` / `current` for agent recovery, `down_error` for requests, `HostInfo.herdrHealth` for apps.
-- **Keeping the host responsive** (`priority/`, §3.36): at daemon start and every 5 min tf-hostd runs
+- **Keeping the host responsive** (`priority/`, §3.35): at daemon start and every 5 min tf-hostd runs
   TeleFlock, the SSH server and Tailscale above the agents' work and publishes `HostInfo.priority`
   `{raised, note?, checkedAt}` (every session context follows it, `priority::follow`). Linux with systemd
   and cgroup v2 CPU control: `CPUWeight`/`IOWeight` 1000 (`systemctl set-property --runtime`, never
@@ -274,6 +275,17 @@ while nothing is in it (`undo_chat_launch`).
   while a herdr server shares its cgroup (then nice, and the weights it raised go back). Only the real
   home touches sshd/tailscaled; `TF_HOSTD_PRIORITY_SERVICES=ssh=<unit>,tailscale=<unit>` names stand-in
   units (labs), `none` touches neither. `tf-forward` relays run inside panes: agent work, not raised.
+  **herdr and omp** (`priority/agents.rs`): a herdr server's `teleflock-herdr-*.scope` also holds all its
+  agents run, so one sweep a second moves everything but the server and the omp main processes into
+  `teleflock-work-*.scope` (`StartTransientUnit` around the first process, `cgroup.procs` for the others) and
+  raises the scope only once nothing is left to move; the weights go back when a move fails and when the
+  daemon stops (`Worker::stopped`). `priority::follow` registers a session (`agents::serve`); the server is
+  `HerdrHealth.pid`, omp `StateHandle::omp_pids` and `BridgeHandle::tui_pids`. Real home only, or
+  `TF_HOSTD_PRIORITY_AGENTS=1` (labs; `0` switches it off).
+  **Memory** (`priority/memory.rs`): with the weights, `MemoryLow` on tf-hostd's unit, on the scope herdr and
+  omp stay in and on the slices above (the value before is noted on the cgroup, `user.teleflock.memory_low`);
+  none where a container's own root has no floor. tf-hostd's own pages are locked in RAM (`mlockall`, on
+  fault) while it holds at most 1 GiB or an eighth of the memory, and never under a `RLIMIT_MEMLOCK`.
 
 ## Forwarding (`src/forward/`, architecture §3.30)
 - `Forwarder` (`Daemon::forward`, `Clone`): `offer(client, offers)` (`fwdOffer`; newest offer per name wins), `fwd(client, sid, ev)` (`fwd` events: even sids are streams this host opened, odd ones streams an app opened here), `client_gone(id)` (its offers go, its streams end, what ran for it is killed). `clients.rs` negotiates the `forward` feature and routes the messages only for clients that speak it.
@@ -296,5 +308,8 @@ gap baseline, stale Windows parents, `/proc/<pid>/stat` parsing, a real process 
 processes).
 Process priority: `cargo test -p tf-hostd priority` (the planner on cgroup/nice/root/user/lab/Windows/macOS
 facts, probe reuse and failure, undoing tf-hostd's weights, notes, the trampoline from any descriptor:
-released, failed move, never released) and `cargo test -p tf-hostd forward::exec` (held commands through
+released, failed move, never released; the sweep of herdr's scope on a made-up host; memory floors, the
+slices above, the lock) and `cargo test -p tf-hostd forward::exec` (held commands through
 pipes and a terminal; a raised daemon's commands start at nice 0, root only); against a recording `System`.
+The same on the real systemd, as root, with throwaway processes in a slice of their own:
+`cargo test -p tf-hostd --lib -- priority::tests::linux::the_real --ignored --nocapture`.

@@ -1,17 +1,16 @@
 import { motion } from "motion/react";
 import { SquareTerminal } from "lucide-react";
 import { type ReactNode, useEffect, useState } from "react";
-import { navigate, useHostState } from "@/core";
+import { navigate, useHostState, useHosts } from "@/core";
 import type { Started } from "@/core/gen";
 import { Button, Elapsed, Shimmer, cn, spring, tween } from "@/design";
+import { AGENT_WAIT_MS, agentOn, hostName, type Launch } from "./launches";
 
 /** Minimum time the success state is on screen before we fly into the session (ms). */
 const SUCCESS_HOLD_MS = 1100;
-/** After this long without the agent showing up in host state we offer the terminal (ms). */
-const AGENT_WAIT_MS = 15000;
 
-/** Indeterminate "it's working" panel: orbiting gradient ring, shimmering stage line, ticking timer. */
-export function WorkingPanel({ label, detail, since }: { label: string; detail?: string; since: number }) {
+/** A launch on its way: orbiting gradient ring, shimmering stage line, ticking timer, and that nobody has to wait for it here. */
+export function WorkingPanel({ launch: { hostId, label, detail, since } }: { launch: Pick<Launch, "hostId" | "label" | "detail" | "since"> }) {
   return (
     <div className="flex flex-1 flex-col items-center justify-center gap-4 py-8 text-center" role="status" aria-live="polite">
       <div className="relative grid size-24 place-items-center">
@@ -26,11 +25,39 @@ export function WorkingPanel({ label, detail, since }: { label: string; detail?:
           <Elapsed since={since} />
         </span>
       </div>
+      <LeaveHint hostId={hostId} />
     </div>
   );
 }
 
+/** Says that a launch goes on without its dialog, and when its host has gone quiet. */
+export function LeaveHint({ hostId }: { hostId: string }) {
+  const silent = useHosts((s) => s.status[hostId]?.silentSince !== undefined);
+  return (
+    <p className="mx-auto max-w-sm text-center text-xs text-mute">
+      {silent ? `${hostName(hostId)} isn't answering right now. You can close this: you'll hear how it went.` : "You can close this: it goes on, and you'll hear how it went."}
+    </p>
+  );
+}
+
+/** The footer's buttons while a launch is on its way: out of the dialog, or on to another one. */
+export function LeaveActions({ onLeave, another, onAnother }: { onLeave: () => void; another: string; onAnother: () => void }) {
+  return (
+    <>
+      <Button variant="ghost" onClick={onAnother}>
+        {another}
+      </Button>
+      <span className="flex-1" />
+      <Button variant="primary" onClick={onLeave}>
+        Keep working
+      </Button>
+    </>
+  );
+}
+
 export interface LaunchSuccessProps {
+  /** Its dialog is open: only then the session opens by itself. */
+  open: boolean;
   hostId: string;
   started: Started;
   /** Title from the real herdr agent name; `undefined` until the agent is in host state (show neutral text). */
@@ -44,10 +71,8 @@ export interface LaunchSuccessProps {
  * Success state after a launch: a burst + check draws in, then — as soon as the new agent is in
  * host state — we close and navigate to its session. If it never shows up, the user gets the pane.
  */
-export function LaunchSuccess({ hostId, started, title, subtitle, onClose }: LaunchSuccessProps) {
-  const host = useHostState(hostId);
-  const agent =
-    (started.agentId ? host?.agents.find((a) => a.id === started.agentId) : undefined) ?? host?.agents.find((a) => a.paneId === started.paneId);
+export function LaunchSuccess({ open, hostId, started, title, subtitle, onClose }: LaunchSuccessProps) {
+  const agent = agentOn(useHostState(hostId), started);
   const agentId = agent?.id;
   const [held, setHeld] = useState(false);
   const [late, setLate] = useState(false);
@@ -62,10 +87,10 @@ export function LaunchSuccess({ hostId, started, title, subtitle, onClose }: Lau
   }, []);
 
   useEffect(() => {
-    if (!held || !agentId) return;
+    if (!open || !held || !agentId) return;
     onClose();
     navigate({ name: "agent", hostId, agentId });
-  }, [held, agentId, hostId, onClose]);
+  }, [open, held, agentId, hostId, onClose]);
 
   return (
     <div className="flex flex-1 flex-col items-center justify-center gap-4 py-6 text-center" role="status" aria-live="polite">

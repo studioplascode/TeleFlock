@@ -2,17 +2,24 @@
 //! (D-Bus), macOS (UserNotifications, bundled builds) and Android; tray badge, system presence
 //! (idle time, screen lock) and the power source (`power.rs`) on the desktop; Keep me posted and
 //! Tailscale in TeleFlock on Android.
+//!
+//! The engine posts, retracts and counts from the tasks that read the hosts' links: whatever these
+//! wait for, no event and no answer of that host gets past. So they wait for nobody: the calls to
+//! the system's notifications go to a thread of their own ([`Worker`]), the counts to the main
+//! thread (`tray.rs`).
 
 use std::sync::{
     Arc, Mutex, OnceLock,
     atomic::{AtomicBool, Ordering},
+    mpsc,
 };
+use std::time::Duration;
 
 use tauri::{AppHandle, Wry};
 use tf_client::{BadgeState, NotifyStyle, Platform, PowerChanged, SystemPresence};
 use tf_proto::{ApiError, HostProfile, Notification, PowerState};
 
-use crate::present;
+use crate::present::{self, Presentation};
 
 /// Late-bound OS integrations (created during `setup`, after the engine exists).
 #[derive(Default)]
@@ -29,10 +36,163 @@ pub struct Shell {
     pub mac: OnceLock<crate::mac_notify::Notifier>,
 }
 
+/// The system's notifications: one per tag, a newer one replaces it. A call takes as long as the
+/// system likes.
+trait Notifier: Send + Sync + 'static {
+    fn show(&self, p: Presentation);
+    /// Removes `notification_id`, posted under `tag`; nothing when a newer one is there.
+    fn retract(&self, tag: &str, notification_id: &str);
+    fn clear_all(&self);
+}
+
+impl Notifier for Shell {
+    fn show(&self, p: Presentation) {
+        #[cfg(windows)]
+        if let Some(t) = self.toasts.get() {
+            t.show(&p);
+        }
+        #[cfg(target_os = "android")]
+        {
+            use tauri_plugin_teleflock_android::{NotifyButton, NotifyCategory};
+            let reply = p.reply;
+            let notify = tauri_plugin_teleflock_android::Notify {
+                id: ANDROID_NOTIFY_ID,
+                tag: p.tag,
+                host_id: p.host_id,
+                notification_id: p.notification_id,
+                category: match p.category {
+                    present::Category::Needs => NotifyCategory::Needs,
+                    present::Category::Finished => NotifyCategory::Finished,
+                    present::Category::Error => NotifyCategory::Error,
+                    present::Category::Info => NotifyCategory::Info,
+                },
+                title: p.title,
+                body: p.body,
+                sub_text: p.host_name,
+                open_url: p.open_url,
+                // Android shows 3 actions in total; the reply field takes one slot.
+                buttons: p
+                    .buttons
+                    .into_iter()
+                    .take(if reply { 2 } else { 3 })
+                    .map(|b| NotifyButton { id: b.id, title: b.label, destructive: b.destructive })
+                    .collect(),
+                reply,
+                reply_label: Some("Reply".to_owned()),
+                silent: p.silent,
+                sound: p.sound,
+                when: p.at,
+            };
+            // Straight to Android with the application's context: no activity or page needed,
+            // so Keep me posted delivers with TeleFlock closed from recents.
+            if let Err(e) = tauri_plugin_teleflock_android::post_notification(&notify) {
+                log::warn!("notification failed: {e}");
+            }
+        }
+        #[cfg(target_os = "linux")]
+        if let Some(n) = self.xdg.get() {
+            n.show(&p);
+        }
+        #[cfg(target_os = "macos")]
+        if let Some(n) = self.mac.get() {
+            n.show(&p);
+        }
+        #[cfg(not(any(windows, target_os = "android", target_os = "linux", target_os = "macos")))]
+        log::debug!("notification (no OS notifications on this platform): {}", p.tag);
+    }
+
+    fn retract(&self, tag: &str, notification_id: &str) {
+        #[cfg(windows)]
+        if let Some(t) = self.toasts.get() {
+            t.retract(tag, notification_id);
+        }
+        #[cfg(target_os = "android")]
+        if let Err(e) = tauri_plugin_teleflock_android::retract_notification(ANDROID_NOTIFY_ID, tag, notification_id) {
+            log::warn!("retracting notification failed: {e}");
+        }
+        #[cfg(target_os = "linux")]
+        if let Some(x) = self.xdg.get() {
+            x.retract(tag, notification_id);
+        }
+        #[cfg(target_os = "macos")]
+        if let Some(x) = self.mac.get() {
+            x.retract(tag, notification_id);
+        }
+        #[cfg(not(any(windows, target_os = "android", target_os = "linux", target_os = "macos")))]
+        log::debug!("retract notification {notification_id} ({tag})");
+    }
+
+    fn clear_all(&self) {
+        #[cfg(windows)]
+        if let Some(t) = self.toasts.get() {
+            t.clear_all();
+        }
+        #[cfg(target_os = "linux")]
+        if let Some(n) = self.xdg.get() {
+            n.clear_all();
+        }
+        #[cfg(target_os = "macos")]
+        if let Some(n) = self.mac.get() {
+            n.clear_all();
+        }
+    }
+}
+
+enum Job {
+    Show(Box<Presentation>),
+    Retract { tag: String, notification_id: String },
+    /// Clear all and make no more calls.
+    End(mpsc::Sender<()>),
+}
+
+/// Makes the calls to the system's notifications one after the other on a thread of its own: nobody
+/// waits for the system, and a retract never overtakes the notification it is about.
+struct Worker(mpsc::Sender<Job>);
+
+impl Worker {
+    fn start(system: Arc<impl Notifier>) -> std::io::Result<Self> {
+        let (tx, jobs) = mpsc::channel();
+        std::thread::Builder::new().name("notifications".into()).spawn(move || {
+            for job in jobs {
+                match job {
+                    Job::Show(p) => system.show(*p),
+                    Job::Retract { tag, notification_id } => system.retract(&tag, &notification_id),
+                    Job::End(done) => {
+                        system.clear_all();
+                        let _ = done.send(());
+                        break;
+                    }
+                }
+            }
+        })?;
+        Ok(Self(tx))
+    }
+
+    fn show(&self, p: Presentation) {
+        let _ = self.0.send(Job::Show(Box::new(p)));
+    }
+
+    fn retract(&self, tag: String, notification_id: String) {
+        let _ = self.0.send(Job::Retract { tag, notification_id });
+    }
+
+    /// Removes every notification, and none comes after. Waits `patience` for the system at the most.
+    fn end(&self, patience: Duration) {
+        let (tx, done) = mpsc::channel();
+        if self.0.send(Job::End(tx)).is_ok() {
+            let _ = done.recv_timeout(patience);
+        }
+    }
+}
+
+/// How long quitting waits for the notifications to be gone.
+const CLEAR_WAIT: Duration = Duration::from_secs(2);
+
 pub struct TauriPlatform {
     #[cfg_attr(not(target_os = "android"), allow(dead_code))]
     pub app: AppHandle<Wry>,
     pub shell: Arc<Shell>,
+    notifications: Worker,
     badge: Mutex<BadgeState>,
     /// Keep me posted is on (what the engine asked for).
     keep_posted: AtomicBool,
@@ -68,13 +228,21 @@ pub fn open_default(target: &std::ffi::OsStr) -> Result<(), String> {
 const ANDROID_NOTIFY_ID: i32 = 1;
 
 impl TauriPlatform {
-    pub fn new(app: AppHandle<Wry>, shell: Arc<Shell>) -> Self {
-        Self {
+    pub fn new(app: AppHandle<Wry>, shell: Arc<Shell>) -> std::io::Result<Self> {
+        Ok(Self {
             app,
+            notifications: Worker::start(Arc::clone(&shell))?,
             shell,
             badge: Mutex::new(BadgeState::default()),
             keep_posted: AtomicBool::new(false),
-        }
+        })
+    }
+
+    /// On quit: takes every notification off the screen (their buttons need the process), and none
+    /// comes after.
+    #[cfg_attr(target_os = "android", allow(dead_code))]
+    pub fn end_notifications(&self) {
+        self.notifications.end(CLEAR_WAIT);
     }
 
     pub fn badge(&self) -> BadgeState {
@@ -130,81 +298,11 @@ impl TauriPlatform {
 
 impl Platform for TauriPlatform {
     fn notify(&self, host: Option<&HostProfile>, n: &Notification, style: NotifyStyle) {
-        let p = present::present(host, n, style);
-        #[cfg(windows)]
-        if let Some(t) = self.shell.toasts.get() {
-            t.show(&p);
-        }
-        #[cfg(target_os = "android")]
-        {
-            use tauri_plugin_teleflock_android::{NotifyButton, NotifyCategory};
-            let reply = p.reply;
-            let notify = tauri_plugin_teleflock_android::Notify {
-                id: ANDROID_NOTIFY_ID,
-                tag: p.tag,
-                host_id: p.host_id,
-                notification_id: p.notification_id,
-                category: match p.category {
-                    present::Category::Needs => NotifyCategory::Needs,
-                    present::Category::Finished => NotifyCategory::Finished,
-                    present::Category::Error => NotifyCategory::Error,
-                    present::Category::Info => NotifyCategory::Info,
-                },
-                title: p.title,
-                body: p.body,
-                sub_text: p.host_name,
-                open_url: p.open_url,
-                // Android shows 3 actions in total; the reply field takes one slot.
-                buttons: p
-                    .buttons
-                    .into_iter()
-                    .take(if reply { 2 } else { 3 })
-                    .map(|b| NotifyButton { id: b.id, title: b.label, destructive: b.destructive })
-                    .collect(),
-                reply,
-                reply_label: Some("Reply".to_owned()),
-                silent: p.silent,
-                sound: p.sound,
-                when: p.at,
-            };
-            // Straight to Android with the application's context: no activity or page needed,
-            // so Keep me posted delivers with TeleFlock closed from recents.
-            if let Err(e) = tauri_plugin_teleflock_android::post_notification(&notify) {
-                log::warn!("notification failed: {e}");
-            }
-        }
-        #[cfg(target_os = "linux")]
-        if let Some(n) = self.shell.xdg.get() {
-            n.show(&p);
-        }
-        #[cfg(target_os = "macos")]
-        if let Some(n) = self.shell.mac.get() {
-            n.show(&p);
-        }
-        #[cfg(not(any(windows, target_os = "android", target_os = "linux", target_os = "macos")))]
-        log::debug!("notification (no OS notifications on this platform): {}", p.tag);
+        self.notifications.show(present::present(host, n, style));
     }
 
     fn retract(&self, host_id: &str, n: &Notification) {
-        let tag = present::tag(host_id, n);
-        #[cfg(windows)]
-        if let Some(t) = self.shell.toasts.get() {
-            t.retract(&tag, &n.id);
-        }
-        #[cfg(target_os = "android")]
-        if let Err(e) = tauri_plugin_teleflock_android::retract_notification(ANDROID_NOTIFY_ID, &tag, &n.id) {
-            log::warn!("retracting notification failed: {e}");
-        }
-        #[cfg(target_os = "linux")]
-        if let Some(x) = self.shell.xdg.get() {
-            x.retract(&tag, &n.id);
-        }
-        #[cfg(target_os = "macos")]
-        if let Some(x) = self.shell.mac.get() {
-            x.retract(&tag, &n.id);
-        }
-        #[cfg(not(any(windows, target_os = "android", target_os = "linux", target_os = "macos")))]
-        log::debug!("retract notification {} ({tag})", n.id);
+        self.notifications.retract(present::tag(host_id, n), n.id.clone());
     }
 
     fn open_external(&self, url: &str) -> Result<(), ApiError> {
@@ -309,12 +407,69 @@ impl Platform for TauriPlatform {
 
 #[cfg(test)]
 mod tests {
+    use super::*;
+
+    /// A system that answers a call only once the test hangs up.
+    struct Hanging {
+        until: Mutex<mpsc::Receiver<()>>,
+        calls: mpsc::Sender<String>,
+    }
+
+    impl Hanging {
+        fn call(&self, call: String) {
+            let _ = self.until.lock().unwrap().recv();
+            self.calls.send(call).unwrap();
+        }
+    }
+
+    impl Notifier for Hanging {
+        fn show(&self, p: Presentation) {
+            self.call(format!("show {}", p.notification_id));
+        }
+        fn retract(&self, tag: &str, notification_id: &str) {
+            self.call(format!("retract {tag} {notification_id}"));
+        }
+        fn clear_all(&self) {
+            self.call("clear".into());
+        }
+    }
+
+    /// While the system hangs, nobody who posts or retracts waits for it, and neither does quitting.
+    /// Once it answers, it has got everything, in order, and nothing after the end.
+    #[test]
+    fn nobody_waits_for_a_system_that_hangs() {
+        let n = |id: &str| Notification {
+            id: id.into(),
+            at: 1,
+            kind: tf_proto::NotifyKind::Finished,
+            agent_id: "a".into(),
+            title: "t".into(),
+            body: "b".into(),
+            request_id: None,
+            actions: vec![],
+            waits: None,
+        };
+        let show = |id: &str| present::present(None, &n(id), NotifyStyle::default());
+        let (hang_up, until) = mpsc::channel();
+        let (calls, made) = mpsc::channel();
+        let worker = Worker::start(Arc::new(Hanging { until: Mutex::new(until), calls })).unwrap();
+        worker.show(show("n1"));
+        worker.retract(present::tag("", &n("n1")), "n1".into());
+        worker.show(show("n2"));
+        worker.end(Duration::from_millis(10));
+        worker.show(show("n3"));
+        assert!(made.try_recv().is_err());
+        drop(hang_up);
+        // Ends with the worker, which holds the other end.
+        assert_eq!(made.iter().collect::<Vec<_>>(), ["show n1", "retract /a n1", "show n2", "clear"]);
+    }
+
     #[test]
     fn only_web_urls_open() {
-        assert!(super::is_web_url("https://login.tailscale.com/a/xyz"));
-        assert!(super::is_web_url("http://127.0.0.1:5173/"));
-        assert!(!super::is_web_url("file:///C:/Windows/System32/calc.exe"));
-        assert!(!super::is_web_url("C:\\evil.exe"));
-        assert!(!super::is_web_url("teleflock://agent/a/b"));
+        assert!(is_web_url("https://login.tailscale.com/a/xyz"));
+        assert!(is_web_url("http://127.0.0.1:5173/"));
+        assert!(!is_web_url("file:///C:/Windows/System32/calc.exe"));
+        assert!(!is_web_url("C:\\evil.exe"));
+        assert!(!is_web_url("teleflock://agent/a/b"));
     }
 }

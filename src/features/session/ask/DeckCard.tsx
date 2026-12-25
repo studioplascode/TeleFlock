@@ -1,9 +1,9 @@
 import { Check, RotateCcw, SkipForward, X } from "lucide-react";
-import { animate, motion, useMotionValue, useTransform } from "motion/react";
-import { useEffect, useState } from "react";
+import { animate, motion, useDragControls, useMotionValue, useTransform } from "motion/react";
+import { useEffect, useRef, useState } from "react";
 import type { AskStep, SwipeCard, UiRequest } from "@/core/gen";
-import { Kbd, Spinner, cn } from "@/design";
-import { isTyping } from "@/features/inbox/AnswerParts";
+import { Kbd, cn, startsSwipe } from "@/design";
+import { SendingSpinner, isTyping } from "@/features/inbox/AnswerParts";
 import { Markdown } from "../markdown/Markdown";
 
 export type DeckSide = "yes" | "no";
@@ -21,10 +21,12 @@ export interface DeckCardProps {
   compact: boolean;
   /** omp's deck keys: Y / → yes, N / ← no, S / ↑ skip, U / ↓ / Backspace undo (taken before the app's own N and D). */
   hotkeys: boolean;
+  /** The card's answer is given. Off again when it didn't get through: a thrown card comes back. */
   disabled: boolean;
+  /** The button under the card whose answer is on its way. */
+  pending?: "skip" | "undo";
   imageSrc?: (src: string) => string | undefined;
-  /** Answers with a side; false when it did not go through (the card comes back). */
-  onSide(side: DeckSide): Promise<boolean>;
+  onSide(side: DeckSide): void;
   onSkip(): void;
   onUndo(): void;
 }
@@ -35,8 +37,9 @@ export interface DeckCardProps {
  * swipe, a tap on a side or a key; Skip leaves it unanswered, Undo (Back) brings the previous card
  * back with the side it had.
  */
-export function DeckCard({ request, question, card, step, compact, hotkeys, disabled, imageSrc, onSide, onSkip, onUndo }: DeckCardProps) {
+export function DeckCard({ request, question, card, step, compact, hotkeys, disabled, pending, imageSrc, onSide, onSkip, onUndo }: DeckCardProps) {
   const x = useMotionValue(0);
+  const drag = useDragControls();
   const rotate = useTransform(x, [-260, 260], [-11, 11]);
   const yesShown = useTransform(x, [16, THROW_AT], [0, 1]);
   const noShown = useTransform(x, [-THROW_AT, -16], [1, 0]);
@@ -51,10 +54,17 @@ export function DeckCard({ request, question, card, step, compact, hotkeys, disa
     if (busy) return;
     setThrown(side);
     await animate(x, side === "yes" ? 680 : -680, { duration: 0.26, ease: [0.4, 0, 1, 1] });
-    if (await onSide(side)) return;
-    setThrown(null);
-    void animate(x, 0, { type: "spring", stiffness: 380, damping: 30 });
+    onSide(side);
   };
+
+  const given = useRef(disabled);
+  useEffect(() => {
+    if (given.current && !disabled) {
+      setThrown(null);
+      void animate(x, 0, { type: "spring", stiffness: 380, damping: 30 });
+    }
+    given.current = disabled;
+  }, [disabled, x]);
 
   useEffect(() => {
     if (!hotkeys) return;
@@ -92,7 +102,7 @@ export function DeckCard({ request, question, card, step, compact, hotkeys, disa
           which === "no" ? "order-1" : "order-2",
         )}
       >
-        {thrown === which ? <Spinner size={14} label="Sending" /> : which === "yes" ? <Check className="size-4" aria-hidden /> : <X className="size-4" aria-hidden />}
+        {thrown === which ? <SendingSpinner size={16} /> : which === "yes" ? <Check className="size-4" aria-hidden /> : <X className="size-4" aria-hidden />}
         <span className="min-w-0 truncate">{which === "yes" ? yes : no}</span>
         {hotkeys && !compact && <Kbd className="ml-1 bg-white/15 text-current">{which === "yes" ? "Y" : "N"}</Kbd>}
       </button>
@@ -106,9 +116,15 @@ export function DeckCard({ request, question, card, step, compact, hotkeys, disa
         {behind > 1 && <div aria-hidden className="absolute inset-x-6 -bottom-3.5 top-6 rounded-[22px] bg-white/10" />}
         {behind > 0 && <div aria-hidden className="absolute inset-x-3 -bottom-2 top-3 rounded-[22px] bg-white/15" />}
         <motion.div
-          // The card's own swipe: the phone's agent pager around the session must not start on it.
-          onPointerDown={(e) => e.stopPropagation()}
+          // The card's own swipe: the phone's agent pager around the session must not start on it, nor the card's
+          // on code or a table that scrolls sideways in it.
+          onPointerDown={(e) => {
+            e.stopPropagation();
+            if (!busy && startsSwipe(e)) drag.start(e);
+          }}
           drag={busy ? false : "x"}
+          dragControls={drag}
+          dragListener={false}
           dragSnapToOrigin={thrown === null}
           dragElastic={0.7}
           onDragEnd={(_, info) => {
@@ -121,7 +137,7 @@ export function DeckCard({ request, question, card, step, compact, hotkeys, disa
           role="group"
           aria-label={`Card: ${question}`}
           className={cn(
-            "relative cursor-grab touch-pan-y rounded-[22px] bg-tile-1 text-ink shadow-[0_18px_40px_-14px_rgb(60_0_30/0.7)] select-none active:cursor-grabbing",
+            "relative cursor-grab touch-pan-y rounded-[22px] bg-tile-1 text-ink shadow-[0_18px_40px_-14px_rgb(60_0_30/0.7)] select-none [-webkit-touch-callout:none] active:cursor-grabbing",
             compact ? "px-3.5 py-3" : "px-5 py-4",
           )}
         >
@@ -133,7 +149,7 @@ export function DeckCard({ request, question, card, step, compact, hotkeys, disa
           </motion.span>
           <h3 className={cn("font-display font-bold tracking-[-0.02em] text-balance", compact ? "text-lg leading-[1.25]" : "text-[22px] leading-[1.2]")}>{question}</h3>
           {card.content && (
-            <div className={cn("mt-2 overflow-y-auto", compact ? "max-h-[38vh]" : "max-h-[min(44vh,420px)]")}>
+            <div className={cn("mt-2 touch-pan-y overflow-y-auto", compact ? "max-h-[38vh]" : "max-h-[min(44vh,420px)]")}>
               <Markdown text={card.content} imageSrc={imageSrc} className="text-[13px]" />
             </div>
           )}
@@ -146,14 +162,14 @@ export function DeckCard({ request, question, card, step, compact, hotkeys, disa
       {(step.canBack || step.canSkip) && (
         <div className="mt-2 flex items-center gap-2 text-xs font-bold">
           {step.canBack && (
-            <button type="button" disabled={busy} onClick={onUndo} className="pressable focus-ring inline-flex items-center gap-1.5 rounded-full px-2.5 py-1.5 text-white/85 hover:bg-black/20 hover:text-white disabled:opacity-50" title={hotkeys ? "Bring the last card back (U)" : "Bring the last card back"}>
-              <RotateCcw className="size-3.5" aria-hidden />
+            <button type="button" disabled={busy} onClick={onUndo} className={cn("pressable focus-ring inline-flex items-center gap-1.5 rounded-full px-2.5 py-1.5 text-white/85 hover:bg-black/20 hover:text-white", pending !== "undo" && "disabled:opacity-50")} title={hotkeys ? "Bring the last card back (U)" : "Bring the last card back"}>
+              {pending === "undo" ? <SendingSpinner label="Bringing it back" /> : <RotateCcw className="size-3.5" aria-hidden />}
               Undo
             </button>
           )}
           {step.canSkip && (
-            <button type="button" disabled={busy} onClick={onSkip} className="pressable focus-ring relative touch-hit-tight ml-auto inline-flex items-center gap-1.5 rounded-full px-2.5 py-1.5 text-white/85 hover:bg-black/20 hover:text-white disabled:opacity-50" title={hotkeys ? "Leave this card unanswered (S)" : "Leave this card unanswered"}>
-              <SkipForward className="size-3.5" aria-hidden />
+            <button type="button" disabled={busy} onClick={onSkip} className={cn("pressable focus-ring relative touch-hit-tight ml-auto inline-flex items-center gap-1.5 rounded-full px-2.5 py-1.5 text-white/85 hover:bg-black/20 hover:text-white", pending !== "skip" && "disabled:opacity-50")} title={hotkeys ? "Leave this card unanswered (S)" : "Leave this card unanswered"}>
+              {pending === "skip" ? <SendingSpinner /> : <SkipForward className="size-3.5" aria-hidden />}
               Skip card
             </button>
           )}

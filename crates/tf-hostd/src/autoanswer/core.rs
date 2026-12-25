@@ -228,10 +228,6 @@ pub fn qualifying(agent: &Agent) -> Option<Question> {
         return None;
     }
     let request_id = n.request_id.clone()?;
-    // A suggested reply (§3.42) is the user's own message to the agent, never decided for them.
-    if tf_proto::is_reply_request(&request_id) {
-        return None;
-    }
     let rec: Vec<_> = n.options.iter().filter(|o| o.recommended).take(if n.multi { usize::MAX } else { 1 }).collect();
     if rec.is_empty() {
         return None;
@@ -270,7 +266,7 @@ pub fn declinable(agent: &Agent) -> Option<Question> {
     if agent.kind != "omp" || agent.parked.is_some() || qualifying(agent).is_some() {
         return None;
     }
-    let n = agent.needs.as_ref().filter(|n| n.answerable && !n.request_id.as_deref().is_some_and(tf_proto::is_reply_request))?;
+    let n = agent.needs.as_ref().filter(|n| n.answerable)?;
     let kind = if n.browser {
         Declinable::Browser
     } else if n.secret.is_some() {
@@ -1174,10 +1170,6 @@ mod tests {
         let mut term = rec(NeedsKind::Approval);
         term.answerable = false;
         assert_eq!(kind_of(term), (false, None));
-        // A suggested reply (§3.42) is the user's own message: never answered, never declined,
-        // even with a ★ among its replies.
-        assert_eq!(kind_of(ask("reply:3f2a9c")), (false, None));
-        assert_eq!(kind_of(needs(NeedsKind::Ask, "reply:3f2a9d", vec![opt("Yes, go ahead", false), opt("No, stop here", false)], false)), (false, None));
         let mut c = core_with(policy(1, false));
         // A parked agent has no requests; a non-omp agent takes no part.
         let mut parked = live("a1", Some(rec(NeedsKind::Approval)));

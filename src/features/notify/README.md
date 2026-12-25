@@ -1,7 +1,7 @@
 # `src/features/notify`
 
 Notifications in the UI: the bell and inbox (`NotificationCenter.tsx`), toasts and chimes
-(`useNotifyBridge.ts`), and, since 0.7.0 ("notifications that find you"), device presence and the
+(`useNotifyBridge.ts`, `toasts.ts`), and, since 0.7.0 ("notifications that find you"), device presence and the
 per-host alert settings. The routing itself is not here: tf-hostd decides who is alerted
 (`crates/tf-hostd/src/notify/`), the app core relays what the UI and the OS know about the user
 (`app.presence`).
@@ -26,10 +26,18 @@ core that answers `unknown_method` or `unsupported` (older than 0.7.0) switches 
 the session without a toast.
 
 The core adds what only the system knows (idle time, a locked screen) and the device settings
-(`Settings.sharePresence`, `idleAfterMin`, `deviceKind`) before sending its `presence` message to
-each host. Turning "Alert the device I'm using" off therefore needs no UI work here.
+(`Settings.sharePresence`, `idleAfterMin`, `deviceKind`, and which kinds alert here: `alerts`) before sending its
+`presence` message to each host. Turning "Alert the device I'm using" off therefore needs no UI work here.
 
-## Alert handling (`useNotifyBridge.ts`)
+## Alert handling (`toasts.ts` `showNotification`)
+
+**On a phone only what needs the user pops up** (`alerts.ts` `phoneShows`; architecture §3.21 "What waits for the
+user"): an agent's question, approval, plan or sign-in, pull requests to review, an agent that stopped with an error and
+stands still. Anything else raises no toast, haptic or chime there and stays in Updates and Activity; in the session on
+screen it is read right away. A phone is the Android app, a phone's browser, and any window in the phone layout. In the
+Android app its switches in Settings decide, so finished turns and documents can be switched on; elsewhere the switches
+are the computer's and only what waits shows. What the app itself has to say goes through `announce` (`@/design`), which
+shows nothing on phones either.
 
 `AppEvent.notify` carries `alert?: boolean`:
 
@@ -73,8 +81,8 @@ holds one row per document, which opens the newest version.
   looked at (one a subagent presented isn't in the transcript). "Mark read" and "mark all read"
   read them as any other.
 - **Alerts** follow the host's routing like `finished` (no escalation). Settings → Notifications →
-  "Presented documents" (`notifyPresented`, absent = on) switches the system notifications; push
-  channels carry them with the "Presented documents" kind (on for new channels).
+  "Presented documents" (`notifyPresented`, absent = on, off on phones) switches the system notifications; push
+  services carry them with the "Presented documents" kind (off in a new one).
 - **Compatibility.** Apps negotiate the `notifyKinds` wire feature: they read a kind they do not
   know as `info`. An app without it (before 0.9.1) is not sent `presented` notifications; a host
   before 0.9.1 sends none.
@@ -85,29 +93,27 @@ holds one row per document, which opens the newest version.
   (`sharePresence`, absent = on), "This device is" (Auto / Desktop / Phone → `deviceKind`; Auto says
   what it means on this platform), "Idle after" (1 to 15 min → `idleAfterMin`, absent = 3). The two
   detail rows hide while the switch is off.
-- **Alerts from your hosts** (`HostAlerts.tsx`, after Muted agents): per host, over the host
+- **Alerts and push, on a host** (`HostAlerts.tsx` `AlertsPage`, a page of Settings' host shown there), over the host
   methods `notify.config`, `notify.setPolicy`, `notify.saveChannel`, `notify.removeChannel`,
-  `notify.test`.
-  - Host picker: the host filter if it is online, else the first online host. A host that is
-    offline or answers `unknown_method` (before 0.7.0) shows a note instead of controls.
-  - Rows: Alert the device in use (`policy.route`), Escalate when unseen (`escalateAfterS`, 0 =
-    never; it also times the push channels set to Unseen, so it stays editable with routing off),
-    Escalate to (phones / all devices; disabled while routing is off or escalation is Never).
-    **Devices now** lists the apps connected to
-    the host with their state; an app without `presence` shows "Older app: alerts everything".
-    **Send a test** routes a sample like a real notification (`escalate: true`) and toasts who
-    got it (`describeTest` in `alerts.ts`).
-  - The config is read when the host changes, replaced by every mutation's answer, and polled
-    every 10 s only while the section is on screen and the window is in front.
-  - **Push channels** (`PushChannels.tsx`, form in `PushChannelForm.tsx`, shown in the app's
-    sheet): ntfy, Pushover and signed webhooks reach you with no app open. Each channel lists its
-    masked `target`, when it fires, which kinds it carries, whether details are hidden and the last
-    result. Enable (saves only non-secret fields), Test (`notify.test {channelId}`), Edit, Remove
+  `notify.test`. What the host said last stays on show (`useHostSetting`); a change shows at once and goes back when the
+  host refuses it (`useChange`), and no row waits for another one's.
+  - **Which device is alerted**: the device in use first (`policy.route`), more devices after (`escalateAfterS`, 0 =
+    never; it also times the push services set to Unseen, so it stays editable with routing off),
+    which then (`escalateTo`: phones / all devices; disabled while routing is off or escalation is Never).
+  - **Devices now** lists the apps connected to the host with their state and, when they don't alert for every kind,
+    which ones they do (`Presence.alerts`, hosts and apps ≥ 0.10.2); an app without `presence` shows "Older app: alerts
+    for everything". Read again every 10 s only while the list is on screen and the window is in front.
+    **Send a test alert** routes a sample like a real notification that waits for the user (`escalate: true`) and toasts
+    who got it (`describeTest` in `alerts.ts`).
+  - **Push services** (`PushChannels.tsx`, form in `PushChannelForm.tsx`, shown in the app's
+    sheet): ntfy, Pushover and signed webhooks reach you with no app open. Each lists its
+    masked `target`, when it fires, which kinds it carries (a new one: Needs you and Errors), whether details are hidden
+    and the last result. Enable (saves only non-secret fields), Test (`notify.test {channelId}`), Edit, Remove
     (inline confirm).
 
 ### Secrets
 
-Channel secrets (ntfy topic URL and token, Pushover keys, webhook URL and signing secret) are
+A push service's secrets (ntfy topic URL and token, Pushover keys, webhook URL and signing secret) are
 stored by the host, owner-only, and never come back: `PushChannel.saved` only lists which fields
 exist and `target` is masked. In the form they are password inputs (with a show toggle); a field
 you leave empty is omitted from the save (the host keeps the stored value, "saved" shows as the
@@ -121,7 +127,7 @@ A webhook with a signing secret sends `X-TeleFlock-Timestamp` and
 ## Demo
 
 `core/demo/notify.ts` answers `notify.*` for the demo host `forge` (in memory: policy, one ntfy
-channel, devices "This device", "Pixel 9" and the older "old-laptop"); `studio-pc` plays a host
+service, devices "This device", "Pixel 9", which alerts only for what needs the user, and the older "old-laptop"); `studio-pc` plays a host
 before 0.7.0 (`unknown_method`). The demo app answers `app.presence` with `{}`. The demo agent
 `kanban` ends its first turn presenting a board test report, and the director asks for a new
 version now and then ("Put the latest test results in a report…"): each live `present` posts a
@@ -132,10 +138,11 @@ version now and then ("Put the latest test results in a report…"): each live `
 | File | Role |
 |---|---|
 | `usePresenceReporter.ts`, `presence.ts` | presence reporting and its pure tracker |
-| `useNotifyBridge.ts` | toasts, chimes, haptics; `alert` handling |
+| `useNotifyBridge.ts` | core events into the UI: arriving, settled and opened notifications, agents that moved or left |
+| `toasts.ts` | `showNotification`: whether an arriving notification pops up here, and its toast, haptic and chime |
 | `openNotification.ts` | opening a notification (bell, Inbox, a toast's Open): the host page it names (`open:idleShells`, `open:decisions`), the presented document it names in its agent's session (`open:presented/…`, `openPresented`), else its agent; one of the host's own (no agent, such as "Closed 3 idle shells") is read then, here and on the other devices (`app.notifyRead` with `agentId: ""`: every host-level one of that host), since no session view ever reads it |
 | `presented.ts` | the document a notification names (`notificationDocument`) and reading a document's notifications once it is shown (`readPresentedNotifications`) |
-| `HostAlerts.tsx` | the "Alerts from your hosts" section |
-| `PushChannels.tsx`, `PushChannelForm.tsx` | channel list and add/edit form |
-| `alerts.ts` | labels and pure helpers (escalation delays, kinds, test toast, Auto device) |
+| `HostAlerts.tsx` | Settings → Alerts and push, on a host |
+| `PushChannels.tsx`, `PushChannelForm.tsx` | push services: the list and the add/edit form |
+| `alerts.ts` | labels and pure helpers (what waits for the user, what a phone shows, escalation delays, kinds, test toast, Auto device) |
 | `../settings/PresenceRows.tsx` | the device rows in Notifications |

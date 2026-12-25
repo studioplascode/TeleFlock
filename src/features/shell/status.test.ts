@@ -1,6 +1,6 @@
 import { describe, expect, test } from "bun:test";
 import type { ConnStatus } from "@/core/gen";
-import { connSummary, hostsHealth, isPaused, phaseLabel } from "./status";
+import { connSummary, hostsHealth, isPaused, orbPhase, phaseLabel } from "./status";
 
 describe("hostsHealth", () => {
   test("worst phase wins the orb", () => {
@@ -19,6 +19,10 @@ describe("hostsHealth", () => {
 describe("connSummary", () => {
   test("latency online, short reason on error, phase otherwise", () => {
     expect(connSummary({ phase: "online", since: 0, attempt: 0, latencyMs: 58.6 })).toBe("59 ms");
+    // Connected, but nothing comes from it: never a healthy orb with an old latency.
+    expect(connSummary({ phase: "online", since: 0, attempt: 0, latencyMs: 58.6, silentSince: 5 })).toBe("Not answering");
+    expect(orbPhase({ phase: "online", since: 0, attempt: 0, silentSince: 5 })).toBe("reconnecting");
+    expect(orbPhase({ phase: "online", since: 0, attempt: 0 })).toBe("online");
     const err: ConnStatus = { phase: "error", since: 0, attempt: 1, error: { code: "not_connected", message: "x" } } as ConnStatus;
     expect(connSummary(err)).toBe("Error · unreachable");
     expect(connSummary({ phase: "offline", since: 0, attempt: 0 })).toBe("Offline");

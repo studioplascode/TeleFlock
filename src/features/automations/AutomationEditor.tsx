@@ -3,7 +3,7 @@ import { type ReactNode, useEffect, useMemo, useRef, useState } from "react";
 import { core, toApiError, useHostState } from "@/core";
 import type { Automation, AutomationDraft, AutomationTriggerKind, AutomationWorktreeMode, AutoAnswer, ThinkingLevel } from "@/core/gen";
 import { mainSelector, thinkingChoices } from "@/features/agentRoles/mainModel";
-import { Button, Field, Input, Select, type SelectOption, Switch, Textarea, cn, toast, useIsMobile } from "@/design";
+import { Button, Field, Input, Select, type SelectOption, Switch, Textarea, cn, toast, toastWhile, useIsMobile } from "@/design";
 import { AgentRolesSection, rolesSummaryChip, useHostTakesRoles } from "@/features/agentRoles/AgentRolesSection";
 import { ModelPresetsSection } from "@/features/agentRoles/ModelPresets";
 import { launchMainText, launchOverrides } from "@/features/agentRoles/roles";
@@ -346,6 +346,16 @@ export function AutomationEditor({ hostId, automation, timezone, worktreeModes, 
     if (failed > 0) formRef.current?.querySelector(".text-error")?.scrollIntoView({ block: "center", behavior: "smooth" });
   }, [failed]);
 
+  /** Whether the dialog shows; undefined once its page was left. */
+  const shown = useRef<boolean | undefined>(open);
+  useEffect(() => {
+    shown.current = open;
+    return () => {
+      shown.current = undefined;
+    };
+  }, [open]);
+  const sent = useRef<Promise<unknown>>(Promise.resolve());
+
   const save = async () => {
     setTouched(true);
     if (!form.name.trim() || !form.cwd.trim() || (!form.prompt.trim() && !form.plan) || scheduleProblem || triggersBlocked) {
@@ -355,16 +365,26 @@ export function AutomationEditor({ hostId, automation, timezone, worktreeModes, 
     const draft = automationDraft({ ...form, thinking }, automation?.id, decides, takesRoles, modes, withTriggers);
     setSaving(true);
     try {
-      const saved = await core.host(hostId).call("automation.save", draft);
+      const asked = core.host(hostId).call("automation.save", draft);
+      sent.current = asked;
+      const saved = await asked;
       toast({ title: automation ? `Saved “${saved.name}”` : `Created “${saved.name}”`, status: "done", duration: 2500 });
       onSaved(saved);
     } catch (e) {
       const err = toApiError(e);
-      setError({ field: errorField(err.message, withTriggers), message: err.hint ? `${err.message} · ${err.hint}` : err.message });
+      const message = err.hint ? `${err.message} · ${err.hint}` : err.message;
+      setError({ field: errorField(err.message, withTriggers), message });
       setFailed((n) => n + 1);
+      if (!shown.current)
+        toast({ title: `Couldn't save “${draft.name}”`, description: message, status: "error", action: shown.current === false ? { label: "Open it again", onClick: () => onOpenChange(true) } : undefined });
     } finally {
       setSaving(false);
     }
+  };
+  /** Closing doesn't stop a save under way: a toast shows it from here on. */
+  const close = () => {
+    onOpenChange(false);
+    if (saving) void toastWhile(`Saving “${form.name.trim()}”…`, sent.current);
   };
 
   const confirmPick = (p: FolderPick | null) => {
@@ -387,8 +407,8 @@ export function AutomationEditor({ hostId, automation, timezone, worktreeModes, 
       {error && !error.field && <p className="text-xs font-semibold text-error">{error.message}</p>}
       <div className="flex w-full items-center justify-end gap-2">
         {!mobile && (
-          <Button variant="ghost" onClick={() => onOpenChange(false)}>
-            Cancel
+          <Button variant="ghost" onClick={close}>
+            {saving ? "Close" : "Cancel"}
           </Button>
         )}
         <Button variant="primary" loading={saving} onClick={() => void save()} className={mobile ? "flex-1" : undefined}>
@@ -402,7 +422,7 @@ export function AutomationEditor({ hostId, automation, timezone, worktreeModes, 
     <ResponsiveDialog
       open={open}
       // Esc / close while picking a folder goes back to the form instead of dropping it
-      onOpenChange={(o) => (!o && browsing ? setBrowsing(false) : onOpenChange(o))}
+      onOpenChange={(o) => (o ? onOpenChange(true) : browsing ? setBrowsing(false) : close())}
       title={browsing ? (repo ? "Pick a repository" : "Pick a folder") : automation ? "Edit automation" : "New automation"}
       description={
         browsing ? undefined : withTriggers ? "An omp agent this host starts by its triggers or Run now, whether or not an app is connected." : "An omp agent this host starts on a schedule, whether or not an app is connected."

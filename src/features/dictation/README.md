@@ -12,21 +12,21 @@ On-device engine:
   `AppEvent::Dictation`; `missing` when the core has none: `unsupported` from builds without the engine,
   `unknown_method` before 0.9.0; the Android app has the engine and says `supported` false with the reason where it
   can't run), the routing of `AppEvent::DictationSession` events to whoever started each session
-  (`onDictationSession`), `chosenModel`, `openDictationSettings` (a composer's **Open settings** after a no-model
-  error) and `newSessionId` (random: tabs sharing a devserver never collide).
+  (`onDictationSession`), `chosenModel` and `newSessionId` (random: tabs sharing a devserver never collide).
 - `deviceSession.ts`: `DeviceSession`, one listening session: events under the page's id, listened to before
   `dictation.start` is sent so none is lost; a stop or cancel while the start is on its way is sent once it answered.
 - `models.ts`: what Settings shows and decides: the model **On this device** picks, the one that takes over after a
   delete (as the app core decides it), download percent, the languages the chosen model can be told and what it
   hears with the current choice (`heardLanguage`, tf-dictation's `Model::language_for` in TypeScript).
 - `DictationSettings.tsx`: Settings → Dictation: what blocks the microphone when something does (`MicAccessRow`,
-  below), System / On this device, the models (size, languages, memory, speed and accuracy, Recommended, "Slow for
-  live dictation"; download with progress, cancel, resume, Retry with the error; Use; delete with a confirm that names
-  the takeover), the language, the microphone (listed when the card opens; a chosen one that isn't connected stays by
-  name), then `<RamblerRows/>`. A core without speech models gets one row that says what listens instead; one
+  below), System / On this device, the language, the microphone (listed when the page opens; a chosen one that isn't
+  connected stays by name), the models (the recommended one and those that are here or on their way, the others behind
+  "5 more"; size, languages, Recommended, "Slow for live dictation", what each is good at behind its "?"; download with
+  progress, cancel, resume, Retry with the error; Use; delete with a confirm that names the takeover), then
+  `<RamblerRows/>` and `<YourWordsRows/>`. A core without speech models gets one row that says what listens instead; one
   whose engine can't run here (`unavailable`, the Android app) says why. On a phone (`device` `phone`) the sizes
-  are on the buttons, downloads of 300 MB or more get a Wi-Fi hint (`wifiHint`, `navigator.connection`), the slow
-  Whispers wait behind "2 more for computers", and Android picks the microphone.
+  are on the buttons, downloads of 300 MB or more get a Wi-Fi hint (`wifiHint`, `navigator.connection`), and Android
+  picks the microphone.
 
 Microphone blocked (§6.16 "Microphone access"): Windows' and macOS' privacy settings and Android's permission never ask
 again once refused, and WebView2 (the Windows window's speech recognition) remembers its own Block for good.
@@ -91,7 +91,7 @@ Flock vocabulary (docs/architecture.md §6.16 "Hotwords", §3.47):
 
 Your words (docs/architecture.md §6.16 "Your words"): the person's own dictionary on this device, learned from their
 corrections of dictated text and from Rambler's replacements they sent as written, and added in Settings; every
-source and Rambler on or off.
+source and Rambler on or off. Settings sync (§6.44), where it is on, shares it with their other devices.
 - `dictionary.ts`: the list (`tf.dictation.words` v1 in localStorage, checked on every read, at most 300 entries,
   `?demo` keeps its own) of words ("Rambla → Rambler", or a word alone; `rambler` on one Rambler alone taught, until
   the person's own correction or a save by hand makes it theirs) and keeps ("draft slots dot ts" stays as said,

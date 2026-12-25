@@ -1624,6 +1624,7 @@ mod tests {
             text: "go on".into(),
             images: vec![image],
             delivery: Delivery::Auto,
+            send_id: None,
         }
     }
 

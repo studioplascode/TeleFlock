@@ -40,6 +40,7 @@ mod live_rows;
 mod mcp_failure;
 pub mod retry;
 mod spend;
+mod thinking;
 mod tools;
 mod subagents;
 mod ui;
@@ -47,11 +48,12 @@ mod user_runs;
 mod util;
 
 use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
+use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 
 use serde_json::Value;
 use tf_proto::{
-    ActiveTool, AppendField, AssistantItem, Capabilities, ChangedFile, CompactionItem, ContextUsage, CostInfo, CostSplit, FileStatus,
+    ActiveTool, AppendField, AssistantItem, Capabilities, ChangedFile, CompactionItem, CompactionRun, ContextUsage, CostInfo, CostSplit, FileStatus,
     HistoryPage, ImageRef, Liveness, Millis, ModeItem, ModelRef, NeedsYou, NoticeItem, NoticeLevel, OmpMode, PulseKind, QueueInfo,
     SessionEvent, SessionMeta, SessionSnapshot, Spender, Subagent, SubagentStatus, ThinkingItem, ThinkingLevel, TodoPhase, TpsSplit,
     TokenUsage, ToolItem, ToolStatus, TranscriptItem, UiRequest, UserItem, GoalInfo, IrcItem, Refusal,
@@ -82,6 +84,8 @@ const ENTRY_MEMORY: usize = 256;
 const IMAGE_ATTACHMENT: &str = "image-attachment";
 /// `customType` of a skill's prompt (`/skill:…`), the user's own when its `attribution` is `user`.
 const SKILL_PROMPT: &str = "skill-prompt";
+/// omp's name for the compaction that writes a handoff summary.
+const HANDOFF: &str = "handoff";
 /// A bash or eval call that changed more files than this outside the edit tools (a checkout, a
 /// worktree added or removed, a copy, a generator: omp lists every file, each with up to 64 KiB of
 /// it) shows them in one card instead of one card each ([`Replica::change_cards`]).
@@ -113,9 +117,10 @@ pub struct RowNote {
     /// The prompt arrived while the agent was producing this turn's output (user rows: a steer).
     #[serde(skip_serializing_if = "std::ops::Not::not")]
     pub steering: bool,
-    /// How long the model thought (thinking rows), measured while the block streamed.
+    /// How long the model thought (thinking rows), where omp's record of the reply can't tell
+    /// ([`thinking`]).
     #[serde(skip_serializing_if = "Option::is_none")]
-    pub thought_ms: Option<u64>,
+    pub thinking_ms: Option<u64>,
 }
 
 impl RowNote {
@@ -126,20 +131,49 @@ impl RowNote {
             self.author.clone_from(&other.author);
         }
         self.steering |= other.steering;
-        if self.thought_ms.is_none() {
-            self.thought_ms = other.thought_ms;
+        if self.thinking_ms.is_none() {
+            self.thinking_ms = other.thinking_ms;
         }
         *self != before
     }
 }
 
-/// A prompt TeleFlock queued while omp streamed ([`Replica::expect_queued`]).
+/// A prompt TeleFlock sent, waited for until its row lands: `what` that row gets, or how it queued.
 #[derive(Debug, Clone)]
-struct QueuedSent {
+struct Awaited<T> {
+    /// Its place among all the replica was told to wait for ([`Replica`]'s `told`), by which
+    /// [`Replica::take_over`] tells what came after the copy was made.
+    nth: u64,
     text: String,
+    what: T,
+}
+
+/// How a prompt TeleFlock sent while omp streamed waits ([`Replica::expect_queued`]).
+#[derive(Debug, Clone)]
+struct Queued {
     follow_up: bool,
     /// When it was sent (host epoch ms): only a user row from then on can be its echo.
     at: Millis,
+}
+
+/// Prompts waited for in each list ([`await_row`]).
+const MAX_AWAITED: usize = 32;
+
+/// Waits for the row of `text`; the oldest goes once there are too many.
+fn await_row<T>(list: &mut VecDeque<Awaited<T>>, told: &mut u64, text: &str, what: T) {
+    if list.len() >= MAX_AWAITED {
+        list.pop_front();
+    }
+    list.push_back(Awaited { nth: *told, text: text.trim().to_owned(), what });
+    *told += 1;
+}
+
+/// What is still waited for of `mine` now that `copy`, made when `told` rows had been waited for,
+/// takes over: what the copy still waits for, and what it was never told of.
+fn still_awaited<T>(mine: &mut VecDeque<Awaited<T>>, copy: &VecDeque<Awaited<T>>, told: u64) -> VecDeque<Awaited<T>> {
+    let mut mine = std::mem::take(mine);
+    mine.retain(|a| a.nth >= told || copy.iter().any(|c| c.nth == a.nth));
+    mine
 }
 
 /// Comparison key of a queued message: omp's queue chips flatten line breaks (` ↵ `) and the
@@ -229,9 +263,37 @@ impl Update {
     }
 }
 
+/// How a compaction ended, in omp's words ([`Replica::compaction_over`]).
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct CompactionEnd {
+    /// omp compacted the session.
+    pub done: bool,
+    /// Somebody cancelled it (`error` may say why).
+    pub cancelled: bool,
+    /// There was nothing to compact (`error` says why).
+    pub skipped: bool,
+    pub error: Option<String>,
+    /// What was taken out, where omp leaves no `compaction` entry to say it (a shake, a spotlight).
+    pub summary: Option<String>,
+}
+
+impl CompactionEnd {
+    fn of(ev: &Value) -> CompactionEnd {
+        let result = ev.get("result").filter(|r| r.is_object());
+        let no_entry = |r: &&Value| matches!(r.pointer("/details/method").and_then(Value::as_str), Some("shake" | "spotlight"));
+        CompactionEnd {
+            done: result.is_some(),
+            cancelled: b(ev, "aborted"),
+            skipped: b(ev, "skipped"),
+            error: non_empty(ev, "errorMessage").map(str::to_owned),
+            summary: result.filter(no_entry).and_then(|r| non_empty(r, "summary")).map(str::to_owned),
+        }
+    }
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Phase {
-    /// Turn running, no token yet.
+    /// The model sends nothing: no token of its reply yet, or none since a part of it ended.
     Waiting,
     Thinking,
     Text,
@@ -239,15 +301,11 @@ enum Phase {
     ToolArgs,
 }
 
-#[derive(Debug, Clone)]
-struct BlockState {
-    started: Millis,
-    done: bool,
-}
-
 #[derive(Debug, Clone, Default)]
 struct MsgState {
-    blocks: Vec<Option<BlockState>>,
+    parts: Vec<thinking::Part>,
+    /// Seen from its start: a part that is over at first sight ended right then.
+    whole: bool,
     done: bool,
 }
 
@@ -382,8 +440,10 @@ struct RetryStreak {
 struct LiveKey {
     streaming: bool,
     thinking: bool,
+    thinking_since: Option<Millis>,
     tool: Option<(String, String)>,
     line: Option<String>,
+    compacting: bool,
 }
 
 /// The session replica. See the module docs.
@@ -402,6 +462,10 @@ pub struct Replica {
     now: Millis,
     running: bool,
     phase: Phase,
+    request: thinking::Request,
+    /// omp compacts the session, by the events around it, and when the last one ended.
+    compaction: Option<CompactionRun>,
+    compacted_at: Option<Millis>,
     turn_output: bool,
     /// How the last assistant message ended (its `message_end`), for `Signal::TurnEnded`.
     last_ending: Ending,
@@ -425,7 +489,9 @@ pub struct Replica {
     rate: VecDeque<(Millis, u32)>,
     active_tools: Vec<(String, ActiveTool)>,
     // bookkeeping
-    seq: u64,
+    /// The last notice or retry id given out; shared with a copy made to reload
+    /// ([`Self::reload_copy`]), so the two never give out the same one.
+    seq: Arc<AtomicU64>,
     /// This replica's lifetime in notice and retry ids ([`new_epoch`]): clients keep rows across
     /// tf-hostd restarts, so a new replica of the session must never reuse an earlier one's ids.
     epoch: String,
@@ -479,11 +545,13 @@ pub struct Replica {
     changed_file_at: HashMap<String, usize>,
     /// A call settled again with other files: `meta.files` is folded anew ([`Self::refresh_meta`]).
     changed_files_stale: bool,
-    /// Prompts we sent, awaiting their echo: (trimmed text, author device).
-    expected_authors: VecDeque<(String, String)>,
+    /// Prompts we sent, awaiting their echo: the author device.
+    expected_authors: VecDeque<Awaited<String>>,
     /// Prompts TeleFlock sent while omp was streaming, listed in `meta.queue` until their
     /// user row lands (or omp goes idle with nothing queued: aborted, dequeued, dropped).
-    queued_sent: VecDeque<QueuedSent>,
+    queued_sent: VecDeque<Awaited<Queued>>,
+    /// How many rows the replica was told to wait for so far ([`Awaited`]'s `nth`).
+    told: u64,
     /// What was noted of rows live that the session file does not keep (row id → note), kept
     /// across snapshot reloads and handed back by tf-hostd after a restart.
     notes: HashMap<String, RowNote>,
@@ -493,8 +561,8 @@ pub struct Replica {
     /// Full-resolution originals of user rows' images (row id → one slot per image): TUI pastes'
     /// source files and copies tf-hostd kept. Kept across snapshot reloads.
     originals: HashMap<String, Vec<Option<String>>>,
-    /// Prompts with images we sent, awaiting their echo: (trimmed text, kept originals).
-    expected_originals: VecDeque<(String, Vec<KeptOriginal>)>,
+    /// Prompts with images we sent, awaiting their echo: the kept originals.
+    expected_originals: VecDeque<Awaited<Vec<KeptOriginal>>>,
     /// State read from the main session journal (entries collab does not mirror).
     journal: Journal,
     /// Each subagent's completion estimate (omp `completionPercent`) as last seen, with the host time
@@ -534,6 +602,9 @@ impl Replica {
             now: 0,
             running: false,
             phase: Phase::Waiting,
+            request: thinking::Request::Answered,
+            compaction: None,
+            compacted_at: None,
             turn_output: false,
             last_ending: Ending::default(),
             last_failed: None,
@@ -548,7 +619,7 @@ impl Replica {
             status_line: None,
             rate: VecDeque::new(),
             active_tools: Vec::new(),
-            seq: 0,
+            seq: Arc::default(),
             epoch: new_epoch(),
             retry: None,
             retry_wait: None,
@@ -576,6 +647,7 @@ impl Replica {
             changed_files_stale: false,
             expected_authors: VecDeque::new(),
             queued_sent: VecDeque::new(),
+            told: 0,
             notes: HashMap::new(),
             live_rows: Vec::new(),
             originals: HashMap::new(),
@@ -598,10 +670,7 @@ impl Replica {
     /// prompts that went through herdr/the bridge) to `author`, the sending device. All
     /// devices share TeleFlock's single guest, so omp's `details.from` can't tell them apart.
     pub fn expect_prompt(&mut self, text: &str, author: &str) {
-        if self.expected_authors.len() >= 32 {
-            self.expected_authors.pop_front();
-        }
-        self.expected_authors.push_back((text.trim().to_owned(), author.to_owned()));
+        await_row(&mut self.expected_authors, &mut self.told, text, author.to_owned());
     }
 
     /// Links the next echo of `text` to the originals tf-hostd kept of its images (one per image,
@@ -610,10 +679,7 @@ impl Replica {
         if originals.is_empty() {
             return;
         }
-        if self.expected_originals.len() >= 32 {
-            self.expected_originals.pop_front();
-        }
-        self.expected_originals.push_back((text.trim().to_owned(), originals));
+        await_row(&mut self.expected_originals, &mut self.told, text, originals);
     }
 
     /// Restores originals linked earlier (persisted from [`Signal::OriginalsKept`]).
@@ -716,14 +782,10 @@ impl Replica {
     /// Lists `text` in `meta.queue` (as a steer, or a follow-up) until its user row lands. Ignored
     /// while omp is idle (the prompt starts a turn instead of queuing). Returns whether meta changed.
     pub fn expect_queued(&mut self, text: &str, follow_up: bool, now: Millis) -> bool {
-        let text = text.trim();
-        if text.is_empty() || self.ended || !(self.running || self.state.is_streaming) {
+        if text.trim().is_empty() || self.ended || !(self.running || self.state.is_streaming) {
             return false;
         }
-        if self.queued_sent.len() >= 32 {
-            self.queued_sent.pop_front();
-        }
-        self.queued_sent.push_back(QueuedSent { text: text.to_owned(), follow_up, at: now });
+        await_row(&mut self.queued_sent, &mut self.told, text, Queued { follow_up, at: now });
         self.refresh_meta();
         true
     }
@@ -869,6 +931,17 @@ impl Replica {
     /// continue, an abort and a new run.
     pub fn retry_wait(&self, now: Millis) -> Option<&tf_proto::RetryWait> {
         self.retry_wait.as_ref().filter(|w| retry::current(w, now))
+    }
+
+    /// omp compacts the session right now, by the events it sends around it. Bridges before 2.12.0
+    /// relay none of a compaction somebody asked for.
+    pub fn compaction(&self) -> Option<&CompactionRun> {
+        self.compaction.as_ref().filter(|_| !self.ended)
+    }
+
+    /// The turn's request went out and nothing of the reply arrived.
+    pub fn awaiting_reply(&self) -> bool {
+        self.running && matches!(self.request, thinking::Request::Sent(_))
     }
 
     /// omp's error text when the last run ended in a failure, until a new run starts. omp's
@@ -1024,13 +1097,14 @@ impl Replica {
     }
 
     pub fn liveness(&self, now: Millis) -> Liveness {
-        let k = self.live_key();
+        let k = self.live_key(now);
         let split = self.tps_split(now);
         let total = split.main + split.subagents + split.advisor;
         Liveness {
             last_event_at: self.last_event_at,
             streaming: k.streaming,
             thinking: k.thinking,
+            thinking_since: k.thinking_since,
             tool: self.active_tools.last().map(|(_, t)| t.clone()),
             tps: (total > 0.0).then_some(total),
             tps_split: (total > 0.0).then_some(split),
@@ -1078,26 +1152,32 @@ impl Replica {
         split
     }
 
-    fn live_key(&self) -> LiveKey {
+    fn live_key(&self, now: Millis) -> LiveKey {
         let tool = self.active_tools.last().map(|(_, t)| (t.name.clone(), t.label.clone()));
         let running = self.running;
+        let phase = if self.request.is_quiet(now) { Phase::Waiting } else { self.phase };
         let line = if let Some((_, label)) = &tool {
             Some(label.clone())
         } else if running {
-            self.status_line.clone().or_else(|| match self.phase {
+            self.status_line.clone().or_else(|| match phase {
                 Phase::Text => self.last_line.clone(),
                 Phase::Thinking => Some("Thinking…".into()),
                 Phase::ToolArgs => self.last_line.clone().or_else(|| Some("Preparing tool call…".into())),
-                Phase::Waiting => Some("Working…".into()),
+                Phase::Waiting => self.last_line.clone().or_else(|| Some("Working…".into())),
             })
         } else {
             self.last_line.clone()
         };
+        // omp waiting to send a request again, or compacting, is not the model thinking.
+        let model = running && tool.is_none() && self.retry_wait.is_none() && self.compaction.as_ref().is_none_or(|c| c.background);
+        let thinking = model && matches!(phase, Phase::Thinking | Phase::Waiting);
         LiveKey {
-            streaming: running && self.phase == Phase::Text && tool.is_none(),
-            thinking: running && tool.is_none() && matches!(self.phase, Phase::Thinking | Phase::Waiting),
+            streaming: running && phase == Phase::Text && tool.is_none(),
+            thinking,
+            thinking_since: self.request.since().filter(|_| thinking),
             tool,
             line,
+            compacting: self.compaction.is_some(),
         }
     }
 
@@ -1106,7 +1186,7 @@ impl Replica {
     /// Apply one guest event at time `now` (epoch ms).
     pub fn apply(&mut self, ev: &GuestEvent, now: Millis) -> Update {
         let mut out = Update::default();
-        let live_before = self.live_key();
+        let live_before = self.live_key(now);
         let meta_before = self.meta.clone();
         let ui_before = self.ui.current().map(|r| r.id.clone());
         self.now = now;
@@ -1145,7 +1225,17 @@ impl Replica {
             }
         }
         out.replies.extend(self.ui.take_replies());
-        out.liveness_changed = self.live_key() != live_before;
+        out.liveness_changed = self.live_key(now) != live_before;
+        out
+    }
+
+    /// The compaction somebody asked for is over: what [`Self::apply`] hears from omp's
+    /// `manual_compaction_end`, which bridges before 2.12.0 don't relay (tf-hostd has it from the
+    /// answer of the bridge it asked).
+    pub fn compaction_over(&mut self, end: &CompactionEnd, now: Millis) -> Update {
+        let mut out = Update { liveness_changed: true, ..Update::default() };
+        self.now = now;
+        self.compaction_end(end, false, &mut out);
         out
     }
 
@@ -1159,6 +1249,109 @@ impl Replica {
         self.ui.clear();
         out.events.push(SessionEvent::Ended { reason: reason.clone() });
         out.signals.push(Signal::Ended { reason });
+    }
+
+    /// This replica without its rows, to apply the session's next snapshot to (and a re-read of its
+    /// journal before it) while this one stays as it is: a large session takes seconds to load, which
+    /// no lock on this one should last. [`Self::take_over`] then puts the copy in its place.
+    pub fn reload_copy(&self) -> Replica {
+        Replica {
+            agent_id: self.agent_id.clone(),
+            header: self.header.clone(),
+            state: self.state.clone(),
+            meta: self.meta.clone(),
+            running: self.running,
+            seq: self.seq.clone(),
+            epoch: self.epoch.clone(),
+            main_spend: self.main_spend,
+            main_models: self.main_models.clone(),
+            task_spend: self.task_spend,
+            task_models: self.task_models.clone(),
+            artifacts: self.artifacts.clone(),
+            playback: self.playback.clone(),
+            subs: self.subs.clone(),
+            expected_authors: self.expected_authors.clone(),
+            queued_sent: self.queued_sent.clone(),
+            told: self.told,
+            notes: self.notes.clone(),
+            live_rows: self.live_rows.clone(),
+            originals: self.originals.clone(),
+            expected_originals: self.expected_originals.clone(),
+            compaction: self.compaction.clone(),
+            journal: self.journal.clone(),
+            completion: self.completion.clone(),
+            scripts: self.scripts.clone(),
+            script_order: self.script_order.clone(),
+            ..Replica::new("")
+        }
+    }
+
+    /// Puts `copy` ([`Self::reload_copy`]) in this replica's place once the session's snapshot, one
+    /// omp took before the copy was made, was applied to it, which gave `out`: as if that snapshot
+    /// had been applied to this replica now. What a snapshot keeps of the replica it is applied to
+    /// ([`Self::load_snapshot`]) goes along as it is here by now: the prompts it was told of
+    /// meanwhile, what it saw live that no snapshot has, what tf-hostd read for it. Where that
+    /// changes what `out` says, `out` ends with how it is. Returns what this replica was: freeing the
+    /// rows of a large session takes a while too.
+    pub fn take_over(&mut self, mut copy: Replica, out: &mut Update) -> Replica {
+        let same_session = matches!((&self.header, &copy.header), (Some(a), Some(b)) if a.id == b.id);
+        let told = std::mem::replace(&mut copy.told, self.told);
+        copy.expected_authors = still_awaited(&mut self.expected_authors, &copy.expected_authors, told);
+        copy.expected_originals = still_awaited(&mut self.expected_originals, &copy.expected_originals, told);
+        copy.ui.carry_on(&mut self.ui);
+        // The rows the copy built without what came meanwhile are not what `out` says of them.
+        let mut rows = false;
+        for (id, note) in std::mem::take(&mut self.notes) {
+            if copy.notes.get(&id) != Some(&note) {
+                rows |= copy.items.get_mut(&id).is_some_and(|item| annotate(item, &note));
+                copy.notes.entry(id).or_default().merge(&note);
+            }
+        }
+        for (id, slots) in std::mem::take(&mut self.originals) {
+            if !copy.originals.contains_key(&id) {
+                if let Some(TranscriptItem::User(u)) = copy.items.get_mut(&id) {
+                    rows |= apply_originals(&mut u.images, &slots);
+                }
+                copy.originals.insert(id, slots);
+            }
+        }
+        if same_session || self.header.is_none() {
+            copy.artifacts = self.artifacts.take();
+            copy.playback = std::mem::take(&mut self.playback);
+            // The live rows as they came: this replica's, then those of the snapshot's own frames.
+            let ids = |rows: &[LiveRow]| rows.iter().map(|r| r.item.id().to_owned()).collect::<HashSet<String>>();
+            let (mine, loaded) = (ids(&self.live_rows), ids(&copy.live_rows));
+            let new: Vec<LiveRow> = self.live_rows.iter().filter(|r| !loaded.contains(r.item.id())).cloned().collect();
+            live_rows::restore(&mut copy.order, &mut copy.items, &new, &copy.journal.left.rows);
+            rows |= !new.is_empty();
+            let own = std::mem::replace(&mut copy.live_rows, std::mem::take(&mut self.live_rows));
+            copy.live_rows.extend(own.into_iter().filter(|r| !mine.contains(r.item.id())));
+            let over = copy.live_rows.len().saturating_sub(MAX_LIVE_ROWS);
+            copy.live_rows.drain(..over);
+            let scripts: Vec<_> = std::mem::take(&mut self.script_order)
+                .into_iter()
+                .filter(|call| !copy.scripts.contains_key(call))
+                .filter_map(|call| self.scripts.remove(&call).map(|script| (call, script)))
+                .collect();
+            rows |= !copy.keep_scripts(scripts).events.is_empty();
+        }
+        if same_session {
+            copy.queued_sent = still_awaited(&mut self.queued_sent, &copy.queued_sent, told);
+            for (id, seen) in std::mem::take(&mut self.completion) {
+                let kept = copy.completion.entry(id).or_insert(seen);
+                if kept.0 == seen.0 {
+                    *kept = seen;
+                }
+            }
+        }
+        let before = copy.meta.clone();
+        copy.refresh_meta();
+        if rows {
+            out.events.push(SessionEvent::Reset { snapshot: copy.snapshot(RESET_LIMIT) });
+        } else if copy.meta != before {
+            out.events.push(SessionEvent::Meta { meta: copy.meta.clone() });
+        }
+        std::mem::replace(self, copy)
     }
 
     fn load_snapshot(&mut self, snap: &Snapshot, out: &mut Update) {
@@ -1177,6 +1370,7 @@ impl Replica {
         let artifacts = if keep_artifacts { self.artifacts.take() } else { None };
         let playback = if keep_artifacts { std::mem::take(&mut self.playback) } else { Vec::new() };
         let queued_sent = if same_session { std::mem::take(&mut self.queued_sent) } else { VecDeque::new() };
+        let compaction = self.compaction.take().filter(|_| same_session && snap.welcome.state.is_compacting == Some(true));
         // Subagent ids are the session's own: when their estimates changed goes with it.
         let completion = if same_session { std::mem::take(&mut self.completion) } else { HashMap::new() };
         let (scripts, script_order) = if keep_artifacts { (std::mem::take(&mut self.scripts), std::mem::take(&mut self.script_order)) } else { Default::default() };
@@ -1185,15 +1379,17 @@ impl Replica {
         let live_rows = if keep_artifacts { std::mem::take(&mut self.live_rows) } else { Vec::new() };
         // Notice and retry ids (`n<epoch>.<seq>`, `r<epoch>.<seq>`) never repeat with other content
         // after a reload.
-        let (seq, epoch) = (self.seq, std::mem::take(&mut self.epoch));
+        let (seq, epoch, told) = (std::mem::take(&mut self.seq), std::mem::take(&mut self.epoch), self.told);
         *self = Replica::new(agent_id);
         self.seq = seq;
         self.epoch = epoch;
+        self.told = told;
         self.notes = notes;
         self.expected_authors = expected;
         self.originals = originals;
         self.expected_originals = expected_originals;
         self.queued_sent = queued_sent;
+        self.compaction = compaction;
         self.live_rows = live_rows;
         self.journal = journal;
         self.artifacts = artifacts;
@@ -1232,8 +1428,10 @@ impl Replica {
             self.meta.todos = todos;
         }
         self.running = self.state.is_streaming;
+        self.compacting_by_state();
         if self.running {
             self.phase = Phase::Waiting;
+            self.request = thinking::Request::Sent(None);
             // A turn in progress (joined mid-turn, a resync, tf-hostd restarted): from here on it
             // is this replica's turn, and its end counts like any other (`TurnEnded`).
             self.turn_started_at = Some(self.now);
@@ -1260,9 +1458,11 @@ impl Replica {
                 if state.is_streaming && !self.running && quiet {
                     self.running = true;
                     self.phase = Phase::Waiting;
+                    self.request = thinking::Request::Sent(None);
                     self.turn_started_at.get_or_insert(self.now);
                 }
                 self.state = state.clone();
+                self.compacting_by_state();
             }
             HostFrame::Agents { agents } => {
                 let ids: HashSet<&str> = agents.iter().map(|a| a.id.as_str()).collect();
@@ -1320,6 +1520,7 @@ impl Replica {
                 }
                 self.running = true;
                 self.phase = Phase::Waiting;
+                self.request = thinking::Request::Sent(Some(self.now));
                 self.status_line = None;
                 out.pulse(PulseKind::Event, 1);
             }
@@ -1327,8 +1528,11 @@ impl Replica {
                 self.finish_turn(out);
                 out.pulse(PulseKind::Event, 1);
             }
+            // One round of the turn: a request to the model, then the tools its reply calls.
             "turn_start" => {
                 self.turn_output = false;
+                self.phase = Phase::Waiting;
+                self.request = thinking::Request::Sent(Some(self.now));
                 out.pulse(PulseKind::Event, 1);
             }
             "turn_end" => out.pulse(PulseKind::Event, 1),
@@ -1338,16 +1542,31 @@ impl Replica {
                 let fin = ty == "message_end";
                 match s(msg, "role") {
                     Some("assistant") => {
+                        // The part a `thinking_end`, `text_end` or `toolcall_end` closed.
+                        let mut closed = None;
                         if let Some(ame) = ev.get("assistantMessageEvent") {
-                            self.phase = match s(ame, "type").unwrap_or("") {
+                            let kind = s(ame, "type").unwrap_or("");
+                            // omp cut off a reply that went in circles and asked again: another one
+                            // comes in its place.
+                            if kind == "start" {
+                                let t = self.msg_ts(msg);
+                                self.msgs.entry(t).or_default().parts.clear();
+                            }
+                            self.phase = match kind {
                                 t if t.starts_with("thinking") => Phase::Thinking,
                                 t if t.starts_with("toolcall") => Phase::ToolArgs,
                                 t if t.starts_with("text") => Phase::Text,
                                 _ => self.phase,
                             };
+                            closed = u(ame, "contentIndex").filter(|_| kind.ends_with("_end")).map(|i| i as usize);
                         }
-                        self.assistant(msg, fin, out);
+                        if ty == "message_start" {
+                            let t = self.msg_ts(msg);
+                            self.msgs.entry(t).or_default().whole = true;
+                        }
+                        self.assistant(msg, fin, closed, out);
                         if fin {
+                            self.request = thinking::Request::Answered;
                             self.last_ending = Ending::of(msg);
                         }
                     }
@@ -1404,16 +1623,18 @@ impl Replica {
                     self.notice_row(level, text, source, non_empty(ev, "key"), out);
                 }
             }
-            "auto_compaction_start" => {
-                self.status_line = Some("Compacting context…".into());
+            "auto_compaction_start" | "manual_compaction_start" => {
+                let auto = ty == "auto_compaction_start";
+                let mode = non_empty(ev, if auto { "action" } else { "mode" }).map(str::to_owned);
+                // A handoff somebody asked for works beside the turns; omp's own upkeep never does.
+                let background = !auto && mode.as_deref() == Some(HANDOFF);
+                if !background {
+                    self.status_line = Some("Compacting context…".into());
+                }
+                self.compaction = Some(CompactionRun { since: self.now, mode, auto, background, cancel: false });
                 out.pulse(PulseKind::Event, 1);
             }
-            "auto_compaction_end" => {
-                self.status_line = None;
-                if let Some(err) = non_empty(ev, "errorMessage") {
-                    self.notice(NoticeLevel::Error, format!("Compaction failed: {err}"), Some("compaction".into()), out);
-                }
-            }
+            "auto_compaction_end" | "manual_compaction_end" => self.compaction_end(&CompactionEnd::of(ev), ty == "auto_compaction_end", out),
             "auto_retry_start" => self.retry_start(ev, out),
             "auto_retry_end" => self.retry_end(ev, out),
             "thinking_level_changed" => {
@@ -1423,6 +1644,51 @@ impl Replica {
                 }
             }
             _ => out.pulse(PulseKind::Event, 1),
+        }
+    }
+
+    /// omp's compaction is over. One that went well shows as the entry it leaves; how any other
+    /// ended goes into the transcript, in omp's words.
+    fn compaction_end(&mut self, end: &CompactionEnd, auto: bool, out: &mut Update) {
+        let run = self.compaction.take();
+        self.compacted_at = Some(self.now);
+        if run.as_ref().is_none_or(|r| !r.background) {
+            self.status_line = None;
+            // The request it held up goes out now.
+            if let thinking::Request::Sent(_) = self.request {
+                self.request = thinking::Request::Sent(Some(self.now));
+            }
+        }
+        let what = if run.and_then(|r| r.mode).as_deref() == Some(HANDOFF) { "Handoff" } else { "Compaction" };
+        let error = end.error.as_deref();
+        let (level, text) = if end.cancelled {
+            let why = error.filter(|e| !e.starts_with("Compaction cancelled"));
+            (NoticeLevel::Info, why.map_or(format!("{what} cancelled"), |why| format!("{what} cancelled: {why}")))
+        } else if let Some(err) = error {
+            match end {
+                // Whoever asked for it was told.
+                _ if end.skipped && !auto => return,
+                // Not the end of it: omp goes on, or it is done and says what is wrong still.
+                _ if end.skipped || end.done || err.contains("trying the next preferred") => (NoticeLevel::Warn, err.to_owned()),
+                _ => (NoticeLevel::Error, format!("{what} failed: {err}")),
+            }
+        } else if let Some(summary) = &end.summary {
+            (NoticeLevel::Info, summary.clone())
+        } else {
+            return;
+        };
+        self.notice(level, text, Some("compaction".into()), out);
+    }
+
+    /// omp's collab `state` says whether it compacts (omp ≥ 19.7), for a guest that joined
+    /// meanwhile or missed the end. A `state` can trail the end by a moment.
+    fn compacting_by_state(&mut self) {
+        match (self.state.is_compacting, &self.compaction) {
+            (Some(true), None) if self.compacted_at.is_none_or(|t| self.now - t > 2_000) => {
+                self.compaction = Some(CompactionRun { since: self.now, mode: None, auto: true, background: false, cancel: false });
+            }
+            (Some(false), Some(run)) if !run.background => self.compaction = None,
+            _ => {}
         }
     }
 
@@ -1481,6 +1747,7 @@ impl Replica {
         // ahead of the live frames, so the next run's prompt can land between its `agent_start`
         // and `turn_start`: this run's output must not make that prompt a steer.
         self.turn_output = false;
+        self.request = thinking::Request::Answered;
         self.status_line = None;
         self.tail_error = ending.error.clone().filter(|_| !aborted);
         if aborted {
@@ -1521,10 +1788,7 @@ impl Replica {
         self.turn_failure = None;
         let streak = match &self.retry {
             Some(r) if attempt > 1 => r.clone(),
-            _ => {
-                self.seq += 1;
-                RetryStreak { id: format!("r{}.{}", self.epoch, self.seq), at: self.now }
-            }
+            _ => RetryStreak { id: format!("r{}.{}", self.epoch, self.next_seq()), at: self.now },
         };
         let text = format!("Retrying ({attempt}/{max}) in {delay:.1}s: {}", clip(&error, 160));
         self.status_line = Some(format!("Retrying ({attempt}/{max})…"));
@@ -1573,10 +1837,7 @@ impl Replica {
                 }
                 id
             }
-            None => {
-                self.seq += 1;
-                format!("n{}.{}", self.epoch, self.seq)
-            }
+            None => format!("n{}.{}", self.epoch, self.next_seq()),
         };
         let text = failure::cap(&text, failure::ERROR_CAP);
         out.signals.push(Signal::Notice { level, text: text.clone() });
@@ -1588,20 +1849,23 @@ impl Replica {
         }
     }
 
+    fn next_seq(&self) -> u64 {
+        self.seq.fetch_add(1, Ordering::Relaxed) + 1
+    }
+
     // ── messages ───────────────────────────────────────────────────────
 
     fn msg_ts(&mut self, msg: &Value) -> Millis {
         ts(msg).unwrap_or(self.now)
     }
 
-    /// Diff an assistant message (any of start/update/end/entry) into rows.
-    fn assistant(&mut self, msg: &Value, fin: bool, out: &mut Update) {
+    /// Diff an assistant message (any of start/update/end/entry) into rows. `closed`: the part that
+    /// just ended, though none followed it.
+    fn assistant(&mut self, msg: &Value, fin: bool, closed: Option<usize>, out: &mut Update) {
         let t = self.msg_ts(msg);
         let content = arr(msg, "content");
         let mut state = self.msgs.remove(&t).unwrap_or_default();
-        if state.blocks.len() < content.len() {
-            state.blocks.resize(content.len(), None);
-        }
+        state.parts.resize(content.len(), thinking::Part::default());
         let model = s(msg, "model").map(str::to_owned);
         if let Some(key) = ModelKey::of_call(msg) {
             self.main_model = Some(key);
@@ -1615,6 +1879,14 @@ impl Replica {
         let last_live = content.len().saturating_sub(1);
         for (i, blk) in content.iter().enumerate() {
             let kind = s(blk, "type").unwrap_or("");
+            let part = &mut state.parts[i];
+            let newly_done = !part.done && (fin || i < last_live || closed == Some(i));
+            if newly_done && (part.seen || state.whole) {
+                part.ended = Some(self.now);
+            }
+            part.seen = true;
+            part.done |= newly_done;
+            let streaming = !part.done;
             match kind {
                 "text" | "thinking" | "redactedThinking" => {
                     let id = format!("a{t}.{i}");
@@ -1623,12 +1895,6 @@ impl Replica {
                         "thinking" => s(blk, "thinking").unwrap_or(""),
                         _ => "",
                     };
-                    let bs = state.blocks[i].get_or_insert_with(|| BlockState { started: self.now, done: false });
-                    let started = bs.started;
-                    let block_done = fin || i < last_live;
-                    let newly_done = block_done && !bs.done;
-                    bs.done = block_done;
-                    let streaming = !block_done;
                     // Providers open empty text blocks; a row appears with the first character
                     // that shows.
                     if kind == "text" && text.trim().is_empty() && !self.items.contains_key(&id) {
@@ -1655,19 +1921,23 @@ impl Replica {
                             refusal: if ends { ending.refusal.clone() } else { None },
                         })
                     } else {
-                        // Seen streaming before it finished: how long the model thought. Only the
-                        // live stream shows that, so it is noted for rows rebuilt from the file.
-                        if newly_done && self.emit && self.now > started {
-                            self.note(&id, RowNote { thought_ms: Some((self.now - started) as u64), ..RowNote::default() }, out);
+                        if newly_done || fin {
+                            let noted = self.notes.get(&id).and_then(|n| n.thinking_ms);
+                            let (thought, note) = thinking::thought(msg, t, &state.parts, i, noted, fin);
+                            state.parts[i].thought = thought;
+                            if note && self.emit {
+                                self.note(&id, RowNote { thinking_ms: thought, ..RowNote::default() }, out);
+                            }
                         }
                         TranscriptItem::Thinking(ThinkingItem {
                             id: id.clone(),
                             at: t,
                             text: text.to_owned(),
                             streaming,
-                            duration_ms: self.notes.get(&id).and_then(|n| n.thought_ms),
+                            duration_ms: state.parts[i].thought,
+                            since: if streaming { thinking::began(msg, t, &state.parts, i) } else { None },
                             redacted: kind == "redactedThinking"
-                                || (text.is_empty() && blk.get("thinkingSignature").is_some() && block_done),
+                                || (text.is_empty() && blk.get("thinkingSignature").is_some() && !streaming),
                         })
                     };
                     self.stream_text(item, newly_done, out);
@@ -1677,15 +1947,16 @@ impl Replica {
                     if call_id.is_empty() {
                         continue;
                     }
-                    state.blocks[i].get_or_insert_with(|| BlockState { started: self.now, done: false });
                     self.turn_output = true;
-                    self.tool_call_block(&call_id, blk, t, completed_at, fin || i < last_live, out);
+                    self.tool_call_block(&call_id, blk, t, completed_at, !streaming, out);
                 }
                 _ => {}
             }
         }
         if fin {
             self.message_ended(t, ending, last_text, model, usage, out);
+        } else {
+            self.request = thinking::Request::reply(msg, t, &state.parts);
         }
         state.done = fin;
         self.msgs.insert(t, state);
@@ -1839,8 +2110,8 @@ impl Replica {
         if !synthetic {
             if let Some(a) = self.notes.get(&id).and_then(|n| n.author.clone()) {
                 author = Some(a);
-            } else if let Some(i) = self.expected_authors.iter().position(|(t, _)| t == text.trim()) {
-                let (_, a) = self.expected_authors.remove(i).expect("position is in range");
+            } else if let Some(i) = self.expected_authors.iter().position(|e| e.text == text.trim()) {
+                let a = self.expected_authors.remove(i).expect("position is in range").what;
                 self.note(&id, RowNote { author: Some(a.clone()), ..RowNote::default() }, out);
                 author = Some(a);
             }
@@ -1848,7 +2119,7 @@ impl Replica {
         if is_new && !synthetic && !self.queued_sent.is_empty() {
             // A snapshot replays old rows too: only one at or after the send can be the echo.
             let key = queue_key(&text);
-            if let Some(i) = self.queued_sent.iter().position(|q| t + 5_000 >= q.at && queue_key(&q.text) == key) {
+            if let Some(i) = self.queued_sent.iter().position(|q| t + 5_000 >= q.what.at && queue_key(&q.text) == key) {
                 self.queued_sent.remove(i);
             }
         }
@@ -1872,8 +2143,8 @@ impl Replica {
 
     /// The echo of a prompt whose originals tf-hostd kept: link those its images don't already show.
     fn link_kept_originals(&mut self, id: &str, text: &str, images: &[ImageRef], out: &mut Update) {
-        let Some(i) = self.expected_originals.iter().position(|(t, kept)| t == text && kept.len() == images.len()) else { return };
-        let (_, kept) = self.expected_originals.remove(i).expect("position is in range");
+        let Some(i) = self.expected_originals.iter().position(|e| e.text == text && e.what.len() == images.len()) else { return };
+        let kept = self.expected_originals.remove(i).expect("position is in range").what;
         let slots: Vec<Option<String>> =
             images.iter().zip(kept).map(|(img, k)| (shown_sha256(img).as_deref() != Some(k.sha256.as_str())).then_some(k.path)).collect();
         if slots.iter().any(Option::is_some) {
@@ -2535,13 +2806,11 @@ impl Replica {
                 let Some(msg) = entry.get("message") else { return };
                 match s(msg, "role") {
                     Some("assistant") => {
-                        if self.emit {
-                            // Live: the row already streamed; reconcile only.
-                            self.assistant(msg, true, out);
-                        } else {
+                        if !self.emit {
                             self.now = ts(msg).unwrap_or(at);
-                            self.assistant(msg, true, out);
                         }
+                        // Live, the row already streamed: this only reconciles it.
+                        self.assistant(msg, true, None, out);
                         self.count_cost(&entry_id, msg);
                         let calls: Vec<String> =
                             arr(msg, "content").iter().filter(|b| s(b, "type") == Some("toolCall")).filter_map(|b| s(b, "id")).filter(|c| !c.is_empty()).map(str::to_owned).collect();
@@ -2917,7 +3186,7 @@ impl Replica {
         if self.ended || (!self.running && !st.is_streaming && st.queued_message_count == 0) {
             self.queued_sent.clear();
         }
-        let listed = |follow_up: bool| self.queued_sent.iter().filter(|q| q.follow_up == follow_up).map(|q| q.text.clone()).collect();
+        let listed = |follow_up: bool| self.queued_sent.iter().filter(|q| q.what.follow_up == follow_up).map(|q| q.text.clone()).collect();
         m.queue = QueueInfo { steering: listed(false), follow_up: listed(true), after_reload: None };
     }
 
@@ -2981,6 +3250,25 @@ fn change_view(tool: &str, args: &Value, change: &Value) -> Option<tf_proto::Too
     view
 }
 
+/// Puts what `note` says of its row on it, as building the row with the note does. Returns whether
+/// anything changed.
+fn annotate(item: &mut TranscriptItem, note: &RowNote) -> bool {
+    match item {
+        TranscriptItem::Thinking(t) if note.thinking_ms.is_some() && t.duration_ms != note.thinking_ms => {
+            t.duration_ms = note.thinking_ms;
+            true
+        }
+        TranscriptItem::User(u) => {
+            let author = note.author.as_ref().filter(|a| !u.synthetic && u.author.as_ref() != Some(a)).cloned();
+            let changed = author.is_some() || (note.steering && !u.steering);
+            u.author = author.or(u.author.take());
+            u.steering |= note.steering;
+            changed
+        }
+        _ => false,
+    }
+}
+
 /// Images collab cut (no payload, url or blob left) take the journal's copy of the same row
 /// (keeping their `original`). Returns whether anything changed.
 fn fill_cut_images(images: &mut [ImageRef], full: &[ImageRef]) -> bool {
@@ -3042,7 +3330,7 @@ fn tool_args(raw: &Value) -> Value {
 fn finalize(item: &mut TranscriptItem) {
     match item {
         TranscriptItem::Assistant(a) => a.streaming = false,
-        TranscriptItem::Thinking(t) => t.streaming = false,
+        TranscriptItem::Thinking(t) => (t.streaming, t.since) = (false, None),
         _ => {}
     }
 }
@@ -3305,6 +3593,12 @@ mod turn_errors;
 
 #[cfg(test)]
 mod retry_state;
+
+#[cfg(test)]
+mod thinking_time;
+
+#[cfg(test)]
+mod compaction_state;
 
 #[cfg(test)]
 mod last_sent_tests {

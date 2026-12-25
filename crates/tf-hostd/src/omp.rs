@@ -23,7 +23,7 @@ use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, RwLock, Weak};
 use std::time::Duration;
 
-use tokio::sync::{broadcast, Notify};
+use tokio::sync::{broadcast, watch, Notify};
 // Every timer here runs on tokio's clock, so tests can pause it (bridge return, join grace).
 use tokio::time::Instant;
 use tokio_util::sync::CancellationToken;
@@ -44,6 +44,7 @@ use tf_proto::{ApiError, Millis};
 
 use crate::bridge::{BridgeCaps, BridgeHandle};
 use crate::clients::ClientHandle;
+use crate::sends::Unsent;
 use crate::sync::{Fanout, Tree};
 use crate::state::persist::Persist;
 use crate::util::{local_day, now_ms};
@@ -125,6 +126,10 @@ pub struct OmpView {
     pub first_prompt: Option<String>,
     /// The replica is inside a turn (`agent_start` … `agent_end`).
     pub turn_active: bool,
+    /// Nothing of the reply the model works on arrived so far (`Replica::awaiting_reply`).
+    pub awaiting_reply: bool,
+    /// omp compacts the session by its own events (`Replica::compaction`).
+    pub compaction: Option<tf_proto::CompactionRun>,
     /// When the newest conversation row started (`Replica::last_turn_row_at`): idle recaps older
     /// than this are out of date.
     pub last_turn_row_at: Option<Millis>,
@@ -203,15 +208,13 @@ pub(crate) struct SessionState {
     notes_loaded: bool,
     pending: Vec<SessionEvent>,
     last_flush: Instant,
-    /// When the armed flush timer fires (one at a time, see [`arm_flush`]).
+    /// When the armed flush timer fires (one at a time, see [`schedule_flush`]).
     flush_at: Option<Instant>,
-    /// Clients subscribed to the session (`session.open`), and what each was sent.
-    fanout: Fanout,
     last_cost: Option<CostInfo>,
     first_prompt: Option<String>,
     overlay: MetaOverlay,
     /// The session tree from the bridge (`getTree`), refreshed when the omp leaf moves.
-    tree: Option<TreeInfo>,
+    tree: Option<Arc<TreeInfo>>,
     /// Raw omp leaf id the cached (or in-flight) session tree was fetched for.
     tree_for: Option<TreeKey>,
     /// Bumped whenever `tree` changes; `tree_sent` is the value the last `meta` or reset carried.
@@ -224,6 +227,27 @@ pub(crate) struct SessionState {
     /// When TeleFlock last sent the session a message: its row is at least this new once it lands
     /// ([`SENT_LANDS`]). `None` again once that message was taken back.
     pub(crate) sent_at: Option<Millis>,
+}
+
+/// What a session's subscribers are due ([`SessionState::take_due`]).
+struct Due {
+    events: Vec<SessionEvent>,
+    /// The lengths now of the fields its `append`s extended ([`crate::sync::field_len`]).
+    lens: Vec<(String, AppendField, Option<u64>)>,
+    tree: Option<Arc<TreeInfo>>,
+    tree_rev: u64,
+    /// The `meta` (overlay applied, without tree), and whether the tree changed since the last one.
+    meta: Option<(SessionMeta, bool)>,
+}
+
+impl Due {
+    fn send(self, to: &mut Fanout) {
+        let tree = Tree { tree: self.tree.as_deref(), rev: self.tree_rev };
+        to.send_events(&self.events, tree, &|id, field| self.lens.iter().find(|(i, f, _)| i == id && *f == field).and_then(|(.., len)| *len));
+        if let Some((meta, tree_changed)) = &self.meta {
+            to.send_meta(meta, tree, *tree_changed);
+        }
+    }
 }
 
 impl SessionState {
@@ -254,7 +278,6 @@ impl SessionState {
             pending: Vec::new(),
             last_flush: Instant::now(),
             flush_at: None,
-            fanout: Fanout::default(),
             last_cost: None,
             first_prompt: None,
             overlay: MetaOverlay::default(),
@@ -279,6 +302,48 @@ impl SessionState {
         let events = (!self.pending.is_empty()).then(|| self.last_flush + FLUSH_EVERY);
         let meta = self.meta_due.then(|| self.meta_sent_at.map_or(self.last_flush, |t| t + META_EVERY));
         events.into_iter().chain(meta).min()
+    }
+
+    /// Takes what the subscribers are due: the pending events, appends to the same row merged, then
+    /// the owed `meta` when [`META_EVERY`] allows (else it stays owed: [`schedule_flush`] times it).
+    /// `nobody` listens: a `session.open` starts from a fresh snapshot.
+    fn take_due(&mut self, nobody: bool) -> Due {
+        self.last_flush = Instant::now();
+        let (events, meta_changed) = coalesce(std::mem::take(&mut self.pending));
+        self.meta_due |= meta_changed;
+        let mut due = Due { events, lens: Vec::new(), tree: self.tree.clone(), tree_rev: self.tree_rev, meta: None };
+        if nobody {
+            self.meta_due = false;
+            due.events.clear();
+            return due;
+        }
+        let live = self.link == LinkState::Live;
+        for ev in &mut due.events {
+            match ev {
+                // The tree goes out with it (`Fanout::send_events`).
+                SessionEvent::Reset { snapshot } => {
+                    self.overlay.apply(&mut snapshot.meta, live);
+                    self.tree_sent = self.tree_rev;
+                }
+                SessionEvent::Append { id, field, .. } if !due.lens.iter().any(|(i, f, _)| i == id && f == field) => {
+                    let len = self.replica.item(id).and_then(|i| crate::sync::field_len(i, *field));
+                    due.lens.push((id.clone(), *field, len));
+                }
+                SessionEvent::Ended { .. } => self.meta_due = false,
+                _ => {}
+            }
+        }
+        if self.meta_due && self.meta_sent_at.is_none_or(|t| t.elapsed() >= META_EVERY) {
+            self.meta_due = false;
+            self.meta_sent_at = Some(Instant::now());
+            let mut meta = self.replica.meta().clone();
+            self.overlay.apply(&mut meta, live);
+            // Plain subscribers of apps that keep their tree get it only when it changed; older ones in
+            // every meta; `sessionSync` ones as a patch when it changed.
+            due.meta = Some((meta, self.tree_rev != self.tree_sent));
+            self.tree_sent = self.tree_rev;
+        }
+        due
     }
 
     pub(crate) fn link_status(&self) -> LinkStatus {
@@ -363,9 +428,25 @@ pub struct OmpSession {
     journal_kick: Notify,
     /// Wakes the bridge feed driver: subscribe again now (`agent.connect`, a new connection).
     pub(crate) feed_kick: Notify,
+    /// Clients subscribed to the session (`session.open`), and what each was sent. Locked before the
+    /// session's state ([`Self::lock`]), never while that is held: what goes out is taken from the
+    /// state in one go, then hashed and copied for each of them under this lock alone
+    /// ([`Self::flush_after`]), 40 ms for the rows of a `reset` of a session of long outputs.
+    fanout: Mutex<Fanout>,
     /// Held while a message is taken back (`crate::ops::undo`): one at a time.
     pub(crate) undoing: Arc<tokio::sync::Mutex<()>>,
+    /// How many loads of the whole session from a live source run now ([`OmpSession::loading`]).
+    loads: watch::Sender<usize>,
     pub(crate) bridge: BridgeHandle,
+}
+
+/// A load of the whole session from a live source: under way until this drops.
+pub(crate) struct Loading(watch::Sender<usize>);
+
+impl Drop for Loading {
+    fn drop(&mut self) {
+        self.0.send_modify(|n| *n -= 1);
+    }
 }
 
 /// What carries a session's controls right now ([`OmpSession::route`]).
@@ -388,13 +469,46 @@ impl OmpSession {
             closed: AtomicBool::new(false),
             journal_kick: Notify::new(),
             feed_kick: Notify::new(),
+            fanout: Mutex::default(),
             undoing: Arc::default(),
+            loads: watch::Sender::new(0),
             bridge,
         }
     }
 
+    /// Never held for the length of a session: the board rebuild takes it for every agent while it
+    /// holds the board, which every request needs ([`load_aside`]).
     pub(crate) fn lock(&self) -> std::sync::MutexGuard<'_, SessionState> {
         self.st.lock().unwrap_or_else(|p| p.into_inner())
+    }
+
+    /// Its live source (the bridge's resync, a room's snapshot) brings the session whole, until the
+    /// returned value drops: it is live after that.
+    pub(crate) fn loading(&self) -> Loading {
+        self.loads.send_modify(|n| *n += 1);
+        Loading(self.loads.clone())
+    }
+
+    /// The session is on its way whole: until that is in place, its copy says nothing of how well its
+    /// source keeps up.
+    pub(crate) fn is_loading(&self) -> bool {
+        *self.loads.borrow() > 0
+    }
+
+    /// Waits while that lasts, `within` at the most.
+    pub(crate) async fn loaded(&self, within: Duration) {
+        let mut loads = self.loads.subscribe();
+        let _ = tokio::time::timeout(within, loads.wait_for(|n| *n == 0)).await;
+    }
+
+    /// Nothing of the session was ever loaded: it has no rows to show yet.
+    pub(crate) fn is_empty(&self) -> bool {
+        self.lock().replica.header().is_none()
+    }
+
+    /// The transcript has a message of these words, with as many images, sent at `since` or later.
+    pub(crate) fn has_message(&self, text: &str, images: usize, since: Millis) -> bool {
+        self.lock().replica.rows().any(|row| crate::sends::is_message(row, text, images, since))
     }
 
     pub fn pid(&self) -> u32 {
@@ -413,28 +527,60 @@ impl OmpSession {
     /// from: the newest `limit` rows, or what the client lacks of them when it speaks
     /// `sessionSync` and says what it holds (`have`, see [`crate::sync`]).
     pub fn subscribe(&self, client: &ClientHandle, agent_id: &str, limit: usize, have: Option<&SessionHave>) -> SessionSnapshot {
-        let mut st = self.lock();
-        flush_locked(&mut st);
-        let mut snap = st.replica.snapshot(limit);
-        st.overlay.apply(&mut snap.meta, st.link == LinkState::Live);
-        let st = &mut *st;
-        st.fanout.subscribe(client, agent_id, snap, Tree { tree: st.tree.as_ref(), rev: st.tree_rev }, have, &self.session_id)
+        let (mut subscribers, (snap, tree, rev)) = self.flush_after(|st| {
+            let mut snap = st.replica.snapshot(limit);
+            st.overlay.apply(&mut snap.meta, st.link == LinkState::Live);
+            (snap, st.tree.clone(), st.tree_rev)
+        });
+        subscribers.subscribe(client, agent_id, snap, Tree { tree: tree.as_deref(), rev }, have, &self.session_id)
     }
 
     pub fn unsubscribe(&self, client_id: &str, agent_id: &str) {
-        self.lock().fanout.unsubscribe(client_id, agent_id);
+        self.subscribers().unsubscribe(client_id, agent_id);
     }
 
     pub fn unsubscribe_client(&self, client_id: &str) {
-        self.lock().fanout.unsubscribe_client(client_id);
+        self.subscribers().unsubscribe_client(client_id);
     }
 
     /// Sends an out-of-band event (bridge: btw stream, plan review) to subscribers of
     /// this session, ordered after everything already replicated.
     pub fn send_extra(&self, ev: SessionEvent) {
-        let mut st = self.lock();
-        st.pending.push(ev);
-        flush_locked(&mut st);
+        drop(self.flush_after(|st| st.pending.push(ev)));
+    }
+
+    fn subscribers(&self) -> std::sync::MutexGuard<'_, Fanout> {
+        self.fanout.lock().unwrap_or_else(|p| p.into_inner())
+    }
+
+    /// `f` on the session's state, then everything the subscribers are due so far. Returns them,
+    /// still locked: nothing later goes out before the caller lets go.
+    fn flush_after<R>(&self, f: impl FnOnce(&mut SessionState) -> R) -> (std::sync::MutexGuard<'_, Fanout>, R) {
+        let mut subscribers = self.subscribers();
+        subscribers.prune();
+        let (r, due) = {
+            let mut st = self.lock();
+            let r = f(&mut st);
+            (r, st.take_due(subscribers.is_empty()))
+        };
+        due.send(&mut subscribers);
+        (subscribers, r)
+    }
+
+    /// The flush timer armed for `at` fired.
+    fn flush_due(self: &Arc<Self>, at: Instant) {
+        let due = {
+            let mut st = self.lock();
+            if st.flush_at == Some(at) {
+                st.flush_at = None;
+            }
+            st.next_flush().is_some_and(|t| t <= Instant::now())
+        };
+        if due {
+            drop(self.flush_after(|_| ()));
+        }
+        // What came meanwhile, or a `meta` owed but not allowed yet, waits for its turn.
+        schedule_flush(self, &mut self.lock());
     }
 
     /// Rows older than `cursor`; `None` when the session has no row `cursor` (a row a client kept
@@ -530,10 +676,10 @@ impl OmpSession {
         if legacy_labels {
             crate::tree_labels::relabel(&mut tree, &st.replica);
         }
-        if st.tree.as_ref() == Some(&tree) {
+        if st.tree.as_deref() == Some(&tree) {
             return;
         }
-        st.tree = Some(tree);
+        st.tree = Some(Arc::new(tree));
         st.tree_rev += 1;
         emit_meta(self, &mut st);
     }
@@ -578,16 +724,18 @@ impl OmpSession {
 
     /// Prompts the session (text and images): through the bridge with `delivery`, else as a collab
     /// guest (which always steers while omp streams; follow-ups go through the caller's v1 path).
-    pub async fn prompt(&self, text: &str, images: Vec<ImageContent>, delivery: Delivery) -> Result<(), ApiError> {
+    /// `wait`: how long omp gets to say it has the message.
+    pub async fn prompt(&self, text: &str, images: Vec<ImageContent>, delivery: Delivery, wait: Duration) -> Result<(), Unsent> {
         let route = self.route()?;
         self.lock().sent_at = Some(crate::util::now_ms());
         let sent = match route {
             Route::Bridge(caps) if caps.prompt => {
-                self.bridge.prompt(&self.session_id, text, &images, delivery).await.map(drop).map_err(ApiError::from)
+                self.bridge.prompt(&self.session_id, text, &images, delivery, wait).await.map(drop).map_err(Unsent::from)
             }
             Route::Bridge(_) => Err(ApiError::new("unsupported", "this omp's TeleFlock bridge cannot send prompts")
-                .with_hint("Restart the agent so it loads the current bridge.")),
-            Route::Collab(guest) => guest.prompt(text.to_owned(), images).map_err(guest_err),
+                .with_hint("Restart the agent so it loads the current bridge.")
+                .into()),
+            Route::Collab(guest) => guest.prompt(text.to_owned(), images).map_err(|e| guest_err(e).into()),
         };
         if sent.is_err() {
             self.lock().sent_at = None;
@@ -745,9 +893,9 @@ impl OmpSession {
 
     /// [`Self::prompt`], listed in the queue while omp streams ([`Self::expect_queued`]): from
     /// before it goes out, and unlisted again when the send fails.
-    pub async fn prompt_queued(self: &Arc<Self>, text: &str, images: Vec<ImageContent>, delivery: Delivery) -> Result<(), ApiError> {
+    pub async fn prompt_queued(self: &Arc<Self>, text: &str, images: Vec<ImageContent>, delivery: Delivery, wait: Duration) -> Result<(), Unsent> {
         let listed = self.expect_queued(text, delivery == Delivery::FollowUp);
-        let sent = self.prompt(text, images, delivery).await;
+        let sent = self.prompt(text, images, delivery, wait).await;
         if sent.is_err() && listed {
             self.forget_queued(text);
         }
@@ -769,6 +917,8 @@ impl OmpSession {
             streaming: st.replica.is_streaming(),
             first_prompt: st.first_prompt.clone(),
             turn_active: st.replica.turn_started_at().is_some(),
+            awaiting_reply: st.replica.awaiting_reply(),
+            compaction: st.replica.compaction().cloned(),
             last_turn_row_at: st.replica.last_turn_row_at(),
             retry: st.replica.retry_wait(now).cloned(),
             tail_error: st.replica.tail_error().map(str::to_owned),
@@ -783,15 +933,16 @@ impl OmpSession {
         self.lock().undo_point(now)
     }
 
-    /// Folds a replica update into the session (under its lock): events for the subscribers,
-    /// the first prompt. Returns the new session total when it changed (for the usage ledger).
-    pub(crate) fn absorb(self: &Arc<Self>, st: &mut SessionState, update: &tf_collab::Update) -> Option<CostInfo> {
-        st.pending.extend(update.events.iter().cloned());
-        schedule_flush(self, st);
+    /// Folds a replica update into the session (under its lock): its events go to the subscribers,
+    /// the first prompt is kept.
+    pub(crate) fn absorb(self: &Arc<Self>, st: &mut SessionState, update: &mut tf_collab::Update) -> Absorbed {
         if st.first_prompt.is_none() {
             st.first_prompt = first_prompt_in(&update.events);
         }
-        changed_usage(st)
+        let events = !update.events.is_empty();
+        st.pending.append(&mut update.events);
+        schedule_flush(self, st);
+        Absorbed { events, usage: changed_usage(st) }
     }
 
     /// The bridge (or no data plane) now serves the session: the meta caps follow.
@@ -807,17 +958,67 @@ impl OmpSession {
         if self.closed.swap(true, Ordering::SeqCst) {
             return;
         }
-        let mut st = self.lock();
-        st.pending.push(SessionEvent::Ended { reason: reason.to_string() });
-        flush_locked(&mut st);
-        st.fanout.clear();
-        let transport = std::mem::replace(&mut st.transport, Transport::Detached);
-        drop(st);
+        let (mut subscribers, transport) = self.flush_after(|st| {
+            st.pending.push(SessionEvent::Ended { reason: reason.to_string() });
+            std::mem::replace(&mut st.transport, Transport::Detached)
+        });
+        subscribers.clear();
+        drop(subscribers);
         if let Transport::Collab(room) = transport {
             room.guest.close();
         }
         self.feed_kick.notify_one();
     }
+}
+
+/// What [`OmpSession::absorb`] took in, for [`publish`].
+pub(crate) struct Absorbed {
+    /// There were events for the subscribers.
+    events: bool,
+    /// The session's total, when it changed (for the usage ledger).
+    usage: Option<CostInfo>,
+}
+
+/// A session's replica loaded anew ([`load_aside`]), and what that changed.
+pub(crate) struct Loaded {
+    replica: Replica,
+    update: tf_collab::Update,
+}
+
+impl Loaded {
+    /// Puts it in the place of the session's (`st`), with what came to that one meanwhile.
+    pub(crate) fn take_over(self, st: &mut SessionState) -> tf_collab::Update {
+        let Loaded { replica, mut update } = self;
+        let was = st.replica.take_over(replica, &mut update);
+        // Freeing the rows of a large session takes a while too.
+        tokio::task::spawn_blocking(move || drop(was));
+        update
+    }
+}
+
+/// Loads `session` whole (a bridge's resync, a room's snapshot, its file) beside the replica that
+/// goes on serving it: `load` applies it to a copy ([`Replica::reload_copy`]) on the blocking pool,
+/// and the caller puts the copy in place under the session's lock, when it still may. Applying a file
+/// of 100 MB takes half a second, many times that on a busy host, and a lock held that long holds up
+/// the board and with it every request, whichever agent it is for.
+pub(crate) async fn load_aside<T: Send + 'static>(
+    session: &OmpSession,
+    load: impl FnOnce(&mut Replica) -> (tf_collab::Update, T) + Send + 'static,
+) -> Result<(Loaded, T), String> {
+    let mut replica = session.lock().replica.reload_copy();
+    #[cfg(test)]
+    let session_id = session.session_id.clone();
+    let loaded = tokio::task::spawn_blocking(move || {
+        #[cfg(test)]
+        crate::lab::wait_if_held(&session_id);
+        let (update, rest) = load(&mut replica);
+        (Loaded { replica, update }, rest)
+    });
+    loaded.await.map_err(|e| match e.try_into_panic() {
+        // The caller's own: whoever supervises it hears of it ([`crate::feed`]).
+        Ok(panic) => std::panic::resume_unwind(panic),
+        Err(e) => format!("loading the session stopped: {e}"),
+    })
 }
 
 /// First real (non-synthetic) user prompt among replicated events.
@@ -955,51 +1156,6 @@ fn queue_with(bridge: &QueueInfo, ours: &QueueInfo) -> QueueInfo {
 fn emit_meta(session: &Arc<OmpSession>, st: &mut SessionState) {
     st.meta_due = true;
     schedule_flush(session, st);
-}
-
-/// Sends pending events to the subscribers, merging appends to the same row, then the owed `meta`
-/// when [`META_EVERY`] allows (else it stays owed: [`schedule_flush`] times it).
-fn flush_locked(st: &mut SessionState) {
-    st.last_flush = Instant::now();
-    st.fanout.prune();
-    let (mut events, meta_changed) = coalesce(std::mem::take(&mut st.pending));
-    st.meta_due |= meta_changed;
-    if st.fanout.is_empty() {
-        // Nobody listens: a `session.open` starts from a fresh snapshot.
-        st.meta_due = false;
-        return;
-    }
-    let live = st.link == LinkState::Live;
-    let mut ended = false;
-    for ev in &mut events {
-        match ev {
-            // The tree goes out with it (`Fanout::send_events`).
-            SessionEvent::Reset { snapshot } => {
-                st.overlay.apply(&mut snapshot.meta, live);
-                st.tree_sent = st.tree_rev;
-            }
-            SessionEvent::Ended { .. } => ended = true,
-            _ => {}
-        }
-    }
-    let replica = &st.replica;
-    let field_len = |id: &str, field: AppendField| replica.item(id).and_then(|i| crate::sync::field_len(i, field));
-    st.fanout.send_events(&events, Tree { tree: st.tree.as_ref(), rev: st.tree_rev }, &field_len);
-    if ended {
-        st.meta_due = false;
-    }
-    if !st.meta_due || st.meta_sent_at.is_some_and(|t| t.elapsed() < META_EVERY) {
-        return;
-    }
-    st.meta_due = false;
-    st.meta_sent_at = Some(Instant::now());
-    let mut meta = st.replica.meta().clone();
-    st.overlay.apply(&mut meta, live);
-    // Plain subscribers of apps that keep their tree get it only when it changed; older ones in
-    // every meta; `sessionSync` ones as a patch when it changed.
-    let tree_changed = st.tree_rev != st.tree_sent;
-    st.tree_sent = st.tree_rev;
-    st.fanout.send_meta(&meta, Tree { tree: st.tree.as_ref(), rev: st.tree_rev }, tree_changed);
 }
 
 /// Merges `append`s into an earlier `append` of the same row and field when nothing in
@@ -1425,6 +1581,20 @@ impl OmpHandle {
     #[cfg(test)]
     pub(crate) fn set_sessions_root(&self, root: std::path::PathBuf) {
         *self.inner.sessions_root.lock().unwrap_or_else(|p| p.into_inner()) = root;
+    }
+
+    /// A compaction asked of a bridge before 2.12.0 is over: its answer says how it ended, the live
+    /// feed doesn't.
+    pub(crate) async fn compaction_over(&self, session_id: &str, end: &tf_collab::replica::CompactionEnd) {
+        let Some(session) = self.session(session_id) else { return };
+        let now = now_ms();
+        let (update, absorbed) = {
+            let mut st = session.lock();
+            let mut update = st.replica.compaction_over(end, now);
+            let absorbed = session.absorb(&mut st, &mut update);
+            (update, absorbed)
+        };
+        publish(&self.inner, &session, &update, absorbed, now, false).await;
     }
 
     /// `agent.connect` on a session that is still connecting: subscribe its bridge feed again, or
@@ -1985,17 +2155,17 @@ pub(crate) fn reconnect_status(code: u16, reason: &str, timed_out: bool) -> Link
     }
 }
 
-/// What a replica update means outside the session lock: the replica's own ui-responses, the
-/// usage ledger, pulses and signals for the boards, persisted image originals. `changed`: the
-/// link or the feed changed (the boards re-read the session).
-pub(crate) async fn publish(inner: &Inner, session: &Arc<OmpSession>, update: &tf_collab::Update, usage: Option<CostInfo>, now: Millis, changed: bool) {
+/// What a replica update means outside the session lock, once the session took it in: the replica's
+/// own ui-responses, the usage ledger, pulses and signals for the boards, persisted image originals.
+/// `changed`: the link or the feed changed (the boards re-read the session).
+pub(crate) async fn publish(inner: &Inner, session: &Arc<OmpSession>, update: &tf_collab::Update, absorbed: Absorbed, now: Millis, changed: bool) {
     let sid = &session.session_id;
     if !update.replies.is_empty()
         && let Err(e) = session.send_replies(update.replies.clone()).await
     {
         warn!(session = %sid, "auto ui-response: {}", e.message);
     }
-    observe_usage(inner, sid, usage, now);
+    observe_usage(inner, sid, absorbed.usage, now);
     if !update.pulses.is_empty() {
         let _ = inner.updates.send(OmpUpdate::Pulses { session_id: sid.clone(), pulses: update.pulses.clone() });
     }
@@ -2008,7 +2178,7 @@ pub(crate) async fn publish(inner: &Inner, session: &Arc<OmpSession>, update: &t
         }
         let _ = inner.updates.send(OmpUpdate::Signals { session_id: sid.clone(), signals: update.signals.clone() });
     }
-    if changed || update.meta_changed || update.liveness_changed || !update.events.is_empty() {
+    if changed || update.meta_changed || update.liveness_changed || absorbed.events {
         let _ = inner.updates.send(OmpUpdate::Changed { session_id: sid.clone() });
     }
 }
@@ -2035,10 +2205,21 @@ async fn pump(weak: Weak<Inner>, session: Arc<OmpSession>, mut rx: tokio::sync::
         }
         let Some(inner) = weak.upgrade() else { return };
         let now = now_ms();
+        // Everything omp has: loaded while the copy so far goes on serving the session.
+        let (ev, loaded, _loading) = match ev {
+            GuestEvent::Snapshot(_) => {
+                let loading = session.loading();
+                match load_aside(&session, move |r| (r.apply(&ev, now), ev)).await {
+                    Ok((loaded, ev)) => (ev, Some(loaded), Some(loading)),
+                    Err(e) => return debug!(session = %sid, "{e}"),
+                }
+            }
+            ev => (ev, None, None),
+        };
         // Why the guest ended, and how the rejoin is paced (`None`: rotation or close, at once).
         let mut ended: Option<(String, Option<FailKind>)> = None;
         let mut reset = None;
-        let (update, usage, room) = {
+        let (update, absorbed, room) = {
             let mut st = session.lock();
             // The bridge (back) or a newer room feeds the replica now: this guest is done.
             let room = match &st.transport {
@@ -2099,12 +2280,16 @@ async fn pump(weak: Weak<Inner>, session: Arc<OmpSession>, mut rx: tokio::sync::
             }
             // A room that left the session ends nothing for its subscribers.
             let kept = matches!(st.transport, Transport::Detached) && st.room_lost.is_some();
-            let update = if kept { tf_collab::Update::default() } else { st.replica.apply(&ev, now) };
-            let usage = session.absorb(&mut st, &update);
-            (update, usage, room)
+            let mut update = match loaded {
+                Some(loaded) => loaded.take_over(&mut st),
+                None if kept => tf_collab::Update::default(),
+                None => st.replica.apply(&ev, now),
+            };
+            let absorbed = session.absorb(&mut st, &mut update);
+            (update, absorbed, room)
         };
         let link_changed = ended.is_some() || matches!(ev, GuestEvent::Snapshot(_) | GuestEvent::Reconnecting { .. });
-        publish(&inner, &session, &update, usage, now, link_changed).await;
+        publish(&inner, &session, &update, absorbed, now, link_changed).await;
         if matches!(ev, GuestEvent::Snapshot(_)) {
             session.journal_kick.notify_one();
         }
@@ -2179,9 +2364,9 @@ async fn read_journal(inner: &Arc<Inner>, session: &Arc<OmpSession>, guest: &Gue
                 // Raced with a resync/rotation that reset the offset, or the bridge took over.
                 return Ok(());
             }
-            let update = st.replica.apply_journal(&chunk);
-            let usage = session.absorb(&mut st, &update);
-            (update.meta_changed || !update.events.is_empty(), usage)
+            let mut update = st.replica.apply_journal(&chunk);
+            let absorbed = session.absorb(&mut st, &mut update);
+            (update.meta_changed || absorbed.events, absorbed.usage)
         };
         observe_usage(inner, &session.session_id, usage, now_ms());
         if changed {
@@ -2325,7 +2510,7 @@ async fn artifact_loop(weak: Weak<Inner>, session: Arc<OmpSession>) {
             } else {
                 tf_collab::Update::default()
             };
-            st.pending.extend(update.events.iter().cloned());
+            st.pending.extend(update.events);
             schedule_flush(&session, &mut st);
             (update.meta_changed, st.replica.replaying(now), changed_usage(&mut st))
         };
@@ -2341,22 +2526,11 @@ async fn artifact_loop(weak: Weak<Inner>, session: Arc<OmpSession>) {
     }
 }
 
-/// Flushes now when the cadences allow (events every [`FLUSH_EVERY`], `meta` every
-/// [`META_EVERY`]), else arms the flush timer for when they do.
+/// Arms the flush timer for when the cadences allow the next flush (events every [`FLUSH_EVERY`],
+/// `meta` every [`META_EVERY`]), at once after a quiet moment. One timer per session: a later one is
+/// not armed while an earlier one waits (its flush arms it again for whatever is still due).
 fn schedule_flush(session: &Arc<OmpSession>, st: &mut SessionState) {
-    let Some(mut at) = st.next_flush() else { return };
-    if at <= Instant::now() {
-        flush_locked(st);
-        // A `meta` owed but not allowed yet waits for its turn.
-        let Some(next) = st.next_flush() else { return };
-        at = next;
-    }
-    arm_flush(session, st, at);
-}
-
-/// One flush timer per session: a later one is not armed while an earlier one waits (its flush
-/// re-arms for whatever is still due).
-fn arm_flush(session: &Arc<OmpSession>, st: &mut SessionState, at: Instant) {
+    let Some(at) = st.next_flush() else { return };
     if st.flush_at.is_some_and(|t| t <= at) {
         return;
     }
@@ -2364,11 +2538,7 @@ fn arm_flush(session: &Arc<OmpSession>, st: &mut SessionState, at: Instant) {
     let s = session.clone();
     tokio::spawn(async move {
         tokio::time::sleep_until(at).await;
-        let mut st = s.lock();
-        if st.flush_at == Some(at) {
-            st.flush_at = None;
-        }
-        schedule_flush(&s, &mut st);
+        s.flush_due(at);
     });
 }
 
@@ -2428,15 +2598,18 @@ mod tests {
         SessionEvent::Meta { meta: Replica::new("s").meta().clone() }
     }
 
-    fn state_with(subs: &[&ClientHandle]) -> SessionState {
-        let mut fanout = Fanout::default();
-        for c in subs {
-            fanout.subscribe(c, "a", Replica::new("s").snapshot(10), Tree { tree: None, rev: 0 }, None, "s");
-        }
+    fn live_state() -> SessionState {
         let mut st = SessionState::new(Replica::new("s"));
         st.link = LinkState::Live;
-        st.fanout = fanout;
         st
+    }
+
+    fn subscribed(clients: &[&ClientHandle]) -> Fanout {
+        let mut fanout = Fanout::default();
+        for c in clients {
+            fanout.subscribe(c, "a", Replica::new("s").snapshot(10), Tree { tree: None, rev: 0 }, None, "s");
+        }
+        fanout
     }
 
     fn client(id: &str, version: &str) -> ClientHandle {
@@ -2467,7 +2640,7 @@ mod tests {
     /// tree, the same leaf and count do not.
     #[test]
     fn a_new_caption_count_claims_a_tree_refresh_on_the_same_leaf() {
-        let mut s = state_with(&[]);
+        let mut s = live_state();
         let leaf = Some("l1".to_string());
         assert!(s.claim_tree(&leaf, None));
         assert!(!s.claim_tree(&leaf, None));
@@ -2479,8 +2652,8 @@ mod tests {
     #[test]
     fn metas_fold_into_the_latest_and_go_out_at_most_twice_a_second() {
         let (old, new) = (client("old", "0.5.0"), client("new", "0.5.1"));
-        let mut st = state_with(&[&old, &new]);
-        st.tree = Some(tree("l1"));
+        let (mut st, mut to) = (live_state(), subscribed(&[&old, &new]));
+        st.tree = Some(Arc::new(tree("l1")));
         st.tree_rev = 1;
         let upsert = SessionEvent::Upsert {
             item: TranscriptItem::Notice(NoticeItem { id: "n".into(), at: 0, level: NoticeLevel::Info, text: "x".into(), source: None }),
@@ -2489,13 +2662,13 @@ mod tests {
 
         // Three metas in one flush: one meta, after the other events; the new tree for everyone.
         st.pending = vec![meta_ev(), upsert.clone(), meta_ev(), meta_ev()];
-        flush_locked(&mut st);
+        st.take_due(false).send(&mut to);
         let both = vec![("upsert".to_string(), false), ("meta".to_string(), true)];
         assert_eq!((sent(&old), sent(&new)), (both.clone(), both));
 
         // Another one right away is owed, timed for META_EVERY after the last.
         st.pending = vec![upsert.clone(), meta_ev()];
-        flush_locked(&mut st);
+        st.take_due(false).send(&mut to);
         assert_eq!(sent(&old), vec![("upsert".to_string(), false)]);
         assert!(st.meta_due);
         let sent_at = st.meta_sent_at.unwrap();
@@ -2503,32 +2676,31 @@ mod tests {
 
         // Its turn: the tree did not change, so only the app that would drop it gets it again.
         st.meta_sent_at = sent_at.checked_sub(META_EVERY);
-        flush_locked(&mut st);
+        st.take_due(false).send(&mut to);
         assert_eq!(sent(&old), vec![("meta".to_string(), true)]);
         assert_eq!(sent(&new), vec![("upsert".to_string(), false), ("meta".to_string(), false)]);
         assert!(!st.meta_due);
         assert_eq!(st.next_flush(), None);
 
         // A new tree reaches everyone; a reset carries it too, so the meta after it needn't.
-        st.tree = Some(tree("l2"));
+        st.tree = Some(Arc::new(tree("l2")));
         st.tree_rev += 1;
         st.meta_due = true;
         st.meta_sent_at = None;
-        flush_locked(&mut st);
+        st.take_due(false).send(&mut to);
         assert_eq!((sent(&old), sent(&new)), (vec![("meta".to_string(), true)], vec![("meta".to_string(), true)]));
-        st.tree = Some(tree("l3"));
+        st.tree = Some(Arc::new(tree("l3")));
         st.tree_rev += 1;
         st.pending = vec![SessionEvent::Reset { snapshot: st.replica.snapshot(10) }, meta_ev()];
         st.meta_sent_at = None;
-        flush_locked(&mut st);
+        st.take_due(false).send(&mut to);
         assert_eq!(sent(&new), vec![("reset".to_string(), true), ("meta".to_string(), false)]);
         assert_eq!(sent(&old), vec![("reset".to_string(), true), ("meta".to_string(), true)]);
 
         // Nobody subscribed: nothing is owed (a `session.open` starts from a snapshot).
-        st.fanout.clear();
         st.pending = vec![meta_ev()];
-        flush_locked(&mut st);
-        assert!(!st.meta_due);
+        assert!(st.take_due(true).meta.is_none());
+        assert_eq!(st.next_flush(), None);
     }
 
     #[test]

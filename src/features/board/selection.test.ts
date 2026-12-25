@@ -37,7 +37,7 @@ describe("bulkActions", () => {
   const running: BulkAgent = { key: "running", column: "running", omp: { ...live, retryable: true } };
   const asking: BulkAgent = { key: "asking", column: "needs", needs: { kind: "question" }, omp: { ...live, retryable: true } };
   const done: BulkAgent = { key: "done", column: "done", omp: live };
-  const rows = (agents: BulkAgent[], muted: string[] = []) => bulkActions(agents, muted, 0).map((a) => [a.label, a.keys]);
+  const rows = (agents: BulkAgent[], muted: string[] = [], notable: string[] = []) => bulkActions(agents, muted, 0, notable).map((a) => [a.label, a.keys]);
 
   test("each action takes its own agents and says how many inside the phrase", () => {
     expect(rows([review, running, asking, done, stopped])).toEqual([
@@ -54,6 +54,11 @@ describe("bulkActions", () => {
       ["Stop 1", ["running"]],
       ["Mute 2", ["running", "asking"]],
     ]);
+  });
+
+  test("one note for the agents whose hosts keep notes", () => {
+    expect(rows([asking, done, review], [], ["asking", "review", "elsewhere"])).toContainEqual(["Note for 2", ["asking", "review"]]);
+    expect(rows([asking, done]).flat()).not.toContain("Note for 2");
   });
 
   test("Unmute once every selected agent is muted", () => {

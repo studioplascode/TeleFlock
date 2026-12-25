@@ -51,6 +51,9 @@ pub struct SessionState {
     pub is_streaming: bool,
     #[serde(default)]
     pub is_aborting: bool,
+    /// omp compacts the session and holds its turns up meanwhile (omp ≥ 19.7; absent before).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub is_compacting: Option<bool>,
     #[serde(default)]
     pub queued_message_count: u32,
     #[serde(default, skip_serializing_if = "Option::is_none")]

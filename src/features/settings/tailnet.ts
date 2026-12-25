@@ -1,11 +1,10 @@
 import { create } from "zustand";
-import { core, navigate, onAppEvent, toApiError } from "@/core";
+import { core, onAppEvent, toApiError } from "@/core";
 import type { TailnetStatus } from "@/core/gen";
 
 /*
  * Tailscale in TeleFlock (`tailnet.*`, the Android app core's own Tailscale node): its status
- * (`tailnet.status`, then `AppEvent::Tailnet` after every change) and a request to bring Settings →
- * Tailscale into view (a host whose connection needs it).
+ * (`tailnet.status`, then `AppEvent::Tailnet` after every change).
  */
 
 interface TailnetStore {
@@ -13,11 +12,9 @@ interface TailnetStore {
   status: TailnetStatus | null;
   /** Why `tailnet.status` failed, while no status is known. */
   problem: string | null;
-  /** Settings → Tailscale was asked to come into view; cleared once it did. */
-  focus: boolean;
 }
 
-export const useTailnet = create<TailnetStore>(() => ({ status: null, problem: null, focus: false }));
+export const useTailnet = create<TailnetStore>(() => ({ status: null, problem: null }));
 
 let started = false;
 
@@ -38,10 +35,4 @@ export function startTailnet(): void {
 /** Applies the status a `tailnet.*` call answered with. */
 export function applyTailnet(status: TailnetStatus): void {
   useTailnet.setState({ status, problem: null });
-}
-
-/** Opens Settings with the Tailscale card in view. */
-export function openTailnetSettings(): void {
-  useTailnet.setState({ focus: true });
-  navigate({ name: "settings" });
 }

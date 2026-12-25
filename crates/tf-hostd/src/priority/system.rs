@@ -1,6 +1,6 @@
 //! What [`super`] asks of the host: look at it, raise units and processes, move a process into a
-//! scope. [`real`] is this OS's; tests hand in a recorder, so they never change a real unit or
-//! process.
+//! scope or from one to another. [`real`] is this OS's; tests hand in a recorder, so they never
+//! change a real unit or process.
 
 use std::sync::Arc;
 #[cfg(target_os = "linux")]
@@ -9,8 +9,9 @@ use std::time::Duration;
 use tf_herdr::durable::Manager;
 
 #[cfg(target_os = "linux")]
-use super::{Proc, Target, Unit};
-use super::{Facts, Services};
+use super::{Proc, Target};
+use super::memory::{Floor, Memory};
+use super::{Facts, Services, Unit};
 
 /// Why a change did not happen.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -29,6 +30,27 @@ pub struct Replaced {
     pub io: Option<u64>,
 }
 
+/// What a process runs, as far as the agents' sweep ([`super::agents`]) tells them apart.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Runs {
+    /// A herdr server.
+    Herdr,
+    /// An omp main process.
+    Omp,
+    /// A helper omp starts from its own binary (`omp __omp_worker_<kind>`).
+    OmpHelper,
+    Other,
+}
+
+/// A process for the agents' sweep.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Who {
+    pub runs: Runs,
+    pub parent: u32,
+    /// When it started, in clock ticks since boot.
+    pub start: u64,
+}
+
 pub trait System: Send + Sync {
     /// What runs here and what decides its priority; `services`: what this home may touch.
     fn observe(&self, services: &Services) -> Facts;
@@ -36,9 +58,9 @@ pub trait System: Send + Sync {
     /// throwaway one, as [`super::work`] does for agents' work.
     fn probe(&self, manager: Manager) -> bool;
     /// `CPUWeight` and `IOWeight` of `unit` at least [`super::WEIGHT`] (runtime only).
-    fn raise_weights(&self, unit: &super::Unit) -> Result<Replaced, Fail>;
+    fn raise_weights(&self, unit: &Unit) -> Result<Replaced, Fail>;
     /// Puts back what [`System::raise_weights`] replaced.
-    fn restore_weights(&self, unit: &super::Unit, replaced: &Replaced) -> Result<(), Fail>;
+    fn restore_weights(&self, unit: &Unit, replaced: &Replaced) -> Result<(), Fail>;
     /// nice [`super::NICE`] on every thread of `pid` that runs below it, and on its autogroup.
     fn renice(&self, pid: u32, autogroup: bool) -> Result<(), Fail>;
     /// Windows: `ABOVE_NORMAL_PRIORITY_CLASS` for `pid`, unless it runs higher.
@@ -46,6 +68,72 @@ pub trait System: Send + Sync {
     /// Moves `pid` into a new transient scope `unit` of `manager` (systemd's `StartTransientUnit`)
     /// and waits until it is there. [`Fail::Gone`]: the process ended first.
     fn place(&self, manager: Manager, unit: &str, description: &str, pid: u32) -> Result<(), Fail>;
+
+    // The agents' sweep ([`super::agents`]). Only Linux has the scopes it splits: elsewhere there
+    // is nothing to find.
+
+    /// The unit `pid` runs in, when tf-hostd may weigh it ([`super::weighable`]).
+    fn weighable_unit(&self, _pid: u32) -> Option<Unit> {
+        None
+    }
+    /// The cgroup `pid` runs in at this moment; `None`: it is gone.
+    fn cgroup(&self, _pid: u32) -> Option<String> {
+        None
+    }
+    /// The processes listed in `unit`, those in cgroups below it included; `None`: the unit is gone.
+    /// One whose main thread has exited stays listed where that thread ended, wherever the rest of
+    /// it runs ([`System::cgroup`]).
+    fn members(&self, _unit: &Unit) -> Option<Vec<u32>> {
+        None
+    }
+    /// What `pid` runs; `None`: it is gone.
+    fn who(&self, _pid: u32) -> Option<Who> {
+        None
+    }
+    /// What an earlier tf-hostd replaced when it raised `unit`, while that still holds.
+    fn raised_before(&self, _unit: &Unit) -> Option<Replaced> {
+        None
+    }
+    /// [`System::place`] for `scope`, which lies in the slice its cgroup says, at the default
+    /// weights.
+    fn start(&self, scope: &Unit, _description: &str, _pid: u32) -> Result<(), Fail> {
+        Err(Fail::Other(format!("cannot start {}: transient scopes are systemd's (Linux)", scope.name)))
+    }
+    /// Moves `pid` into `unit`, a scope that runs. [`Fail::Gone`]: one of the two is gone.
+    fn join(&self, unit: &Unit, _pid: u32) -> Result<(), Fail> {
+        Err(Fail::Other(format!("cannot join {}: cgroups are Linux's", unit.name)))
+    }
+
+    // Memory ([`super::memory`]). Linux only as well.
+
+    fn memory(&self) -> Memory {
+        Memory::default()
+    }
+    /// What the processes `pids` hold: bytes in RAM and in swap.
+    fn held(&self, _pids: &[u32]) -> u64 {
+        0
+    }
+    /// `unit`'s floor; `None`: it is gone, or has no memory controller.
+    fn floor(&self, _unit: &Unit) -> Option<Floor> {
+        None
+    }
+    /// The floors of the units right in `slice`, where they have one.
+    fn floors_in(&self, _slice: &Unit) -> Vec<Floor> {
+        Vec::new()
+    }
+    /// `MemoryLow` of `unit` (runtime only), with [`Floor::before`] noted on its cgroup: whichever
+    /// tf-hostd comes next finds it there.
+    fn set_floor(&self, unit: &Unit, _floor: Floor) -> Result<(), Fail> {
+        Err(Fail::Other(format!("{} has no memory floor: cgroups are Linux's", unit.name)))
+    }
+    /// What tf-hostd itself has in RAM, in bytes.
+    fn resident(&self) -> u64 {
+        0
+    }
+    /// Locks tf-hostd's pages in RAM as they are used, those it maps later too; `false`: no more.
+    fn lock(&self, _on: bool) -> Result<(), Fail> {
+        Err(Fail::Other("Linux only".into()))
+    }
 }
 
 /// This OS's [`System`].
@@ -99,6 +187,62 @@ impl System for Real {
     fn place(&self, manager: Manager, unit: &str, description: &str, pid: u32) -> Result<(), Fail> {
         linux::place(manager, unit, description, pid)
     }
+
+    fn weighable_unit(&self, pid: u32) -> Option<Unit> {
+        linux::weighable_unit(pid)
+    }
+
+    fn cgroup(&self, pid: u32) -> Option<String> {
+        linux::cgroup(pid)
+    }
+
+    fn members(&self, unit: &Unit) -> Option<Vec<u32>> {
+        linux::members(unit)
+    }
+
+    fn who(&self, pid: u32) -> Option<Who> {
+        linux::who(pid)
+    }
+
+    fn raised_before(&self, unit: &Unit) -> Option<Replaced> {
+        linux::raised_before(unit)
+    }
+
+    fn start(&self, scope: &Unit, description: &str, pid: u32) -> Result<(), Fail> {
+        linux::start(scope, description, pid)
+    }
+
+    fn join(&self, unit: &Unit, pid: u32) -> Result<(), Fail> {
+        linux::join(unit, pid)
+    }
+
+    fn memory(&self) -> Memory {
+        linux::memory()
+    }
+
+    fn held(&self, pids: &[u32]) -> u64 {
+        linux::held(pids)
+    }
+
+    fn floor(&self, unit: &Unit) -> Option<Floor> {
+        linux::floor_of(&unit.cgroup)
+    }
+
+    fn floors_in(&self, slice: &Unit) -> Vec<Floor> {
+        linux::floors_in(slice)
+    }
+
+    fn set_floor(&self, unit: &Unit, floor: Floor) -> Result<(), Fail> {
+        linux::set_floor(unit, floor)
+    }
+
+    fn resident(&self) -> u64 {
+        linux::resident()
+    }
+
+    fn lock(&self, on: bool) -> Result<(), Fail> {
+        linux::lock(on)
+    }
 }
 
 #[cfg(target_os = "linux")]
@@ -112,6 +256,8 @@ pub(super) mod linux {
     use crate::priority::{NICE, Os, WEIGHT};
 
     const CGROUP_ROOT: &str = "/sys/fs/cgroup";
+    /// systemd's default `CPUWeight` and `IOWeight`.
+    const DEFAULT_WEIGHT: u64 = 100;
     /// One `systemctl` or `busctl` call.
     const TOOL_TIMEOUT: Duration = Duration::from_secs(20);
     /// How long a moved process may take to show up in its new scope (systemd moves it once the
@@ -222,9 +368,12 @@ pub(super) mod linux {
             .is_none_or(|path| path == "/")
     }
 
-    /// `herdr [--session S] server` (NUL-separated `/proc/<pid>/cmdline`).
+    /// `herdr [--session S] server`, or `herdr server --handoff-import …` for one that took over by
+    /// live handoff (NUL-separated `/proc/<pid>/cmdline`).
     pub(in crate::priority) fn is_server_cmdline(cmdline: &[u8]) -> bool {
-        cmdline.split(|b| *b == 0).rfind(|a| !a.is_empty()) == Some(b"server")
+        let args: Vec<&[u8]> = cmdline.split(|b| *b == 0).filter(|a| !a.is_empty()).collect();
+        let last = args.iter().rposition(|a| *a == b"server");
+        last.is_some_and(|i| args.get(i + 1).is_none_or(|next| *next == b"--handoff-import"))
     }
 
     /// pid → (command name, parent pid) of every process.
@@ -310,11 +459,16 @@ pub(super) mod linux {
         }
     }
 
-    pub(in crate::priority) fn raise_weights(unit: &Unit) -> Result<Replaced, Fail> {
+    /// `unit`'s CPU and I/O weight. Files that are missing (the controller not enabled for the unit
+    /// yet) mean the default.
+    pub(in crate::priority) fn weights(unit: &Unit) -> (u64, u64) {
         let dir = format!("{CGROUP_ROOT}{}", unit.cgroup);
-        // Files that are missing (the controller not enabled for the unit yet) mean the default.
-        let cpu = read(&format!("{dir}/cpu.weight")).trim().parse().unwrap_or(100);
-        let io = io_weight(&read(&format!("{dir}/io.weight"))).unwrap_or(100);
+        let cpu = read(&format!("{dir}/cpu.weight")).trim().parse().unwrap_or(DEFAULT_WEIGHT);
+        (cpu, io_weight(&read(&format!("{dir}/io.weight"))).unwrap_or(DEFAULT_WEIGHT))
+    }
+
+    pub(in crate::priority) fn raise_weights(unit: &Unit) -> Result<Replaced, Fail> {
+        let (cpu, io) = weights(unit);
         let mut replaced = Replaced::default();
         let mut set = Vec::new();
         if cpu < WEIGHT {
@@ -342,6 +496,194 @@ pub(super) mod linux {
         let mut args = vec!["set-property", "--runtime", unit.name.as_str()];
         args.extend(set.iter().map(String::as_str));
         systemctl(unit.manager, &args).map(|_| ()).map_err(classify)
+    }
+
+    /// Exactly [`WEIGHT`] on a scope TeleFlock made is a raise of an earlier tf-hostd: such a scope
+    /// starts at the default.
+    pub(in crate::priority) fn raised_before(unit: &Unit) -> Option<Replaced> {
+        let (cpu, io) = weights(unit);
+        let before = |now: u64| (now == WEIGHT).then_some(DEFAULT_WEIGHT);
+        Some(Replaced { cpu: before(cpu), io: before(io) }).filter(|r| *r != Replaced::default())
+    }
+
+    pub(in crate::priority) fn weighable_unit(pid: u32) -> Option<Unit> {
+        let host = Host::read();
+        crate::priority::weighable(&host.proc(pid)?, host.euid == 0).cloned()
+    }
+
+    /// Its newest thread's cgroup: the threads of a process share one, but when its main thread has
+    /// exited that one's entry stays behind.
+    pub(in crate::priority) fn cgroup(pid: u32) -> Option<String> {
+        let newest = std::fs::read_dir(format!("/proc/{pid}/task")).ok()?.flatten().last();
+        newest
+            .and_then(|thread| std::fs::read_to_string(thread.path().join("cgroup")).ok())
+            .and_then(|text| tf_herdr::durable::cgroup_path(&text).map(str::to_string))
+            // That thread has just ended.
+            .or_else(|| tf_herdr::durable::process_cgroup(pid))
+    }
+
+    pub(in crate::priority) fn members(unit: &Unit) -> Option<Vec<u32>> {
+        let mut pids = Vec::new();
+        members_of(Path::new(&format!("{CGROUP_ROOT}{}", unit.cgroup)), &mut pids)?;
+        Some(pids)
+    }
+
+    /// The processes of the cgroup at `dir` and of those below it (a container runtime an agent
+    /// runs may make some; they weigh with it). A cgroup's link count is 2 and one more per
+    /// cgroup in it, so one without any is not listed.
+    fn members_of(dir: &Path, pids: &mut Vec<u32>) -> Option<()> {
+        use std::os::unix::fs::MetadataExt;
+        let listed = std::fs::read_to_string(dir.join("cgroup.procs")).ok()?;
+        pids.extend(listed.lines().filter_map(|l| l.trim().parse::<u32>().ok()));
+        if std::fs::metadata(dir).is_ok_and(|m| m.nlink() > 2) {
+            for below in std::fs::read_dir(dir).ok()?.flatten().filter(|e| e.file_type().is_ok_and(|t| t.is_dir())) {
+                members_of(&below.path(), pids);
+            }
+        }
+        Some(())
+    }
+
+    pub(in crate::priority) fn who(pid: u32) -> Option<Who> {
+        let stat = std::fs::read_to_string(format!("/proc/{pid}/stat")).ok()?;
+        let (comm, parent, _) = parse_stat(&stat)?;
+        let start = tf_herdr::lifecycle::parse_start_ticks(&stat)?;
+        let cmdline = std::fs::read(format!("/proc/{pid}/cmdline")).ok()?;
+        let runs = if comm == "herdr" && is_server_cmdline(&cmdline) { Runs::Herdr } else { omp_role(&cmdline) };
+        Some(Who { runs, parent, start })
+    }
+
+    /// Which of omp's processes a command line (NUL-separated) is: omp's binary under that name, or
+    /// Bun running the script of that name (an omp installed from npm).
+    pub(in crate::priority) fn omp_role(cmdline: &[u8]) -> Runs {
+        let named = |arg: &[u8], name: &[u8]| arg.rsplit(|b| *b == b'/').next() == Some(name);
+        let mut args = cmdline.split(|b| *b == 0).filter(|a| !a.is_empty());
+        let mut program = args.next().unwrap_or_default();
+        if named(program, b"bun") {
+            program = args.next().unwrap_or_default();
+        }
+        if !named(program, b"omp") {
+            Runs::Other
+        } else if args.next().is_some_and(|a| a.starts_with(b"__omp_worker_")) {
+            Runs::OmpHelper
+        } else {
+            Runs::Omp
+        }
+    }
+
+    pub(in crate::priority) fn join(unit: &Unit, pid: u32) -> Result<(), Fail> {
+        let path = format!("{CGROUP_ROOT}{}/cgroup.procs", unit.cgroup);
+        std::fs::write(&path, pid.to_string()).map_err(|e| match e.raw_os_error() {
+            Some(libc::EPERM | libc::EACCES) => Fail::Denied,
+            // The process, or the cgroup (its directory, or already what is behind the open file).
+            Some(libc::ESRCH | libc::ENOENT | libc::ENODEV) => Fail::Gone,
+            _ => Fail::Other(format!("{path}: {e}")),
+        })
+    }
+
+    pub(in crate::priority) fn memory() -> Memory {
+        // Not sysinfo(2): in a container that is the machine's.
+        let total = kib(&read("/proc/meminfo"), "MemTotal:");
+        let root = |file: &str| std::fs::read_to_string(format!("{CGROUP_ROOT}/{file}")).ok();
+        let managed = tf_herdr::durable::systemd_tool("systemctl").is_some();
+        Memory { total, floors: managed && floors_count(root("memory.low").as_deref(), root("memory.max").as_deref()) }
+    }
+
+    /// Whether a floor set in here counts, by the `memory.low` and `memory.max` of the topmost cgroup
+    /// there is in here. The kernel caps floors by every cgroup between them and the one whose limit
+    /// is hit. The machine's own root has neither file. A container's root is such a cgroup when the
+    /// limit sits above it (LXC): then it needs a floor itself, which only the container's host can
+    /// give it.
+    pub(in crate::priority) fn floors_count(low: Option<&str>, max: Option<&str>) -> bool {
+        low.is_none_or(|low| low.trim() != "0") || max.is_some_and(|max| max.trim() != "max")
+    }
+
+    /// Bytes from a line `<key>  <n> kB` of a `/proc` file (0: none).
+    pub(in crate::priority) fn kib(text: &str, key: &str) -> u64 {
+        text.lines().find_map(|l| l.strip_prefix(key)?.trim().strip_suffix("kB")?.trim().parse::<u64>().ok()).unwrap_or(0) * 1024
+    }
+
+    pub(in crate::priority) fn held(pids: &[u32]) -> u64 {
+        pids.iter().map(|pid| read(&format!("/proc/{pid}/status"))).map(|status| kib(&status, "VmRSS:") + kib(&status, "VmSwap:")).sum()
+    }
+
+    /// Where [`set_floor`] notes what a cgroup had: an attribute, so it lives as long as the cgroup.
+    const FLOOR_NOTE: &str = "user.teleflock.memory_low";
+
+    pub(in crate::priority) fn floor_of(cgroup: &str) -> Option<Floor> {
+        let dir = format!("{CGROUP_ROOT}{cgroup}");
+        let low = std::fs::read_to_string(format!("{dir}/memory.low")).ok()?;
+        let now = low.trim().parse().unwrap_or(u64::MAX);
+        let mut note = [0u8; 64];
+        let len = rustix::fs::getxattr(&dir, FLOOR_NOTE, &mut note[..]).unwrap_or(0);
+        Some(Floor { now, before: noted(&note[..len], now) })
+    }
+
+    /// The first number of the note `<before> <set>`, while the floor is what was set: another value
+    /// is someone else's since.
+    pub(in crate::priority) fn noted(note: &[u8], now: u64) -> Option<u64> {
+        let (before, set) = std::str::from_utf8(note).ok()?.split_once(' ')?;
+        (set.parse() == Ok(now)).then(|| before.parse().ok())?
+    }
+
+    pub(in crate::priority) fn floors_in(slice: &Unit) -> Vec<Floor> {
+        let Ok(dir) = std::fs::read_dir(format!("{CGROUP_ROOT}{}", slice.cgroup)) else { return Vec::new() };
+        dir.flatten()
+            .filter(|e| e.file_type().is_ok_and(|t| t.is_dir()))
+            .filter_map(|e| floor_of(&format!("{}/{}", slice.cgroup, e.file_name().to_str()?)))
+            .filter(|floor| floor.now > 0)
+            .collect()
+    }
+
+    pub(in crate::priority) fn set_floor(unit: &Unit, floor: Floor) -> Result<(), Fail> {
+        let dir = format!("{CGROUP_ROOT}{}", unit.cgroup);
+        // Noted first: a floor nobody can put back must not be set.
+        if let Some(before) = floor.before {
+            let note = format!("{before} {}", floor.now);
+            rustix::fs::setxattr(&dir, FLOOR_NOTE, note.as_bytes(), rustix::fs::XattrFlags::empty()).map_err(|e| Fail::Other(format!("{dir}: {e}")))?;
+        }
+        let low = if floor.now == u64::MAX { "infinity".to_string() } else { floor.now.to_string() };
+        systemctl(unit.manager, &["set-property", "--runtime", &unit.name, &format!("MemoryLow={low}")]).map_err(classify)?;
+        // systemd answers before it writes the cgroup's file, and the slices' sums are read there.
+        let deadline = Instant::now() + MOVE_WAIT;
+        while floor_of(&unit.cgroup).ok_or(Fail::Gone)?.now != floor.now {
+            if Instant::now() >= deadline {
+                return Err(Fail::Other(format!("{} did not get MemoryLow={}", unit.name, floor.now)));
+            }
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        if floor.before.is_none() {
+            let _ = rustix::fs::removexattr(&dir, FLOOR_NOTE);
+        }
+        Ok(())
+    }
+
+    pub(in crate::priority) fn resident() -> u64 {
+        // SAFETY: sysconf has no preconditions.
+        let page = u64::try_from(unsafe { libc::sysconf(libc::_SC_PAGESIZE) }).unwrap_or(4096);
+        read("/proc/self/statm").split_whitespace().nth(1).and_then(|pages| pages.parse::<u64>().ok()).unwrap_or(0) * page
+    }
+
+    pub(in crate::priority) fn lock(on: bool) -> Result<(), Fail> {
+        let done = |r: libc::c_int, what: &str| if r == 0 { Ok(()) } else { Err(Fail::Other(format!("{what}: {}", std::io::Error::last_os_error()))) };
+        if !on {
+            // SAFETY: no arguments; it only unlocks this process's pages.
+            return done(unsafe { libc::munlockall() }, "munlockall");
+        }
+        // Under a limit every later mapping would count against it in full and fail beyond it, so
+        // only without one. Children inherit that; root is not held to the limit, and another user
+        // gets no further than it may go by itself.
+        let mut limit = libc::rlimit { rlim_cur: 0, rlim_max: 0 };
+        let none = libc::rlimit { rlim_cur: libc::RLIM_INFINITY, rlim_max: libc::RLIM_INFINITY };
+        // SAFETY: both calls get a valid rlimit for the length of the call.
+        let unlimited = unsafe {
+            (libc::getrlimit(libc::RLIMIT_MEMLOCK, &mut limit) == 0 && limit.rlim_cur == libc::RLIM_INFINITY) || libc::setrlimit(libc::RLIMIT_MEMLOCK, &none) == 0
+        };
+        if !unlimited {
+            return Err(Fail::Denied);
+        }
+        // On fault: pages that were never used are not brought in. An exec drops all of it.
+        // SAFETY: flags only; it changes this process's own mappings.
+        done(unsafe { libc::mlockall(libc::MCL_CURRENT | libc::MCL_FUTURE | libc::MCL_ONFAULT) }, "mlockall")
     }
 
     pub(in crate::priority) fn probe(manager: Manager) -> bool {
@@ -391,6 +733,24 @@ pub(super) mod linux {
         place_with(manager, unit, description, pid, &["CPUWeight", "t", "1", "IOWeight", "t", "1"])
     }
 
+    /// [`place`] for `scope`, in its cgroup's slice whatever the manager's default is. When the
+    /// kernel kills one of its processes for memory the others go on: systemd's default stops the
+    /// whole scope, every agent's shell and work with it. A systemd before 253 leaves scopes alone
+    /// then, and does not know the setting for them.
+    pub(in crate::priority) fn start(scope: &Unit, description: &str, pid: u32) -> Result<(), Fail> {
+        let slice = scope.cgroup.rsplit('/').nth(1).filter(|parent| parent.ends_with(".slice")).unwrap_or("-.slice");
+        let mut props = &["Slice", "s", slice, "OOMPolicy", "s", "continue"][..];
+        let deadline = Instant::now() + MOVE_WAIT;
+        loop {
+            match place_with(scope.manager, &scope.name, description, pid, props) {
+                Err(Fail::Other(e)) if props.len() > 3 && e.contains("property OOMPolicy") => props = &props[..3],
+                // The scope of that name has just emptied, and systemd is about to collect it.
+                Err(Fail::Other(e)) if e.contains("already loaded") && Instant::now() < deadline => std::thread::sleep(Duration::from_millis(50)),
+                placed => return placed,
+            }
+        }
+    }
+
     /// `StartTransientUnit` of a scope holding `pid`, with `extra` properties (`name, signature,
     /// value` triples), and waits until the process is there.
     fn place_with(manager: Manager, unit: &str, description: &str, pid: u32, extra: &[&str]) -> Result<(), Fail> {
@@ -414,7 +774,7 @@ pub(super) mod linux {
         run(cmd).map_err(|e| if e.contains("No such process") { Fail::Gone } else { classify(e) })?;
         let deadline = Instant::now() + MOVE_WAIT;
         loop {
-            match tf_herdr::durable::process_cgroup(pid) {
+            match cgroup(pid) {
                 Some(cgroup) if cgroup.rsplit('/').next() == Some(unit) => return Ok(()),
                 None => return Err(Fail::Gone),
                 Some(_) if Instant::now() >= deadline => return Err(Fail::Other(format!("{unit} did not take process {pid} within {} s", MOVE_WAIT.as_secs()))),
@@ -506,11 +866,11 @@ impl System for Real {
         false
     }
 
-    fn raise_weights(&self, _unit: &super::Unit) -> Result<Replaced, Fail> {
+    fn raise_weights(&self, _unit: &Unit) -> Result<Replaced, Fail> {
         Err(Fail::Other("unit weights are systemd's (Linux)".into()))
     }
 
-    fn restore_weights(&self, _unit: &super::Unit, _replaced: &Replaced) -> Result<(), Fail> {
+    fn restore_weights(&self, _unit: &Unit, _replaced: &Replaced) -> Result<(), Fail> {
         Ok(())
     }
 

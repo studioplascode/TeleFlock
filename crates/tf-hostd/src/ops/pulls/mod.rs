@@ -481,6 +481,7 @@ async fn send(
             text: text.clone(),
             images: Vec::new(),
             delivery: Delivery::Auto,
+            send_id: None,
         },
         client,
     )
@@ -1388,6 +1389,7 @@ pub async fn present(c: &Caller, p: Present, how: String) -> Result<Reply, ApiEr
                 label: "Review".into(),
                 answer: None,
             }],
+            waits: Some(true),
         });
         svc.with(|d| d.noted(&session, &set.id, notification));
     }

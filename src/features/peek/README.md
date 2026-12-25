@@ -34,7 +34,8 @@ export function PeekLayer(): JSX.Element | null;
   leaves focus where it is (a composer keeps it); Ctrl/⌘+I moves it to the card's first action and Esc gives it
   back to the row.
 - **Card** (`PeekCard.tsx`): the board's and session's own pieces. A main agent: `AgentGlyph`, the header's
-  `StateWord` pill, `HostTag`, `RepoTag`, its linked worktree, title, the summary, its question / `RetryLine` /
+  `StateWord` pill, `HostTag`, `RepoTag`, its linked worktree, title, the user's note on it (a click closes the card
+  and opens the note's dialog, architecture §6.41), the summary, its question / `RetryLine` /
   `WaitingForJobs` / `LiveLine` / `RestingLine` (recap), `ProgressLine` (§6.19), then goal, todos, subagents
   (`SubagentsDone`), `JobsMeter`, `ContextMeter`, spend, `LoadChip`, model and thinking, `DiffStat`, the state's
   time with the last event and its age; Open session, Terminal. A subagent: status, the agents it works for

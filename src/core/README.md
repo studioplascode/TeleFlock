@@ -39,6 +39,21 @@ toasts, `openAgent`), `refreshHost(hostId)` / `refreshAll()` (`state.get`, appli
 `flushCoreEvents()` (test seam), and `startCoreWith(transport, { demoClock? })` (DI/test seam,
 import from `@/core/client`).
 
+## What the user just did (`atOnce.ts`, `store/expected.ts`)
+
+A click shows its result now, not when its host says so. `showAtOnce(key, { agent?, meta? }, call)` lays a change over the
+agent (card, row, header) and its open session's meta while `call` runs and until the host's state agrees with it (10 s
+after the call at the latest); a failed call takes it away, telling the user is the caller's (`hostCall(…, { now })` in
+`features/session/api.ts` does both). `hosts[id].state` keeps the host's own words, `agents[key]` is what shows. Other news
+about the agent goes through underneath, a refused change goes back also under a later one that stands.
+`bun test src/core/store/expected.test.ts`.
+
+`useHostSilence(hostId)`: since when an online host has answered nothing (`ConnStatus.silentSince`, set by the app's core
+from its own clock), for what must say that the picture stands still. `isResuming(key)`: this app is resuming a parked agent.
+
+A failed `session.open` never takes a transcript off the screen. Without one, a host that was too slow, busy or gone is
+asked again every 3 s while the session stays open; any other error shows.
+
 ## Stores & hooks
 
 One zustand data store, written once per animation frame (events are queued and reduced in
@@ -184,7 +199,7 @@ document) is handled by `src/features/notify` (`openPresented`: the session with
 
 The only API UI code uses for AI. Every helper calls `ai.complete` on the host (omp's `tiny` model
 role; see `docs/architecture.md` §3.8) and resolves to `null` whenever the caller should use its
-deterministic fallback: Settings → AI naming off (`usePrefs().aiNaming`), host unavailable, offline,
+deterministic fallback: Settings → New agents → AI naming off (`usePrefs().aiNaming`), host unavailable, offline,
 timeout, error or junk output. Show AI-made values with a small ✨ and "Named by omp's tiny model".
 
 | Function | Result |
@@ -259,7 +274,7 @@ Deterministic seed, time-based progression (`DemoClock`; `ManualClock` in tests)
   (caps read-only) done · `copy` (kind `claude`, herdr-only, flips working/done) · `scratch` (fresh: idle, `turns: 0`, title "", `~/scratch` not a repo; the director leaves it alone) · chats `lisbon` (review) and `postcodes` (done, parked) in the `Chats` workspace (below).
 - Streaming ≈ 40 tok/s with thinking, tools with live output/elapsed, diffs, todos, subagents
   (pool's task), cost/usage ticking, health jitter every 2 s, pulses at 10 Hz, patches at 5 Hz.
-  `ci` goes quiet (> 90 s without events while working) shortly after start, and CI-themed
+  `ci` runs a tool that prints nothing for more than 90 s shortly after start (not "quiet": a tool runs), and CI-themed
   follow-ups do it again.
 - Running omp agents carry the main agent's progress (`OmpInfo.progress`, `demo/progress.ts`): the bridge's asks ten
   times faster (12 s, 30 s, 60 s, 3 min, 6 min, then every 6 min into a turn; none during a retry wait), each answer the
@@ -316,6 +331,20 @@ Both demo hosts carry `HostInfo.herdrHealth`: forge runs herdr 0.9.5 with 0.9.6 
 To see the incident, type `herdr server stop` in a demo shell: down at once (cause `stopped`, the omp agents ended), started again
 after 12 s, or by Restart herdr. Once it runs again, the ended card `soak` (`demo/parking.ts`) gets its `restart` ticket and comes
 back by itself 5 s later, with hostd's note. `bun test src/core/demo/herdrHealth.test.ts src/core/demo/parking.test.ts`.
+
+## Notes on agents in the demo (`demo/notes.ts`)
+
+forge keeps notes (`HostInfo.agentNotes`, `agent.setNote`; trimming, the 500 characters and `by` as on a host, with the rules of
+`src/core/notes.ts`), for parked agents too, and a note stays with its agent through Mark done and a resume under a new id. It opens
+with four: `kanban` (Running), `push` (Needs you, the sunset card), `reconnect` (Review; longer than a card shows) and `gobump`
+(parked in Done). studio-pc plays a tf-hostd before 0.10.2: none, `unknown_method`. `bun test src/core/demo/notes.test.ts`.
+
+## Saved app settings in the demo (`demo/clientSettings.ts`)
+
+forge keeps app settings (`HostInfo.clientSettings`, `host.clientSettings*`; merged, dated, refused and forgotten as on a host) and has
+some already: a "Work laptop"'s for computers, a "Pixel 9"'s for phones, so turning on Settings → Sync asks which to use. They outlast a
+reload (localStorage `tf.demo.clientSettings`; remove it to begin again). An Android user agent is a phone. studio-pc plays a tf-hostd
+before 0.10.2: none, `unknown_method`. The engine's tests run on this same host (`bun test src/features/settings/sync`).
 
 ## Chat tasks in the demo (`demo/chats.ts`)
 

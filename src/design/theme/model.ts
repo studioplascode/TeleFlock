@@ -120,6 +120,34 @@ export function removeCustom(d: ThemeData, id: string): ThemeData {
   return { ...d, custom, trial: trial && previous ? { ...trial, previous } : trial };
 }
 
+/** Themes as another of the person's devices has them (settings sync). */
+export interface AdoptedThemes {
+  /** Custom themes added or changed there. */
+  custom: readonly CustomTheme[];
+  /** Ids of custom themes deleted there. */
+  gone: readonly string[];
+  /** The theme confirmed there; a custom one with the CSS that was confirmed. */
+  active?: { id: string; css?: string };
+}
+
+/**
+ * Takes them over. The theme in use there was kept there, so it needs no trial here; a trial running here goes on, and
+ * goes back to it. A theme with errors, or one this app doesn't have, leaves things as they are; so do new themes past
+ * the most a device keeps.
+ */
+export function adoptThemes(d: ThemeData, { custom, gone, active }: AdoptedThemes): ThemeData {
+  let next = gone.reduce(removeCustom, d);
+  const sound = custom.filter((t) => !hasErrors(inspectThemeCss(t.css)));
+  const kept = next.custom.map((t) => sound.find((x) => x.id === t.id) ?? t);
+  const added = sound.filter((t) => !kept.includes(t));
+  next = { ...next, custom: [...kept, ...added].slice(0, MAX_CUSTOM_THEMES).sort((a, b) => b.updatedAt - a.updatedAt) };
+  if (!active) return next;
+  const { id, css } = active;
+  const usable = presetById(id) ? { active: id, activeCss: undefined } : customById(next, id) && css !== undefined && !hasErrors(inspectThemeCss(css)) ? { active: id, activeCss: css } : null;
+  if (!usable) return next;
+  return { ...next, ...usable, trial: next.trial && { ...next.trial, previous: usable } };
+}
+
 /** Persisted fields read back from storage, with anything malformed dropped. */
 export function normalizeThemeData(raw: unknown): Pick<ThemeData, "active" | "activeCss" | "custom"> {
   const obj = typeof raw === "object" && raw !== null ? (raw as Record<string, unknown>) : {};

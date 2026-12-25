@@ -8,7 +8,7 @@ import { AgentGlyph, IconButton, NumberTicker, StatusOrb, Tile, TiltCard, cn, fo
 import { hostAccent } from "@/features/hosts/kinds";
 import { useHealthHistory } from "@/features/shell/healthHistory";
 import { herdrDown } from "@/features/hosts/herdrHealth";
-import { PHASE_STATUS, connSummary } from "@/features/shell/status";
+import { PHASE_STATUS, connSummary, orbPhase } from "@/features/shell/status";
 import { openAgent, openTerminal } from "./agentActions";
 import { type FirstStepsView, useDemoAnswerTicks, useRealAnswerTicks } from "./firstSteps";
 import { LANES } from "./lanes";
@@ -165,7 +165,7 @@ function HostRow({ hostId, dense = false }: { hostId: string; dense?: boolean })
   return (
     <span className={cn("flex min-w-0", dense ? "items-center gap-2" : "flex-col gap-1")} title={health && online ? `${name}: load ${health.load1.toFixed(2)} · ${gb(health.memUsed)} / ${gb(health.memTotal)} GB RAM` : undefined}>
       <span className={cn("flex min-w-0 items-center gap-1.5 text-xs", dense && "shrink-0")}>
-        <StatusOrb status={PHASE_STATUS[phase]} size={7} label={null} />
+        <StatusOrb status={PHASE_STATUS[orbPhase(status)]} size={7} label={null} />
         <span className="h-3 w-1 shrink-0 rounded-full" style={{ background: hostAccent(profile?.color) }} aria-hidden />
         <span className="min-w-0 truncate font-bold text-ink">{name}</span>
         <span className={cn("shrink-0 text-2xs font-semibold text-mute", !dense && "ml-auto")}>{connSummary(status)}</span>

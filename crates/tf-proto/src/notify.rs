@@ -5,7 +5,8 @@
 //!   and whenever it changes, and tell tf-hostd which notifications they marked read
 //!   (`notifyRead`). tf-hostd then alerts the device in use first (`notify.alert`), escalates an
 //!   unseen notification after the policy's delay (`notifyAlert`) and retracts a notification on
-//!   every other device once one device read it (`notifyDone`). Apps without the feature get
+//!   every other device once one device read it (`notifyDone`). It never picks a device whose
+//!   settings switch that notification off ([`Presence::alerts`]). Apps without the feature get
 //!   every notification and alert for all of them, as before.
 //! * Push channels deliver from tf-hostd itself, so they reach you with no app connected (and on
 //!   an iPhone, which has no TeleFlock app). Their secrets stay on the host, owner-only, and are
@@ -40,6 +41,10 @@ wire_struct! {
         pub input_at: Option<Millis>,
         /// The app can show system notifications here (supported and allowed).
         pub os_notifications: bool,
+        /// The kinds this device alerts for, by its notification settings
+        /// (`Notification::wanted`): a phone's are `needs` and `error` unless the user wants more.
+        /// Absent: an app before 0.10.2, which gets every alert and keeps to its settings itself.
+        pub alerts: Option<Vec<NotifyKind>>,
     }
 }
 
@@ -73,8 +78,8 @@ wire_struct! {
         /// Alert only the device in use (else the phones); the others list the notification
         /// quietly. Off: every device alerts, as before 0.7.0.
         pub route: bool,
-        /// Seconds a needs-you, error or stall notification may stay unseen before it also alerts
-        /// the escalation devices. 0: never.
+        /// Seconds a notification that waits for the user (`Notification::waits_for_user`) may stay
+        /// unseen before it also alerts the escalation devices. 0: never.
         pub escalate_after_s: u32,
         pub escalate_to: EscalateTo,
     }

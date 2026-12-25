@@ -10,13 +10,12 @@
 //!   aborted) and answers with the jobs after it.
 //!
 //! While a session waits for background jobs (its turn is over, only a job's result can resume
-//! it), the board shows that instead of "quiet", and no "has been quiet" notification fires
-//! ([`waiting`]).
+//! it: `JobsSummary.waiting`), the board says so.
 
 use std::time::Duration;
 
 use serde_json::{json, Value};
-use tf_proto::{Agent, ApiError, HostMethod, JobsSummary, JobsView};
+use tf_proto::{ApiError, HostMethod, JobsSummary, JobsView};
 use tracing::info;
 
 use crate::bridge::BridgeHandle;
@@ -105,11 +104,6 @@ pub fn board_summary(s: JobsSummary) -> Option<JobsSummary> {
     (s.running > 0 || s.recent > 0 || s.waiting).then_some(s)
 }
 
-/// The agent's turn is over and only a background job's result can resume it.
-pub fn waiting(agent: &Agent) -> bool {
-    agent.omp.as_ref().and_then(|o| o.jobs.as_ref()).is_some_and(|j| j.waiting)
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -154,22 +148,6 @@ mod tests {
         assert_eq!(view.jobs[1].status, JobStatus::Completed);
         assert_eq!(view.jobs[1].ended_at, Some(900));
         assert!(decode(json!({ "jobs": [{ "id": "x" }], "waiting": false, "at": 1 })).is_err_and(|e| e.code == "omp_error"));
-    }
-
-    #[test]
-    fn waiting_reads_the_card_summary() {
-        let mut agent: Agent = serde_json::from_value(json!({
-            "id": "t1", "name": "a", "kind": "omp", "paneId": "w1:p1", "tabId": "w1:t1", "workspaceId": "w1",
-            "state": "working", "stateSince": 0, "column": "running", "archived": false, "turns": 1, "title": "t",
-            "live": { "streaming": false, "thinking": false },
-            "omp": { "link": "live", "bridge": true, "fast": false, "mode": "normal", "queue": { "steering": [], "followUp": [] } },
-        }))
-        .unwrap();
-        assert!(!waiting(&agent));
-        agent.omp.as_mut().unwrap().jobs = Some(summary(1, 0, true));
-        assert!(waiting(&agent));
-        agent.omp.as_mut().unwrap().jobs = Some(summary(1, 0, false));
-        assert!(!waiting(&agent));
     }
 
     #[cfg(unix)]

@@ -53,10 +53,12 @@ function textOf(need: AccountsNeed, providers: readonly LoginProvider[] | undefi
 /**
  * Tells a new user why nothing will run: omp on this host has no account (or only expired logins).
  * `row`: one notice of the board's notice box (dismissible; `order` = the host's place in the host
- * list, for the phone tray's ranking); `card`: a callout on the host card.
+ * list, for the phone tray's ranking); `card`: a callout on the host card. `expiredOnly`: only about a
+ * login that ran out, not about a host that never had one.
  */
-export function LinkAccountNudge({ hostId, variant = "row", order = 0, className }: { hostId: string; variant?: "row" | "card"; order?: number; className?: string }) {
-  const need = useAccountsNeeded(hostId);
+export function LinkAccountNudge({ hostId, variant = "row", order = 0, expiredOnly = false, className }: { hostId: string; variant?: "row" | "card"; order?: number; expiredOnly?: boolean; className?: string }) {
+  const lacks = useAccountsNeeded(hostId);
+  const need = expiredOnly && !lacks?.expired.length ? null : lacks;
   const host = useHosts((s) => s.profiles.find((p) => p.id === hostId)?.name ?? hostId);
   const providers = useAccountsStore((s) => s.hosts[hostId]?.snapshot?.providers);
   const hidden = useHiddenNudges((s) => s.hostIds.includes(hostId));

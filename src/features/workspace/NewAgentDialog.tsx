@@ -1,19 +1,19 @@
 import { AnimatePresence, motion } from "motion/react";
 import { Bot, Columns2, FolderOpen, FolderPlus, Layers, PanelTop, Rows2, Sparkles, TriangleAlert, X } from "lucide-react";
 import { useEffect, useMemo, useState } from "react";
-import { core, draftKey, suggestAgentName, useAiNaming, useAiSuggestion, useDraft, useHostIds, useHostState, useHosts, useSettings, useUi } from "@/core";
-import type { Split, Started, StartTarget, Workspace } from "@/core/gen";
-import { Button, Chip, EmptyState, Field, IconButton, Input, Kbd, SegmentedControl, StatusOrb, type Status, Switch, cn, spring, toast, useIsMobile } from "@/design";
+import { core, draftKey, drafts, suggestAgentName, useAiNaming, useAiSuggestion, useDraft, useHostIds, useHostState, useHosts, useSettings, useUi } from "@/core";
+import type { Split, Started, StartTarget, Workspace, WorkspaceRef } from "@/core/gen";
+import { Button, Chip, EmptyState, Field, IconButton, Input, Kbd, SegmentedControl, StatusOrb, type Status, Switch, cn, spring, useIsMobile } from "@/design";
 import { hostTakesRoles } from "@/features/agentRoles/roles";
 import { hostDecides } from "@/features/autoAnswer/format";
 import { ACTIONS } from "@/features/shell/vocab";
 import { FolderBrowser, type FolderPick } from "../worktree/FolderBrowser";
 import { within } from "./shared/ai";
-import { AgentFields, agentNameError, autoAgentName, initialAgentDraft, toAgentSpec, useAgentDraft } from "./shared/AgentFields";
+import { type AgentDraft, AgentFields, agentNameError, autoAgentName, initialAgentDraft, toAgentSpec, useAgentDraft } from "./shared/AgentFields";
 import { CommandPreview, type PreviewLine } from "./shared/CommandPreview";
 import { agentLaunchLines, herdrArgv } from "./shared/commands";
-import { describeError } from "./shared/errors";
-import { LaunchSuccess, WorkingPanel } from "./shared/LaunchProgress";
+import { LaunchSuccess, LeaveActions, WorkingPanel } from "./shared/LaunchProgress";
+import { dropLaunch, namesTaken, nth, patchLaunch, startLaunch, useLaunchBack, useLaunchForm, useNamesTaken, whyFailed } from "./shared/launches";
 import { OpsOverlayHost } from "./shared/overlays";
 import { agentNameFromBranch, basename, shellQuote, tildify, uniqueAgentName } from "./shared/paths";
 import { ResponsiveDialog } from "./shared/ResponsiveDialog";
@@ -46,7 +46,18 @@ export function NewAgentDialog() {
 
 const ROLLUP_STATUS: Record<Workspace["rollup"], Status> = { working: "running", blocked: "needs-you", idle: "review", done: "review", unknown: "idle" };
 
-type Submit = { phase: "idle" } | { phase: "working"; since: number } | { phase: "failed"; title: string; hint?: string } | { phase: "done"; started: Started };
+/** The form as it was sent (its typed fields stay in their drafts). */
+interface Sent {
+  openFolder: boolean;
+  mode: NewAgentMode;
+  workspaceId?: string;
+  split: Split;
+  folder: FolderPick | null;
+  agent: AgentDraft;
+}
+
+/** Where the dialog keeps its drafts: per host and the workspace it was opened for. */
+const place = (scope: string, hostId: string | undefined, workspaceId: string | undefined) => draftKey(scope, hostId ?? "", workspaceId ?? "");
 
 function NewAgentBody({ open, initialHostId, initialWorkspaceId, onClose }: { open: boolean; initialHostId?: string; initialWorkspaceId?: string; onClose: () => void }) {
   const mobile = useIsMobile();
@@ -59,22 +70,28 @@ function NewAgentBody({ open, initialHostId, initialWorkspaceId, onClose }: { op
   useEffect(() => {
     pendingIntent = null;
   }, []);
-  const [hostId, setHostId] = useState<string | undefined>(initialHostId ?? hostIds[0]);
+  const back = useLaunchBack<Sent, Started | WorkspaceRef>(
+    "newAgent",
+    (l) => l.place === place("newAgent", initialHostId ?? hostIds[0], initialWorkspaceId) && l.form.openFolder === !!intent?.openFolder,
+  );
+  const openFolder = back?.form.openFolder ?? !!intent?.openFolder;
+  const [hostId, setHostId] = useState<string | undefined>(back?.hostId ?? initialHostId ?? hostIds[0]);
   const host = useHostState(hostId ?? "");
   const home = host?.info.home;
   const decides = hostDecides(host?.info);
   const takesRoles = hostTakesRoles(host?.info);
-  const [mode, setMode] = useState<NewAgentMode>(intent?.mode ?? "workspace");
-  const [workspaceId, setWorkspaceId] = useState<string | undefined>(initialWorkspaceId);
-  const [split, setSplit] = useState<Split>("right");
-  const [folder, setFolder] = useState<FolderPick | null>(null);
-  const [label, setLabel, clearLabel] = useDraft(draftKey("newAgent.label", hostId ?? ""));
-  // typed name/prompt persist per host and the workspace the dialog was opened for
-  const [agent, patchAgent, clearAgent] = useAgentDraft(draftKey("newAgent.agent", hostId ?? "", initialWorkspaceId ?? ""), () => ({
-    ...initialAgentDraft(settings),
-    start: !intent?.openFolder,
-  }));
-  const [submit, setSubmit] = useState<Submit>({ phase: "idle" });
+  const [mode, setMode] = useState<NewAgentMode>(back?.form.mode ?? intent?.mode ?? "workspace");
+  const [workspaceId, setWorkspaceId] = useState<string | undefined>(back?.form.workspaceId ?? initialWorkspaceId);
+  const [split, setSplit] = useState<Split>(back?.form.split ?? "right");
+  const [folder, setFolder] = useState<FolderPick | null>(back?.form.folder ?? null);
+  const typedAt = place("newAgent.agent", hostId, initialWorkspaceId);
+  const { n, slot, launch, another } = useLaunchForm(open, place("newAgent", hostId, initialWorkspaceId), (i) => !!drafts.get(nth(typedAt, i)), back);
+  const labelKey = nth(draftKey("newAgent.label", hostId ?? ""), n);
+  const agentKey = nth(typedAt, n);
+  const [label, setLabel] = useDraft(labelKey);
+  const [agent, patchAgent] = useAgentDraft(agentKey, () => back?.form.agent ?? { ...initialAgentDraft(settings), start: !openFolder });
+  const busy = launch !== undefined && launch.phase !== "failed";
+  const started = launch?.phase === "started" ? launch.agentOf(launch.result) : undefined;
 
   useEffect(() => {
     if (!hostId && hostIds[0]) setHostId(hostIds[0]);
@@ -86,7 +103,7 @@ function NewAgentBody({ open, initialHostId, initialWorkspaceId, onClose }: { op
     if (mode === "workspace" && !workspaceId && workspaces[0]) setWorkspaceId(workspaces[0].id);
   }, [mode, workspaceId, workspaces]);
 
-  const takenNames = host?.agents.map((a) => a.name) ?? [];
+  const takenNames = useNamesTaken(hostId ?? "", slot);
   // a worktree is named after its branch; a primary checkout after its workspace (not "main")
   const derived = uniqueAgentName(
     mode === "workspace" ? agentNameFromBranch(ws?.worktree?.branch ?? ws?.label ?? "") : agentNameFromBranch(folder ? basename(folder.path) : ""),
@@ -104,46 +121,73 @@ function NewAgentBody({ open, initialHostId, initialWorkspaceId, onClose }: { op
   const target: StartTarget | null =
     mode === "workspace" ? (workspaceId ? { kind: "workspace", workspaceId, split } : null) : folder ? { kind: "cwd", cwd: folder.path, label: label.trim() || null } : null;
   const valid = !!hostId && !!target && (!startAgent || !agentNameError(name, takenNames));
-  const [naming, setNaming] = useState(false);
-  const busy = naming || submit.phase === "working" || submit.phase === "done";
 
-  /** The name to start with: typed, else the suggestion (waiting ≤ 2 s for one still in flight), else derived. */
-  const finalName = async (): Promise<string> => {
-    if (!askAi || aiName.value) return name;
-    setNaming(true);
-    try {
-      return autoAgentName(await within(suggestName(), 2000), derived, takenNames).name;
-    } finally {
-      setNaming(false);
-    }
-  };
-
-  const run = async () => {
+  const run = () => {
     if (!valid || !hostId || !target || busy) return;
-    const startName = startAgent ? await finalName() : name;
-    setSubmit({ phase: "working", since: Date.now() });
-    try {
-      if (!startAgent && target.kind === "cwd") {
-        const ref = await core.host(hostId).call("workspace.create", { cwd: target.cwd, label: target.label ?? undefined });
-        clearLabel();
-        onClose();
-        toast({
-          title: `Opened ${basename(target.cwd)}`,
-          description: tildify(target.cwd, home),
+    const sent = {
+      place: place("newAgent", hostId, initialWorkspaceId),
+      n,
+      dialog: { kind: "newAgent" as const, hostId, workspaceId: initialWorkspaceId },
+      hostId,
+      detail: preview[0]?.argv.join(" "),
+      form: { openFolder, mode, workspaceId, split, folder, agent },
+    };
+    const where = target.kind === "cwd" ? tildify(target.cwd, home) : ws?.label;
+    if (!startAgent && target.kind === "cwd") {
+      const { cwd } = target;
+      const what = basename(cwd);
+      startLaunch<Sent, WorkspaceRef>({
+        ...sent,
+        label: `Opening ${what}`,
+        what,
+        failed: `Couldn't open ${what}`,
+        names: [],
+        drafts: [labelKey],
+        run: () => core.host(hostId).call("workspace.create", { cwd, label: target.label ?? undefined }),
+        agentOf: () => undefined,
+        up: (ref) => ({
+          title: `Opened ${what}`,
+          description: where,
           status: "review",
           action: { label: "Start an agent", onClick: () => openNewAgent({ hostId, workspaceId: ref.workspaceId }) },
-        });
-        return;
-      }
-      const started = await core.host(hostId).call("agent.start", { target, spec: toAgentSpec({ ...agent, name: startName }, decides, takesRoles) });
-      if (target.kind === "cwd") clearLabel();
-      clearAgent();
-      setSubmit({ phase: "done", started });
-    } catch (e) {
-      const d = describeError(e);
-      setSubmit({ phase: "failed", ...d });
+        }),
+      });
+      return;
     }
+    // Without a name (nothing to derive one from) the host picks it.
+    const as = (agentName: string) => {
+      const what = agentName || "the agent";
+      return { label: `Starting ${what}`, what, failed: `Couldn't start ${what}`, names: agentName ? [agentName] : [] };
+    };
+    const unnamed = askAi && !aiName.value;
+    let startName = name;
+    startLaunch<Sent, Started>({
+      ...sent,
+      ...as(name),
+      ...(unnamed ? { label: "Starting the agent", what: "the agent" } : {}),
+      drafts: target.kind === "cwd" ? [labelKey, agentKey] : [agentKey],
+      run: async () => {
+        // Typed, else the suggestion (waiting ≤ 2 s for one still on its way), else derived.
+        if (unnamed) {
+          startName = autoAgentName(await within(suggestName(), 2000), derived, namesTaken(hostId, slot)).name;
+          patchLaunch(slot, as(startName));
+        }
+        return core.host(hostId).call("agent.start", { target, spec: toAgentSpec({ ...agent, name: startName }, decides, takesRoles) });
+      },
+      agentOf: (r) => r,
+      up: (_, a) => ({ title: `${a?.name || startName || "The agent"} started`, description: where }),
+      // Names are unique among a host's agents, and nobody there had this one.
+      find: (h) => {
+        const a = h.agents.find((x) => startName !== "" && x.name === startName && !x.parked && (target.kind !== "workspace" || x.workspaceId === target.workspaceId));
+        return a && { agentId: a.id, paneId: a.paneId, workspaceId: a.workspaceId };
+      },
+    });
   };
+  // A folder opened without an agent has nothing more to show here: its toast offers to start one.
+  const over = open && launch?.phase === "started" && !started;
+  useEffect(() => {
+    if (over) onClose();
+  }, [over, onClose]);
 
   const session = host?.info.herdrSession;
   const spec = toAgentSpec({ ...agent, name }, decides, takesRoles);
@@ -164,40 +208,44 @@ function NewAgentBody({ open, initialHostId, initialWorkspaceId, onClose }: { op
           ]
         : [];
 
-  const primaryLabel =
-    submit.phase === "failed" ? "Try again" : !target ? (mode === "workspace" ? "Pick a workspace" : "Pick a folder") : naming ? "Naming…" : startAgent ? "Start agent" : "Open folder";
-  const footer =
-    submit.phase === "done" ? undefined : (
-      <div className="flex w-full items-center gap-2">
-        <Button variant="ghost" onClick={onClose} disabled={busy}>
-          Cancel
-        </Button>
-        {!mobile && <span className="flex-1" />}
-        {!mobile && valid && (
-          <span className="flex items-center gap-1 text-2xs text-mute-2" aria-hidden>
-            <Kbd>Ctrl</Kbd>
-            <Kbd>Enter</Kbd>
-          </span>
-        )}
-        <Button
-          variant="primary"
-          icon={startAgent ? <Sparkles /> : <FolderOpen />}
-          onClick={() => void run()}
-          disabled={!valid}
-          loading={naming || submit.phase === "working"}
-          className={mobile ? "flex-1" : undefined}
-        >
-          {primaryLabel}
-        </Button>
-      </div>
-    );
+  const primaryLabel = launch?.phase === "failed" ? "Try again" : !target ? (mode === "workspace" ? "Pick a workspace" : "Pick a folder") : startAgent ? "Start agent" : "Open folder";
+  const footer = busy ? (
+    <div className="flex w-full items-center gap-2">
+      <LeaveActions
+        onLeave={onClose}
+        another="Start another"
+        onAnother={() => {
+          another();
+          setFolder(null);
+        }}
+      />
+    </div>
+  ) : (
+    <div className="flex w-full items-center gap-2">
+      <Button variant="ghost" onClick={onClose}>
+        Cancel
+      </Button>
+      {!mobile && <span className="flex-1" />}
+      {!mobile && valid && (
+        <span className="flex items-center gap-1 text-2xs text-mute-2" aria-hidden>
+          <Kbd>Ctrl</Kbd>
+          <Kbd>Enter</Kbd>
+        </span>
+      )}
+      <Button variant="primary" icon={startAgent ? <Sparkles /> : <FolderOpen />} onClick={run} disabled={!valid} className={mobile ? "flex-1" : undefined}>
+        {primaryLabel}
+      </Button>
+    </div>
+  );
+  const failure = launch?.phase === "failed" ? launch : undefined;
+  const why = failure && whyFailed(failure);
 
   return (
     <ResponsiveDialog
       open={open}
-      onOpenChange={(o) => !o && !busy && onClose()}
-      title={intent?.openFolder && !agent.start ? "Open folder" : "New agent"}
-      description={intent?.openFolder && !agent.start ? ACTIONS.openFolder.description : ACTIONS.newAgent.description}
+      onOpenChange={(o) => !o && onClose()}
+      title={openFolder && !agent.start ? "Open folder" : "New agent"}
+      description={openFolder && !agent.start ? ACTIONS.openFolder.description : ACTIONS.newAgent.description}
       icon={<Bot />}
       width={720}
       maxHeight="94dvh"
@@ -210,19 +258,29 @@ function NewAgentBody({ open, initialHostId, initialWorkspaceId, onClose }: { op
           if (e.key === "Enter" && (e.ctrlKey || e.metaKey) && valid) {
             e.preventDefault();
             e.stopPropagation();
-            void run();
+            run();
           }
         }}
       >
         {hostIds.length === 0 ? (
           <EmptyState compact icon={<TriangleAlert />} title="No host connected" action={<Button onClick={() => openDialog({ kind: "hostEditor" })}>Add a host</Button>} />
-        ) : submit.phase === "done" && hostId ? (
-          <LaunchSuccess hostId={hostId} started={submit.started} title={(n) => (n ? `${n} is starting` : "Starting agent…")} subtitle={ws ? ws.label : folder ? tildify(folder.path, home) : undefined} onClose={onClose} />
-        ) : submit.phase === "working" ? (
-          <WorkingPanel since={submit.since} label={startAgent ? `Starting ${name}` : "Opening folder"} detail={preview[0]?.argv.join(" ")} />
+        ) : started && hostId ? (
+          <LaunchSuccess
+            open={open}
+            hostId={hostId}
+            started={started}
+            title={(agentName) => (agentName ? `${agentName} is starting` : "Starting agent…")}
+            subtitle={ws ? ws.label : folder ? tildify(folder.path, home) : undefined}
+            onClose={() => {
+              dropLaunch(slot);
+              onClose();
+            }}
+          />
+        ) : busy ? (
+          <WorkingPanel launch={launch} />
         ) : (
           <>
-            {submit.phase === "failed" && (
+            {failure && why && (
               <motion.div
                 role="alert"
                 initial={{ opacity: 0, y: -6 }}
@@ -232,12 +290,12 @@ function NewAgentBody({ open, initialHostId, initialWorkspaceId, onClose }: { op
               >
                 <TriangleAlert className="mt-0.5 size-4 shrink-0 text-error" />
                 <div className="min-w-0 flex-1 text-xs">
-                  <p className="text-sm font-bold">Couldn't {startAgent ? "start the agent" : "open the folder"}</p>
-                  <p className="mt-0.5 font-mono whitespace-pre-wrap text-ink-2">{submit.title}</p>
-                  {submit.hint && <p className="mt-1 text-mute">{submit.hint}</p>}
-                  <p className="mt-1.5 text-mute-2">Adjust anything below, then try again.</p>
+                  <p className="text-sm font-bold">{why.title}</p>
+                  <p className={cn("mt-0.5 whitespace-pre-wrap text-ink-2", !failure.unsure && "font-mono")}>{why.reason}</p>
+                  {why.hint && <p className="mt-1 text-mute">{why.hint}</p>}
+                  {!failure.unsure && <p className="mt-1.5 text-mute-2">Adjust anything below, then try again.</p>}
                 </div>
-                <IconButton label="Dismiss" size="sm" className="-mt-1 -mr-1" onClick={() => setSubmit({ phase: "idle" })}>
+                <IconButton label="Dismiss" size="sm" className="-mt-1 -mr-1" onClick={() => dropLaunch(slot)}>
                   <X />
                 </IconButton>
               </motion.div>
@@ -317,7 +375,7 @@ function NewAgentBody({ open, initialHostId, initialWorkspaceId, onClose }: { op
                   </>
                 ) : hostId ? (
                   <>
-                    <FolderBrowser hostId={hostId} mode="folder" value={folder?.path} onSelect={setFolder} onConfirm={(p) => setFolder(p)} autoFocus={!mobile} />
+                    <FolderBrowser hostId={hostId} mode="folder" value={folder?.path} initialPath={folder?.path} onSelect={setFolder} onConfirm={(p) => setFolder(p)} autoFocus={!mobile} />
                     <div className="grid grid-cols-1 items-end gap-3 md:grid-cols-2">
                       <Field label="Workspace label" hint="optional">
                         {(id) => <Input id={id} value={label} onChange={(e) => setLabel(e.target.value)} placeholder={folder ? basename(folder.path) : "folder name"} />}

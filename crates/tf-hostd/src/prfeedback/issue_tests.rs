@@ -406,12 +406,11 @@ fn switching_off_stops_a_pending_batch_without_holding_it() {
     host_off(&mut d);
     d.configure(Some(true), None).unwrap();
     assert_eq!(d.announcements(T + 5 * MIN, store::BATCH_MS).len(), 1);
-    // Auto-send off: announced, and no card saying auto-send stopped.
+    // Auto-send off: announced.
     let mut d = took();
     auto_off(&mut d);
-    assert!(d.card("default", "ana").is_empty());
     assert_eq!(d.announcements(T + 5 * MIN, store::BATCH_MS)[0].2.len(), 1);
-    // Paused: it waits for the user at once, held (the card asks).
+    // Paused: it waits for the user at once, held.
     let mut d = took();
     d.pause_issue("default", &issue(), Some("ana"), true, &|_| true)
         .unwrap();

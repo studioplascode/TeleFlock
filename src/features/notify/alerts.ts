@@ -1,4 +1,26 @@
-import type { DeviceKind, EscalateTo, NotifyConfig, NotifyKind, NotifyTestResult, PresenceState, PushKind, PushWhen } from "@/core/gen";
+import type { DeviceKind, EscalateTo, Notification, NotifyConfig, NotifyKind, NotifyTestResult, PresenceState, PushKind, PushWhen, Settings } from "@/core/gen";
+
+/**
+ * Whether the user has to act on a notification (tf_proto `Notification::waits_for_user`): the host says so; one before
+ * 0.10.2 doesn't, but its questions and errors do, and so do pull requests an agent wants reviewed.
+ */
+export function waitsForUser(n: Pick<Notification, "kind" | "waits" | "actions">): boolean {
+  return n.waits ?? (n.kind === "needs" || n.kind === "error" || n.actions.some((a) => !a.answer && a.id === "open:pulls"));
+}
+
+/**
+ * Whether a notification may pop up on a phone (tf_proto `Notification::wanted`): only what waits for the user. In the
+ * Android app its own switches decide (`switches`): finished turns and documents too once they are on. The switches of a
+ * phone-size window elsewhere are its computer's (null).
+ */
+export function phoneShows(
+  n: Pick<Notification, "kind" | "waits" | "actions">,
+  switches: Pick<Settings, "notifyNeeds" | "notifyErrors" | "notifyFinished" | "notifyPresented"> | null,
+): boolean {
+  if (waitsForUser(n)) return !switches || (n.kind === "error" ? switches.notifyErrors : switches.notifyNeeds);
+  if (!switches) return false;
+  return (n.kind === "finished" && switches.notifyFinished) || (n.kind === "presented" && switches.notifyPresented !== false);
+}
 
 /** Escalation delays offered in Settings, in seconds (0 = never). */
 export const ESCALATE_AFTER_S: readonly number[] = [0, 60, 120, 300, 600, 900, 1800];
@@ -52,31 +74,34 @@ export const PUSH_WHEN_LABEL: Record<PushWhen, string> = {
 };
 export const PUSH_WHEN_SHORT: Record<PushWhen, string> = { offline: "No app connected", unseen: "Unseen", always: "Always" };
 
-/** The kinds a channel can carry, as Settings names them (the quiet-agent stall belongs to errors). */
-export const PUSH_KIND_CHOICES: readonly { id: string; label: string; kinds: readonly NotifyKind[] }[] = [
-  { id: "needs", label: "Needs you", kinds: ["needs"] },
-  { id: "errors", label: "Errors and stalls", kinds: ["error", "quiet"] },
-  { id: "finished", label: "Finished", kinds: ["finished"] },
-  { id: "presented", label: "Presented documents", kinds: ["presented"] },
-  { id: "automations", label: "Automations", kinds: ["info"] },
+/** What a push service can carry. `info` is news nobody has to act on: automations, decisions made for the user, herdr, an error that passes by itself. */
+export const PUSH_KINDS: readonly { kind: NotifyKind; label: string }[] = [
+  { kind: "needs", label: "Needs you" },
+  { kind: "error", label: "Errors" },
+  { kind: "finished", label: "Finished" },
+  { kind: "presented", label: "Presented documents" },
+  { kind: "info", label: "Other news" },
 ];
-export const DEFAULT_PUSH_KINDS: readonly NotifyKind[] = ["needs", "error", "quiet", "finished", "presented"];
+/** A new service carries what needs the user: it mostly ends on a phone. */
+export const DEFAULT_PUSH_KINDS: readonly NotifyKind[] = ["needs", "error"];
 
-/** A choice is on when all its kinds are listed. */
-export function choiceOn(kinds: readonly NotifyKind[], choice: { kinds: readonly NotifyKind[] }): boolean {
-  return choice.kinds.every((k) => kinds.includes(k));
+/** The kinds in a stable order, without any this app doesn't offer (a host before 0.10.2 lists the quiet agent's). */
+export function pushKinds(kinds: readonly NotifyKind[]): NotifyKind[] {
+  return PUSH_KINDS.map((c) => c.kind).filter((k) => kinds.includes(k));
 }
 
-/** Turn a choice on or off without disturbing the others (kinds stay in a stable order). */
-export function toggleChoice(kinds: readonly NotifyKind[], choice: { kinds: readonly NotifyKind[] }, on: boolean): NotifyKind[] {
-  const rest = kinds.filter((k) => !choice.kinds.includes(k));
-  return PUSH_KIND_CHOICES.flatMap((c) => c.kinds).filter((k) => (on && choice.kinds.includes(k)) || rest.includes(k));
-}
-
-/** "Needs you · Errors and stalls · Finished", or "No notifications" for none. */
+/** "Needs you · Errors", or "No notifications" for none. */
 export function kindsLabel(kinds: readonly NotifyKind[]): string {
-  const names = PUSH_KIND_CHOICES.filter((c) => c.kinds.some((k) => kinds.includes(k))).map((c) => c.label);
+  const names = PUSH_KINDS.filter((c) => kinds.includes(c.kind)).map((c) => c.label);
   return names.length > 0 ? names.join(" · ") : "No notifications";
+}
+
+/** What a connected device doesn't alert for, by its own settings (`Presence.alerts`), in words. Null: nothing, or it doesn't say. */
+export function alertsOnly(kinds: readonly NotifyKind[] | undefined): string | null {
+  if (!kinds) return null;
+  const on = PUSH_KINDS.filter((c) => kinds.includes(c.kind));
+  if (on.length === PUSH_KINDS.length) return null;
+  return on.length === 0 ? "alerts are off" : `alerts only for “${on.map((c) => c.label).join("”, “")}”`;
 }
 
 /** The toast after "Send a test": who was alerted at once, or why nobody was. */

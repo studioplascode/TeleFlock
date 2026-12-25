@@ -4,21 +4,15 @@ import type { Agent, FollowUp, NeedsOption, NeedsYou, Workspace } from "@/core/g
 /**
  * Suggested replies and follow-ups (architecture §6.31, host side §3.42): the pure part. The host
  * sorts the message an agent ended its turn with and offers replies for it as an ask whose request
- * is `reply:<turn>` (`Agent.replies.ask`; also `Agent.needs` when it is sure the message waits),
- * answered through `agent.answer` like any ask: the host sends the reply as the user's message.
+ * is `reply:<turn>` (`Agent.replies.ask`), answered through `agent.answer`: the host sends the reply
+ * as the user's message. They are an offer: the agent rests in Review whatever its message asks, and
+ * is never in Needs you for it.
  */
 
-/** The request id prefix of a suggested reply. */
-export const REPLY_REQUEST = "reply:";
-
-/** The ask is a suggested reply (a message to the agent), not one of omp's dialogs. */
-export function isReplyAsk(needs: Pick<NeedsYou, "requestId"> | null | undefined): boolean {
-  return !!needs?.requestId?.startsWith(REPLY_REQUEST);
-}
-
-/** The replies the agent's latest turn offers, while it waits after that turn (hosts ≥ 0.10.0). */
-export function replyAsk(agent: Pick<Agent, "replies"> | null | undefined): NeedsYou | undefined {
-  return agent?.replies?.ask;
+/** The replies to tap for the agent's last message (hosts ≥ 0.10.0); none for a question that offers none. */
+export function offeredReplies(agent: Pick<Agent, "replies"> | null | undefined): NeedsYou | undefined {
+  const ask = agent?.replies?.ask;
+  return ask?.options.length ? ask : undefined;
 }
 
 /** The reply a digit picks above an empty composer: 1–9 by place; anything else picks none. */

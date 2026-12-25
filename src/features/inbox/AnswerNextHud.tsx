@@ -1,15 +1,21 @@
 import { AnimatePresence, motion } from "motion/react";
-import { type KeyboardEvent, useEffect, useState } from "react";
-import { navigate, useAgent, useInbox, useUi } from "@/core";
+import { type KeyboardEvent, useEffect, useRef, useState } from "react";
+import { useShallow } from "zustand/react/shallow";
+import { navigate, useAgent, useCore, useInbox, useUi } from "@/core";
 import { Dialog, DialogContent, Kbd, NumberTicker, cn, spring, useIsMobile } from "@/design";
 import { openAgent } from "@/features/board/agentActions";
 import { QuickAnswer } from "@/features/board/QuickAnswer";
 import { VIEWS } from "@/features/shell/vocab";
 import { isTyping } from "./AnswerParts";
 import { needsOptions } from "./answers";
+import { useGivenAnswers } from "./given";
+import { type HudRound, follow, hudQueue, moved, onScreen, startRound } from "./hudRound";
 import { LastAssistantText, NeedsHeader, NeedsQuestion } from "./NeedsContext";
 
 type Dir = 1 | -1 | 0;
+
+/** After an answer moved on, a press this soon was meant for the question that left: the next one doesn't take it. */
+const SETTLE_MS = 300;
 
 const slide = {
   enter: (dir: Dir) => ({ opacity: 0, x: dir === 0 ? 0 : dir * 70, y: dir === 0 ? 46 : 0, scale: dir === 0 ? 0.94 : 1, filter: "blur(4px)" }),
@@ -35,7 +41,8 @@ function AnswerBurst() {
 }
 
 /**
- * Ctrl+J "answer next" overlay: cycles blocked agents oldest-first with their context.
+ * Ctrl+J "answer next" overlay: cycles blocked agents oldest-first with their context. An answer moves on
+ * at once; one that doesn't get through brings its question back, next in line (`hudRound.ts`).
  * 1…N answer (Other is N+1) · ← previous question of a multi-question ask · S skips a form's question ·
  * Tab/J/K move · Enter opens the session · Esc closes.
  */
@@ -43,57 +50,59 @@ export function AnswerNextHud() {
   const open = useUi((s) => s.answerNextOpen);
   const setOpen = useUi((s) => s.setAnswerNext);
   const inbox = useInbox();
+  const requests = useCore(useShallow((s) => Object.fromEntries(inbox.map((k) => [k, s.agents[k]?.needs?.requestId]))));
+  const given = useGivenAnswers((s) => s.byAgent);
+  const selected = useUi((s) => (s.answerNextOpen ? s.selectedKey : null));
   const mobile = useIsMobile();
-  const [picked, setPicked] = useState<string | null>(null);
-  const [lastIdx, setLastIdx] = useState(0);
+  const queue = hudQueue(inbox, (k) => requests[k], given);
+  const [round, setRound] = useState<HudRound>(() => startRound([], null));
   const [dir, setDir] = useState<Dir>(1);
-  const [answered, setAnswered] = useState(0);
-  // the agent on screen: the picked one while it still waits, else whoever took its place
-  const cur = picked && inbox.includes(picked) ? picked : (inbox[Math.min(lastIdx, inbox.length - 1)] ?? null);
+  // an answer moved on a moment ago
+  const [settling, setSettling] = useState(false);
+  const [shown, setShown] = useState(false);
+  const stage = useRef<HTMLDivElement>(null);
+  const cur = onScreen(round, queue);
   const agent = useAgent(cur ?? "");
-  // decided during render so the answered card exits upward on the very frame it leaves
-  const flow: Dir = picked !== null && !inbox.includes(picked) ? 0 : dir;
 
-  // opening: start at the board selection when it needs you, else the oldest; closing: reset
-  useEffect(() => {
-    if (!open) {
-      setPicked(null);
-      return;
+  // Set during render: the card leaves and the next one comes on the very frame the answer is given.
+  if (open !== shown) {
+    // opening: start at the board selection when it needs you, else the oldest
+    setShown(open);
+    setSettling(false);
+    if (open) {
+      setRound(startRound(queue, selected));
+      setDir(1);
     }
-    const sel = useUi.getState().selectedKey;
-    const start = sel && inbox.includes(sel) ? sel : (inbox[0] ?? null);
-    setPicked(start);
-    setLastIdx(start ? inbox.indexOf(start) : 0);
-    setDir(1);
-    setAnswered(0);
-    // only on open/close
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [open]);
-
-  // the picked agent was answered (left the inbox): count it, the next one slides up into place
-  useEffect(() => {
-    if (!open || !picked || inbox.includes(picked)) return;
-    setDir(0);
-    setAnswered((n) => n + 1);
-    setPicked(cur);
-  }, [open, picked, inbox, cur]);
+  } else if (open) {
+    const next = follow(round, queue, (k) => requests[k]);
+    if (next !== round) setRound(next);
+    if (next.gone > round.gone || (round.picked === null && next.picked !== null)) {
+      setDir(0);
+      setSettling(true);
+    }
+  }
 
   useEffect(() => {
-    if (cur) setLastIdx(inbox.indexOf(cur));
-  }, [cur, inbox]);
+    if (!settling) return;
+    // the field or button the answer was given with leaves with its card
+    stage.current?.closest<HTMLElement>("[role='dialog']")?.focus({ preventScroll: true });
+    const t = window.setTimeout(() => setSettling(false), SETTLE_MS);
+    return () => clearTimeout(t);
+  }, [settling, cur]);
 
   // all clear: celebrate briefly, then close
+  const clear = queue.length === 0;
+  const answered = round.gone - round.back;
   useEffect(() => {
-    if (!open || inbox.length > 0) return;
+    if (!open || !clear) return;
     const t = window.setTimeout(() => setOpen(false), answered > 0 ? 1600 : 2600);
     return () => clearTimeout(t);
-  }, [open, inbox.length, answered, setOpen]);
+  }, [open, clear, answered, setOpen]);
 
   const move = (d: 1 | -1) => {
-    if (inbox.length < 2 || !cur) return;
-    const i = inbox.indexOf(cur);
+    if (queue.length < 2) return;
     setDir(d);
-    setPicked(inbox[(i + d + inbox.length) % inbox.length] ?? null);
+    setRound(moved(round, queue, d));
   };
 
   const onKeyDown = (e: KeyboardEvent) => {
@@ -101,7 +110,7 @@ export function AnswerNextHud() {
     const k = e.key;
     if (k === "Tab" || k === "j" || k === "J" || k === "ArrowDown") move(e.shiftKey && k === "Tab" ? -1 : 1);
     else if (k === "k" || k === "K" || k === "ArrowUp") move(-1);
-    else if (k === "Enter" && cur && !(e.target instanceof HTMLButtonElement)) {
+    else if (k === "Enter" && cur && !settling && !e.repeat && !(e.target instanceof HTMLButtonElement)) {
       setOpen(false);
       openAgent(cur);
     } else return;
@@ -111,7 +120,9 @@ export function AnswerNextHud() {
   const needs = agent?.needs;
   // number keys: the options plus Other (N+1); none for input requests, terminal-only prompts or a secret
   const keyCount = needs?.answerable && !needs.secret ? needsOptions(needs).length + (needs.allowOther ? 1 : 0) : 0;
-  const index = cur ? inbox.indexOf(cur) : -1;
+  const index = cur ? queue.indexOf(cur) : -1;
+  // answers given here that the host doesn't have yet
+  const sending = inbox.filter((k) => given[k]?.taken === false && given[k].requestId === requests[k]).length;
   return (
     <Dialog open={open} onOpenChange={setOpen}>
       <DialogContent
@@ -131,9 +142,9 @@ export function AnswerNextHud() {
         title={
           <span className="flex items-baseline gap-2">
             Answer next
-            {inbox.length > 0 && (
+            {!clear && (
               <span className="text-md font-semibold text-mute tabular">
-                <NumberTicker value={Math.max(1, index + 1)} /> of <NumberTicker value={inbox.length} />
+                <NumberTicker value={Math.max(1, index + 1)} /> of <NumberTicker value={queue.length} />
               </span>
             )}
           </span>
@@ -141,13 +152,13 @@ export function AnswerNextHud() {
         description={mobile ? undefined : "Oldest question first. Number keys answer, Tab moves, Enter opens the session."}
         className={cn(mobile && "p-5")}
       >
-        <div className="relative min-h-72 overflow-hidden">
-          {answered > 0 && <AnswerBurst key={answered} />}
-          <AnimatePresence mode="popLayout" custom={flow} initial={false}>
+        <div ref={stage} className={cn("relative min-h-72 overflow-hidden", settling && "pointer-events-none")}>
+          {round.gone > 0 && <AnswerBurst key={round.gone} />}
+          <AnimatePresence mode="popLayout" custom={dir} initial={false}>
             {cur && agent?.needs ? (
               <motion.div
                 key={cur}
-                custom={flow}
+                custom={dir}
                 variants={slide}
                 initial="enter"
                 animate="center"
@@ -158,7 +169,7 @@ export function AnswerNextHud() {
                 <NeedsHeader agentKey={cur} />
                 <LastAssistantText agentKey={cur} />
                 <NeedsQuestion agentKey={cur} />
-                <QuickAnswer agentKey={cur} appearance={mobile ? "big" : "card"} full numbered={!mobile} hotkeys={!mobile} mobile={mobile} />
+                <QuickAnswer agentKey={cur} appearance={mobile ? "big" : "card"} full numbered={!mobile} hotkeys={!mobile} paused={settling} mobile={mobile} />
               </motion.div>
             ) : (
               <motion.div
@@ -182,15 +193,17 @@ export function AnswerNextHud() {
                     </svg>
                   </motion.span>
                   <p className="font-display text-2xl font-bold text-ink">All clear</p>
-                  <p className="text-sm text-mute">{answered > 0 ? `${answered} answered — everyone is back to work.` : "Nobody is waiting on you."}</p>
+                  <p className="text-sm text-mute">
+                    {sending > 0 ? `${sending === 1 ? "An answer is" : `${sending} answers are`} still on the way.` : answered > 0 ? `${answered} answered — everyone is back to work.` : "Nobody is waiting on you."}
+                  </p>
                 </div>
               </motion.div>
             )}
           </AnimatePresence>
         </div>
-        {(inbox.length > 0 || !mobile) && (
+        {(!clear || !mobile) && (
           <div className="mt-4 flex flex-wrap items-center gap-x-3 gap-y-2 border-t border-line pt-3 text-2xs font-semibold text-mute-2">
-            {!mobile && inbox.length > 0 && (
+            {!mobile && !clear && (
               <>
                 {keyCount > 0 && (
                   <span>

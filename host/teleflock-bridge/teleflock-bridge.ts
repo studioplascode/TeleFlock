@@ -224,12 +224,24 @@ import type {
  *          - (no flag) a step back in the session tree (`/tree`, Esc Esc, `undoMessage`) starts the
  *            live feed over: the `resync` names the leaf omp shows now, so what it left leaves
  *            TeleFlock's transcript too.
+ *  2.12.0: TeleFlock 0.10.2 (docs/bridge-protocol.md "Bridge 2.12.0").
+ *          - `compaction` (`caps.compaction`): `compact` and `handoff` answer once omp is at it
+ *            (`running`), or with omp's reason not to begin, and never wait for the model. While omp
+ *            compacts, whoever began it, `state.compaction` says so; omp's `manual_compaction_start` /
+ *            `manual_compaction_end` go out on the live feed (the outcome, without the summary);
+ *            `compactCancel` is omp's Esc meanwhile. `slash` answers a `/compact …` or `/handoff` the
+ *            same way.
+ *          - (no flag) `fork` and `export` answer when omp is done with the command, however long that
+ *            takes (they failed after 20 s and 30 s while omp was at it still); `fork`, `handoff` and
+ *            `slash {idleOnly}` are refused `busy` while omp compacts.
  */
-const BRIDGE_VERSION = "2.11.0";
+const BRIDGE_VERSION = "2.12.0";
 const PROTOCOL = 1;
 const RETRY_MS = 5_000;
 const TICK_MS = 1_000;
 const SUBMIT_SETTLE_MS = 15_000;
+/** How long `compact` and `handoff` wait for omp's reason not to begin, which comes at once. */
+const COMPACT_ANSWER_MS = 1_500;
 /** Hidden command that hands the bridge omp's command context. Copies older than 1.4.0 register
  *  `teleflock-attach` and keep the context to themselves, and omp dispatches a command name to just
  *  one of its registrants (lab: not reliably the `-e` copy), so slot-aware copies use their own name. */
@@ -1091,6 +1103,8 @@ interface CtlState {
 	/** 2.11.0 (`caps.requestTrace`, hostd's `welcome.caps.requestTrace`): the main session's provider
 	 *  request in flight (RequestWatch); absent while none is. */
 	request?: RequestInfo;
+	/** 2.12.0 (`caps.compaction`): omp compacts the session right now (CompactionWatch). */
+	compaction?: CompactionInfo;
 }
 
 interface ReviewInfo {
@@ -1399,6 +1413,8 @@ const WIRE_EVENTS: Record<string, true> = {
 	notice: true,
 	auto_compaction_start: true,
 	auto_compaction_end: true,
+	manual_compaction_start: true,
+	manual_compaction_end: true,
 	auto_retry_start: true,
 	auto_retry_end: true,
 	thinking_level_changed: true,
@@ -1893,6 +1909,16 @@ export function wireEvent(ev: Json, shell?: ShellPresenter): Json {
 			const { message: _message, toolResults: _results, ...rest } = ev;
 			return rest;
 		}
+		case "auto_compaction_end":
+		case "manual_compaction_end": {
+			if (!isObj(ev.result)) return ev;
+			// The summary, and what a snapcompact drew of the history, are in the session's `compaction` entry;
+			// a shake or a spotlight writes none, and its summary is the line omp shows of it.
+			const { summary, tokensBefore, details } = ev.result;
+			const method = strField(details, "method");
+			const result = method === "shake" || method === "spotlight" ? { summary, tokensBefore, details: { method } } : { tokensBefore };
+			return { ...ev, result };
+		}
 		default:
 			return ev;
 	}
@@ -2216,7 +2242,8 @@ export class LiveTracker {
 				this.streaming = false;
 				this.message = undefined;
 				this.tools.clear();
-				this.compaction = undefined;
+				// A handoff goes on beside the turns.
+				if (this.compaction?.type === "auto_compaction_start") this.compaction = undefined;
 				this.retry = undefined;
 				break;
 			case "message_start":
@@ -2236,9 +2263,11 @@ export class LiveTracker {
 				this.tools.delete(id);
 				break;
 			case "auto_compaction_start":
+			case "manual_compaction_start":
 				this.compaction = ev;
 				break;
 			case "auto_compaction_end":
+			case "manual_compaction_end":
 				this.compaction = undefined;
 				break;
 			case "auto_retry_start":
@@ -6601,6 +6630,108 @@ export class RequestWatch {
 	}
 }
 
+// ─── 2.12.0: compactions (`state.compaction`, `caps.compaction`) ───────────────────────────────
+// omp sums a session up for as long as the model takes, minutes on a long one, so nothing waits for
+// it: `compact` answers once omp is at it, `state.compaction` stands for as long as it is, whoever
+// began it, and omp's end event says how it ended.
+
+/** `state.compaction` (tf-proto `CompactionRun`). */
+export interface CompactionInfo {
+	/** When it began (epoch ms of this host). */
+	since: number;
+	/** How, in omp's word: the mode asked for (`/compact <mode>`), or the method omp chose. */
+	mode?: string;
+	/** omp began it by itself: the context is full, or the session rested. */
+	auto?: true;
+	/** The turns go on beside it (omp's handoff). */
+	background?: true;
+}
+
+/** omp's AgentSession as far as its compactions go. */
+interface CompactingSession {
+	/** One that holds the turns up. */
+	readonly isCompacting: boolean;
+	readonly isBackgroundCompacting?: boolean;
+	/** What omp's Esc calls while it compacts. */
+	abortCompaction(reason?: unknown): void;
+}
+const isCompactingSession = (s: unknown): s is CompactingSession => isObj(s) && typeof s.isCompacting === "boolean" && typeof s.abortCompaction === "function";
+
+/** Why omp did not compact, as an error of `compact`; `undefined`: it did. */
+export function compactionFailure(end: Json): BridgeError | undefined {
+	if (isObj(end.result)) return undefined;
+	const why = strField(end, "errorMessage");
+	if (end.skipped === true) return new BridgeError("nothing_to_compact", why ?? "Nothing to compact");
+	if (end.aborted === true) return new BridgeError("cancelled", why ?? "Compaction cancelled");
+	return new BridgeError("omp_error", why ?? "Compaction failed");
+}
+
+/**
+ * Whether omp compacts the session: from the events around a compaction (`changed` is called at
+ * once), and from the session itself, which also knows one that began before this copy listened.
+ */
+export class CompactionWatch {
+	readonly #changed: () => void;
+	readonly #now: () => number;
+	#run: CompactionInfo | undefined;
+	/** omp told the end of the one its session still counts: it lets go of it right after. */
+	#over = false;
+	readonly #ends = new Set<(end: Json) => void>();
+
+	constructor(changed: () => void, now: () => number = Date.now) {
+		this.#changed = changed;
+		this.#now = now;
+	}
+
+	/** One of omp's session events. */
+	track(ev: Json): void {
+		switch (ev.type) {
+			case "auto_compaction_start":
+			case "manual_compaction_start": {
+				const auto = ev.type === "auto_compaction_start";
+				const mode = strField(ev, auto ? "action" : "mode");
+				this.#over = false;
+				this.#run = {
+					// The session may have told it first (`read`).
+					since: this.#run?.since ?? this.#now(),
+					...(mode ? { mode } : {}),
+					...(auto ? { auto: true as const } : mode === "handoff" ? { background: true as const } : {}),
+				};
+				break;
+			}
+			case "auto_compaction_end":
+			case "manual_compaction_end":
+				this.#run = undefined;
+				this.#over = true;
+				if (ev.type === "manual_compaction_end") for (const end of [...this.#ends]) end(ev);
+				break;
+			default:
+				return;
+		}
+		this.#changed();
+	}
+
+	/** The compaction `session` is in now; `undefined` while it is in none. */
+	read(session: unknown): CompactionInfo | undefined {
+		if (isCompactingSession(session)) {
+			const beside = session.isBackgroundCompacting === true;
+			if (!session.isCompacting && !beside) {
+				this.#run = undefined;
+				this.#over = false;
+			} else if (!this.#over) {
+				this.#run ??= { since: this.#now(), ...(session.isCompacting ? {} : { background: true as const }) };
+			}
+		}
+		return this.#run;
+	}
+
+	/** Calls `fn` with the end of every compaction somebody asked for, until the returned function is called. */
+	onEnd(fn: (end: Json) => void): () => void {
+		this.#ends.add(fn);
+		return () => void this.#ends.delete(fn);
+	}
+}
+
 /** omp's `display.requestStatusDelaySeconds` handle (`modes/settings`), read against the AgentSession. */
 interface RequestDelaySetting {
 	get(scope: object): unknown;
@@ -9758,6 +9889,7 @@ function bridge(pi: ExtensionAPI) {
 			secretMasking: secretMaskingOf(agentSession ?? findSession(ctx)),
 			...(precise ? { precise: true as const } : {}),
 			request: hostdReadsRequest ? requestWatch.read() : undefined,
+			compaction: compactionWatch.read(agentSession),
 		};
 	};
 
@@ -9804,7 +9936,8 @@ function bridge(pi: ExtensionAPI) {
 			// 2.10.0: `unreachable` `uiResponse.unreachable`, `browserAnswer.unreachable`, `note`.
 			// 2.11.0: `requestTrace` (resumeCaps) `state.request`, the provider request in flight;
 			// `undoMessage` (resumeCaps) the newest message the user sent can be taken back.
-			caps: { live: 1, dialogs: dialogsReady, subagentCtl: internals.lifecycle !== undefined, prompt: true, roleModels: internals.roles !== undefined, ...resumeCaps(ctx), notices: true, context: true, jobs: jobsReady(ctx), restore: restoreReady(ctx), restoreSelect: restoreSelectReady(ctx), ompDialogs: ompUiProto !== undefined && bridgeSlot().ompController !== undefined, userWaits: userWaitsReady, browser: internals.browser !== undefined, agentChat: internals.ircTap === true, shell: ctx.mode === "tui", shellViz: internals.shellViz !== undefined, mesh: true, agentTools: agentToolsReady, secrets: true, unreachable: true },
+			// 2.12.0: `compaction` `state.compaction`, `compactCancel`, `compact` and `handoff` that answer at the start.
+			caps: { live: 1, dialogs: dialogsReady, subagentCtl: internals.lifecycle !== undefined, prompt: true, roleModels: internals.roles !== undefined, ...resumeCaps(ctx), compaction: isCompactingSession(agentSession ?? findSession(ctx)), notices: true, context: true, jobs: jobsReady(ctx), restore: restoreReady(ctx), restoreSelect: restoreSelectReady(ctx), ompDialogs: ompUiProto !== undefined && bridgeSlot().ompController !== undefined, userWaits: userWaitsReady, browser: internals.browser !== undefined, agentChat: internals.ircTap === true, shell: ctx.mode === "tui", shellViz: internals.shellViz !== undefined, mesh: true, agentTools: agentToolsReady, secrets: true, unreachable: true },
 			state: readState(ctx),
 		};
 	};
@@ -10136,6 +10269,7 @@ function bridge(pi: ExtensionAPI) {
 		const type = typeof ev.type === "string" ? ev.type : "";
 		if (type === "message_start") msgSeq++;
 		tracker.track(ev);
+		compactionWatch.track(ev);
 		// 2.1.0 `caps.notices`: what omp's TUI shows for these goes out as notices.
 		const notice = fallbackNotice(ev);
 		if (notice || type === "config_warnings_changed") {
@@ -11027,6 +11161,43 @@ function bridge(pi: ExtensionAPI) {
 		},
 	);
 
+	const compactionWatch = new CompactionWatch(() => syncSoon());
+	const COMPACTING = "omp is compacting this session: try again once it is done, or stop it";
+	/** The main session's compaction now, looked up in omp itself. */
+	const compactingNow = (ctx: ExtensionContext): CompactionInfo | undefined => compactionWatch.read(agentSession ?? findSession(ctx));
+
+	/**
+	 * Has omp begin the compaction that `start` asks for: how it ended when that comes within
+	 * COMPACT_ANSWER_MS (omp's reason not to begin one comes at once), else `running`. `start` resolves to
+	 * whether that was all of it: `/handoff` only leaves omp at it.
+	 */
+	const beginCompaction = async (start: () => Promise<boolean>): Promise<{ running?: true }> => {
+		const { promise, resolve, reject } = Promise.withResolvers<{ running?: true }>();
+		const off = compactionWatch.onEnd(end => {
+			const why = compactionFailure(end);
+			if (why) reject(why);
+			else resolve({});
+		});
+		const timer = setTimeout(() => resolve({ running: true }), COMPACT_ANSWER_MS);
+		timer.unref?.();
+		start().then(
+			done => {
+				if (done) resolve({});
+			},
+			(err: unknown) => {
+				const message = err instanceof Error ? err.message : String(err);
+				const code = err instanceof BridgeError ? err.code : /nothing to compact|already compacted/i.test(message) ? "nothing_to_compact" : /^compaction cancelled/i.test(message) ? "cancelled" : "omp_error";
+				reject(new BridgeError(code, message));
+			},
+		);
+		try {
+			return await promise;
+		} finally {
+			clearTimeout(timer);
+			off();
+		}
+	};
+
 	// ─── requests ─────────────────────────────────────────────────────────────────────────────
 	const onLine = (line: string): void => {
 		let raw: unknown;
@@ -11129,9 +11300,10 @@ function bridge(pi: ExtensionAPI) {
 	/**
 	 * Submit `text` through the composer's Enter handler. The operator's draft (text + pasted images) is
 	 * kept out of the submission and restored if the command cleared it. Resolves once the command
-	 * finished, or after SUBMIT_SETTLE_MS when it is waiting on a TUI dialog (`settled: false`).
+	 * finished, or after SUBMIT_SETTLE_MS when it is waiting on a TUI dialog (`settled: false`);
+	 * `untilDone`: only once it finished, for a command that asks nothing.
 	 */
-	const submit = async (ctx: ExtensionContext, text: string, guard?: () => void): Promise<{ settled: boolean }> => {
+	const submit = async (ctx: ExtensionContext, text: string, guard?: () => void, untilDone = false): Promise<{ settled: boolean }> => {
 		const composer = await findComposer(ctx);
 		// Checked once the composer is found, so nothing runs between the check and the Enter.
 		guard?.();
@@ -11167,6 +11339,7 @@ function bridge(pi: ExtensionAPI) {
 				},
 			),
 			new Promise<boolean>(resolve => {
+				if (untilDone) return;
 				timer = setTimeout(() => resolve(false), SUBMIT_SETTLE_MS);
 				timer.unref?.();
 			}),
@@ -11237,6 +11410,8 @@ function bridge(pi: ExtensionAPI) {
 
 	const requireIdle = (ctx: ExtensionContext, what: string): void => {
 		if (!ctx.isIdle()) fail("busy", `${what} needs the agent to be idle`);
+		// omp counts as idle while it compacts.
+		if (compactingNow(ctx)) fail("busy", COMPACTING);
 	};
 
 	/** 2.10.0 `slash {idleOnly}`: no turn runs and no message waits in omp's queue to start one. */
@@ -12584,20 +12759,19 @@ function bridge(pi: ExtensionAPI) {
 			}
 			case "compact": {
 				const instructions = str(p, "instructions")?.trim();
-				// In the TUI, ctx.compact reports failures on screen and resolves; detect them through
-				// onError (no focus text) and by checking that a compaction entry was actually written.
-				const compactions = () => ctx.sessionManager.getEntries().filter(e => e.type === "compaction").length;
-				const before = compactions();
-				let failure: string | undefined;
-				try {
-					if (instructions) await ctx.compact(instructions);
-					else await ctx.compact({ onError: err => (failure = err.message) });
-				} catch (err) {
-					failure = err instanceof Error ? err.message : String(err);
-				}
-				if (failure === undefined && compactions() > before) return {};
-				failure ??= "Nothing to compact";
-				return fail(/nothing to compact|already compacted/i.test(failure) ? "nothing_to_compact" : "omp_error", failure);
+				if (compactingNow(ctx)) fail("busy", COMPACTING);
+				return beginCompaction(async () => {
+					await ctx.compact(instructions || undefined);
+					return true;
+				});
+			}
+			case "compactCancel": {
+				// 2.12.0 `caps.compaction`: omp's Esc while it compacts; a turn beside a handoff goes on.
+				const session: unknown = agentSession ?? findSession(ctx);
+				if (!isCompactingSession(session)) return fail("unsupported", "this omp's compactions can't be stopped from here");
+				if (!compactionWatch.read(session)) fail("not_found", "omp is not compacting this session any more");
+				session.abortCompaction();
+				return {};
 			}
 			case "rename": {
 				const title = str(p, "title", true).trim();
@@ -12643,7 +12817,7 @@ function bridge(pi: ExtensionAPI) {
 					if (r.cancelled) fail("cancelled", "navigation was cancelled");
 				}
 				const before = ctx.sessionManager.getSessionId();
-				await submit(ctx, placement === "pane" ? "/fork pane" : "/fork");
+				await submit(ctx, placement === "pane" ? "/fork pane" : "/fork", undefined, true);
 				if (placement === "inPlace" && !(await waitFor(() => ctx.sessionManager.getSessionId() !== before, 5_000)))
 					fail("omp_error", "fork did not switch sessions");
 				return { sessionId: ctx.sessionManager.getSessionId(), sessionFile: ctx.sessionManager.getSessionFile() ?? null };
@@ -12693,7 +12867,7 @@ function bridge(pi: ExtensionAPI) {
 				if (/\s/.test(out)) fail("invalid_params", "export path must not contain whitespace");
 				fs.mkdirSync(path.dirname(out), { recursive: true });
 				const since = Date.now() - 1_000;
-				await submit(ctx, `/export ${out}`);
+				await submit(ctx, `/export ${out}`, undefined, true);
 				const ok = await waitFor(() => {
 					try {
 						return fs.statSync(out!).mtimeMs >= since;
@@ -12708,8 +12882,12 @@ function bridge(pi: ExtensionAPI) {
 				requireTui(ctx);
 				requireIdle(ctx, "handoff");
 				const focus = str(p, "focus");
-				const { settled } = await submit(ctx, focus?.trim() ? `/handoff ${focus.replace(/\s*\r?\n\s*/g, " ").trim()}` : "/handoff");
-				return { settled };
+				return beginCompaction(async () => {
+					const { settled } = await submit(ctx, focus?.trim() ? `/handoff ${focus.replace(/\s*\r?\n\s*/g, " ").trim()}` : "/handoff");
+					// omp writes the summary beside the command, which is over at once.
+					if (settled && !compactingNow(ctx)) fail("omp_error", "omp did not begin a handoff: its terminal says why");
+					return false;
+				});
 			}
 			case "slash": {
 				const command = str(p, "command", true).trim();
@@ -12718,6 +12896,11 @@ function bridge(pi: ExtensionAPI) {
 				// 2.10.0 `idleOnly` (hostd's `/exit` before a restart onto a newer omp): refused unless the
 				// session is idle when the command would be typed, so a turn that began meanwhile goes on.
 				const guard = bool(p, "idleOnly") === true ? () => requireQuiet(ctx, command) : undefined;
+				// 2.12.0: a compaction's command is answered as `compact` is.
+				if (/^\/(?:compact|handoff)(?:\s|$)/.test(command)) {
+					const { running } = await beginCompaction(async () => (await submit(ctx, command, guard)).settled && !compactingNow(ctx));
+					return { settled: running !== true };
+				}
 				const { settled } = await submit(ctx, command, guard);
 				return { settled };
 			}

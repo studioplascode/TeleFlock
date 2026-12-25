@@ -21,7 +21,7 @@ interface Stored extends Omit<PushChannel, "target" | "saved"> {
   secrets: Partial<Record<SecretField, string>>;
 }
 
-const KINDS: readonly NotifyKind[] = ["needs", "error", "quiet", "finished", "presented", "info"];
+const KINDS: readonly NotifyKind[] = ["needs", "error", "finished", "presented", "info"];
 const ESCALATE_TO = ["phones", "all"];
 const WHEN = ["offline", "unseen", "always"];
 
@@ -57,8 +57,8 @@ export class DemoNotify {
     }
     const now = env.now();
     this.devices = [
-      { name: "This device", platform: "linux", me: true, presence: { state: "active", device: "desktop", inputAt: now - 4_000, osNotifications: true } },
-      { name: "Pixel 9", platform: "android", me: false, presence: { state: "idle", device: "phone", inputAt: now - 9 * 60_000, osNotifications: true } },
+      { name: "This device", platform: "linux", me: true, presence: { state: "active", device: "desktop", inputAt: now - 4_000, osNotifications: true, alerts: [...KINDS] } },
+      { name: "Pixel 9", platform: "android", me: false, presence: { state: "idle", device: "phone", inputAt: now - 9 * 60_000, osNotifications: true, alerts: ["needs", "error"] } },
       { name: "old-laptop", platform: "windows", me: false },
     ];
     this.channels.push({
@@ -67,7 +67,7 @@ export class DemoNotify {
       name: "ntfy on my phone",
       enabled: true,
       when: "unseen",
-      kinds: ["needs", "error", "quiet", "finished"],
+      kinds: ["needs", "error"],
       private: false,
       secrets: { url: "https://ntfy.sh/tf-7f3a91ck2" },
       last: { at: now - 22 * 60_000, ok: true, status: 200, test: false },

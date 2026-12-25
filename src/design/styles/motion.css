@@ -101,7 +101,7 @@ html[data-motion="reduced"] .tf-fade-ok * {
  * filled transform/opacity animation keeps its compositor layer forever), so the base styles below
  * match each loop's last frame. Carets (only while tokens stream), skeletons and progress bars
  * (loading), `tf-keep` spinners and anything inside a dialog (launch progress the user is watching)
- * keep looping. Settings → Motion → Lively sets data-motion="full" and restores every loop. */
+ * keep looping. Settings → Appearance → Animation → Lively sets data-motion="full" and restores every loop. */
 html[data-motion="calm"] .tf-orb:not([data-status="needs-you"]):not([data-status="error"]) .tf-orb__halo { display: none; }
 html[data-motion="calm"] .tf-orb[data-status="running"] .tf-orb__core { animation: none; }
 html[data-motion="calm"] .tf-ring__comet { display: none; }
@@ -504,8 +504,9 @@ html[data-motion="reduced"] .tf-sky__bird path { animation: none; }
 .tf-dialog[data-state="closed"] { animation: tf-dialog-out 0.16s ease-in forwards; }
 .tf-toast[data-state="open"] { animation: tf-toast-in 0.45s var(--ease-spring); }
 .tf-toast[data-state="closed"] { animation: tf-toast-out 0.18s ease-in forwards; }
-.tf-toast[data-swipe="move"] { transform: translate(var(--radix-toast-swipe-move-x, 0), var(--radix-toast-swipe-move-y, 0)); }
-.tf-toast[data-swipe="cancel"] { transform: translate(0, 0); transition: transform 0.3s var(--ease-spring); }
+/* dragged with the `translate` property: the open animation above may still hold `transform` */
+.tf-toast[data-swipe="move"], .tf-toast[data-swipe="end"] { translate: var(--tf-swipe, 0 0); }
+.tf-toast[data-swipe="cancel"] { translate: 0 0; transition: translate 0.3s var(--ease-spring); }
 .tf-toast[data-swipe="end"] { animation: tf-fade-out 0.15s ease-out forwards; }
 html[data-motion="reduced"] .tf-pop,
 html[data-motion="reduced"] .tf-dialog,

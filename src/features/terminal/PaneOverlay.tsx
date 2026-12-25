@@ -6,7 +6,7 @@ import { Button, Shimmer, Skeleton, Spinner, cn, spring, tween, useNow } from "@
 import { HerdrStatusText, RestartHerdrButton } from "@/features/hosts/HerdrControls";
 import { herdrDown, herdrNotRunning, isHerdrDownError } from "@/features/hosts/herdrHealth";
 import { PHASE_LABEL, phaseBusy } from "@/features/shell/status";
-import type { TermPhase } from "./session";
+import { PANE_OVER_RE, type TermPhase } from "./session";
 
 export interface PaneOverlayProps {
   phase: TermPhase;
@@ -29,11 +29,21 @@ export interface PaneOverlayProps {
 export function closedCopy(reason: string, takenOver: boolean): { title: string; detail: string } {
   if (takenOver) return { title: "Taken over", detail: "Another client took control of this terminal." };
   if (/^detached$/i.test(reason)) return { title: "Detached", detail: "The terminal session was released." };
-  if (/exit|exited|gone|closed/i.test(reason)) return { title: "Pane closed", detail: reason };
+  if (PANE_OVER_RE.test(reason)) return { title: "Pane closed", detail: reason };
   return { title: "Terminal closed", detail: reason || "The host ended this terminal session." };
 }
 
 const SKELETON_ROWS = ["w-[46%]", "w-[72%]", "w-[58%]", "w-[83%]", "w-[38%]", "w-[64%]"];
+
+/** What was typed before the terminal attached: kept, and how much. */
+function HeldKeys({ phase }: { phase: TermPhase }) {
+  if (phase.k !== "opening" || phase.held === 0) return null;
+  return (
+    <span className="block font-semibold tabular">
+      {phase.held === 1 ? "1 key typed: it goes" : `${phase.held} keys typed: they go`} in once it's attached
+    </span>
+  );
+}
 
 function RetryIn({ at }: { at: number }) {
   const now = useNow(1000);
@@ -190,9 +200,10 @@ export function PaneOverlay({ phase, compact, mode, offline, conn, herdr, hostId
             </motion.div>
           ))}
           {!compact && (
-            <div className="mt-2 flex items-center gap-2 text-xs font-bold text-mute">
+            <div className="mt-2 flex flex-wrap items-center gap-x-2 gap-y-1 text-xs font-bold text-mute">
               <Spinner size={14} label={label} />
               <Shimmer>{label}…</Shimmer>
+              <HeldKeys phase={phase} />
             </div>
           )}
         </motion.div>
@@ -201,7 +212,11 @@ export function PaneOverlay({ phase, compact, mode, offline, conn, herdr, hostId
   } else if (reattaching && !compact) {
     view = {
       key: "reattaching",
-      node: <Banner tone="neutral" icon={<Spinner size={16} />} title={phase.k === "opening" && phase.takeover ? "Taking over…" : "Reattaching…"} />,
+      node: (
+        <Banner tone="neutral" icon={<Spinner size={16} />} title={phase.k === "opening" && phase.takeover ? "Taking over…" : "Reattaching…"}>
+          <HeldKeys phase={phase} />
+        </Banner>
+      ),
     };
   }
 

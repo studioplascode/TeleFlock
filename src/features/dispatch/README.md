@@ -326,7 +326,7 @@ scales images > 3 MB to ≤ 2560 px and adds them within the caps, as the sessio
   then More options and Goal go into the composer's ⋯, then the model pill shortens to its first word, then attach, Plan
   and the microphone go into ⋯ too (the pill, ⋯ and Send stay; ⋯ is tinted while a toggle in it is on); why sending is
   impossible is the placeholder there (a line above the box while a draft hides it). A template's prompt frames the message (as in Fan out). With
-  Settings → AI naming on (and the host's omp able to answer), the entry first goes through
+  Settings → New agents → AI naming on (and the host's omp able to answer), the entry first goes through
   `naming`: omp's tiny model suggests the
   slug (`suggestBranch`, 10 s cap, "Naming…" on the card, ✨ beside the result); otherwise, on no
   answer, an agent-like answer ("I need to inspect the repository" is rejected by the sanitizer),

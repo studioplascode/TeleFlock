@@ -240,7 +240,7 @@ async fn send_held(bridge: &BridgeHandle, session_id: &str, h: &Held) -> Result<
     if let Some(s) = ctx.omp.session(session_id) {
         s.expect_prompt(&h.text, &h.device);
     }
-    bridge.prompt(session_id, &h.text, &[], Delivery::FollowUp).await.map(drop).map_err(ApiError::from)
+    bridge.prompt(session_id, &h.text, &[], Delivery::FollowUp, crate::bridge::TUI).await.map(drop).map_err(ApiError::from)
 }
 
 /// Whether a held message may still go to `agent_id` in session `session_id`, looked at right
@@ -738,7 +738,7 @@ mod tests {
         idle_in_hostd(&b.ctx.bridge, &b.sid, false).await;
         assert!(!b.retry("retry github").await);
         let (ctx, client) = (b.ctx.clone(), b.client.clone());
-        let prompt = PromptParams { agent_id: agent_id(), text: "never mind, use the cached results".into(), images: vec![], delivery: Delivery::FollowUp };
+        let prompt = PromptParams { agent_id: agent_id(), text: "never mind, use the cached results".into(), images: vec![], delivery: Delivery::FollowUp, send_id: None };
         let sent = tokio::spawn(async move { crate::ops::agent::handle(&ctx, HostMethod::AgentPrompt(prompt), &client).await });
         let req = b.ext.recv_req().await;
         assert_eq!(req["params"]["text"], "never mind, use the cached results", "{req}");

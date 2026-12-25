@@ -1,7 +1,6 @@
 import { lazy } from "react";
 import type { Route } from "@/core";
 import { HostsView } from "@/features/hosts/HostsView";
-import { SettingsView } from "@/features/settings/SettingsView";
 import { MoreView } from "@/features/shell/MoreView";
 
 /*
@@ -31,10 +30,11 @@ const ForwardView = lazy(() => import("@/features/forward/ForwardView").then((m)
 const BrowserView = lazy(() => import("@/features/browser/BrowserView").then((m) => ({ default: m.BrowserView })));
 const CleanupView = lazy(() => import("@/features/cleanup/CleanupView").then((m) => ({ default: m.CleanupView })));
 const WallView = lazy(() => import("@/features/wall/WallView").then((m) => ({ default: m.WallView })));
+const SettingsView = lazy(() => import("@/features/settings/SettingsView").then((m) => ({ default: m.SettingsView })));
 const DesignGallery = lazy(() => import("./routes/design/DesignGallery"));
 
 /** Stable key per screen (agent/terminal/review include their ids so switching agents re-animates). */
-export function routeKey(r: Route): string {
+export function routeKey(r: Route, mobile: boolean): string {
   switch (r.name) {
     case "agent":
       return `agent:${r.hostId}:${r.agentId}`;
@@ -45,6 +45,9 @@ export function routeKey(r: Route): string {
     case "pulls":
       // One screen per set: picking another of its pull requests (`pr`) stays on it.
       return `pulls:${r.hostId ?? ""}:${r.setId ?? ""}`;
+    case "settings":
+      // A phone's pages are screens of their own; elsewhere they open beside the list.
+      return mobile && r.page ? `settings:${r.page}` : r.name;
     default:
       return r.name;
   }
@@ -52,7 +55,7 @@ export function routeKey(r: Route): string {
 
 /** Screens that own their full height (no page scroll / pull-to-refresh). The phone board scrolls. */
 export function isFullBleed(r: Route, mobile: boolean): boolean {
-  return r.name === "agent" || r.name === "dispatch" || r.name === "terminal" || r.name === "review" || (r.name === "pulls" && !!r.setId) || ((r.name === "board" || r.name === "wall") && !mobile) || r.name === "design" || r.name === "browser";
+  return r.name === "agent" || r.name === "dispatch" || r.name === "terminal" || r.name === "review" || (r.name === "pulls" && !!r.setId) || ((r.name === "board" || r.name === "wall" || r.name === "settings" || r.name === "more") && !mobile) || r.name === "design" || r.name === "browser";
 }
 
 export function RouteView({ route, mobile }: { route: Route; mobile: boolean }) {
@@ -80,7 +83,7 @@ export function RouteView({ route, mobile }: { route: Route; mobile: boolean }) 
     case "hosts":
       return <HostsView />;
     case "settings":
-      return <SettingsView />;
+      return <SettingsView page={route.page} />;
     case "more":
       return mobile ? <MoreView /> : <SettingsView />;
     case "design":
@@ -120,6 +123,7 @@ export function prefetchViews(mobile: boolean): void {
     () => import("@/features/inbox/InboxView"),
     () => import("@/features/dispatch/DispatchView"),
     () => import("@/features/terminal/TerminalView"),
+    () => import("@/features/settings/SettingsView"),
     () => import("@/features/mcp/McpView"),
     () => import("@/features/plugins/PluginsView"),
     () => import("@/features/rules/RulesView"),

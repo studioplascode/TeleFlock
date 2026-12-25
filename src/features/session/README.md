@@ -27,6 +27,11 @@ export function Markdown(props: { text: string; streaming?: boolean; className?:
 // svg.ts: prepareSvg / svgDataUrl / previewKind(path) (svg | mermaid | markdown); tools/preview.ts: previewOf(FileDiff).
 ```
 
+Phone gestures (`mobile/MobileSession.tsx`): a sideways swipe pages to the next agent from anywhere except text fields and
+what scrolls sideways itself (code, tables, diffs, formulas, rows of chips), which keeps the pan. A new block that can be
+wider than the phone needs its own `overflow-x-auto overscroll-x-contain` scroller and nothing more; a new scroller that
+goes up and down uses `overflow-y-auto`, so swipes that start in it still page (design README, architecture §6.3).
+
 Keyboard (session owns): `Esc` stop turn (when the composer is empty / not in a popup), `Enter` send (steer while
 the agent works; a quick command runs), `Shift+Enter` newline, `Alt+Enter` queue follow-up (while it works), `1–9` answer the sticky ask
 card, `←` its previous question (multi-question asks), `/` slash palette, `@` file mention, `Ctrl/Cmd+Z` undo and
@@ -56,14 +61,31 @@ into the box); another draft key (agent, Dispatch target or repository) has its 
 fields use the browser's undo; on Linux `src-tauri/src/edit_keys.rs` gives WebKitGTK's the keys. Tests:
 `bun test src/features/session/composer/undo.test.ts`.
 
-Queued strip (`composer/QueueStrip.tsx`, `composer/queue.ts`): steers and follow-ups sent while the agent works, the
-host's queue (`meta.queue` / `omp.queue`) plus this client's sends until the host lists them or their user rows land.
-With bridge 2.4.0 every queued steer reaches the model together at the next step boundary. A send whose row landed
-hides one host listing of its text while the host's queue still has it (`reconcileQueue`), so delivered messages
-leave the strip with their rows, together when they land together. omp pulls back only its last queued message (the
-last steer, else the last follow-up), so the pencil and × sit on that chip alone; a pull that finds nothing left
+Sending (`composer/outbox.ts`, architecture §6.42): `sendMessage(key, { text, images?, followUp? })` is how every message
+goes (composer, page forms, Send what you see). The composer is free again at once; the message goes out from the
+outbox, one at a time per agent in the order written, each under its own `sendId`. No answer (`timeout`,
+`not_connected`) means the same id is asked for again once the host is back, and the host delivers an id once. What only
+passes (host offline or silent, herdr down, loading, resuming, restarting: `SendBlock.passing`) makes a message wait,
+never the composer; what somebody has to settle first (not shared, not an omp agent, a question) blocks as before. A
+refusal, or 30 minutes of waiting, leaves it as "Not sent" with **Send again**, **Edit** and **Discard**; messages
+written before it failed wait behind it, later ones go. What hasn't gone out is kept on this device and offered again after
+a restart of the app, never sent by itself. `/` commands and `!` runs keep their place in that order (`inLane`); `/stop`,
+`/btw` and commands that open something don't wait. The promise resolves true once the host has it, false when the user
+took it back. Tests: `bun test src/features/session/composer/outbox.test.ts src/features/session/composer/sendBlock.test.ts`.
+
+Where a message shows until its row lands (`composer/queue.ts` `useQueue`): one that starts a turn at the end of the
+transcript (`transcript/PendingMessages.tsx`, "Sending…", "Waiting for forge", "Not sent"), one for a running turn in the
+Queued strip (`composer/QueueStrip.tsx`) with the host's own queue (`meta.queue` / `omp.queue`). With bridge 2.4.0 every
+queued steer reaches the model together at the next step boundary. A send whose row landed hides one host listing of its
+text while the host's queue still has it (`reconcileQueue`), so delivered messages leave the strip with their rows,
+together when they land together. omp pulls back only its last queued message (the last steer, else the last follow-up),
+so the pencil and × sit on that chip and on messages that haven't gone out; a pull that finds nothing left
 (`agent.dequeue` → `{}`) says "Already delivered" and clears this client's settled sends (hostd drops its own list).
 Tests: `bun test src/features/session/composer/queue.test.ts`.
+
+Stopping (`stop.ts`): `stopTurn(key)` for the composer, the header, `Esc`, the board, the Wall and the palette, one per agent
+at a time. `useStopping(key)` is true from the click until the turn is over; `<AgentWord>` says "Stopping…" for the state
+word meanwhile.
 
 Undo last message (`takeback/`, architecture §3.5 and §6.18; hosts ≥ 0.10.1 with bridge ≥ 2.11.0): takes the newest
 message out of the conversation on every device; a turn it steered goes on without it, an agent it woke rests where it
@@ -326,9 +348,25 @@ response · 12s", "Connected · waiting for the first event · 8s", "Receiving t
 last ping 3s ago", "Rate limit (429) · retry 2 of 10 in 12s", "Restarting the request…" (`resume/requestWords.ts`,
 tested): omp's phases and omp's rules for when it shows (once the request ran for `display.requestStatusDelaySeconds`, a
 minute by default; under a reply that shows something, only while nothing arrives), amber where omp warns. It shares the
-row with "Thinking… 1:19", takes its place below 34rem (phones, split panes) and has the row to itself under a reply that
-stopped halfway; the row keeps its one line and height. Hover or tap it for omp's details (model, host, times, counts,
-every retry and its reason, the provider's request id). Neither it nor the strip shows while the host is not connected.
+row with "Thinking · 1:19", takes the place of any other status below 34rem (phones, split panes) and has the row to itself
+under a reply that stopped halfway; the row keeps its one line and height. Hover or tap it for omp's details (model, host,
+times, counts, every retry and its reason, the provider's request id). Neither it nor the strip shows while the host is not
+connected.
+
+Thinking (`transcript/thinking.tsx`, architecture §3.5 "Thinking time"): a thought's chip reads "Thinking · 23s" while it
+runs and "Thought for 23s" after, counted from the request (or from the end of the reply's part before), not from its first
+words. A model that sends nothing until it is done thinking (Claude Opus 5.6) shows the same chip in the working row from
+the start; its row takes that place once it is in. Where nobody knows how long it took (old records, thoughts of under a
+second) the chip says "Thought", never "0s". A host before 0.10.2 doesn't say since when: only the first thought of a reply
+counts there, since its row carries the request's time.
+
+Compacting (`compaction.ts`, `transcript/CompactingLine.tsx`, architecture §3.5 "Compacting"): while omp compacts the
+session (`OmpInfo.compaction`: from here, the terminal, omp itself) a line under the last row says "Compacting… 1:23" (a
+handoff "Handing off…") with Cancel, omp's Esc, in place of the working row, or above it while the turn goes on beside a
+handoff. What comes of it is a row: "Compacted", or a notice that it was cancelled or why it failed. `compactSession(key,
+{handoff?, instructions?})` asks for one wherever that is offered, after the messages sent before; it resolves true once omp
+took it on and says why not otherwise. Nothing waits for the end, and no answer is not a failure. A toast says "Compacting…"
+where the session isn't open or can't show it. Tests: `bun test src/features/session/compaction.test.ts`.
 
 Refusals (`transcript/RefusalActions.tsx`, `features/refusal`, architecture §3.22; sessions with `caps.refusalRetry`, bridge ≥ 2.3.0
 and tf-hostd ≥ 0.9.0): the refusal row that ended the session's last turn (`@/core/refusal` `lastRefusalRowId`; only the store's own
@@ -338,10 +376,15 @@ and **Always do this for <category> refusals on <model>** (a rule of the host, f
 on now). The header's Resume gives way to it, since omp has nothing to retry after a refusal (F5 says so); an agent whose omp lacks
 the bridge says to Mark it done and Resume it. Tests: `bun test src/features/refusal src/core/refusal.test.ts`.
 
-Parked agents (`Agent.parked`: Mark done closed the pane): `LinkGate` hands over to `ParkedGate`. With the read-only
-snapshot `session.open` returns, the transcript shows under a "Done and closed" strip with Resume (not for an ended
-card: the header strip says what happened and offers Continue); when it fails (`parked`), `ParkedNotice` (also used
-by the terminal view) explains it and offers Resume / Terminal. The composer keeps working on a parked agent: sending
+`LinkGate` decides what stands above the session or in its place: the host isn't online, herdr is down, the agent is
+closed, the link to omp isn't live. Whenever the session itself shows, it stands in the same place in the tree (`under`),
+so a host that drops and comes back doesn't build it anew: the reader's place, the text box with its caret and the focus
+stay.
+
+Parked agents (`Agent.parked`: Mark done closed the pane; `ParkedGate.tsx`). With the read-only
+snapshot `session.open` returns, the transcript shows under a "Done and closed" strip with Resume (`ParkedStrip`; not for
+an ended card: the header strip says what happened and offers Continue); when it fails (`parked`), `ParkedNotice` (also
+used by the terminal view) explains it and offers Resume / Terminal. The composer keeps working on a parked agent: sending
 calls `agent.prompt` (the host resumes it with the prompt), the composer says "Resuming…" (`useResuming`) until the
 new agent appears, and the core redirects the route to it.
 
@@ -501,9 +544,9 @@ hosts) there is no progress and no Back. Tests: `bun test src/features/session/a
 ## herdr not up (architecture §6.6; `HerdrGate.tsx`, `features/hosts/herdrHealth.ts`)
 
 An agent shown while its host's herdr server is not up (`useHerdrDown`) never says Running or "collab room":
-`LinkGate` renders `HerdrGate`: "herdr stopped at 13:58, so this agent's omp ended. TeleFlock brings it back when herdr runs
+`LinkGate` says so (`HerdrStrip`, `HerdrDown`): "herdr stopped at 13:58, so this agent's omp ended. TeleFlock brings it back when herdr runs
 again." with the status line ("Starting it again in 12s") and **Restart herdr** / **Terminal**, over the kept transcript (or
 as the whole view without one). The header pill (desktop, focus, phone) reads "herdr stopped" / "herdr restarting" /
 "herdr not answering" instead of the state and the mode controls go; the `turn` timer, the working row, tool-call
-timers and a live thought freeze or stop at the outage start (`useHerdrFreeze`, `Elapsed until`); the composer is disabled
-with "herdr isn't running on forge". Per-agent ended cards (`Parked.ended`) are Lifeboat's.
+timers and a live thought freeze or stop at the outage start (`useHerdrFreeze`, `Elapsed until`); what is sent waits, with
+"herdr isn't running on forge". Per-agent ended cards (`Parked.ended`) are Lifeboat's.

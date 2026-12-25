@@ -1,60 +1,90 @@
-import { BellRing, Globe, Info, Monitor, Smartphone, TriangleAlert } from "lucide-react";
-import { type ReactNode, useEffect, useRef, useState } from "react";
-import { Button, Chip, formatAge, SegmentedControl, Select, Spinner, Switch, toast, useInView, useNow, useWindowActive } from "@/design";
-import { core, useHosts } from "@/core";
-import type { DevicePresence, EscalateTo, NotifyConfig, NotifyPolicy } from "@/core/gen";
-import { Row, Section } from "@/features/settings/parts";
-import { errorHint, errorMessage, isApiError } from "@/features/shell/errors";
+import { BellRing, Globe, Monitor, Smartphone } from "lucide-react";
+import { useEffect, useRef, useState } from "react";
+import { Button, Chip, formatAge, SegmentedControl, Select, toast, useInView, useNow, useWindowActive } from "@/design";
+import { core } from "@/core";
+import type { DevicePresence, EscalateTo, NotifyPolicy } from "@/core/gen";
+import { useChange, useHostScope, useHostSetting } from "@/features/settings/host";
+import { HostSwitch, Section, SettingRow, Unknown } from "@/features/settings/parts";
+import { errorHint, errorMessage } from "@/features/shell/errors";
 import { haptic } from "@/features/shell/haptics";
-import { describeTest, deviceGlyph, ESCALATE_TO_LABEL, escalateLabel, escalateOptions, PRESENCE_HINT, PRESENCE_LABEL } from "./alerts";
-import { type Mutate, PushChannels } from "./PushChannels";
+import { alertsOnly, describeTest, deviceGlyph, ESCALATE_TO_LABEL, escalateLabel, escalateOptions, PRESENCE_HINT, PRESENCE_LABEL } from "./alerts";
+import { PushServices } from "./PushChannels";
 
-/** How often the device list refreshes while the section is on screen in the front window. */
+/** How often the device list refreshes while it is on screen in the front window. */
 const POLL_MS = 10_000;
 
-const UNSUPPORTED = "Update this host to TeleFlock 0.7.0 to route alerts";
-
-interface Loaded {
-  hostId?: string;
-  config?: NotifyConfig;
-  /** `unsupported`: the host predates 0.7.0; otherwise the error's message. */
-  problem?: { unsupported: boolean; message: string };
+/**
+ * Settings → Alerts, on a host (`notify.*`, hosts ≥ 0.7.0): which device an alert goes to first and when it goes on to
+ * more, the services that reach the user with no app open, and the devices connected now.
+ */
+export function AlertsPage() {
+  return (
+    <>
+      <Section title="Which device is alerted" settings={["alertRoute", "escalateAfter", "escalateTo"]}>
+        <AlertPolicyRows />
+      </Section>
+      <Section title="With no app open" settings={["pushServices"]}>
+        <PushServices />
+      </Section>
+      <Section title="Where alerts go now" settings={["devicesNow", "testAlert"]}>
+        <DevicesNow />
+        <TestAlertRow />
+      </Section>
+    </>
+  );
 }
 
-/**
- * One host's `notify.config`: loaded when the host or its connection changes, refreshed every 10 s
- * while `poll` (section on screen, window in front) and replaced by whatever a mutation answers.
- */
-function useNotifyConfig(hostId: string | undefined, online: boolean, poll: boolean) {
-  const [state, setState] = useState<Loaded>({});
-  const [attempt, setAttempt] = useState(0);
-  useEffect(() => {
-    if (!hostId || !online) return;
-    let live = true;
-    const load = () =>
-      core
-        .host(hostId)
-        .call("notify.config", {})
-        .then(
-          (config) => live && setState({ hostId, config }),
-          (err: unknown) =>
-            live &&
-            setState((prev) => ({
-              hostId,
-              config: prev.hostId === hostId ? prev.config : undefined,
-              problem: { unsupported: isApiError(err) && err.code === "unknown_method", message: errorMessage(err) },
-            })),
-        );
-    void load();
-    if (!poll) return () => void (live = false);
-    const timer = setInterval(() => void load(), POLL_MS);
-    return () => {
-      live = false;
-      clearInterval(timer);
-    };
-  }, [hostId, online, poll, attempt]);
-  const cur = state.hostId === hostId ? state : {};
-  return { config: cur.config, problem: cur.problem, set: (config: NotifyConfig) => setState({ hostId, config }), retry: () => setAttempt((a) => a + 1) };
+function AlertPolicyRows() {
+  const { id } = useHostScope();
+  const { value, error, put } = useHostSetting("notify.config");
+  const policy = value?.policy;
+  const route = useChange(policy?.route, "which device is alerted first");
+  const after = useChange(policy?.escalateAfterS, "when more devices are alerted");
+  const to = useChange(policy?.escalateTo, "which devices are alerted then");
+  // The host takes the whole policy: a change still on its way goes along with the next.
+  const save = async (patch: Partial<NotifyPolicy>) => {
+    if (route.shown === undefined || after.shown === undefined || to.shown === undefined) return;
+    put(await core.host(id).call("notify.setPolicy", { route: route.shown, escalateAfterS: after.shown, escalateTo: to.shown, ...patch }));
+  };
+  const escalating = route.shown === true && (after.shown ?? 0) > 0;
+  return (
+    <>
+      <SettingRow id="alertRoute" about={error && !policy ? `Couldn't read it: ${error}` : undefined}>
+        <HostSwitch on={route.shown} failed={!!error} onChange={(on) => route.change(on, () => save({ route: on }))} label="Alert the device you're using first" />
+      </SettingRow>
+      <SettingRow id="escalateAfter" htmlFor="tf-escalate-after" wide help={<p>The push services that wait for this send then too.</p>}>
+        {after.shown === undefined ? (
+          <Unknown failed={!!error} className="h-10 w-36 rounded-md" />
+        ) : (
+          <Select
+            id="tf-escalate-after"
+            className="w-36"
+            value={String(after.shown)}
+            onValueChange={(v) => {
+              haptic("tick");
+              after.change(Number(v), () => save({ escalateAfterS: Number(v) }));
+            }}
+            options={escalateOptions(after.shown).map((s) => ({ value: String(s), label: escalateLabel(s) }))}
+          />
+        )}
+      </SettingRow>
+      <SettingRow id="escalateTo" wide>
+        {to.shown === undefined ? (
+          <Unknown failed={!!error} className="h-9 w-44 rounded-md" />
+        ) : (
+          <SegmentedControl<EscalateTo>
+            value={to.shown}
+            onValueChange={(v) => {
+              haptic("tick");
+              to.change(v, () => save({ escalateTo: v }));
+            }}
+            options={(Object.keys(ESCALATE_TO_LABEL) as EscalateTo[]).map((v) => ({ value: v, label: ESCALATE_TO_LABEL[v], disabled: !escalating }))}
+            aria-label="Which devices then"
+          />
+        )}
+      </SettingRow>
+    </>
+  );
 }
 
 const GLYPH = { phone: Smartphone, desktop: Monitor, web: Globe } as const;
@@ -63,6 +93,7 @@ function DeviceRow({ device }: { device: DevicePresence }) {
   const now = useNow(30_000);
   const Icon = GLYPH[deviceGlyph(device.platform, device.presence?.device)];
   const p = device.presence;
+  const only = alertsOnly(p?.alerts);
   return (
     <li className="flex flex-wrap items-center gap-x-3 gap-y-1.5 py-2">
       <span className="grid size-8 shrink-0 place-items-center rounded-md bg-ink/6 text-ink-2 shadow-hairline [&_svg]:size-4">
@@ -73,10 +104,11 @@ function DeviceRow({ device }: { device: DevicePresence }) {
           <span className="truncate text-sm font-bold text-ink">{device.name}</span>
           {device.me && <Chip className="h-5 text-2xs">this device</Chip>}
         </div>
-        <div className="truncate text-xs text-mute">
+        <div className="text-xs text-mute">
           {device.platform}
           {p?.inputAt !== undefined && ` · input ${formatAge(now - p.inputAt)}`}
           {p && !p.osNotifications && " · no system notifications"}
+          {only && ` · ${only}`}
         </div>
       </div>
       {p ? (
@@ -84,181 +116,83 @@ function DeviceRow({ device }: { device: DevicePresence }) {
           {PRESENCE_LABEL[p.state]}
         </Chip>
       ) : (
-        <Chip title="This app predates presence: it shows every alert the host sends">Older app: alerts everything</Chip>
+        <Chip title="This app doesn't tell the host whether it is in use: it shows every alert the host sends">Older app: alerts for everything</Chip>
       )}
     </li>
   );
 }
 
-function Note({ icon, children, action }: { icon: ReactNode; children: ReactNode; action?: ReactNode }) {
-  return (
-    <div className="flex flex-wrap items-center gap-x-3 gap-y-2 py-3 text-sm text-mute [&>svg]:size-4 [&>svg]:shrink-0">
-      {icon}
-      <span className="min-w-0 flex-1 basis-56">{children}</span>
-      {action}
-    </div>
-  );
-}
-
-/**
- * Settings: what each host does with a notification (`notify.*`, hosts ≥ 0.7.0): alert the device
- * in use, escalate when unseen, the devices connected now and the host's push channels.
- */
-export function HostAlerts({ index }: { index: number }) {
-  const profiles = useHosts((h) => h.profiles);
-  const status = useHosts((h) => h.status);
-  const filter = useHosts((h) => h.filter);
-  const [chosen, setChosen] = useState<string | null>(null);
-  const [busy, setBusy] = useState(false);
-  const [testing, setTesting] = useState(false);
+/** The apps connected to the host; read again every few seconds while the list is on screen in the front window. */
+function DevicesNow() {
+  const { id, online } = useHostScope();
+  const { value, error, put } = useHostSetting("notify.config");
   const box = useRef<HTMLDivElement>(null);
   const onScreen = useInView(box);
   const active = useWindowActive();
-
-  const isOnline = (id: string) => status[id]?.phase === "online";
-  const fallback = filter !== "all" && isOnline(filter) ? filter : (profiles.find((p) => isOnline(p.id)) ?? profiles[0])?.id;
-  const hostId = chosen !== null && profiles.some((p) => p.id === chosen) ? chosen : fallback;
-  const online = hostId !== undefined && isOnline(hostId);
-  const { config, problem, set, retry } = useNotifyConfig(hostId, online, onScreen && active);
-
-  const mutate: Mutate = (run) => {
-    setBusy(true);
-    return run()
-      .then(
-        (next) => {
-          set(next);
-          return true;
-        },
-        (err: unknown) => {
-          haptic("warning");
-          toast({ title: `Couldn't save: ${errorMessage(err)}`, description: errorHint(err), status: "error" });
-          return false;
-        },
-      )
-      .finally(() => setBusy(false));
-  };
-  const setPolicy = (patch: Partial<NotifyPolicy>) => {
-    if (!hostId || !config) return;
-    haptic("tick");
-    void mutate(() => core.host(hostId).call("notify.setPolicy", { ...config.policy, ...patch }));
-  };
-
-  const sendTest = () => {
-    if (!hostId || !config) return;
-    setTesting(true);
-    core
-      .host(hostId)
-      .call("notify.test", { escalate: true })
-      .then(
-        (r) => {
-          const { title, status: s } = describeTest(r, config);
-          haptic("success");
-          toast({ title, status: s });
-        },
-        (err: unknown) => toast({ title: `Couldn't send the test: ${errorMessage(err)}`, description: errorHint(err), status: "error" }),
-      )
-      .finally(() => setTesting(false));
-  };
-
-  const hostName = profiles.find((p) => p.id === hostId)?.name ?? "this host";
-  const policy = config?.policy;
-  const routing = policy?.route === true;
-  const escalating = routing && policy.escalateAfterS > 0;
-
-  let body: ReactNode;
-  if (profiles.length === 0) {
-    body = <Note icon={<Info />}>Connect a host to set how it alerts you.</Note>;
-  } else if (hostId === undefined || !online) {
-    body = <Note icon={<Info />}>{hostName} isn't connected. Connect it to see and change how it alerts you.</Note>;
-  } else if (problem?.unsupported) {
-    body = <Note icon={<Info />}>{UNSUPPORTED}.</Note>;
-  } else if (!config || !policy) {
-    body = problem ? (
-      <Note
-        icon={<TriangleAlert />}
-        action={
-          <Button size="sm" variant="secondary" onClick={retry}>
-            Retry
-          </Button>
-        }
-      >
-        Couldn't read {hostName}'s alert settings: {problem.message}
-      </Note>
-    ) : (
-      <Note icon={<Spinner size={16} />}>Reading {hostName}'s alert settings…</Note>
-    );
-  } else {
-    body = (
-      <>
-        <Row label="Alert the device in use" description="The host alerts the device you are using, not every device at once.">
-          <Switch checked={policy.route} disabled={busy} onCheckedChange={(route) => setPolicy({ route })} label="Alert the device in use" />
-        </Row>
-        <Row label="Escalate when unseen" htmlFor="tf-escalate-after" wide description="If nobody looks at an alert in this time, the host alerts more devices and the push channels set to Unseen.">
-          <Select
-            id="tf-escalate-after"
-            className="w-36"
-            value={String(policy.escalateAfterS)}
-            disabled={busy}
-            onValueChange={(v) => setPolicy({ escalateAfterS: Number(v) })}
-            options={escalateOptions(policy.escalateAfterS).map((s) => ({ value: String(s), label: escalateLabel(s) }))}
-          />
-        </Row>
-        <Row label="Escalate to" wide description="Phones are the devices you carry; All devices includes desktops and browsers.">
-          <SegmentedControl<EscalateTo>
-            value={policy.escalateTo}
-            onValueChange={(escalateTo) => setPolicy({ escalateTo })}
-            options={(Object.keys(ESCALATE_TO_LABEL) as EscalateTo[]).map((v) => ({ value: v, label: ESCALATE_TO_LABEL[v], disabled: busy || !escalating }))}
-            aria-label="Escalate to"
-          />
-        </Row>
-        <div className="py-3">
-          <div className="text-sm font-bold text-ink">Devices now</div>
-          <div className="text-xs text-mute">Apps connected to {hostName}, and which one counts as in use.</div>
-          {config.devices.length === 0 ? (
-            <p className="pt-2 text-sm text-mute-2">No app is connected to this host right now.</p>
+  const watched = onScreen && active && online;
+  useEffect(() => {
+    if (!watched) return;
+    const timer = setInterval(() => {
+      core
+        .host(id)
+        .call("notify.config", {})
+        .then(put, () => {
+          // The list stays as it was; the page says when the host is gone.
+        });
+    }, POLL_MS);
+    return () => clearInterval(timer);
+  }, [id, put, watched]);
+  const devices = value?.devices;
+  return (
+    <SettingRow
+      id="devicesNow"
+      below={
+        <div ref={box}>
+          {devices === undefined ? (
+            error ? (
+              <p className="text-xs text-error">Couldn't read it: {error}</p>
+            ) : (
+              <Unknown className="h-8 w-full rounded-md" />
+            )
+          ) : devices.length === 0 ? (
+            <p className="text-xs text-mute-2">No app is connected right now.</p>
           ) : (
-            <ul className="mt-1 flex flex-col divide-y divide-line">
-              {config.devices.map((d) => (
+            <ul className="flex flex-col divide-y divide-line">
+              {devices.map((d) => (
                 <DeviceRow key={`${d.name}/${d.platform}`} device={d} />
               ))}
             </ul>
           )}
         </div>
-        <Row label="Send a test" description="A sample notification, routed like a real one and escalating by these rules.">
-          <Button size="sm" variant="secondary" icon={<BellRing />} loading={testing} onClick={sendTest}>
-            Send test
-          </Button>
-        </Row>
-        <PushChannels hostId={hostId} config={config} busy={busy} mutate={mutate} onConfig={set} />
-      </>
-    );
-  }
+      }
+    />
+  );
+}
 
+function TestAlertRow() {
+  const { id } = useHostScope();
+  const { value: config } = useHostSetting("notify.config");
+  const [testing, setTesting] = useState(false);
+  const send = () => {
+    if (!config) return;
+    setTesting(true);
+    core
+      .host(id)
+      .call("notify.test", { escalate: true })
+      .then(
+        (r) => {
+          haptic("success");
+          toast(describeTest(r, config));
+        },
+        (err: unknown) => toast({ title: `Couldn't send the test: ${errorMessage(err)}`, description: errorHint(err), status: "error" }),
+      )
+      .finally(() => setTesting(false));
+  };
   return (
-    <Section
-      index={index}
-      icon={<BellRing />}
-      title="Alerts from your hosts"
-      description="Each host decides who gets an alert: the device you're using first, then more if nobody sees it, plus push channels that reach you with no app open."
-    >
-      <div ref={box} className="flex flex-col divide-y divide-line">
-        {profiles.length > 0 && (
-          <Row label="Host" htmlFor="tf-alerts-host" wide>
-            {profiles.length > 1 ? (
-              <Select
-                id="tf-alerts-host"
-                className="w-56"
-                value={hostId}
-                onValueChange={setChosen}
-                options={profiles.map((p) => ({ value: p.id, label: p.name, hint: isOnline(p.id) ? undefined : "not connected" }))}
-              />
-            ) : (
-              <span className="text-sm font-bold text-ink-2">{hostName}</span>
-            )}
-          </Row>
-        )}
-        {body}
-      </div>
-    </Section>
+    <SettingRow id="testAlert">
+      <Button size="sm" variant="secondary" icon={<BellRing />} loading={testing} disabled={!config} onClick={send}>
+        Send test
+      </Button>
+    </SettingRow>
   );
 }

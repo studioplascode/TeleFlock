@@ -1,4 +1,4 @@
-import { Boxes, Layers, Pencil, Route, Trash2 } from "lucide-react";
+import { Boxes, Pencil, Route, Trash2 } from "lucide-react";
 import { AnimatePresence, motion } from "motion/react";
 import { useSettings } from "@/core";
 import type { ModelInfo, ModelPreset } from "@/core/gen";
@@ -6,7 +6,7 @@ import { Chip, IconButton, spring } from "@/design";
 import { deletePreset, renamePresetAsk } from "@/features/agentRoles/ModelPresets";
 import { presetFields, roleGroups } from "@/features/agentRoles/presets";
 import { selectorLabel } from "@/features/agentRoles/roles";
-import { Section, useModels } from "./parts";
+import { Section, SettingRow, useModels } from "./parts";
 
 /** What one preset sets: the main model, its roles grouped by model, its fallback chains. */
 function PresetDetails({ preset, models }: { preset: ModelPreset; models: readonly ModelInfo[] }) {
@@ -42,19 +42,23 @@ function PresetDetails({ preset, models }: { preset: ModelPreset; models: readon
   );
 }
 
-/** Saved model presets (`Settings.modelPresets`): what each sets, Rename and Delete. New ones are saved where agents start. */
-export function ModelPresets({ index }: { index: number }) {
+/** Settings → New agents: saved model presets (`Settings.modelPresets`), what each sets, Rename and Delete. New ones are saved where agents start. */
+export function ModelPresets() {
   const presets = useSettings((s) => s.modelPresets);
   const models = useModels();
   return (
-    <Section
-      index={index}
-      icon={<Layers />}
-      title="Model presets"
-      description="A main model, thinking level, model roles and fallback chains you start agents with in one pick: in Dispatch's More options and in the Agent options of New agent, New worktree, Fan out and automations."
-    >
+    <Section>
+      <SettingRow
+        id="modelPresets"
+        help={
+          <>
+            <p>A preset sets the main model, its thinking level, omp's model roles and the fallback chains.</p>
+            <p>To make one, set up an agent's models when you start it (Dispatch's More options, or Agent options), then choose Save as preset. The same places offer the saved ones.</p>
+          </>
+        }
+      />
       {presets.length === 0 ? (
-        <p className="py-2 text-sm text-mute-2">No presets yet. Set up an agent's models in Dispatch's More options or in Agent options when you start one, then choose Save as preset.</p>
+        <p className="py-3 text-xs text-mute-2">None yet. You save one where you start an agent, under its model options.</p>
       ) : (
         <ul className="flex flex-col divide-y divide-line">
           <AnimatePresence initial={false}>

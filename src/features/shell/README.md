@@ -54,10 +54,10 @@ export function OmpAreaFrame(props: { current: OmpAreaPage; hostId?: string; mob
   Don't add your own outer scroller or pull-to-refresh; render `MobileHeader` yourself on phones.
 - The phone bottom nav is in-flow below the view (never overlaps content). Pushed screens keep their parent tab
   lit: everything opened from More (Hosts, Settings, Usage and its Flock Wrapped, Activity, Automations and the omp
-  area) lights More. A sub-page (`parentRoute`: Flock Wrapped in Usage) lights its parent in the desktop sidebar, and
-  phones slide to it as a push and back from it as a pop.
+  area) lights More. A sub-page (`parentRoute`: Flock Wrapped in Usage, a page of Settings) lights its parent in the
+  desktop sidebar, and phones slide to it as a push and back from it as a pop.
 - `prefetchViews` (`src/app/routes.tsx`) warms the screens a tap away once the first one is up, one per idle
-  period: session, board / Flock, inbox, Dispatch, terminal, then the omp area (MCP servers, Skills & plugins, Accounts, omp settings).
+  period: session, board / Flock, inbox, Dispatch, terminal, Settings, then the omp area (MCP servers, Skills & plugins, Accounts, omp settings).
 - Toasts keep clear of `[data-toast-anchor]` elements (`src/design/ui/Toast.tsx`): on phones anything along the
   bottom (tab bar, Flock "+", a session's composer dock, Dispatch's composer); on desktop only what runs under the
   stack's column (a session's composer and its open question, Dispatch's composer). An anchor that appears without

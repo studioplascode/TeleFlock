@@ -211,13 +211,13 @@ pub(crate) fn enrich(inner: &Arc<Inner>, session: &Arc<OmpSession>, traces: RawT
         let scripts: Vec<(String, ShellScript)> = present(&bridge, Some(&sid), &home, &sid, traces).await.scripts.into_iter().filter_map(|(call, script)| Some((call, script?))).collect();
         let Some(inner) = weak.upgrade().filter(|_| !scripts.is_empty() && !session.is_closed()) else { return };
         let now = crate::util::now_ms();
-        let (update, usage) = {
+        let (update, absorbed) = {
             let mut st = session.lock();
-            let update = st.replica.keep_scripts(scripts);
-            let usage = session.absorb(&mut st, &update);
-            (update, usage)
+            let mut update = st.replica.keep_scripts(scripts);
+            let absorbed = session.absorb(&mut st, &mut update);
+            (update, absorbed)
         };
-        crate::omp::publish(&inner, &session, &update, usage, now, false).await;
+        crate::omp::publish(&inner, &session, &update, absorbed, now, false).await;
     });
 }
 

@@ -1,5 +1,5 @@
 import { type CoreState, parseAgentKey, selectAgentKeys } from "@/core";
-import type { Delivery } from "@/core/gen";
+import type { ApiError, Delivery } from "@/core/gen";
 import { sendBlock } from "@/features/session/composer/sendBlock";
 
 /*
@@ -36,7 +36,49 @@ export function queueBlock(s: CoreState, key: string): string | null {
     caps: s.sessions[key]?.meta?.caps,
     resuming: false,
   };
-  return sendBlock(gate, "board") ?? null;
+  return sendBlock(gate, "board")?.why ?? null;
+}
+
+/** The last message sent to an agent from the dialog. */
+export interface QueueSend {
+  /** The prompt's `sendId`: the host delivers it once, however often it is asked. */
+  id: string;
+  text: string;
+  delivery: Delivery;
+  state: "sending" | "sent" | "failed";
+  /** Why it `failed`: the host's message and hint. */
+  error?: string;
+  /** No answer came: the host may have it all the same. */
+  unsure?: boolean;
+}
+
+/** By agent. */
+export type QueueSends = Readonly<Record<string, QueueSend>>;
+
+/** `text` goes out to these agents. One whose host never answered is asked again under the same id, so it gets the message once. */
+export function sendingTo(sends: QueueSends, keys: readonly string[], text: string, delivery: Delivery, newId: () => string): QueueSends {
+  const next: Record<string, QueueSend> = { ...sends };
+  for (const key of keys) {
+    const last = next[key];
+    const again = last?.unsure === true && last.text === text && last.delivery === delivery;
+    next[key] = { id: again ? last.id : newId(), text, delivery, state: "sending" };
+  }
+  return next;
+}
+
+/** The rows once the send `id` of an agent is answered. Another message sent to it since then is still out. */
+export function answeredBy(sends: QueueSends, key: string, id: string, failed?: ApiError): QueueSends {
+  const send = sends[key];
+  if (send?.id !== id) return sends;
+  const { text, delivery } = send;
+  if (!failed) return { ...sends, [key]: { id, text, delivery, state: "sent" } };
+  const unsure = failed.code === "timeout" || failed.code === "not_connected" || failed.code === "io_error";
+  return { ...sends, [key]: { id, text, delivery, state: "failed", error: [failed.message, failed.hint].filter(Boolean).join(" — "), unsure } };
+}
+
+/** The sends still out, which a dialog opened anew goes on showing. */
+export function stillOut(sends: QueueSends): QueueSends {
+  return Object.fromEntries(Object.entries(sends).filter(([, s]) => s.state === "sending"));
 }
 
 /** One agent's outcome after Send. */
@@ -67,18 +109,17 @@ export interface SendState {
 }
 
 /**
- * What a finished send may still do to the dialog, judged against the dialog as it is now (`now`)
- * rather than as it was when the send started (`sent`); its toast shows in every case.
- * - `elsewhere`: the dialog was opened again meanwhile, a new one with its own draft and picks: leave it alone.
- * - `done`: every agent got it and the box still holds what was sent: clear it and close.
- * - `retry`: some failed and the box still holds what was sent: stay open, untick the agents it reached.
- * - `keep`: the text changed while it was sending: stay open over the new text, showing who got the
- *   earlier one, picks as they are.
+ * What an answer may still do to the dialog, judged against the dialog as it is now (`now`) rather than as it was
+ * when the send started (`sent`). Its row and the toast tell the outcome in every case.
+ * - `leave`: the dialog was opened again meanwhile, a new one with its own draft and picks, or the text changed: the
+ *   picks and the text stay as they are.
+ * - `untick`: the agent has what the box still holds, others don't yet: sending again leaves it out.
+ * - `close`: every agent it went to has it: clear the box and close.
  */
-export type SendSettle = "elsewhere" | "done" | "retry" | "keep";
+export type SendSettle = "leave" | "untick" | "close";
 
-export function settleSend(sent: SendState, now: SendState, failed: number): SendSettle {
-  if (now.gen !== sent.gen) return "elsewhere";
-  if (now.draft !== sent.draft) return "keep";
-  return failed === 0 ? "done" : "retry";
+export function settleSend(sent: SendState, now: SendState & { sends: QueueSends }): SendSettle {
+  if (now.gen !== sent.gen || now.draft !== sent.draft) return "leave";
+  const text = sent.draft.trim();
+  return Object.values(now.sends).every((s) => s.text !== text || s.state === "sent") ? "close" : "untick";
 }

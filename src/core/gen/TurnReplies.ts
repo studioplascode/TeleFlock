@@ -8,8 +8,8 @@ import type { ReplyKind } from "./ReplyKind";
  */
 export type TurnReplies = { kind: ReplyKind, 
 /**
- * The model is sure the message waits for the user's answer: the card is in Needs you and
- * `Agent.needs` is `ask`. Otherwise the card stays in Review, with the replies on it.
+ * `false` (hosts ≥ 0.10.2): replies are an offer on a card that rests in Review, whatever
+ * the message asks. Apps before 0.10.2 expect the field; `true` meant Needs you there.
  */
 sure: boolean, 
 /**

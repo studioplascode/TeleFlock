@@ -19,6 +19,7 @@ import type {
   UiRequest,
 } from "@/core/gen";
 import type { Backend } from "@/core/transport/types";
+import type { Expected } from "./expected";
 
 /** An agent with its host attached. `key` = `${hostId}::${id}`. */
 export type AgentView = Agent & { hostId: string; key: string };
@@ -53,7 +54,10 @@ export interface BtwEntry {
 
 export interface SessionEntry {
   status: SessionStatus;
+  /** As shown: the host's (`said`) with what the user just did laid over (`CoreState.expected`). */
   meta?: SessionMeta;
+  /** As the host says it. */
+  said?: SessionMeta;
   /** Transcript row ids, oldest first. Replaced only when order/membership changes. */
   itemIds: string[];
   items: Record<string, TranscriptItem>;
@@ -78,7 +82,10 @@ export interface CoreState {
   profilesLoaded: boolean;
   status: Record<string, ConnStatus>;
   hosts: Record<string, HostEntry>;
+  /** As shown: the hosts' agents with what the user just did laid over (`expected`). `hosts` keeps what they say. */
   agents: Record<string, AgentView>;
+  /** What the user just did to agents and their host doesn't say yet, oldest first (`showAtOnce`). */
+  expected: Record<string, Expected[]>;
   sessions: Record<string, SessionEntry>;
   notifications: HostNotification[];
   activity: Record<string, ActivityEntry>;
@@ -116,6 +123,10 @@ export type InternalEvent =
   | { type: "$sessionError"; hostId: string; agentId: string; error: ApiError }
   | { type: "$sessionDrop"; hostId: string; agentId: string }
   | { type: "$activity"; hostId: string; page: ActivityPage; append: boolean }
+  /** `showAtOnce`: shown from now on; its call succeeded; no longer (the call failed, or the host took too long to tell it). */
+  | { type: "$expect"; key: string; expected: Expected }
+  | { type: "$expectMet"; key: string; id: number }
+  | { type: "$expectOver"; key: string; id: number }
   /** `agent.resume` answered: the parked agent `from` lives on as `to` (`Started.agentId`). */
   | { type: "$successor"; hostId: string; from: string; to: string };
 
@@ -141,6 +152,7 @@ export function initialCoreState(backend: Backend): CoreState {
     status: {},
     hosts: {},
     agents: {},
+    expected: {},
     sessions: {},
     notifications: [],
     activity: {},

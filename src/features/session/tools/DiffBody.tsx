@@ -171,7 +171,7 @@ export function FileDiffView({ file, defaultOpen = true, findRow }: { file: File
       {open && preview && mode === "preview" && <FilePreview path={file.path} kind={preview.kind} content={preview.content} />}
       {open && mode === "diff" && file.omitted && <div className="px-3 pb-2 text-2xs text-mute">The file changed; its diff is left out, too large to show here.</div>}
       {open && mode === "diff" && lines.length > 0 && (
-        <div className="overflow-x-auto pb-1.5 font-mono text-[11px] leading-[1.65]">
+        <div className="overflow-x-auto overscroll-x-contain pb-1.5 font-mono text-[11px] leading-[1.65]">
           <table className="w-full border-collapse">
             <tbody>
               {shown.map((l, i) =>

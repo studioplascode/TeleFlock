@@ -21,6 +21,8 @@ sha2 = "0.10"
 [dev-dependencies]
 tauri = { workspace = true, features = ["test"] }
 tempfile = "3"
+# Paused clock (`start_paused`) for the event stream's flow control.
+tokio = { version = "1", features = ["rt", "test-util"] }
 
 [dependencies]
 # Dictation on the device and the voice of recordings (tf-client `voice`, tf-dictation): the

@@ -147,14 +147,14 @@ mod tests {
     fn a_subagent_is_its_assignment_and_its_newest_work() {
         let rows = vec![
             user(1, "  Map the cache layer.\nList every caller of `Cache::get`.  ", true),
-            TranscriptItem::Thinking(ThinkingItem { id: "th".into(), at: 2, text: "secret plan".into(), streaming: false, duration_ms: None, redacted: false }),
+            TranscriptItem::Thinking(ThinkingItem { id: "th".into(), at: 2, text: "secret plan".into(), streaming: false, duration_ms: None, since: None, redacted: false }),
             tool(3, "grep", "Cache::get", Some("Find the callers"), ToolStatus::Ok),
             reply(4, "Found 12 callers."),
             user(5, "<system-reminder>todo</system-reminder>", true),
             user(6, "Skip the   tests\nfolder", false),
             tool(7, "bash", "cargo test -p cache", None, ToolStatus::Error),
             tool(8, "read", "src/cache/mod.rs", None, ToolStatus::Running),
-            TranscriptItem::Thinking(ThinkingItem { id: "th2".into(), at: 9, text: "more".into(), streaming: true, duration_ms: None, redacted: false }),
+            TranscriptItem::Thinking(ThinkingItem { id: "th2".into(), at: 9, text: "more".into(), streaming: true, duration_ms: None, since: Some(9), redacted: false }),
         ];
         let d = build(&rows);
         assert_eq!(d.assignment.as_deref(), Some("Map the cache layer.\nList every caller of `Cache::get`."));

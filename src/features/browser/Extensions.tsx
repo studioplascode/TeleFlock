@@ -4,9 +4,10 @@
  */
 import { Check, Download, MoreHorizontal, Pin, PinOff, Plus, Puzzle, RotateCw, Settings2, Store, Trash2, TriangleAlert } from "lucide-react";
 import { type FormEvent, type ReactNode, useEffect, useRef, useState } from "react";
-import { navigate, useBrowser } from "@/core";
+import { useBrowser } from "@/core";
 import type { BrowserExtension, BrowserExtensionOffer } from "@/core/gen";
 import { Button, cn, Dialog, DialogContent, DropdownMenu, DropdownMenuContent, DropdownMenuItem, DropdownMenuLabel, DropdownMenuSeparator, DropdownMenuTrigger, IconButton, Input, Popover, PopoverContent, PopoverTrigger, Spinner } from "@/design";
+import { openSetting } from "@/features/settings/links";
 import { chooseOwnBrowser, startBrowser, stopBrowser } from "./actions";
 import { browserController, useBrowserUi } from "./controller";
 import { extensionNote, pinnedButtons, storeExtensionId } from "./extensionModel";
@@ -259,13 +260,13 @@ function Unsupported({ message }: { message: string }) {
             icon={<Download />}
             onClick={() => {
               void chooseOwnBrowser();
-              navigate({ name: "settings" });
+              openSetting("browserDownload");
             }}
           >
             Use TeleFlock's browser
           </Button>
         )}
-        <Button size="sm" variant="ghost" icon={<Settings2 />} onClick={() => navigate({ name: "settings" })}>
+        <Button size="sm" variant="ghost" icon={<Settings2 />} onClick={() => openSetting("browserEngine")}>
           Browser settings
         </Button>
       </div>

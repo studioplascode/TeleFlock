@@ -82,12 +82,12 @@ Liveness per agent is computed from the herdr state, the time since the last omp
 | waiting on the model (no tokens yet) | slow deep pulse, "thinking…" shimmer with a timer |
 | subagents live | orbiting swarm dots (count = live subagents) |
 | needs you | sunset glow + pulse, a gentle nudge animation every 20s, the card lifts in the Needs-you lane, global ambient bloom turns warm, taskbar/tray badge |
-| quiet while "working" (no events for over 90s) | amber "quiet for 2m" chip and a flatline heartbeat, so the user knows it might be stuck |
+| quiet while "working" (no events for over 90s, with no tool, job, subagent or retry to explain it) | amber "quiet for 2m" chip and a flatline heartbeat, so the user knows it might be stuck; it never notifies |
 | done (transition) | the card flies to Review, plus a burst-ring sparkle |
 | idle / done done | calm, desaturated, static |
 | stale (host disconnected) | desaturated, with a "last seen" timestamp and a shimmer when reconnecting |
 
-**Motion budget.** Settings → Motion: **Calm** (default, follows the OS reduced-motion setting) holds the screen still when nothing happens: changes animate once, running cards keep the heartbeat trace (it scrolls while events arrive and settles a few seconds after the last one) and a standing tool ring, without glow borders, breathing orbs, ring comets, orbiting swarms or a drifting background; needs-you glow, pulse and ping play three cycles when they appear and then rest, and the 20 s nudge keeps asking. **Lively** restores every encoding above, looping, plus the drifting ambient glow. **Reduced** removes motion; every state keeps its colour and text. At every level, loops pause while the window is hidden or unfocused.
+**Motion budget.** Settings → Appearance → Animation: **Calm** (default, follows the OS reduced-motion setting) holds the screen still when nothing happens: changes animate once, running cards keep the heartbeat trace (it scrolls while events arrive and settles a few seconds after the last one) and a standing tool ring, without glow borders, breathing orbs, ring comets, orbiting swarms or a drifting background; needs-you glow, pulse and ping play three cycles when they appear and then rest, and the 20 s nudge keeps asking. **Lively** restores every encoding above, looping, plus the drifting ambient glow. **Reduced** removes motion; every state keeps its colour and text. At every level, loops pause while the window is hidden or unfocused.
 
 Global liveness:
 - an aggregated heartbeat in the title bar
@@ -100,13 +100,13 @@ P0 is required for v1, P1 is strongly wanted, P2 is a stretch.
 
 ### Board (P0)
 - Columns: **Needs you · Running · Review · Done** (Needs you leads: it is the lane that asks for action).
-  - **Needs you** and **Running** are derived from live state.
-  - **Review** holds finished agents not yet marked done, and fresh agents waiting for their first prompt.
+  - **Needs you** and **Running** are derived from live state. Needs you is for agents omp has really stopped to wait for an answer: a question of its ask tool, an approval, a plan review, a secret, a browser request, a prompt in the terminal, or an error.
+  - **Review** holds finished agents not yet marked done, and fresh agents waiting for their first prompt. A turn that ends on a question in the agent's own words is finished too: the card quotes it and offers replies, and it never moves to Needs you.
   - **Done** holds agents the user marked done.
   - Each lane header carries its legend (sort order + what the card time means).
 - Drag and drop:
   - Review ↔ Done (mark done / reopen). Mark done has an Undo toast, no confirmation; "Mark done & remove worktree…" asks first.
-  - Mark done also closes the agent's pane (and its worktree workspace when nothing else runs there) once it is idle, after a 10 s undo window (Settings › "Close panes of done agents", on by default). The card stays in Done with a quiet "closed" chip; Resume, Reopen, Terminal or a message resumes it (`omp --resume`) under a new id, and open views follow it. An agent whose omp session file is deleted disappears from every view.
+  - Mark done also closes the agent's pane (and its worktree workspace when nothing else runs there) once it is idle, after a 10 s undo window (Settings › New agents › "Mark done closes the pane", on by default). The card stays in Done with a quiet "closed" chip; Resume, Reopen, Terminal or a message resumes it (`omp --resume`) under a new id, and open views follow it. An agent whose omp session file is deleted disappears from every view.
   - Dropping into a live lane bounces back with an explanation.
   - Done state is persisted per host.
 - Cards: five fixed zones in every lane.
@@ -174,9 +174,10 @@ P0 is required for v1, P1 is strongly wanted, P2 is a stretch.
 - Open a folder as a workspace, start an agent in an existing workspace, rename an agent (✨ Suggest), remove a worktree (dirty check, force), close a workspace.
 
 ### Needs-you handling (P0)
-- The **Inbox**: everything waiting on you, oldest first, then unread updates (finished, errors, quiet). The bell peeks at the same updates.
+- The **Inbox**: everything waiting on you, oldest first, then unread updates (finished, documents, errors). The bell peeks at the same updates.
 - **Answer next** HUD (Ctrl+J, or the title-bar needs-you pill): cycles through blocked agents with the full question context, including typed-answer (editor) and confirm requests.
 - Notifications with actions where the OS supports them (Windows toasts, Linux and macOS native, Android with action buttons (≤3 options) or inline reply), routed to the device in use first.
+- A phone alerts only when an agent needs the user (a question, an approval, a plan, a sign-in, an error that stopped it): no toast, banner, sound or vibration for anything else, which waits in the Inbox and in Activity. Finished turns and presented documents can be switched on.
 - Per-agent mute and quiet hours (P1).
 
 ### Command palette (P0)
@@ -190,7 +191,7 @@ Navigate to any agent, workspace or host; run any action (each with its one-line
 - Mark done (or Mark done & remove worktree…) from the Done stage.
 
 ### Activity (P1)
-A unified timeline of all agents (finished, asked, tool failures, commits, PRs). Plus a **"While you were away"** digest on reconnect: finished X, needs you Y, spent $Z.
+A unified timeline of all agents (finished, asked, tool failures, commits, PRs). An Away window that ended has its report there. On computers a **"While you were away"** digest on reconnect, while an agent waits: finished X, needs you Y, spent $Z.
 
 ### Usage (P1)
 Subscription limits and today first, then cost and tokens per day or hour in the user's time zone, by model, provider, project and agent type, from omp's own usage index kept current by the host; cache hit rate, error rate, speed, top tools, streaks and records; budget hints.
@@ -234,8 +235,9 @@ A single-agent zen view: just the stream and the composer.
 ### Hosts (P1)
 - **Move an agent to another host** with its branch, uncommitted changes, session, subagents and documents; a failed step rolls everything back.
 - **Make this host like that one:** omp settings, model roles and MCP servers after a diff, sign-ins sealed end to end only on request.
+- **Settings sync:** the app's own settings saved on a host the user chooses, one set for their computers and one for their phones. Off until it is turned on, per device; the first time it asks whose settings to use. The later change of a setting wins, and one made offline follows. Hosts, sign-ins and what belongs to one device (its name, microphone, window sizes) stay on it.
 - **Clean up:** every worktree with pull request state, size and age, bulk removal with the safety checks, omp storage cleanup that never touches sessions, a low-disk notice; the last report shows at once and survives app and host restarts.
-- **Stays responsive:** tf-hostd, the SSH server and Tailscale run above the agents' work (systemd weights, else process priority), the host card says what it could raise.
+- **Stays responsive:** tf-hostd, herdr's server, the agents' omp, the SSH server and Tailscale run above the agents' work (systemd weights, else process priority), the host card says what it could raise.
 - **Accounts:** an expired login can be unlinked as well as linked again.
 - **Skills and plugins** next to MCP servers; GitHub CLI sign-in and git identity in Host setup.
 - **Notifications that find you:** the device in use first, the others after a wait, retracted everywhere once handled; with no app connected, push to ntfy, Pushover or a webhook.

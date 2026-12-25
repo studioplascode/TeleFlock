@@ -40,7 +40,7 @@ export interface RuleEditorProps {
 }
 
 /**
- * The rule form of Settings → Refusal fallback: what is refused (a category, on which model), which model the turn
+ * The rule form of Refusal fallback in Settings: what is refused (a category, on which model), which model the turn
  * goes on with, at which thinking level, and whether the agent stays there. The checks are `checkDraft`'s; Save waits
  * until the rule is valid, and the sentence under the fields reads the rule back.
  */

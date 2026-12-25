@@ -1,4 +1,4 @@
-import { BatteryMedium, Check, ClipboardPaste, Copy, Download, FileUp, Leaf, MoreHorizontal, Palette, Pencil, PlugZap, Plus, RotateCcw, Trash2 } from "lucide-react";
+import { BatteryMedium, Check, ClipboardPaste, Copy, Download, FileUp, Leaf, MoreHorizontal, Pencil, PlugZap, Plus, RotateCcw, Trash2 } from "lucide-react";
 import { useState } from "react";
 import {
   Button,
@@ -35,9 +35,9 @@ import {
 import { useSettings } from "@/core";
 import { demoPower } from "@/core/demo/power";
 import type { MotionPref, Settings } from "@/core/gen";
-import { errorHint, errorMessage } from "@/features/shell/errors";
+import { errorMessage } from "@/features/shell/errors";
 import { haptic } from "@/features/shell/haptics";
-import { MOTION_COPY, Row, SAVER_NAME, Section } from "./parts";
+import { MOTION_COPY, More, Row, SAVER_NAME, saveSettings, Section, SettingRow } from "./parts";
 import { type EditorTarget, ThemeEditor } from "./ThemeEditor";
 import { MiniSpecimen, ThemeScope } from "./ThemePreview";
 import { canDownloadThemes, downloadTheme, pickThemeFile, readClipboardText, startingCss } from "./themeFiles";
@@ -45,11 +45,61 @@ import { canDownloadThemes, downloadTheme, pickThemeFile, readClipboardText, sta
 /** Calm (the default, stored as `system`) first, then Lively, then Reduced. */
 const MOTION_ORDER: readonly MotionPref[] = ["system", "full", "reduced"];
 
+/** Settings → Appearance: the theme, how much moves, and how big text is in terminals. */
+export function AppearancePage() {
+  const terminalText = useSettings((s) => s.terminalFontSize);
+  const themed = useThemeStore((s) => (s.trial?.id ?? s.active) !== "default");
+  return (
+    <>
+      <ThemePicker />
+      <Section title="Motion">
+        <AnimationRows />
+      </Section>
+      <Section title="Terminals">
+        <SettingRow
+          id="terminalText"
+          about={
+            <span className="block truncate font-mono" style={{ fontSize: terminalText }}>
+              ~/teleflock $ herdr agent list
+            </span>
+          }
+        >
+          <input
+            type="range"
+            min={9}
+            max={22}
+            step={1}
+            value={terminalText}
+            onChange={(e) => saveSettings({ terminalFontSize: Number(e.target.value) })}
+            className="w-40 accent-accent"
+            aria-label="Terminal text size"
+          />
+          <span className="w-10 text-right font-mono text-sm tabular text-ink-2">{terminalText}px</span>
+        </SettingRow>
+      </Section>
+      <More settings={["resetTheme"]}>
+        <SettingRow
+          id="resetTheme"
+          help={
+            <p>
+              If a theme ever hides TeleFlock, press <Kbd>{THEME_ESCAPE_KEYS}</Kbd> anywhere, or open it with <code className="font-mono">?theme=default</code> in a browser's address.
+            </p>
+          }
+        >
+          <Button size="sm" variant="secondary" icon={<RotateCcw />} disabled={!themed} onClick={() => useThemeStore.getState().reset()}>
+            Reset
+          </Button>
+        </SettingRow>
+      </More>
+    </>
+  );
+}
+
 /**
- * Settings → Appearance: the theme (premade or custom CSS, per device; src/design/theme) and the
- * motion level. A custom theme goes on trial when used: it sticks only once kept.
+ * The themes: premade ones and the user's own CSS (src/design/theme). A custom theme goes on trial when used: it sticks
+ * only once kept.
  */
-export function Appearance({ index }: { index: number }) {
+function ThemePicker() {
   const mobile = useIsMobile();
   const active = useThemeStore((s) => s.active);
   const activeCss = useThemeStore((s) => s.activeCss);
@@ -97,78 +147,65 @@ export function Appearance({ index }: { index: number }) {
   };
 
   return (
-    <Section index={index} icon={<Palette />} title="Appearance" description="Theme and motion on this device. Meaning never depends on colour or motion alone: every state is also text.">
-      {trial && <TrialBanner name={custom.find((t) => t.id === trial.id)?.name ?? "this theme"} until={trial.until} />}
-      <div className="flex flex-col gap-3 py-3 first:pt-1">
-        <div className="flex flex-wrap items-center gap-2">
-          <div className="min-w-0 flex-1 basis-56">
-            <div className="text-sm font-bold text-ink">Theme</div>
-            <div className="text-xs text-mute">The main window, Quick capture and the phone app follow it. Custom themes are CSS; start one from any theme.</div>
-          </div>
-          <DropdownMenu>
-            <DropdownMenuTrigger asChild>
-              <Button size="sm" variant="secondary" icon={<Plus />}>
-                New theme
-              </Button>
-            </DropdownMenuTrigger>
-            <DropdownMenuContent align="end">
-              <DropdownMenuLabel>Start from</DropdownMenuLabel>
-              {[...PRESETS, ...custom].map((t) => (
-                <DropdownMenuItem key={t.id} onSelect={() => startNew(t.id)}>
-                  {t.name}
-                </DropdownMenuItem>
-              ))}
-            </DropdownMenuContent>
-          </DropdownMenu>
-          <DropdownMenu>
-            <DropdownMenuTrigger asChild>
-              <Button size="sm" variant="secondary" icon={<FileUp />}>
-                Import
-              </Button>
-            </DropdownMenuTrigger>
-            <DropdownMenuContent align="end">
-              <DropdownMenuItem icon={<FileUp />} onSelect={importFile}>
-                From a .css file…
-              </DropdownMenuItem>
-              <DropdownMenuItem icon={<ClipboardPaste />} onSelect={pasteCss}>
-                Paste CSS…
-              </DropdownMenuItem>
-            </DropdownMenuContent>
-          </DropdownMenu>
-        </div>
-        <div className={cn("grid gap-2.5", mobile ? "grid-cols-2" : "grid-cols-3 lg:grid-cols-4")} role="radiogroup" aria-label="Theme">
-          {PRESETS.map((p) => (
-            <ThemeCard key={p.id} id={p.id} name={p.name} note={p.description} css={p.css} selected={shown === p.id} onUse={() => use(p.id)} />
-          ))}
-          {custom.map((t) => (
-            <ThemeCard
-              key={t.id}
-              id={t.id}
-              name={t.name}
-              note={`Custom · from ${presetById(t.base)?.name ?? "a theme"}`}
-              // the confirmed snapshot is what's on screen for the active theme
-              css={t.id === active && !trial ? (activeCss ?? t.css) : t.css}
-              selected={shown === t.id}
-              onUse={() => use(t.id)}
-              menu={<CustomMenu theme={t} onEdit={() => setEditing({ id: t.id, name: t.name, css: t.css, base: t.base })} onDuplicate={() => startNew(t.id)} />}
-            />
-          ))}
-        </div>
-      </div>
-      <Row
-        label="Reset theme"
-        description={
+    <Section>
+      <SettingRow
+        id="theme"
+        help={<p>A theme of your own starts from any other one and is CSS. It is tried for a few seconds first and stays only when you keep it. Whatever the colours, every state in TeleFlock is written out too.</p>}
+        below={
           <>
-            Back to {presetById("default")?.name}; your themes stay. If a theme ever hides TeleFlock, press <Kbd>{THEME_ESCAPE_KEYS}</Kbd> anywhere, or open it with{" "}
-            <code className="font-mono">?theme=default</code> in a browser's address.
+            {trial && <TrialBanner name={custom.find((t) => t.id === trial.id)?.name ?? "this theme"} until={trial.until} />}
+            <div className={cn("grid gap-2.5 pb-1", mobile ? "grid-cols-2" : "grid-cols-[repeat(auto-fill,minmax(150px,1fr))]")} role="radiogroup" aria-label="Theme">
+              {PRESETS.map((p) => (
+                <ThemeCard key={p.id} id={p.id} name={p.name} note={p.description} css={p.css} selected={shown === p.id} onUse={() => use(p.id)} />
+              ))}
+              {custom.map((t) => (
+                <ThemeCard
+                  key={t.id}
+                  id={t.id}
+                  name={t.name}
+                  note={`Custom · from ${presetById(t.base)?.name ?? "a theme"}`}
+                  // the confirmed snapshot is what's on screen for the active theme
+                  css={t.id === active && !trial ? (activeCss ?? t.css) : t.css}
+                  selected={shown === t.id}
+                  onUse={() => use(t.id)}
+                  menu={<CustomMenu theme={t} onEdit={() => setEditing({ id: t.id, name: t.name, css: t.css, base: t.base })} onDuplicate={() => startNew(t.id)} />}
+                />
+              ))}
+            </div>
           </>
         }
       >
-        <Button size="sm" variant="secondary" icon={<RotateCcw />} disabled={shown === "default"} onClick={() => useThemeStore.getState().reset()}>
-          Reset
-        </Button>
-      </Row>
-      <AnimationRow />
+        <DropdownMenu>
+          <DropdownMenuTrigger asChild>
+            <Button size="sm" variant="secondary" icon={<Plus />}>
+              New theme
+            </Button>
+          </DropdownMenuTrigger>
+          <DropdownMenuContent align="end">
+            <DropdownMenuLabel>Start from</DropdownMenuLabel>
+            {[...PRESETS, ...custom].map((t) => (
+              <DropdownMenuItem key={t.id} onSelect={() => startNew(t.id)}>
+                {t.name}
+              </DropdownMenuItem>
+            ))}
+          </DropdownMenuContent>
+        </DropdownMenu>
+        <DropdownMenu>
+          <DropdownMenuTrigger asChild>
+            <Button size="sm" variant="secondary" icon={<FileUp />}>
+              Import
+            </Button>
+          </DropdownMenuTrigger>
+          <DropdownMenuContent align="end">
+            <DropdownMenuItem icon={<FileUp />} onSelect={importFile}>
+              From a .css file…
+            </DropdownMenuItem>
+            <DropdownMenuItem icon={<ClipboardPaste />} onSelect={pasteCss}>
+              Paste CSS…
+            </DropdownMenuItem>
+          </DropdownMenuContent>
+        </DropdownMenu>
+      </SettingRow>
       <ThemeEditor target={editing} onClose={() => setEditing(null)} />
       <PasteDialog draft={pasting} onImport={importCss} onClose={() => setPasting(null)} />
     </Section>
@@ -311,24 +348,20 @@ function PasteBody({ draft, onImport, onClose }: { draft: { text: string; name?:
 }
 
 /**
- * The motion level, saved in app Settings (`settings.set`) and applied live. Where a battery is reported (`power.ts`), "Depends on power"
- * adds a level on battery, which the battery saver may take too; the row says which source powers the device now.
+ * The motion level, applied live. Where a battery is reported (`power.ts`), "Depends on power" adds a level on battery,
+ * which the battery saver may take too; its row says which source powers the device now.
  */
-function AnimationRow() {
-  const mobile = useIsMobile();
+function AnimationRows() {
   const settings = useSettings();
   const power = useMotionPreference((s) => s.power);
   const inForce = useMotionPreference(effectivePreference);
   const onBattery = settings.motionOnBattery ?? null;
   const saver = settings.motionSaver !== false;
   const update = (patch: Partial<Settings>) => {
-    haptic("tick");
     // In force at once; the saved settings follow (App's motion sync).
     const next = { ...settings, ...patch };
     useMotionPreference.getState().setMotion({ preference: next.motion, onBattery: next.motionOnBattery ?? null, saver: next.motionSaver !== false });
-    settings.update(patch).catch((err: unknown) => {
-      toast({ title: `Couldn't save settings: ${errorMessage(err)}`, description: errorHint(err), status: "error" });
-    });
+    saveSettings(patch);
   };
   const levels = MOTION_ORDER.map((m) => ({ value: m, label: MOTION_COPY[m].label }));
   // Offered where a battery is reported; kept while switched on, so it can be switched off.
@@ -336,47 +369,41 @@ function AnimationRow() {
   const demo = demoPower();
   return (
     <>
-      <Row
-        label={onBattery === null ? "Animation" : "Animation, plugged in"}
+      <SettingRow
+        id="animation"
+        label={onBattery === null ? undefined : "Animation, plugged in"}
+        about={MOTION_COPY[settings.motion].description}
+        help={MOTION_ORDER.map((m) => (
+          <p key={m}>
+            <b className="text-ink">{MOTION_COPY[m].label}.</b> {MOTION_COPY[m].description}
+          </p>
+        ))}
         wide
-        description={
-          <ul className="mt-1 flex flex-col gap-0.5">
-            {MOTION_ORDER.map((m) => (
-              <li key={m} className={cn(inForce === m && "text-ink-2")}>
-                <b className="font-bold">{MOTION_COPY[m].label}</b> · {MOTION_COPY[m].description}
-              </li>
-            ))}
-          </ul>
-        }
       >
         <SegmentedControl<MotionPref>
           value={settings.motion}
           onValueChange={(motion) => update({ motion })}
           options={levels}
           aria-label={onBattery === null ? "Animation" : "Animation while plugged in"}
-          fill={mobile}
         />
-      </Row>
+      </SettingRow>
       {offered && (
-        <Row
-          label="Depends on power"
-          description={
-            <>
-              One level while plugged in, another on battery.
-              {power?.hasBattery && (
-                <span className="mt-1 flex flex-wrap items-center gap-x-2.5 gap-y-1 text-ink-2">
-                  <span className="inline-flex items-center gap-1.5" aria-live="polite">
-                    <PowerNow power={power} saver={onBattery !== null && saver} />
-                    {onBattery !== null && <span className="text-mute">· {MOTION_COPY[inForce].label}</span>}
-                  </span>
-                  {demo && (
-                    <button type="button" onClick={() => demo.toggle()} className="relative rounded-xs font-bold text-accent-hi touch-hit focus-ring hover:underline">
-                      {power.onBattery ? "Plug in" : "Unplug"} (demo)
-                    </button>
-                  )}
-                </span>
-              )}
-            </>
+        <SettingRow
+          id="animationPower"
+          about={
+            onBattery !== null && power?.hasBattery ? (
+              <span className="inline-flex flex-wrap items-center gap-x-1.5" aria-live="polite">
+                <PowerNow power={power} saver={saver} /> · {MOTION_COPY[inForce].label}
+              </span>
+            ) : undefined
+          }
+          tag={
+            demo &&
+            power && (
+              <button type="button" onClick={() => demo.toggle()} className="relative rounded-xs text-2xs font-bold text-accent-hi touch-hit focus-ring hover:underline">
+                {power.onBattery ? "Plug in" : "Unplug"} (demo)
+              </button>
+            )
           }
         >
           <Switch
@@ -385,15 +412,15 @@ function AnimationRow() {
             onCheckedChange={(on) => update({ motionOnBattery: on ? (settings.motion === "full" ? "system" : settings.motion) : undefined })}
             label="Animation depends on power"
           />
-        </Row>
+        </SettingRow>
       )}
       {offered && onBattery !== null && (
-        <Row label="Animation, on battery" wide description={power?.saver !== undefined && saver ? `While unplugged, and while ${SAVER_NAME} is on.` : "While unplugged."}>
-          <SegmentedControl<MotionPref> value={onBattery} onValueChange={(motionOnBattery) => update({ motionOnBattery })} options={levels} aria-label="Animation on battery" fill={mobile} />
+        <Row label="Animation, on battery" wide about={power?.saver !== undefined && saver ? `While unplugged, and while ${SAVER_NAME} is on.` : "While unplugged."}>
+          <SegmentedControl<MotionPref> value={onBattery} onValueChange={(motionOnBattery) => update({ motionOnBattery })} options={levels} aria-label="Animation on battery" />
         </Row>
       )}
       {offered && onBattery !== null && power?.saver !== undefined && (
-        <Row label={`${SAVER_NAME} counts as on battery`} description={`With ${SAVER_NAME} on, the level on battery applies while plugged in too.`}>
+        <Row label={`${SAVER_NAME} counts as on battery`} about="The level on battery then applies while plugged in too.">
           <Switch checked={saver} onCheckedChange={(motionSaver) => update({ motionSaver })} label={`${SAVER_NAME} counts as on battery`} />
         </Row>
       )}

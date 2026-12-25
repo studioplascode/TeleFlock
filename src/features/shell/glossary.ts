@@ -27,7 +27,7 @@ export const GLOSSARY = {
   dispatch: { term: "Dispatch", text: "Send a task like a message: it gets its own worktree and agent." },
   fanOut: { term: "Fan out", text: "Run one task on several agents at once, each in its own worktree, and keep the best." },
   markDone: { term: "Mark done", text: "Moves a card to Done. The worktree and session stay; drag it back to reopen." },
-  stale: { term: "Stale", text: "The last known state of a host that is offline. Frozen and read-only until it reconnects." },
+  stale: { term: "Stale", text: "The last known state of a host that is offline. Frozen until it reconnects; what you send its agents waits for it." },
   collab: { term: "Session sharing", text: "omp's collab: TeleFlock joins each session as a private guest on the host, so it sees it live." },
   bridge: { term: "TeleFlock bridge", text: "TeleFlock's omp extension. Sessions that load it show up live by themselves, with exact controls (model, queue, tree) instead of typed keystrokes." },
   hostd: { term: "tf-hostd", text: "The small helper TeleFlock installs in ~/.teleflock on each host. It talks to herdr and omp for the app." },

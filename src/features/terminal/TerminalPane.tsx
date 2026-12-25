@@ -22,6 +22,7 @@ import {
   onThemeChange,
   spring,
   toast,
+  toastWhile,
   useActivity,
   useIsMobile,
   useMediaQuery,
@@ -82,6 +83,8 @@ export interface TerminalPaneProps {
 }
 
 const NO_MODS: ModState = { ctrl: 0, alt: 0 };
+/** Why what was typed before the pane attached never went in. */
+const UNSENT = { notAttached: "The terminal didn't attach.", tooMuch: "It was too much to keep until the terminal attached." } as const;
 const RESIZE_DEBOUNCE_MS = 70;
 /** How long an empty first screen keeps the "Attaching…" overlay before it is taken at face value. */
 const BLANK_GRACE_MS = 2500;
@@ -132,6 +135,12 @@ function webglHasInk(term: Terminal): boolean | null {
 }
 /** The status chip shows its label this long after a state change, then collapses to its orb. */
 const CHIP_PEEK_MS = 2600;
+
+/** Someone is typing in a field that isn't in `pane`. */
+function typesElsewhere(pane: HTMLElement | null): boolean {
+  const at = document.activeElement;
+  return at instanceof HTMLElement && !pane?.contains(at) && (at.isContentEditable || at instanceof HTMLInputElement || at instanceof HTMLTextAreaElement);
+}
 
 /**
  * A real terminal attached to a herdr pane (or agent, or a new shell): xterm.js with the WebGL
@@ -198,6 +207,8 @@ export function TerminalPane({
 
   const cbRef = useRef({ onOpened, onPhase, takeover, hostOnline });
   cbRef.current = { onOpened, onPhase, takeover, hostOnline };
+  /** This terminal was just asked for and hasn't taken the keyboard yet. */
+  const askedRef = useRef(false);
 
   const showBadge = useCallback((text: string) => setBadge((b) => ({ text, n: (b?.n ?? 0) + 1 })), []);
   useEffect(() => {
@@ -364,7 +375,7 @@ export function TerminalPane({
     if (!inst || !term || compact) return;
     const openPreview = async (port: number) => {
       haptic("select");
-      const tunnel = await openTunnel(hostId, port);
+      const tunnel = await toastWhile(`Opening localhost:${port}…`, openTunnel(hostId, port));
       if (tunnel) showPreview(tunnel, mobileRef.current, setPreviewTunnel);
     };
     const sub = term.registerLinkProvider({
@@ -475,8 +486,10 @@ export function TerminalPane({
           setBeat(frames);
         }, 250);
       },
+      onUnsent: (why) => toast({ title: "What you typed wasn't sent", description: UNSENT[why], status: "error" }),
     });
     sessionRef.current = session;
+    askedRef.current = cbRef.current.hostOnline;
     if (cbRef.current.hostOnline) void session.open(cbRef.current.takeover);
 
     const dataSub = term.onData((data) => {
@@ -905,9 +918,14 @@ export function TerminalPane({
   }, [compact, touchUi]);
 
   /* ---------- focus ---------- */
+  // As it opens, not once a slow host has attached it: what is typed until then is kept for it (`TermPhase.held`)
+  // instead of reaching the app's own keys. One just asked for takes them from any field; one that attaches later, or again
+  // once its host is back, leaves them to the field the user writes in by then.
   const shouldFocus = autoFocus ?? interactive;
   useEffect(() => {
-    if (inst && shouldFocus && phase.k === "live" && !coarse) termRef.current?.focus();
+    if (!inst || !shouldFocus || coarse || (phase.k !== "opening" && phase.k !== "live")) return;
+    if (askedRef.current || !typesElsewhere(wrapRef.current)) termRef.current?.focus();
+    askedRef.current = false;
   }, [inst, shouldFocus, phase.k, coarse]);
 
   /* ---------- extra keys ---------- */
@@ -944,6 +962,9 @@ export function TerminalPane({
   // herdr's server is not there: the pane is a stale screen (the overlay says why)
   const herdrOut = hostOnline && herdrDown(herdr) && !(herdr.state === "unresponsive" && phase.k === "live");
   const live = phase.k === "live" && hostOnline && !herdrOut;
+  // What is typed while it opens is kept, so the keys work already.
+  const takesKeys = live || (phase.k === "opening" && hostOnline && !herdrOut);
+  const silent = phase.k === "live" && phase.silent === true;
   const dim = offline || herdrOut || phase.k === "closed" || phase.k === "error";
   const showExtraKeys = interactive && touchUi;
   const busy = phase.k === "error" && phase.error.code === "busy";
@@ -952,7 +973,9 @@ export function TerminalPane({
     : herdrOut
       ? { status: "error", label: "herdr down" }
       : phase.k === "live"
-        ? { status: mode === "observe" ? "review" : "running", label: mode === "observe" ? "Observing" : "Live" }
+        ? silent
+          ? { status: "idle", label: `${hostName} isn't answering` }
+          : { status: mode === "observe" ? "review" : "running", label: mode === "observe" ? "Observing" : "Live" }
         : phase.k === "opening"
           ? { status: "running", label: phase.takeover ? "Taking over" : "Attaching" }
           : phase.k === "closed"
@@ -962,14 +985,14 @@ export function TerminalPane({
               : { status: "idle", label: "Idle" };
 
   // While live the chip collapses to its orb so it never covers output; it re-expands on every
-  // state change (and on hover) so transitions are still announced.
+  // state change (and on hover) so transitions are still announced. It stays open while the host isn't answering.
   const [peek, setPeek] = useState(true);
   useEffect(() => {
     setPeek(true);
     const t = window.setTimeout(() => setPeek(false), CHIP_PEEK_MS);
     return () => clearTimeout(t);
   }, [chip.label]);
-  const chipOpen = !live || peek;
+  const chipOpen = !live || silent || peek;
 
   const frameStyle = useMemo<CSSProperties>(() => ({ backgroundColor: "var(--term-bg)" }), []);
 
@@ -1088,11 +1111,11 @@ export function TerminalPane({
           <span
             className={cn(
               "flex items-center rounded-full bg-[rgb(20_20_28/0.82)] py-[5px] pr-[5px] pl-[5px] text-2xs font-extrabold tracking-wide uppercase shadow-[inset_0_0_0_1px_var(--color-line-2)] backdrop-blur transition-colors",
-              live ? (mode === "observe" ? "text-review" : "text-accent-ink") : "text-mute",
+              silent && live ? "text-warn" : live ? (mode === "observe" ? "text-review" : "text-accent-ink") : "text-mute",
             )}
             aria-live="polite"
           >
-            <StatusOrb status={chip.status} activity={live ? tier : "silent"} size={7} label={null} />
+            <StatusOrb status={chip.status} activity={live && !silent ? tier : "silent"} size={7} label={null} />
             <span
               className={cn(
                 "grid transition-[grid-template-columns,opacity] duration-300 ease-out",
@@ -1218,7 +1241,7 @@ export function TerminalPane({
             onPickFiles={() => pickRef.current?.click()}
             className={cn(
               "shrink-0 border-t border-line bg-[linear-gradient(180deg,var(--color-tile-1),var(--color-chrome))] transition-opacity duration-300",
-              !live && "pointer-events-none opacity-45",
+              !takesKeys && "pointer-events-none opacity-45",
             )}
           />
         </>

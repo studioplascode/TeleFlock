@@ -37,7 +37,7 @@ test("each host's plan names its stalls and which were fixed; the morning digest
     ["ask", undefined, true],
   ]);
   const d = planDigest(
-    { since: at(23, 10), until: at(7, 0, 17), endedAt: at(7, 0, 17), plan, finished: 5, decided: 2, declined: 1, waiting: [{ name: "bo", foreseen: true }, { name: "db", foreseen: false }], spent: null },
+    { since: at(23, 10), until: at(7, 0, 17), endedAt: at(7, 0, 17), plan, finished: 5, decided: 2, declined: 1, waiting: [{ name: "bo", foreseen: true }, { name: "db", foreseen: false }] },
     (t) => new Date(t).toTimeString().slice(0, 5),
   );
   expect(d.parts).toEqual([

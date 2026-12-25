@@ -7,8 +7,8 @@ import { connAction } from "@/features/hosts/ConnStatusCard";
 import { PHASE_TEXT } from "@/features/shell/status";
 import { useHerdrDown } from "@/features/hosts/HerdrControls";
 import { hostCall, usePending } from "./api";
-import { HerdrGate } from "./HerdrGate";
-import { ParkedGate } from "./ParkedGate";
+import { HerdrDown, HerdrStrip } from "./HerdrGate";
+import { ParkedStrip, ParkedWithComposer } from "./ParkedGate";
 
 function openTerminal(agentKey: string, paneId?: string) {
   const { hostId, agentId } = parseAgentKey(agentKey);
@@ -59,6 +59,10 @@ function waitWords(ms: number): string {
  * happening and why (hostd's link reason and cause), for how long, and offers the action that helps,
  * always with the real terminal as the working fallback. A link that drops while the transcript is
  * loaded keeps the transcript, with a strip above it.
+ *
+ * In every state that shows the session (`children`) it stands in the same place in the tree, so a host
+ * that drops and comes back doesn't build it anew: the reader's place, the text box with its caret and the
+ * focus stay.
  */
 export function LinkGate({ agentKey, onRetry, children }: { agentKey: string; onRetry: () => void; children: ReactNode }) {
   const { hostId, agentId } = parseAgentKey(agentKey);
@@ -69,40 +73,45 @@ export function LinkGate({ agentKey, onRetry, children }: { agentKey: string; on
   const host = useCore((s) => ({ status: s.status[hostId], name: s.profiles.find((p) => p.id === hostId)?.name ?? hostId }), (a, b) => a.status === b.status && a.name === b.name);
   const herdr = useHerdrDown(hostId);
   if (!agent) return null;
+  const under = (strip: ReactNode) => (
+    <>
+      {strip}
+      {children}
+    </>
+  );
 
   // The host isn't online: what shows is the copy of the session saved on this device (the app
-  // core answers the open from it), read-only until the host is back and the delta arrives.
+  // core answers the open from it), until the host is back and the delta arrives. The composer
+  // stays: what is sent waits for the host (`composer/outbox.ts`).
   if (host.status?.phase !== "online" && session.status !== "ended") {
     const phase = host.status?.phase ?? "idle";
     const action = connAction(host.status, hostId);
-    return (
-      <>
-        <div role="status" className="flex shrink-0 flex-wrap items-center gap-x-3 gap-y-1.5 rounded-lg bg-warn/8 px-4 py-2 text-xs shadow-[inset_0_0_0_1px_color-mix(in_srgb,var(--color-warn)_25%,transparent)]">
-          <Spinner size={14} label={`${host.name} ${PHASE_TEXT[phase]}`} />
-          <p className="min-w-0 flex-1 text-mute">
-            <b className="text-ink">
-              {host.name} {PHASE_TEXT[phase]}
-            </b>
-            <span className="block truncate">
-              {session.itemIds.length > 0 ? `Showing the copy saved on this device: read-only until ${host.name} is online, then it catches up.` : `The session shows here once ${host.name} is online.`}
-            </span>
-          </p>
-          {action && (
-            <Button size="sm" variant="secondary" onClick={action.run}>
-              {action.label}
-            </Button>
-          )}
-        </div>
-        {session.itemIds.length > 0 && children}
-      </>
+    return under(
+      <div role="status" className="flex shrink-0 flex-wrap items-center gap-x-3 gap-y-1.5 rounded-lg bg-warn/8 px-4 py-2 text-xs shadow-[inset_0_0_0_1px_color-mix(in_srgb,var(--color-warn)_25%,transparent)]">
+        <Spinner size={14} label={`${host.name} ${PHASE_TEXT[phase]}`} />
+        <p className="min-w-0 flex-1 text-mute">
+          <b className="text-ink">
+            {host.name} {PHASE_TEXT[phase]}
+          </b>
+          <span className="block">
+            {session.itemIds.length > 0 ? "Showing the copy saved on this device" : "The session shows here then"}: what you send goes out once {host.name} is online.
+          </span>
+        </p>
+        {action && (
+          <Button size="sm" variant="secondary" onClick={action.run}>
+            {action.label}
+          </Button>
+        )}
+      </div>,
     );
   }
 
   // The host's herdr server is not up: its agents ended or can't be seen. Say that, not the collab room.
-  if (herdr && !agent.parked && session.status !== "ended") return <HerdrGate agentKey={agentKey} health={herdr}>{children}</HerdrGate>;
+  if (herdr && !agent.parked && session.status !== "ended")
+    return session.itemIds.length > 0 && session.status !== "error" ? under(<HerdrStrip agentKey={agentKey} health={herdr} />) : <HerdrDown agentKey={agentKey} health={herdr} />;
 
   // Marked done and its pane closed: read-only until it resumes (a message resumes it too).
-  if (agent.parked) return <ParkedGate agentKey={agentKey}>{children}</ParkedGate>;
+  if (agent.parked) return session.status === "error" ? <ParkedWithComposer agentKey={agentKey} /> : under(<ParkedStrip agentKey={agentKey} />);
 
   const omp = agent.omp;
   const link = omp?.link;
@@ -130,27 +139,24 @@ export function LinkGate({ agentKey, onRetry, children }: { agentKey: string; on
     const stuck = waited >= STUCK_MS;
     // The transcript is already here (a dropped bridge or room keeps it): show it, say what's going on above it.
     if (session.itemIds.length > 0 && session.status !== "error" && session.status !== "ended")
-      return (
-        <>
-          <div role="status" className="flex shrink-0 flex-wrap items-center gap-x-3 gap-y-1.5 rounded-lg bg-warn/8 px-4 py-2 text-xs shadow-[inset_0_0_0_1px_color-mix(in_srgb,var(--color-warn)_25%,transparent)]">
-            <Spinner size={14} label="Reconnecting" />
-            <p className="min-w-0 flex-1 text-mute">
-              <b className="text-ink">{w.title}</b> {waited >= 2000 && <span className="tabular">· {waitWords(waited)}</span>}
-              <span className="block truncate" title={cause ?? w.explain}>
-                {stuck && w.stuck ? w.stuck : (cause ?? w.explain)}
-              </span>
-            </p>
-            {(w.retry || stuck) && (
-              <Button size="sm" variant="secondary" icon={<RefreshCw />} loading={busy} onClick={() => void run(hostCall(hostId, "agent.connect", { agentId }, { success: "Retrying…", failure: "Retry failed" }))}>
-                Retry
-              </Button>
-            )}
-            <Button size="sm" variant="ghost" icon={<SquareTerminal />} onClick={() => openTerminal(agentKey, agent.paneId)}>
-              Terminal
+      return under(
+        <div role="status" className="flex shrink-0 flex-wrap items-center gap-x-3 gap-y-1.5 rounded-lg bg-warn/8 px-4 py-2 text-xs shadow-[inset_0_0_0_1px_color-mix(in_srgb,var(--color-warn)_25%,transparent)]">
+          <Spinner size={14} label="Reconnecting" />
+          <p className="min-w-0 flex-1 text-mute">
+            <b className="text-ink">{w.title}</b> {waited >= 2000 && <span className="tabular">· {waitWords(waited)}</span>}
+            <span className="block truncate" title={cause ?? w.explain}>
+              {stuck && w.stuck ? w.stuck : (cause ?? w.explain)}
+            </span>
+          </p>
+          {(w.retry || stuck) && (
+            <Button size="sm" variant="secondary" icon={<RefreshCw />} loading={busy} onClick={() => void run(hostCall(hostId, "agent.connect", { agentId }, { success: "Retrying…", failure: "Retry failed" }))}>
+              Retry
             </Button>
-          </div>
-          {children}
-        </>
+          )}
+          <Button size="sm" variant="ghost" icon={<SquareTerminal />} onClick={() => openTerminal(agentKey, agent.paneId)}>
+            Terminal
+          </Button>
+        </div>,
       );
     return (
       <div role="status" className="flex flex-1 flex-col items-center justify-center gap-4 px-6 text-center">
@@ -269,15 +275,11 @@ export function LinkGate({ agentKey, onRetry, children }: { agentKey: string; on
     );
 
   // Live, but through omp's collab room because the bridge's connection went away: say so, quietly.
-  if (reason === "fallbackCollab")
-    return (
-      <>
-        <p role="status" className="shrink-0 truncate rounded-lg bg-ink/[0.03] px-4 py-1.5 text-2xs font-semibold text-mute shadow-hairline" title={cause}>
-          Live through omp's collab room: the TeleFlock bridge lost its connection{cause ? ` (${cause})` : ""}.
-        </p>
-        {children}
-      </>
-    );
-
-  return <>{children}</>;
+  return under(
+    reason === "fallbackCollab" && (
+      <p role="status" className="shrink-0 truncate rounded-lg bg-ink/[0.03] px-4 py-1.5 text-2xs font-semibold text-mute shadow-hairline" title={cause}>
+        Live through omp's collab room: the TeleFlock bridge lost its connection{cause ? ` (${cause})` : ""}.
+      </p>
+    ),
+  );
 }

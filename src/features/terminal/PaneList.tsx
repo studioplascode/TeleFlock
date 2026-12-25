@@ -1,9 +1,10 @@
 import { FolderGit2, FolderOpen, GitBranch, Plus, SquareTerminal } from "lucide-react";
 import { agentKey, navigate, useAgent, useHostIds, useHosts, useHostState } from "@/core";
 import type { PaneInfo, Workspace } from "@/core/gen";
-import { Button, cn, IconButton, ScrollArea, Select, StatusOrb } from "@/design";
+import { Button, cn, IconButton, ScrollArea, Select, Spinner, StatusOrb } from "@/design";
 import { agentTier, COLUMN_STATUS } from "@/features/shell/status";
 import { agentStateWord } from "@/features/shell/vocab";
+import { useGoingAway } from "@/features/workspace/workspaceActions";
 import { paneDetail, paneName } from "./panes";
 
 /**
@@ -149,6 +150,7 @@ function PaneRow({
   onPick(paneId: string): void;
 }) {
   const agent = useAgent(agentKey(hostId, pane.agentId ?? ""));
+  const closing = useGoingAway(hostId, pane.id);
   const name = agent?.name ?? paneName(pane);
   const detail = agent ? agentStateWord(agent) : paneDetail(pane, home, base);
   return (
@@ -161,10 +163,13 @@ function PaneRow({
       className={cn(
         "flex w-full items-center gap-2.5 rounded-md py-1.5 pr-2 pl-2.5 text-left transition-colors focus-ring",
         active ? "bg-accent/14 shadow-[inset_0_0_0_1px_color-mix(in_srgb,var(--color-accent)_35%,transparent)]" : "hover:bg-ink/5",
+        closing && "opacity-55",
       )}
     >
       <span className="grid size-4 shrink-0 place-items-center">
-        {agent ? (
+        {closing ? (
+          <Spinner size={12} label="Closing" />
+        ) : agent ? (
           <StatusOrb status={COLUMN_STATUS[agent.column]} activity={agent.column === "running" ? agentTier(agent) : "calm"} size={7} label={null} />
         ) : (
           <SquareTerminal className={cn("size-3.5", active ? "text-accent-hi" : "text-mute-2")} aria-hidden />

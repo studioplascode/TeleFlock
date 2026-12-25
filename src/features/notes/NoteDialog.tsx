@@ -1,0 +1,106 @@
+import { StickyNote, Trash2 } from "lucide-react";
+import { useEffect, useState } from "react";
+import { useShallow } from "zustand/react/shallow";
+import { parseAgentKey, useCore, useDraft } from "@/core";
+import { NOTE_MAX, noteLength, tidyNote } from "@/core/notes";
+import { Button, Textarea, useIsMobile } from "@/design";
+import { ResponsiveDialog } from "@/features/workspace/shared/ResponsiveDialog";
+import { NoteHint } from "./AgentNote";
+import { cancelNote, followMoved, leaveNote, type NoteEditing, saveNote, useNoteEditor } from "./editor";
+
+/** "pool, kanban and ci", at most four names. */
+function listed(names: string[]): string {
+  const shown = names.length > 4 ? [...names.slice(0, 3), `${names.length - 3} more`] : names;
+  return shown.length > 1 ? `${shown.slice(0, -1).join(", ")} and ${shown.at(-1)}` : (shown[0] ?? "");
+}
+
+/** One goes on writing where a note ends. */
+const caretAtEnd = (el: HTMLTextAreaElement | null) => el?.setSelectionRange(el.value.length, el.value.length);
+
+/** Where a note is written off the board: a dialog, a sheet on phones; one note for several agents too. Mounted once by the shell (`app/App.tsx`). */
+export function NoteDialog() {
+  const editing = useNoteEditor((s) => (s.open?.place === "dialog" ? s.open : null));
+  useEffect(followMoved, []);
+  // the last one stays while the dialog animates out
+  const [shown, setShown] = useState<NoteEditing | null>(null);
+  if (editing && editing !== shown) setShown(editing);
+  if (!shown) return null;
+  return <NoteBody key={shown.id} editing={shown} open={editing !== null} />;
+}
+
+function NoteBody({ editing, open }: { editing: NoteEditing; open: boolean }) {
+  const mobile = useIsMobile();
+  const { keys } = editing;
+  const several = keys.length > 1;
+  const names = useCore(useShallow((s) => keys.map((k) => s.agents[k]?.name ?? parseAgentKey(k).agentId)));
+  const notes = useCore(useShallow((s) => keys.map((k) => s.agents[k]?.note?.text ?? "")));
+  const [text, setText] = useDraft(editing.draft, editing.before);
+  const note = tidyNote(text);
+  const tooLong = noteLength(note) > NOTE_MAX;
+  const have = notes.filter(Boolean).length;
+  const replaced = notes.filter((n) => n && n !== note).length;
+  // An emptied note is removed; for several agents that is Remove's to say.
+  const canSave = !tooLong && (note !== "" || (have > 0 && !several));
+  // Several agents have a note already and this one is not the text they share: say so before it goes.
+  const warn = several && note !== "" && replaced > 0 && editing.before === "";
+  // On a phone a note, or why its host refused it, is there to be read first: no keyboard over it.
+  const write = !mobile || (editing.before === "" && editing.refused === undefined);
+
+  return (
+    <ResponsiveDialog
+      open={open}
+      onOpenChange={(o) => !o && leaveNote(editing)}
+      title={several ? `One note for ${keys.length} agents` : `Note on ${names[0]}`}
+      description={several ? `For ${listed(names)}. Your agents can read it.` : "On its card, on all your devices. Your agents can read it."}
+      icon={<StickyNote />}
+      width={480}
+      autoFocus={write}
+      footer={
+        <div className="flex w-full items-center justify-end gap-2">
+          {have > 0 && note !== "" && (
+            <Button variant="ghost" icon={<Trash2 />} className="mr-auto" onClick={() => void saveNote(editing, "")}>
+              {several && have > 1 ? `Remove ${have} notes` : "Remove"}
+            </Button>
+          )}
+          <Button variant="ghost" onClick={() => cancelNote(editing)}>
+            Cancel
+          </Button>
+          <Button variant="primary" disabled={!canSave} onClick={() => void saveNote(editing)} className={mobile ? "flex-1" : undefined}>
+            Save
+          </Button>
+        </div>
+      }
+    >
+      <div className="flex min-w-0 flex-col gap-2 pb-1">
+        <Textarea
+          value={text}
+          onChange={(e) => setText(e.target.value)}
+          onKeyDown={(e) => {
+            if (e.nativeEvent.isComposing) return;
+            // A phone's keyboard has no Shift+Enter: there Enter breaks the line and Save saves.
+            if (e.key === "Enter" && !e.shiftKey && !mobile) {
+              e.preventDefault();
+              if (canSave) void saveNote(editing);
+            } else if (e.key === "Escape") cancelNote(editing);
+          }}
+          aria-label="Your note"
+          placeholder="e.g. waiting for Tom's answer, merge after Friday"
+          invalid={tooLong}
+          autoFocus={write}
+          ref={caretAtEnd}
+          maxHeight={mobile ? 220 : 300}
+          style={{ minHeight: "3.5lh" }}
+        />
+        <NoteHint text={text} className="px-1 text-xs">
+          {editing.refused !== undefined ? (
+            <span className="font-semibold text-error-ink">Not saved: {editing.refused}</span>
+          ) : warn ? (
+            replaced === 1 ? "One of them has a note already: this one replaces it." : `${replaced} of them have a note already: this one replaces theirs.`
+          ) : (
+            !mobile && "Enter saves · Shift+Enter starts a new line"
+          )}
+        </NoteHint>
+      </div>
+    </ResponsiveDialog>
+  );
+}

@@ -281,7 +281,7 @@ export function RadarPanel({ agentKey, radar }: { agentKey: string; radar: Agent
       {c && <CollisionView key={c.id} agentKey={agentKey} c={c} />}
       {radar.upstream && <UpstreamView agentKey={agentKey} up={radar.upstream} />}
       <p className="text-2xs leading-snug text-mute-2">
-        Live changes in both worktrees since each branch forked from the default branch, not pull requests. Lockfiles and generated files are left out (Settings → Collision radar).
+        Live changes in both worktrees since each branch forked from the default branch, not pull requests. Lockfiles and generated files are left out (Settings → Agents).
       </p>
     </div>
   );

@@ -1,12 +1,12 @@
 import { ShieldAlert } from "lucide-react";
 import { useHosts } from "@/core";
 import { Button } from "@/design";
-import { openRefusalSettings } from "./focus";
+import { openSetting } from "@/features/settings/links";
 import { useEnsureRules } from "./store";
 
 /**
  * Next to omp's fallback chains: those walk on provider errors; a refusal that none of them takes over is what
- * Refusal fallback in Settings is for. Says what the host has (nothing, or N rules) and opens that card on the host.
+ * Refusal fallback in Settings is for. Says what the host has (nothing, or N rules) and opens it there.
  */
 export function RefusalFallbackLink({ hostId }: { hostId: string }) {
   const online = useHosts((h) => h.status[hostId]?.phase === "online");
@@ -20,7 +20,7 @@ export function RefusalFallbackLink({ hostId }: { hostId: string }) {
         A provider's refusal (a cyber refusal, say) that no chain takes over stops the turn. <b className="font-bold text-ink-2">Refusal fallback</b> switches the agent to another model and goes on with it
         {state ? `: ${state}.` : "."}
       </p>
-      <Button size="sm" variant="secondary" onClick={() => openRefusalSettings(hostId)}>
+      <Button size="sm" variant="secondary" onClick={() => openSetting("refusalFallback", hostId)}>
         Refusal fallback
       </Button>
     </div>

@@ -82,7 +82,7 @@ function hostUnavailable(hostId: string): boolean {
   return until !== undefined && until > now();
 }
 
-/** AI naming is on (Settings → AI naming) and the host has not answered "unavailable" lately. */
+/** AI naming is on (Settings → New agents) and the host has not answered "unavailable" lately. */
 export function aiNamingEnabled(hostId: string | undefined): boolean {
   return hostId !== undefined && usePrefs.getState().aiNaming && !hostUnavailable(hostId);
 }
@@ -158,7 +158,7 @@ function failureOf(e: unknown): AiFailure {
  * memo, so a role set up a minute ago works and asking again gives a new answer.
  */
 async function askOutcome<T>(hostId: string, task: AiTask, prompt: string, parse: (text: string) => T | null, opts: AiCallOptions = {}, keyExtra = ""): Promise<AiOutcome<T>> {
-  if (!usePrefs.getState().aiNaming) return { ok: false, failure: { why: "off", message: "AI naming is off", hint: "Turn it on in Settings → Help and AI" } };
+  if (!usePrefs.getState().aiNaming) return { ok: false, failure: { why: "off", message: "AI naming is off", hint: "Turn it on in Settings → New agents" } };
   if (!opts.fresh && hostUnavailable(hostId)) return { ok: false, failure: { why: "unavailable", message: "omp's tiny model isn't available on this host" } };
   const key = `${hostId}\u0000${task}\u0000${hash(`${prompt}\u0000${keyExtra}`)}`;
   const hit = opts.fresh ? undefined : cache.get(key);

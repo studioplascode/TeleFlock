@@ -5,4 +5,4 @@
  * ([`crate::host::FEATURE_NOTIFY_KINDS`], apps ≥ 0.9.1); an older app drops the whole message, so
  * hostd sends it only the kinds [`NotifyKind::known_to_every_app`].
  */
-export type NotifyKind = "needs" | "finished" | "error" | "quiet" | "info" | "presented";
+export type NotifyKind = "needs" | "finished" | "error" | "info" | "presented";

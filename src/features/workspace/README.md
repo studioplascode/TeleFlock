@@ -32,6 +32,7 @@ export function openReview / newAgentIn / newWorktreeFrom / revealPastSessions /
 export function renameTab(hostId: string, tab: Tab): Promise<void>;
 export function closeTab(hostId: string, ws: Workspace, tab: Tab): Promise<void>;   // group-close refusal → toast with "Close workspace…"
 export function closePane(hostId: string, pane: PaneInfo): Promise<void>;
+export function useGoingAway(hostId: string, id: string | undefined): boolean;   // this pane, tab or workspace is being closed from here, or the worktree in this folder (`id`: its path) removed: its row or button says so
 // The cards a removed worktree takes off the board (hostd ≥ 0.9.6, else none): agents in the workspace that closes, parked Done
 // cards that ran in it (not ended or moving ones); removeWorktree's confirm and Cleanup's removeOne name them (workspaceActions.test.ts).
 export function cardsLeaving(hostId: string, t: { workspaceId?: string; path: string }): AgentView[];
@@ -47,6 +48,11 @@ export function FanOutDialog(): JSX.Element | null;   // N worktrees fanout/<slu
 // (waiting with Cancel, a judge that already started, failed, cancelled) and names variants that ran too late to be judged.
 // `handoff` (Dispatch's Fan out button): that draft's text is cleared once a variant got the task, if it still holds `text`.
 export function parseFanOutBranch(branch?: string): { slug: string; variant: string } | null;
+
+// @/features/workspace/shared — what every feature uses while a host takes its time
+export function confirmAction(words: ConfirmWords, later?: Promise<Partial<ConfirmWords>>): Promise<boolean>;   // `later` rewords the open confirm once the host said more (`confirmLabel: null`: nothing to confirm after all); it may be confirmed before
+export function useHostQuery(hostId, method, params, opts?: { keep?: boolean }): HostQuery<Result>;   // `keep`: the last answer (24 kept in memory) shows at once when a view asks the same again, and stays beside the error when that fails (hostAnswers.ts, tested)
+export function RefreshNote(props: { query: HostQuery<unknown>; polled?: boolean; className?: string }): JSX.Element | null;   // beside a kept answer: "From 4m ago · refreshing…", or "Couldn't refresh" with Retry
 
 // Templates (Settings.templates): picker + "Save as template" live inside AgentFields (New worktree / New agent);
 // helpers in workspace/shared/templates.tsx (applyTemplate, matchingTemplate, saveDraftAsTemplate).
@@ -68,7 +74,7 @@ export function parseFanOutBranch(branch?: string): { slug: string; variant: str
 // role…" (a model + level: the main model and every chat role the host or the launch names, `everyRole`; model kinds and
 // chains stay) and, beside the heading, "Reset all" (the empty preset plus the host's decide for me; plan mode stays). A
 // change that replaced something of the user's toasts with Undo. The AgentFields header chip names the matching preset
-// instead of the roles count. Settings → Model presets (features/settings/ModelPresets.tsx) lists them with what they set
+// instead of the roles count. Settings → New agents (features/settings/ModelPresets.tsx) lists them with what they set
 // (roles grouped by model, chains), Rename and Delete. Tests: `bun test src/features/agentRoles` (presets.test.ts).
 // Demo (`src/core/demo/engine.ts` settings): "Opus everywhere" (opus-5 · high for the main model and every chat role, no
 // fallback away from Anthropic: the one-model cyber review) and "Cheap subagents" (task / smol on luna, Anthropic falls
@@ -110,9 +116,21 @@ export function FolderBrowser(props: { hostId: string; mode: "repo" | "folder"; 
   host's `defaultBase` (`origin/main`) and sends no `base` (hostd fetches it, forks, drops the upstream); the preview
   shows the fetch and `--base`. Explicit picks (local `main`, HEAD, any branch) are sent. Older hosts without
   `defaultBase` get the shown ref (default branch, else HEAD).
-- After `worktree.create` / `agent.start` / `host.resume`, the dialog shows a success burst and navigates to the
-  new agent's session as soon as it appears in host state (falls back to the pane's terminal after 15 s).
-- Review: `git.status` + `git.diff`; virtualized diff (unified/split, wrap, per-file collapse, pinned file header,
+- Launches (`shared/launches.ts`: New agent, New worktree, Fan out, Past sessions). A launch lives in one store, not in its
+  dialog: `startLaunch(spec)`; the dialog shows it (`useLaunchForm` / `useShownLaunch`) and can be left at any moment ("Keep
+  working", Esc, ✕, the backdrop). While it stays open: progress, then a success burst and the new agent's session as soon as
+  it appears in host state (the pane's terminal after 15 s). Left: a running toast ("Show"), then the outcome, up ("Open
+  session") or failed with the host's reason and hint ("Try again…" brings the dialog back with the form as it was sent).
+  - A form's drafts are cleared once its launch worked, unless they were changed since. The form is held while its launch is on
+    its way, so it can't be sent twice: opening the dialog there again shows the launch, "Start another" goes on to the next
+    form of that place (`nth`: draft keys of its own), and its agent names count as taken (`useNamesTaken`).
+  - An answer that never came (timeout, connection lost after asking) is no plain failure: the toast says to look on the
+    board, and the launch counts as up once the board shows what it asked for (`find`, 10 min).
+  - Fan out (`worktree/fanOutLaunch.ts`): one launch for all variants; with some failed it is a failed launch whose retry
+    starts only those. Tests: `shared/launches.test.ts`, `worktree/fanOutLaunch.test.ts`.
+- An action whose menu or dialog is gone says that it is under way (`toastWhile`: closing, renaming, removing a worktree);
+  a second go at the same one only says so again.
+- Review: `git.status` + `git.diff` (opened again, the last ones show while the host reads the worktree anew); virtualized diff (unified/split, wrap, per-file collapse, pinned file header,
   intra-line change spans, line-level syntax highlighting in `review/diff/highlight.ts`), refreshes when an agent in
   the workspace finishes a turn. Ship pipeline: commit (or ask the omp agent to write the message via `agent.prompt`
   and read its reply) → push → `gh.prCreate` → checks (polled) → `gh.prMerge` → archive agents / remove worktree.

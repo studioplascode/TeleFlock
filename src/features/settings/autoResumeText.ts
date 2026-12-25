@@ -15,13 +15,8 @@ function bootName(boot: BootService | undefined): { noun: string; made: string; 
   return kind ? { ...kind, made: ` (${kind.made})` } : { noun: "boot service", made: "", when: "after a reboot" };
 }
 
-/** What the host's Auto-resume row says: the host's own notice first (its settings file was unreadable, so both settings are off). */
-export function autoResumeDescription(config: AutoResumeConfig): string {
-  return config.notice ?? (config.enabled ? "Stopped agents here resume once usage is back." : "Agents here stay stopped until you resume them.");
-}
-
 /** Whether the host can install a boot service (`bootService`, from its scheduler: a systemd timer with root or lingering, a launchd agent on macOS, a Task Scheduler task on Windows). A host that reports none is taken to (older daemons). */
-export function bootServiceAvailable(config: AutoResumeConfig | null): boolean {
+export function bootServiceAvailable(config: AutoResumeConfig | undefined): boolean {
   const boot = config?.bootService;
   return boot === undefined || boot.available;
 }

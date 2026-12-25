@@ -1,5 +1,5 @@
 import { describe, expect, test } from "bun:test";
-import { parseHash, routeToHash } from "./nav";
+import { parentRoute, parseHash, type Route, routeToHash, SETTINGS_PAGES } from "./nav";
 
 describe("the pull requests route", () => {
   test("every set, one set, or one pull request of it, through its hash", () => {
@@ -23,6 +23,24 @@ describe("the review route", () => {
     expect(routeToHash({ name: "review", hostId: "forge", workspaceId: "w9" })).toBe("#/review/forge/w9");
     expect(parseHash("#/review/forge/w9")).toEqual({ name: "review", hostId: "forge", workspaceId: "w9" });
     expect(parseHash("#/review/forge/w9?other=1")).toEqual({ name: "review", hostId: "forge", workspaceId: "w9" });
+  });
+});
+
+describe("the settings route", () => {
+  test("the list, or one page of it, through its hash", () => {
+    for (const route of [{ name: "settings" }, ...SETTINGS_PAGES.map((page): Route => ({ name: "settings", page }))] satisfies Route[]) {
+      expect(parseHash(routeToHash(route))).toEqual(route);
+    }
+    expect(routeToHash({ name: "settings", page: "new-agents" })).toBe("#/settings/new-agents");
+  });
+
+  test("a page this app doesn't have is the list", () => {
+    expect(parseHash("#/settings/telemetry")).toEqual({ name: "settings" });
+  });
+
+  test("back from a page is the list", () => {
+    expect(parentRoute({ name: "settings", page: "appearance" })).toEqual({ name: "settings" });
+    expect(parentRoute({ name: "settings" })).toBeUndefined();
   });
 });
 

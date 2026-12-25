@@ -1,13 +1,15 @@
-import { type AgentView, core, getAgentViews, getWorkspacesSnapshot, markResuming, navigate, parseAgentKey, resumeAgent, useSettings, useUi } from "@/core";
+import { type AgentView, core, getAgentViews, getWorkspacesSnapshot, markResuming, navigate, parseAgentKey, resumeAgent, showAtOnce, useSettings, useUi } from "@/core";
 import { isChat } from "@/core/chats";
 import type { Answer, ApiError } from "@/core/gen";
-import { morphTo, toast } from "@/design";
+import { dismissToast, morphTo, toast } from "@/design";
 import { blockedAction } from "@/features/browser/actions";
 import { haptic } from "@/features/shell/haptics";
 import { confirmResumeMoved } from "@/features/move/resumeGuard";
+import { openNote } from "@/features/notes/editor";
 import { keepAsDrafts } from "@/features/replies/actions";
 import { retryTurn } from "@/features/session/resume/actions";
 import { useSessionUi } from "@/features/session/state";
+import { stopTurn } from "@/features/session/stop";
 import { removeWorktreeTarget, type WorktreeTarget, worktreeTargetOf } from "@/features/workspace/workspaceActions";
 import type { BulkAction } from "./selection";
 
@@ -42,19 +44,33 @@ export async function answerAgent(key: string, requestId: string, answer: Answer
 /**
  * `agent.archive` (Mark done: Review → Done when true; Reopen: Done → Review when false). Mark done
  * also closes the pane once the agent is idle (`Settings.closeDone`; the agent stays in Done,
- * parked); reopening a parked agent resumes it under a new id (views follow it).
+ * parked); reopening a parked agent resumes it under a new id (views follow it). The card changes
+ * lanes at once and goes back when the host refuses. `after`: the call this one takes back, which
+ * the host gets first.
  */
-export async function setArchived(key: string, archived: boolean): Promise<void> {
+export async function setArchived(key: string, archived: boolean, after?: Promise<void>): Promise<void> {
   const { hostId, agentId } = parseAgentKey(key);
-  const parked = !archived && getAgentViews().some((a) => a.key === key && a.parked);
+  const agentNow = () => getAgentViews().find((a) => a.key === key);
   // a card that moved to another host forks an older copy when it resumes here: ask first
-  if (parked && !(await confirmResumeMoved(key))) return;
-  if (parked) markResuming(key, true);
+  if (!archived && agentNow()?.parked && !(await confirmResumeMoved(key))) return;
+  const call = async () => {
+    await after?.catch(() => {});
+    const parked = !archived && agentNow()?.parked != null;
+    if (parked) markResuming(key, true);
+    try {
+      await core.host(hostId).call("agent.archive", archived ? { agentId, archived, close: useSettings.getState().closeDone } : { agentId, archived });
+    } catch (err) {
+      if (parked) markResuming(key, false);
+      throw err;
+    }
+  };
+  // The host's rule: a card at work or waiting for an answer stays in its lane, done or not.
+  const column = agentNow()?.column;
+  const rests = column === "review" || column === "done";
+  haptic("success");
   try {
-    await core.host(hostId).call("agent.archive", archived ? { agentId, archived, close: useSettings.getState().closeDone } : { agentId, archived });
-    haptic("success");
+    await (rests ? showAtOnce(key, { agent: { archived, column: archived ? "done" : "review" } }, call()) : call());
   } catch (err) {
-    if (parked) markResuming(key, false);
     haptic("warning");
     reportError(archived ? `Couldn't mark ${agentLabel(key)} done` : `Couldn't reopen ${agentLabel(key)}`, err);
     throw err;
@@ -84,18 +100,20 @@ export async function resumeParked(key: string): Promise<string | null> {
  * Resolves to the keys that were marked done (failures toast on their own).
  */
 export async function archiveWithUndo(keys: readonly string[]): Promise<string[]> {
-  const results = await Promise.allSettled(keys.map((k) => setArchived(k, true)));
-  const done = keys.filter((_, i) => results[i]?.status === "fulfilled");
-  if (done.length === 0) return done;
-  const label = done.length === 1 ? agentLabel(done[0] ?? "") : `${done.length} agents`;
+  if (keys.length === 0) return [];
+  const label = keys.length === 1 ? agentLabel(keys[0] ?? "") : `${keys.length} agents`;
   // What they left for later (§6.31) can become Dispatch drafts right here.
-  const keep = keepAsDrafts(done);
-  toast({
+  const keep = keepAsDrafts(keys);
+  const calls = keys.map((k) => setArchived(k, true));
+  const said = toast({
     title: `Marked ${label} done`,
     status: "done",
-    action: { label: "Undo", onClick: () => done.forEach((k) => void setArchived(k, false).catch(() => {})) },
+    action: { label: "Undo", onClick: () => keys.forEach((k, i) => void setArchived(k, false, calls[i]).catch(() => {})) },
     ...(keep ? { secondary: keep, duration: 8000 } : {}),
   });
+  const results = await Promise.allSettled(calls);
+  const done = keys.filter((_, i) => results[i]?.status === "fulfilled");
+  if (done.length === 0) dismissToast(said);
   return done;
 }
 
@@ -166,23 +184,13 @@ export async function setMuted(keys: readonly string[], muted: boolean): Promise
   }
 }
 
-/** Interrupt the current turn (Esc in the TUI); the agent stays alive. */
-export async function stopAgent(key: string): Promise<void> {
-  const { hostId, agentId } = parseAgentKey(key);
-  try {
-    await core.host(hostId).call("agent.stop", { agentId, mode: "interrupt" });
-    toast({ title: `Stopping ${agentLabel(key)}`, description: "Sent an interrupt to the current turn.", status: "idle" });
-  } catch (err) {
-    reportError(`Couldn't stop ${agentLabel(key)}`, err);
-  }
-}
-
 /** Runs a bulk action of a multi-selection (`bulkActions`: the board's SelectionBar, the sidebar's menu) on its agents. */
 export function runBulk({ id, keys }: BulkAction): void {
   if (id === "markDone") void archiveWithUndo(keys);
   else if (id === "reopen") for (const k of keys) void setArchived(k, false).catch(() => {});
   else if (id === "resume") for (const k of keys) void retryTurn(k);
-  else if (id === "stop") for (const k of keys) void stopAgent(k);
+  else if (id === "stop") for (const k of keys) void stopTurn(k);
+  else if (id === "note") openNote(keys);
   else void setMuted(keys, id === "mute");
 }
 

@@ -163,6 +163,10 @@ wire_struct! {
         /// Android: parked while TeleFlock is in the background (phase `offline`); it connects
         /// again by itself when the app is back. Absent otherwise.
         pub paused: Option<bool>,
+        /// The host stopped answering while the connection stands (phase `online`; apps ≥ 0.10.2):
+        /// nothing has come from it since then although it was asked. Gone with the next byte from it;
+        /// a host that stays silent ends in `reconnecting`.
+        pub silent_since: Option<Millis>,
     }
 }
 
@@ -214,6 +218,10 @@ wire_struct! {
         /// OS notifications when an agent presents a document (`presented`, hosts ≥ 0.9.1).
         /// Absent: on.
         pub notify_presented: Option<bool>,
+        /// Phones: `notify_finished` and `notify_presented` were switched off once, when TeleFlock
+        /// began to alert a phone only for what needs the user (apps ≥ 0.10.2). What the user
+        /// switches since then stays. Absent: not yet, or not a phone.
+        pub phone_alerts_set: Option<bool>,
         pub notify_sound: bool,
         /// `HH:MM` local time; notifications are silent between start and end.
         pub quiet_start: Option<String>,

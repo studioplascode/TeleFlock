@@ -15,7 +15,7 @@ Cleanup page's Chats section.
 // subtitle and Dispatch entries use it directly.
 export function ChatTag(props: { hostId?: string; folder?: string; sunset?: boolean; className?: string }): JSX.Element;
 
-// actions.tsx — Delete chat: dry run, confirm, delete, toast. Never rejects; null when cancelled, refused or failed.
+// actions.tsx — Delete chat: confirm (the dry run fills it in), delete, toast. Never rejects; null when cancelled, refused or failed.
 export type ChatTarget = { agentId: string } | { folder: string };
 export function deleteChat(hostId: string, target: ChatTarget, name?: string): Promise<ChatDeletion | null>;
 export function deleteChatAgent(agentKey: string): Promise<ChatDeletion | null>; // card ⋯/right-click, phone rows, session ⋯
@@ -52,8 +52,10 @@ export function chatsSection(o: { hostTakes; anyHostTakes; outdated }): "list" |
   Repo grouping shows them in one Chats column after the repositories. Mark done, Reopen, Resume, Stop turn,
   Rename, Name it again and Terminal work as for any agent.
 - **Delete chat…** (card ⋯ and right-click menu, phone row ⋯, the session's ⋯ dropdown and phone sheet, Cleanup):
-  `chat.delete {…, dryRun: true}` first, then a danger confirm (`confirmAction`: a dialog on desktop, a bottom
-  sheet on phones; the confirm button has focus, Esc cancels) that says what happens: the pane closes (a parked or
+  a danger confirm (`confirmAction`: a dialog on desktop, a bottom sheet on phones; the confirm button has focus, Esc
+  cancels) opens at once with what the app knows, while `chat.delete {…, dryRun: true}` looks into the folder and fills
+  in the rest; confirmed before that, the delete runs once it is in (a toast says so meanwhile). It says what
+  happens: the pane closes (a parked or
   ended card has none) and the card leaves the board; "It is working: deleting stops it" while a turn runs; the
   folder (`~`-shortened) is removed, or stays because it holds files you or the agent made (up to 20 names, then
   "and N more") or because another card works in it too (`sharedWith`: an agent started in the chat's folder, or a
@@ -62,7 +64,7 @@ export function chatsSection(o: { hostTakes; anyHostTakes; outdated }): "list" |
   `dryRun`; the toast says "Chat deleted", with "Folder kept: <folder>" when the folder stayed. The host decides
   again at delete time. The deleted chat is in `HostInfo.pruned`, so views on it go back to the board and what
   the app keeps about it (drafts, notifications, Dispatch entries) goes (`onAgentsPruned`). A second click while
-  one delete is open does nothing.
+  one delete is open says "Already deleting …".
 - **Cleanup** (`ChatCleanup`, the page's host): `chat.list` when the page shows the host, whenever a chat
   starts or goes there, every 2 min while visible and after a delete (the host leaves out the chats of its other
   herdr sessions). Rows, newest first: the card's state (from
@@ -71,6 +73,7 @@ export function chatsSection(o: { hostTakes; anyHostTakes; outdated }): "list" |
   Delete through the same confirm: by agent when a card uses the folder, else by folder. A folder no card uses
   that holds files someone made has nothing TeleFlock may delete: the row says so and has no Delete. A delete by
   folder whose dry run says an agent works there (the chat was resumed after the list was read; the host would stop
-  and delete it too, which the folder's confirm doesn't say) deletes nothing: a toast says so and the list is read
-  again, so the row shows its card and Delete goes through the agent. A host whose
+  and delete it too, which the folder's confirm doesn't say) deletes nothing: the confirm says so instead and the list
+  is read again, so the row shows its card and Delete goes through the agent. The last list shows at once when the page
+  opens again, and stays when the host can't be asked (`RefreshNote`). A host whose
   daemon predates chats gets one line about updating it; no section at all while no known host starts chats.

@@ -20,7 +20,7 @@ const useHintCounts = create<{ counts: Record<string, number>; seen(id: string):
 /**
  * A first-use hint: shown on the first `limit` mounts of the surface that carries it, then never
  * again; `done()` retires it immediately (call it when the user actually uses the feature).
- * Settings → Hints turns every hint off.
+ * Settings → Updates and help → Hints turns every hint off.
  */
 export function useFirstUse(id: string, limit = 3): { show: boolean; done: () => void } {
   const enabled = usePrefs((s) => s.hints);
@@ -41,7 +41,7 @@ export function useFirstUse(id: string, limit = 3): { show: boolean; done: () =>
   };
 }
 
-/** Forget every hint's count (Settings → Hints → "Show hints again"). */
+/** Forget every hint's count (Settings → Updates and help → Hints → "Show them again"). */
 export function resetFirstUses(): void {
   useHintCounts.setState({ counts: {} });
 }

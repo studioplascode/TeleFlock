@@ -6,7 +6,7 @@ others leave on the pull requests agents opened reach the agent that made them. 
 
 ## The flow
 
-1. **Switch it on** in Settings → PR feedback: the host's switch, then each repository of its agents (the list
+1. **Switch it on** in Settings → Pull requests: the host's switch, then each repository of its agents (the list
    offers the repositories the host's agents work in). A repository can add "Auto-send from collaborators and
    review bots" with its rounds per pull request (default 3, 1–10) and its bots (CodeRabbit, Copilot, Gemini
    Code Assist and Cursor's bot to start with).
@@ -21,19 +21,21 @@ others leave on the pull requests agents opened reach the agent that made them. 
    before 0.10.1 kept it for after the turn), Edit takes that message into the composer, Dismiss puts it aside; Send
    all when several wait. A tap on a chip opens its details with **Full text**: exactly the message Send hands over, as plain text,
    so what GitHub's page hides (image alt text, `$\color{white}…$`, a link's address) is read before it goes. The
-   board card shows `💬 2`, and a notification offers Send · Dismiss.
-4. **A parked or Done agent** gets an item in the Inbox's "PR feedback" and a notification with **Revive &
-   address**: the agent resumes with the comments. An Inbox row lists at most six comments, and its Send, Full text
-   and Dismiss take exactly those; Send asks first when one of them is untrusted.
+   board card and the phone's row show `💬 2`, which opens what waits with Send · Dismiss, and a notification offers
+   the same.
+4. **A parked or Done agent** gets a notification with **Revive & address**: the agent resumes with the comments. The
+   Inbox's "PR feedback" lists what waits for every agent, those too; no badge counts it. An Inbox row and the chip
+   list at most six comments, and their Send, Full text and Dismiss take exactly those; Send asks first when one of
+   them is untrusted.
 5. **Auto-send** hands feedback from people with write access (GitHub's permission check: admin, maintain or
    write, whatever their association; GitLab Developer and above with an active membership) and listed bots to a
    live agent by itself, as a follow-up, one message per round, up to the repository's rounds per pull request.
    Never to an agent the user is done with (parked or marked done): that waits for Revive & address. Past the
-   rounds, or while paused (the strip's Pause), it waits and the agent's card asks in Needs you (Send all ·
-   Dismiss); the card sends exactly what it shows, and an answer to it after more arrived is refused. A Send by the
-   user starts the count over. What it can't hand over (the agent waits for an answer, restarts) waits for you after
-   three failed tries or two minutes, with a notification saying why. Anyone else's feedback always needs a tap,
-   and the agent gets it marked untrusted.
+   rounds, or while paused (the strip's Pause), it waits for your Send and says why ("Auto-send stopped after 3 rounds
+   on #42"). The agent stays in Review: feedback never puts it in Needs you, which is for agents omp stopped to wait
+   for an answer. A Send by the user starts the count over. What it can't hand over (the agent waits for an answer,
+   restarts) waits for you after three failed tries or two minutes, with a notification saying why. Anyone else's
+   feedback always needs a tap, and the agent gets it marked untrusted.
 6. **Issue comments.** An agent started from an issue (Dispatch's `#` picker, Start one per issue, `#123` typed in a
    task; an automation run on an issue event) keeps it on its host, through restarts and resumes. While its
    repository is watched (and its **Issue comments** switch is on, the default), the issue's new comments and edits
@@ -56,10 +58,9 @@ others leave on the pull requests agents opened reach the agent that made them. 
    other hosts or CI with your token use the same account, so who wrote it can't be told for certain. Writers' and
    listed bots' comments are trusted too (a GitLab bot only when GitLab itself calls it one); everyone else's needs a
    tap and reaches the agent marked untrusted. Every comment loses its hidden text first (invisible characters, HTML
-   comments, Markdown comments such as `[//]: # (…)`). Notifications of untrusted comments offer Open only, a
-   Needs-you card never sends them, and Send all sends exactly the chips shown. A flood of outsiders' comments puts
-   aside only their own oldest ("12 older outsider comments set aside"). On pull requests the account's comments stay
-   left out, as before.
+   comments, Markdown comments such as `[//]: # (…)`). Notifications of untrusted comments offer Open only, and Send
+   all sends exactly the chips shown. A flood of outsiders' comments puts aside only their own oldest ("12 older
+   outsider comments set aside"). On pull requests the account's comments stay left out, as before.
 8. **What auto-send will take** shows in the strip with when it goes ("goes by itself in ≈3 min"; "auto-send is
    retrying" once a delivery failed) and Pause in place of Send; it isn't counted as waiting for you anywhere (Send
    all, the card's 💬, the Inbox). Switching PR feedback, the
@@ -79,10 +80,11 @@ others leave on the pull requests agents opened reach the agent that made them. 
 
 ## Files
 
-- `model.ts` (pure: chip words, auto-send line, trust note, the Inbox's groups; tests `model.test.ts`).
+- `model.ts` (pure: chip words, auto-send line, trust note, what waits per agent; tests `model.test.ts`).
 - `api.ts`: `useAgentFeedback`, Send / Edit / Dismiss / Pause (handled feedback marks its notifications read).
-- `FeedbackStrip.tsx` (above the composer, live and parked sessions), `FeedbackChip.tsx` (board card),
-  `InboxSection.tsx` (Inbox), `FullText.tsx` (the message as the agent gets it), `PrFeedbackSettings.tsx` (Settings).
+- `FeedbackStrip.tsx` (above the composer, live and parked sessions), `FeedbackChip.tsx` (board card and phone row:
+  popover or sheet), `InboxSection.tsx` (Inbox), `GroupActions.tsx` (what waits for one agent with Send, Open, Full
+  text and Dismiss, in both), `FullText.tsx` (the message as the agent gets it), `PrFeedbackSettings.tsx` (Settings).
 
 Demo (`src/core/demo/prFeedback.ts`, `?demo`, host forge): reconnect has two review comments and a stranger's
 (untrusted) as chips; gobump (Done) has a comment with Revive & address in the Inbox and its notification; kanban,

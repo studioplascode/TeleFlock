@@ -78,6 +78,10 @@ export const SHORTCUTS: readonly ShortcutGroup[] = [
     ],
   },
   {
+    title: "Settings",
+    items: [{ keys: ["/"], label: "Search settings" }],
+  },
+  {
     title: "Review",
     items: [
       { keys: ["J"], label: "Next file" },

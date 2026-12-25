@@ -1,8 +1,9 @@
 import { Cable, Info, Plus, ShieldAlert } from "lucide-react";
 import { useState } from "react";
 import { Button, cn, EmptyState, IconButton, isAndroid, PageHeader, Tile, useIsMobile } from "@/design";
-import { navigate, useForwards, useUi } from "@/core";
+import { useForwards, useUi } from "@/core";
 import type { ForwardRule } from "@/core/gen";
+import { openSetting } from "@/features/settings/links";
 import { MobileHeader } from "@/features/shell/MobileHeader";
 import { useForwardHosts } from "./hosts";
 import { RuleCard } from "./RuleCard";
@@ -29,7 +30,7 @@ function Notes() {
           <Info className="mt-0.5 size-3.5 shrink-0 text-accent-hi" />
           <span>
             Forwards only work while TeleFlock is running and connected to both hosts. Turn on{" "}
-            <button type="button" className="font-bold text-accent-hi underline decoration-accent-hi/40 underline-offset-2 focus-ring" onClick={() => navigate({ name: "settings" })}>
+            <button type="button" className="font-bold text-accent-hi underline decoration-accent-hi/40 underline-offset-2 focus-ring" onClick={() => openSetting("keepPosted")}>
               Keep me posted
             </button>{" "}
             in Settings to keep them going with TeleFlock closed.
