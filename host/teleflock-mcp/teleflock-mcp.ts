@@ -130,7 +130,6 @@ const mcpManagerModule = (v: string) =>
 const mcpConfigModule = (v: string) =>
 	need<{
 		loadAllMCPConfigs(cwd: string, o?: Json): Promise<{ configs: Record<string, ServerConfig>; sources: Record<string, SourceMeta> }>;
-		filterExaMCPServers(c: Record<string, ServerConfig>, s: Record<string, SourceMeta>): { configs: Record<string, ServerConfig> };
 		filterBrowserMCPServers(c: Record<string, ServerConfig>, s: Record<string, SourceMeta>): { configs: Record<string, ServerConfig> };
 		validateServerConfig?(name: string, c: ServerConfig): string[];
 	}>(() => import("@oh-my-pi/pi-coding-agent/mcp/config"), "mcp/config", v);
@@ -494,9 +493,11 @@ async function probe(pi: Json, version: string, cwd: string, req: Json, deadline
 		}
 	}
 
-	// What sessions load: omp's loader with its own filters.
+	// What sessions load: omp's loader with its own filters. Whether it drops an Exa server depends on the session's
+	// settings and sign-ins from omp 19.8 on (native search must be able to run Exa), so the loader decides.
 	const loaded = await cfg.loadAllMCPConfigs(cwd, { filterExa: false, enableProjectConfig: enableProject });
-	const kept = cfg.filterExaMCPServers(loaded.configs, loaded.sources).configs;
+	const session = { enableProjectConfig: enableProject, authStorage: await authStorage(pi).catch(() => undefined) };
+	const kept = (await cfg.loadAllMCPConfigs(cwd, { ...session, filterExa: true })).configs;
 	const browserKept = cfg.filterBrowserMCPServers(kept, loaded.sources).configs;
 	const toConnect: Record<string, ServerConfig> = {};
 	for (const [name, config] of Object.entries(kept)) if (!only || only.has(name)) toConnect[name] = config;

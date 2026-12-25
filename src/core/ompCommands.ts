@@ -1,5 +1,5 @@
 /**
- * omp's builtin slash commands (omp `slash-commands/builtin-*.ts`, checked against omp 19.7.1;
+ * omp's builtin slash commands (omp `slash-commands/builtin-*.ts`, checked against omp 19.8.14;
  * `docs/research/omp.md` §1.3), with how TeleFlock runs each one remotely. hostd keeps the same
  * name list in `crates/tf-hostd/src/inject.rs` (`CATALOG`, with the omp each newer one needs in
  * `SINCE`): keep them in sync.
@@ -158,6 +158,21 @@ export const OMP_COMMANDS: OmpCommand[] = [
   { name: "loop", args: "[count|duration] [--while|--until '<cmd>'] [prompt]", description: "Re-submit a prompt after every yield", mode: "direct", task: true, group: "Modes" },
   { name: "queue", args: "<message>", description: "Queue a message for after the agent yields", mode: "direct", needsArgs: true, notFirst: "turn", group: "Modes" },
   { name: "skillful", args: "[on|off|status]", description: "List available skills in the system prompt", mode: "direct", subs: ON_OFF_STATUS("the skills listing"), group: "Modes" },
+  {
+    name: "text-tools",
+    args: "[on|off|reset|status]",
+    description: "Run tool calls this model writes as text (risky: injected ones too; omp ≥ 19.8.12)",
+    mode: "report",
+    notFirst: "host",
+    group: "Modes",
+    subs: [
+      { name: "on", description: "Run them, injected ones included" },
+      { name: "off", description: "Refuse them without notices" },
+      { name: "reset", description: "Forget what is saved for this model" },
+      { name: "status", description: "Show whether they run" },
+    ],
+  },
+  { name: "dose", args: "[preset[*scale]|L<layer>N<neuron>±<dose> …|off]", description: "Dose the model's neurons for this session (models that take it, omp ≥ 19.8.13)", mode: "report", group: "Modes" },
   { name: "extended-context", args: "[on|off|status]", description: "Toggle extended context windows", mode: "direct", subs: ON_OFF_STATUS("extended context"), group: "Modes" },
   {
     name: "computer",
@@ -565,7 +580,7 @@ export const OMP_COMMANDS: OmpCommand[] = [
     ],
   },
   { name: "hotkeys", description: "omp TUI keyboard shortcuts", mode: "report", group: "Info" },
-  { name: "wrapped", args: "[year]", description: "Your year in omp: a card-by-card recap with a soundtrack (omp ≥ 19.7.1)", mode: "terminal", group: "Info" },
+  { name: "wrapped", args: "[year]", description: "Your year in omp: a card-by-card recap with a soundtrack (omp 19.7.1 to 19.8.3)", mode: "terminal", group: "Info" },
   { name: "stats", args: "[--port <port>] [--host <host>]", description: "Launch the stats dashboard on the host", mode: "report", group: "Info" },
   { name: "perf", args: "[days]", description: "CPU sampling report: top CPU eaters and worst stalls (dev.perfSampling, omp ≥ 19.4.10)", mode: "report", group: "Info" },
   { name: "trace", description: "Open this session's trace in the stats dashboard", mode: "terminal", group: "Info" },

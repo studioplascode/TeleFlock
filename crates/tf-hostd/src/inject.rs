@@ -15,7 +15,7 @@ use tf_proto::ApiError;
 use crate::ops::{herdr_err, Ctx};
 
 /// The omp TUI builtins and aliases TeleFlock runs (omp `slash-commands/builtin-*.ts` and its
-/// bundled custom commands `review`, `green`, `annotate`, checked against omp 19.7.1: `seance` left
+/// bundled custom commands `review`, `green`, `annotate`, checked against omp 19.8.14: `seance` left
 /// with omp 18.20.3, newer ones are gated by [`SINCE`], ones a newer omp dropped by [`UNTIL`]; the
 /// `subagents` alias is not offered yet).
 /// Anything else would reach the model as a prompt (rule I3). Commands that open a selector, panel
@@ -25,7 +25,7 @@ pub const CATALOG: &[&str] = &[
     // modes and model
     "model", "models", "switch", "effort", "fast", "ultrafast", "slow", "sampling", "plan", "plan-review", "goal",
     "guided-goal", "vibe", "precise", "loop", "queue", "skillful", "extended-context", "computer", "prewalk",
-    "modelpreset", "ratchet", "security", "settings", "setup", "providers", "secrets",
+    "modelpreset", "ratchet", "security", "settings", "setup", "providers", "secrets", "dose", "text-tools",
     // session
     "new", "resume", "fork", "branch", "rewind", "tree", "rename", "handoff", "compact", "shake", "clear", "fresh",
     "refresh", "reload", "delete", "btw", "tan", "pin", "unpin", "schedule", "commit", "local", "todo", "session", "context",
@@ -82,11 +82,13 @@ const SINCE: &[(&str, (u32, u32, u32))] = &[
     ("refresh", (19, 7, 0)),
     ("reload", (19, 7, 1)),
     ("wrapped", (19, 7, 1)),
+    ("text-tools", (19, 8, 12)),
+    ("dose", (19, 8, 13)),
 ];
 
-/// Builtins of the catalog a newer omp dropped, with that omp and what replaced them: there (or on
-/// an omp not known) the command would reach the model as a prompt (rule I3).
-const UNTIL: &[(&str, (u32, u32, u32), &str)] = &[("reload-plugins", (19, 7, 1), "/reload keep")];
+/// Builtins of the catalog a newer omp dropped, with that omp and what replaced them, if anything
+/// did: there (or on an omp not known) the command would reach the model as a prompt (rule I3).
+const UNTIL: &[(&str, (u32, u32, u32), Option<&str>)] = &[("reload-plugins", (19, 7, 1), Some("/reload keep")), ("wrapped", (19, 8, 4), None)];
 
 /// [`validate`] for an agent whose omp reports `omp_version` (its bridge's hello; `None`: not
 /// known, e.g. no bridge): a builtin newer than that omp, one that omp dropped, or one either way
@@ -96,12 +98,15 @@ pub fn validate_for(command: &str, omp_version: Option<&str>) -> Result<(), ApiE
     let name = command_name(command);
     let version = omp_version.and_then(crate::ops::host::parse_version);
     let theirs = version.map_or("this agent's omp".to_string(), |(x, y, z)| format!("omp {x}.{y}.{z}"));
-    if let Some(&(_, (a, b, c), instead)) = UNTIL.iter().find(|(n, ..)| *n == name) {
-        if version.is_some_and(|v| v < (a, b, c)) {
-            return Ok(());
+    if let Some(&(_, dropped, instead)) = UNTIL.iter().find(|(n, ..)| *n == name) {
+        if version.is_none_or(|v| v >= dropped) {
+            let (a, b, c) = dropped;
+            return Err(match instead {
+                Some(instead) => ApiError::new("unsupported", format!("omp {a}.{b}.{c} replaced `/{name}` with `{instead}`; {theirs} would send `/{name}` to the model as a prompt"))
+                    .with_hint(format!("Run `{instead}` (omp {a}.{b}.{c} or newer)")),
+                None => ApiError::new("unsupported", format!("omp {a}.{b}.{c} removed `/{name}`; {theirs} would send it to the model as a prompt")),
+            });
         }
-        return Err(ApiError::new("unsupported", format!("omp {a}.{b}.{c} replaced `/{name}` with `{instead}`; {theirs} would send `/{name}` to the model as a prompt"))
-            .with_hint(format!("Run `{instead}` (omp {a}.{b}.{c} or newer)")));
     }
     let Some((_, min)) = SINCE.iter().find(|(n, _)| *n == name) else { return Ok(()) };
     if version.is_some_and(|v| v >= *min) {
@@ -757,7 +762,15 @@ mod tests {
         assert!(validate_for("/reload keep", Some("19.7.1")).is_ok());
         assert!(validate_for("/reload tree", Some("19.7.0")).unwrap_err().message.contains("needs omp 19.7.1"));
         assert!(validate_for("/refresh", Some("19.7.1")).is_ok());
+        // `/wrapped`: in omp 19.7.1 to 19.8.3 only.
         assert!(validate_for("/wrapped 2026", Some("19.7.1")).is_ok());
+        assert!(validate_for("/wrapped 2026", Some("19.8.3")).is_ok());
+        assert!(validate_for("/wrapped", Some("19.7.0")).unwrap_err().message.contains("needs omp 19.7.1"));
+        assert!(validate_for("/wrapped", Some("19.8.4")).unwrap_err().message.contains("omp 19.8.4 removed `/wrapped`"));
+        assert_eq!(validate_for("/wrapped", None).unwrap_err().code, "unsupported");
+        assert!(validate_for("/dose off", Some("19.8.14")).is_ok());
+        assert!(validate_for("/dose", Some("19.8.12")).unwrap_err().message.contains("needs omp 19.8.13"));
+        assert!(validate_for("/text-tools status", Some("19.8.12")).is_ok());
         assert!(validate_for("/reload-plugins", Some("19.7.0")).is_ok());
         let gone = validate_for("/reload-plugins", Some("omp/19.7.1")).unwrap_err();
         assert!(gone.code == "unsupported" && gone.message.contains("replaced `/reload-plugins` with `/reload keep`") && gone.message.contains("omp 19.7.1 would send"), "{}", gone.message);

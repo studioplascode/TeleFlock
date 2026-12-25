@@ -8,7 +8,8 @@
 //! `dnx`. Anything else (MCPB bundles, cargo, a package that serves HTTP itself) is set up by hand.
 //!
 //! **omp's own tools** (omp 19.7 `filterExaMCPServers` / `filterBrowserMCPServers`): sessions skip an
-//! MCP server for Exa search (named `exa`, or reaching `mcp.exa.ai`) and browser automation servers
+//! MCP server for Exa search (named `exa`, or reaching `mcp.exa.ai`; from omp 19.8 on only while
+//! their own search can use Exa) and browser automation servers
 //! (named `puppeteer`, `playwright`, `browserbase`, `browser-tools`, `browser-use` or `browser`,
 //! reaching browserbase.com / browser-use.com, or running one of the known browser packages) while
 //! omp's browser tool is on: the catalog leaves them out.
