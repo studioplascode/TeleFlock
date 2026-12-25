@@ -1,0 +1,22 @@
+# Stall lab (setup.sh copies this into the lab's omp agent dir): one keyless Anthropic Messages
+# provider served by mock.ts on 127.0.0.1:18811.
+providers:
+  stall-lab:
+    baseUrl: http://127.0.0.1:18811
+    api: anthropic-messages
+    auth: none
+    models:
+      - id: lab-claude
+        name: Claude Lab
+        reasoning: false
+        input: [text]
+        contextWindow: 200000
+        maxTokens: 32000
+        cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 }
+      - id: lab-other
+        name: Other Lab
+        reasoning: false
+        input: [text]
+        contextWindow: 200000
+        maxTokens: 32000
+        cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 }

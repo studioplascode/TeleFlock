@@ -1,0 +1,25 @@
+# Stall lab omp settings (isolated agent dir; setup.sh copies this in): every role on the lab model.
+# No approvals, no setup wizard, no update checks.
+modelRoles:
+  default: stall-lab/lab-claude
+  smol: stall-lab/lab-claude
+  slow: stall-lab/lab-claude
+  vision: stall-lab/lab-claude
+  plan: stall-lab/lab-claude
+  commit: stall-lab/lab-claude
+  tiny: stall-lab/lab-claude
+  memory: stall-lab/lab-claude
+  task: stall-lab/lab-claude
+  advisor: stall-lab/lab-claude
+  widget: stall-lab/lab-claude
+  judge: stall-lab/lab-claude
+disabledProviders: [ollama, lm-studio, llama.cpp, apple, web]
+tools:
+  approvalMode: yolo
+setupVersion: 2
+startup:
+  setupWizard: false
+  checkUpdate: false
+  changelogMode: hidden
+dev:
+  autoqaConsent: denied

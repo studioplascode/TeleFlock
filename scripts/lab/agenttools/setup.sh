@@ -3,7 +3,7 @@
 # §3.37) used by a real omp agent against the real stack, inside scripts/lab/run <lab>: a lab herdr
 # server, a mock Anthropic Messages provider whose scripted turns call the tools, the installed omp
 # pinned into the lab, tf-devserver driving the lab's tf-hostd as a local host, and the UI against
-# that devserver (to look at the transcript and Settings → Agent tools): `vite dev`, or with --ui a
+# that devserver (to look at the transcript and Settings → Agents): `vite dev`, or with --ui a
 # built UI the devserver serves.
 #
 # Usage: scripts/lab/agenttools/setup.sh [--hostd BIN] [--devserver BIN] [--omp BIN] [--ui DIR] [--fresh] <lab>

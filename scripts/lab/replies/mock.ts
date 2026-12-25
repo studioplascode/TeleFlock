@@ -11,8 +11,8 @@
  *   RPL-DONE     a finished report (no question, nothing offered)
  *   anything else ("Yes, go ahead", a TeleFlock note) a short "Done" report naming the prompt.
  * Sorting calls (no tools, a system prompt that starts like hostd's `replies::scan::SYSTEM`) answer as
- * omp's tiny role would: the docs question `Kind: continue / Sure: yes` with a yes and a no, the cache
- * question `Kind: options / Sure: no` with its three ways, everything else `Kind: finished`.
+ * omp's tiny role would: the docs question `Kind: continue` with a yes and a no, the cache question
+ * `Kind: options` with its three ways, everything else `Kind: finished`.
  * Every other request (session titles, side calls) gets a short text.
  *
  * Logs: `MOCK_LOG` (one line per request) and `MOCK_CALLS` (one JSON line per request: `{n, at, kind,
@@ -89,10 +89,10 @@ interface Step {
 function sort(prompt: string): Step {
 	const message = /<message>\n([\s\S]*?)\n<\/message>/.exec(prompt)?.[1] ?? prompt;
 	const text = message.includes("Shall I also update the docs to match?")
-		? "Kind: continue\nSure: yes\nReply: Yes, go ahead\nReply: No, stop here"
+		? "Kind: continue\nReply: Yes, go ahead\nReply: No, stop here"
 		: message.includes("Which do you prefer?")
-			? "Kind: options\nSure: no\nReply: Purge everything tonight\nReply: Let them expire\nReply: Purge only the tenants that collided"
-			: "Kind: finished\nSure: no";
+			? "Kind: options\nReply: Purge everything tonight\nReply: Let them expire\nReply: Purge only the tenants that collided"
+			: "Kind: finished";
 	return { kind: "sort", text, message };
 }
 

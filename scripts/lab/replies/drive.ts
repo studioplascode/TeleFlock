@@ -8,15 +8,16 @@
  *
  *   1. hosts ≥ 0.10.0 report the switch (`HostInfo.replies`), on by default.
  *   2. A turn that ends on a prose yes/no question ("Shall I also update the docs to match?") is
- *      sorted once by the tiny role (one sorting call): the agent waits in Needs you with the reply
- *      ask `reply:<turn>` (its two replies, own words allowed, nothing recommended), the question in
- *      the agent's words, and its named next steps as follow-ups.
- *   3. One notification for that turn: "finished", like any turn's. The question in Needs you sends none.
+ *      sorted once by the tiny role (one sorting call): the agent rests in Review with the replies on
+ *      offer, request `reply:<turn>` (its two replies, own words allowed, nothing recommended), the
+ *      question in the agent's words, and its named next steps as follow-ups. It never needs the user:
+ *      no `needs`, never in Needs you.
+ *   3. One notification for that turn: "finished", like any turn's.
  *   4. Decide for me, on at 1 min while an app is connected, never counts down on it or answers it.
  *   5. Two taps on "Yes, go ahead" at once: one goes out, the other is `stale`; the agent gets
  *      exactly one "Yes, go ahead".
  *   6. A finished report costs no model call: no sorting call, no replies, one "finished" notification.
- *   7. Options the model is not sure of: replies on the card in Review, no ask, one notification.
+ *   7. A turn that ends on options: its replies on offer in Review, no `needs`, one notification.
  *   8. Switching replies off takes the offered replies away; back on.
  * Exit 0 when every check held.
  *
@@ -152,8 +153,8 @@ async function start(app: App, step: string, prompt: string): Promise<string> {
 	const r = await app.call("agent.start", { target: { kind: "cwd", cwd, label: `rpl-${step}` }, spec: { kind: "omp", model: "mock/lab-1", plan: false, prompt } });
 	return String(r.agentId);
 }
-/** The agent's turn is over: it rests in Review or Needs you. */
-const resting = (a: Json | undefined) => a !== undefined && (a.column === "review" || a.column === "needs");
+/** The agent's turn is over: it rests in Review. */
+const resting = (a: Json | undefined) => a?.column === "review";
 
 const desk = new App("lab-desk");
 await desk.until("the snapshot", 60, () => desk.state.info !== undefined);
@@ -165,21 +166,27 @@ await desk.call("host.autoAnswerSet", { enabled: true, afterSecs: 60, onlyWhenNo
 // 2. A prose yes/no question.
 const ask = await start(desk, "ask", "RPL-ASK add retries to the proxy");
 note(`ask agent ${ask}`);
-await desk.until("the ask agent's replies", 240, () => desk.agent(ask)?.replies !== undefined);
+/** The ask agent in Needs you, should it ever be. */
+let needed: Json | undefined;
+const watchNeeds = () => {
+	const card = desk.agent(ask);
+	if (card?.column === "needs" || card?.needs) needed ??= { column: card.column, needs: card.needs };
+};
+await desk.until("the ask agent's replies", 240, () => desk.agent(ask)?.replies !== undefined, watchNeeds);
 const sortedAt = Date.now();
 let a = desk.agent(ask)!;
 note(`column=${a.column} replies=${JSON.stringify(a.replies)}`);
-note(`needs=${JSON.stringify(a.needs)}`);
 note(`followUps=${JSON.stringify(a.followUps)}`);
-const requestId: string = a.replies.ask?.requestId ?? "";
-check(a.replies.kind === "continue" && a.replies.sure === true, "the yes/no question is sorted as continue, sure", a.replies);
-check(a.column === "needs" && a.needs?.requestId === requestId && requestId.startsWith("reply:"), "the agent waits in Needs you with the reply ask reply:<turn>", { column: a.column, needs: a.needs });
+const offered: Json = a.replies.ask ?? {};
+const requestId = String(offered.requestId ?? "");
+check(a.replies.kind === "continue" && requestId.startsWith("reply:"), "the yes/no question is sorted as continue, its replies on offer as reply:<turn>", a.replies);
+check(a.column === "review" && a.needs === undefined, "the agent rests in Review and needs nobody", { column: a.column, needs: a.needs });
 check(
-	JSON.stringify((a.needs?.options ?? []).map((o: Json) => o.label)) === JSON.stringify(["Yes, go ahead", "No, stop here"]) && (a.needs?.options ?? []).every((o: Json) => !o.recommended) && a.needs?.allowOther === true,
+	JSON.stringify((offered.options ?? []).map((o: Json) => o.label)) === JSON.stringify(["Yes, go ahead", "No, stop here"]) && offered.options.every((o: Json) => !o.recommended) && offered.allowOther === true,
 	"its replies are the yes and the no, own words allowed, nothing recommended",
-	a.needs?.options,
+	offered.options,
 );
-check(String(a.needs?.question ?? "").endsWith("Shall I also update the docs to match?"), "the question is quoted in the agent's words", a.needs?.question);
+check(String(offered.question ?? "").endsWith("Shall I also update the docs to match?"), "the question is quoted in the agent's words", offered.question);
 const fu = (a.followUps ?? []).map((f: Json) => f.text);
 check(fu.includes("Expose the retry budget in the admin API") && fu.includes("Add a metric for retried requests"), "the named next steps are follow-ups", a.followUps);
 check(sorts("Shall I also update the docs").length === 1, "one sorting call for the turn", sorts("Shall I also update the docs"));
@@ -187,15 +194,17 @@ check(sorts("Shall I also update the docs").length === 1, "one sorting call for 
 // 3. + 4. One notification; decide for me (1 min, app connected) leaves it alone.
 let countdown: Json | undefined;
 await desk.hold(100, () => {
+	watchNeeds();
 	const c = desk.agent(ask)?.autoAnswer;
 	if (c?.countdown?.requestId === requestId || c?.decline?.requestId === requestId) countdown ??= c;
 });
 a = desk.agent(ask)!;
 const told = desk.about(ask);
 note(`notifications about the ask agent: ${JSON.stringify(told.map(n => ({ kind: n.kind, title: n.title, body: n.body, requestId: n.requestId, actions: n.actions?.map((x: Json) => x.label) })))}`);
-check(told.length === 1 && told[0]?.kind === "finished", "exactly one notification for the turn: finished, none for the question in Needs you", told);
-check(countdown === undefined, "decide for me never counted down on the reply ask", countdown);
-check(a.needs?.requestId === requestId && turnsSaying("Yes, go ahead").length === 0, `after ${Math.round((Date.now() - sortedAt) / 1000)} s with decide for me on at 1 min, the reply ask still waits unanswered`, { needs: a.needs, autoAnswer: a.autoAnswer });
+check(told.length === 1 && told[0]?.kind === "finished", "exactly one notification for the turn: finished", told);
+check(needed === undefined, "it was never in Needs you", needed);
+check(countdown === undefined, "decide for me never counted down on the replies", countdown);
+check(a.column === "review" && a.replies?.ask?.requestId === requestId && turnsSaying("Yes, go ahead").length === 0, `after ${Math.round((Date.now() - sortedAt) / 1000)} s with decide for me on at 1 min, the replies are still on offer in Review, unanswered`, { column: a.column, replies: a.replies, autoAnswer: a.autoAnswer });
 
 // 5. Two taps at once.
 const taps = await Promise.all([1, 2].map(() => desk.request("agent.answer", { agentId: ask, requestId, answer: { choices: ["r1"] } })));
@@ -207,7 +216,7 @@ const rows = await desk.userRows(ask);
 note(`user rows: ${JSON.stringify(rows)}`);
 check(rows.filter(r => r === "Yes, go ahead").length === 1 && turnsSaying("Yes, go ahead").length === 1, "the agent got exactly one \"Yes, go ahead\"", { rows, turns: turnsSaying("Yes, go ahead") });
 a = desk.agent(ask)!;
-check(a.needs === undefined && a.replies === undefined, "the reply ask is gone once answered", { needs: a.needs, replies: a.replies });
+check(a.replies === undefined, "the replies are gone once answered", a.replies);
 
 // 6. A finished report.
 const sortsBefore = calls().filter(c => c.kind === "sort").length;
@@ -223,17 +232,17 @@ const doneTold = desk.about(done);
 note(`notifications about the done agent: ${JSON.stringify(doneTold.map(n => ({ kind: n.kind, title: n.title })))}`);
 check(doneTold.length === 1 && doneTold[0]?.kind === "finished", "one finished notification", doneTold);
 
-// 7. Options the model is not sure of.
+// 7. A turn that ends on options.
 const opts = await start(desk, "opts", "RPL-OPTIONS clear the old cache keys");
 note(`options agent ${opts}`);
 await desk.until("the options agent's replies", 240, () => desk.agent(opts)?.replies !== undefined);
 await desk.hold(25);
 const o = desk.agent(opts)!;
 note(`column=${o.column} replies=${JSON.stringify(o.replies)}`);
-check(o.replies.kind === "options" && o.replies.sure === false && o.column === "review" && o.needs === undefined, "unsure options: replies on the card in Review, no ask", { column: o.column, replies: o.replies, needs: o.needs });
+check(o.replies.kind === "options" && o.column === "review" && o.needs === undefined, "options: replies on offer in Review, it needs nobody", { column: o.column, replies: o.replies, needs: o.needs });
 check(JSON.stringify((o.replies.ask?.options ?? []).map((x: Json) => x.label)) === JSON.stringify(["Purge everything tonight", "Let them expire", "Purge only the tenants that collided"]), "the three ways are the replies, as the message names them", o.replies.ask?.options);
 const optsTold = desk.about(opts);
-check(optsTold.length === 1 && optsTold[0]?.kind === "finished", "one notification (finished: nothing is asked for sure)", optsTold);
+check(optsTold.length === 1 && optsTold[0]?.kind === "finished", "one notification: finished", optsTold);
 
 // 8. Off and on again.
 const off = await desk.call("host.repliesSet", { enabled: false });

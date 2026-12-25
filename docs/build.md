@@ -374,7 +374,7 @@ Each job builds tf-hostd, copies it to `~/.teleflock/bin` (the real home: the on
 - (a) the item is installed with no setting touched: `launchctl print gui/<uid>/dev.teleflock.hostd.<hash>` loaded, the plist as `launchd.rs` writes it; `schtasks /Query /TN "TeleFlock host service <hash>"` found, its XML a logon trigger of this user's SID (1 min delay, every 10 min), `InteractiveToken`, `LeastPrivilege`, running `tf-hostd-login.exe ensure`; `host.autoResume` reports `bootService` installed.
 - (b) the daemon is killed by PID (checked) and stays down; `launchctl kickstart -k` (and `bootout` + `bootstrap`, which is what a login does to a `RunAtLoad` agent) or `schtasks /Run` brings it back within 60 s and it answers a status call; a run of the item while the daemon lives (what it does every 10 minutes) starts no second one.
 - (c) Windows: `tf-hostd-login.exe` is `tf-hostd.exe` with only the subsystem byte changed to GUI, the daemon runs from the real `tf-hostd.exe`, and no window appears for the launcher, the daemon or anything they start. A sampler polls the desktop's top-level windows every ~2 ms (owner and chain of parents of each, read when it is first seen) from before the task runs until 8 s after the daemon is up; a window that comes on screen and is a console window, whoever owns it, or belongs to the tf-hostd tree fails the check. A console host alone is no window: Windows starts a windowless `conhost.exe` even for a child run with `CREATE_NO_WINDOW` (the daemon's git, gh, schtasks), so those are only listed in the run's observations. A control task that runs `ping.exe` without `CREATE_NO_WINDOW` must show the sampler its console window; if it does not (say, no interactive desktop), the check passes marked weak, with a warning annotation.
-- (d) `host.autoResumeSet {bringBack: false}` (Settings → Auto-resume) removes the item and its files; (e) `{bringBack: true}` installs it again, and the new item starts the daemon too.
+- (d) `host.autoResumeSet {bringBack: false}` (Settings → Agents) removes the item and its files; (e) `{bringBack: true}` installs it again, and the new item starts the daemon too.
 - (f) the logs (`hostd.log`, the `launchctl` / `schtasks` output, plist or task XML, process traces, the windows the sampler saw, the Task Scheduler and launchd logs) are uploaded on every outcome. A failed check fails the job with its reason as an annotation, and the run's summary lists every check.
 
 Not proved: that the OS fires the item at a real login or boot (`RunAtLoad` is exercised through `bootstrap`; the logon trigger is read from the XML and the task started by hand), the approval prompt in System Settings → Login Items, antivirus on a PC that has one, other OS versions.
@@ -550,7 +550,7 @@ per hour and device, far below GitHub's 60 per hour and IP.
 
 Installed apps v0.2.0 to v0.6.1 never ran these automatic checks: they read `settings.autoUpdate`
 with `null` params, which `settings.get` rejects, and took that as "off". They update only when
-the user presses **Check for updates** in Settings → Updates (which installs right away while
+the user presses **Check for updates** in Settings → Updates and help (which installs right away while
 Automatic updates is on); releases after v0.6.1 check by themselves.
 
 What an automatic check does with a found release on Windows and Linux (the first unattended
@@ -582,7 +582,7 @@ Which Linux copies update themselves (`Target::current` in `src-tauri/src/update
 unit-tested): an AppImage started by its runtime (`$APPIMAGE`), and the `.deb`'s binary when
 dpkg lists it (`/var/lib/dpkg/info/tele-flock.list`). The Arch package carries that same binary
 but pacman owns it, so it reports "Installed with pacman: update TeleFlock with your package
-manager" in Settings → Updates (`UpdateStatus.unsupportedReason`) instead of running dpkg; so does
+manager" in Settings → Updates and help (`UpdateStatus.unsupportedReason`) instead of running dpkg; so does
 any other copy (e.g. an extracted AppImage).
 
 ### 11.1 Updater signing key (Windows, Linux)
@@ -626,6 +626,27 @@ succeeded are stamped (below) and the failed one's stamp was removed when its bu
 the next run (clean tree) rebuilds only the failed one. When the script exits it prints each
 step's wall-clock time and outcome (built and why, reused and from which commit, failed) and the
 total.
+
+**The restyle gate** (`scripts/ci/restyles.ts`, step `restyles`): between the two stages the frontend just built has to show
+that an agent's update restyles only what shows that agent. 0.10.0 and 0.10.1 shipped a CSS rule (`body:has(…)`) that made
+the browser style the whole page again on every update of any agent; the page looked right and passed every test, and with
+dozens of agents it could hardly be typed in. The gate serves `dist/` and opens it with `?demo` (about 45 simulated agents;
+no herdr, omp or tf-hostd) in headless Chromium, watches the board and then the open session of a running agent for 10 s
+each, and fails when any style pass goes through more than half of the page's elements, or when nothing changed at all.
+It counts elements, never milliseconds, so it runs beside tf-hostd's build and a loaded machine gives the same answer. A
+view that is being built rightly styles much of the page: recording starts once the page has come to rest (nothing loaded,
+its size steady), and one during which something loaded all the same is repeated before a wide pass counts. When it fails, or
+can't run (it needs Chromium: `CHROME`, else Playwright's, `bunx playwright install chromium`), no platform is built and
+nothing is published. A platform's stamp (below) therefore says that the frontend in its packages passed, and reused
+packages need no second look. By hand: `bun run build && bun scripts/ci/restyles.ts`, about a minute.
+
+| Frontend `[observed 2026-12-25]` | Board: widest pass | Session: widest pass | Gate |
+|---|---|---|---|
+| 0.10.2 (seven runs, three of them on 60 % of one core) | 84 of 5358 elements | 50 of 3128 | passes |
+| 0.10.2 with 0.10.1's `src/design/ui/Toast.tsx` | 7452 of 5371 (20 of 428 passes over half) | 3359 of 2441 (14 of 418) | fails |
+| 0.10.1 as released | 7454 of 5326 (23 of 403) | 3361 of 2402 (13 of 456) | fails |
+
+(More elements than the page has: some are styled twice in one pass.)
 
 Reuse instead of rebuilding: a platform is not built when `dist-release/` holds its packages from
 an earlier run on a clean tree of the same version (the platform's stamp, below) and
@@ -675,6 +696,7 @@ normal (not pre-releases) by default. The repo slug is `REPO` in the script and 
 What it enforces before publishing:
 - Caller exports `SKIP_FRONTEND` / `SKIP_HOSTD` / `SKIP_ARCH` are dropped: a release always builds
   the frontend and `tf-hostd` itself and always includes the Arch package.
+- The frontend passed the restyle gate (above) before any platform was built from it.
 - The three version files agree; the tree has no changes, untracked files included
   (`git status --porcelain`); `HEAD` is pushed; the release does not exist yet; a `v<ver>` tag
   already on origin must point at `HEAD` (annotated tags peeled), then it is reused

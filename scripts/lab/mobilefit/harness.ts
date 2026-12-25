@@ -41,12 +41,20 @@ export interface Page {
   /** Text scale (1 = the system default). */
   scale(s: number): Promise<void>;
   shot(file: string, clip?: { x: number; y: number; w: number; h: number }): Promise<void>;
+  /**
+   * A finger that goes down at (x, y), moves by (dx, dy) in `steps` over about `ms`, and lifts (Chromium): touch input
+   * the browser itself makes a tap, a pan or a scroll of. `resting` runs before it lifts, the finger at rest.
+   */
+  finger?(x: number, y: number, dx: number, dy: number, opts?: { steps?: number; ms?: number; resting?: () => Promise<unknown> }): Promise<void>;
+  /** A finger held still for `ms`: a long press (Chromium). */
+  hold?(x: number, y: number, ms: number): Promise<void>;
   close(): Promise<void>;
 }
 
 export interface Engine {
   name: string;
-  open(v: Viewport, init: string, opts: { desktop?: boolean }): Promise<Page>;
+  /** `ua`: a phone's user agent other than the Android one. */
+  open(v: Viewport, init: string, opts: { desktop?: boolean; ua?: string }): Promise<Page>;
   stop(): Promise<void>;
 }
 
@@ -164,9 +172,12 @@ export const NO_CHROME = "no Chromium: set CHROME or install Chrome for Testing 
 class Cdp {
   private id = 0;
   private pending = new Map<number, { resolve: (v: Json) => void; reject: (e: Error) => void }>();
+  /** Event handlers, by `<session>/<method>`. */
+  readonly on = new Map<string, (params: Json) => void>();
   private constructor(private ws: WebSocket) {
     ws.onmessage = (ev) => {
       const msg = JSON.parse(String(ev.data)) as Json;
+      if (msg.method) this.on.get(`${msg.sessionId}/${msg.method}`)?.(msg.params as Json);
       const p = msg.id != null ? this.pending.get(msg.id) : undefined;
       if (!p) return;
       this.pending.delete(msg.id);
@@ -210,6 +221,8 @@ export async function chromium(): Promise<Engine> {
       "--disable-renderer-backgrounding",
       "--disable-backgrounding-occluded-windows",
       "--font-render-hinting=none",
+      // desktop Chromium goes back in history when a finger pans past the end of what scrolls; no webview the app runs in does
+      "--disable-features=OverscrollHistoryNavigation",
       "about:blank",
     ],
     { stdout: "ignore", stderr: "pipe" },
@@ -234,11 +247,25 @@ export async function chromium(): Promise<Engine> {
       const send = (method: string, params: Json = {}) => cdp.send(method, params, sessionId);
       await send("Page.enable");
       await send("Runtime.enable");
+      // The page's requests are answered from here: where network interfaces come and go (containers, a VPN), Chromium gives
+      // up every request in flight (ERR_NETWORK_CHANGED), those to 127.0.0.1 too, and a page that lost a module never gets ready.
+      cdp.on.set(`${sessionId}/Fetch.requestPaused`, ({ requestId, request }) => {
+        void fetch(request.url, { method: request.method, headers: request.headers, body: request.postData, redirect: "manual" })
+          .then(async (r) => ({
+            responseCode: r.status,
+            responseHeaders: [...r.headers].filter(([name]) => !/^(content-(encoding|length)|transfer-encoding)$/.test(name)).map(([name, value]) => ({ name, value })),
+            body: Buffer.from(await r.arrayBuffer()).toString("base64"),
+          }))
+          .then((answer) => send("Fetch.fulfillRequest", { requestId, ...answer }))
+          // (a page closed meanwhile takes no answer)
+          .catch(() => send("Fetch.failRequest", { requestId, errorReason: "Failed" }).catch(() => undefined));
+      });
+      await send("Fetch.enable", { patterns: [{ urlPattern: "http*" }] });
       const mobile = !opts.desktop;
       const metrics = (vp: Viewport) => send("Emulation.setDeviceMetricsOverride", { width: vp.w, height: vp.h, deviceScaleFactor: mobile ? 2 : 1, mobile, screenWidth: vp.w, screenHeight: vp.h });
       await metrics(v);
       if (mobile) await send("Emulation.setTouchEmulationEnabled", { enabled: true, maxTouchPoints: 5 });
-      await send("Emulation.setUserAgentOverride", { userAgent: mobile ? UA : DESKTOP_UA, platform: mobile ? "Linux armv8l" : "Linux x86_64" });
+      await send("Emulation.setUserAgentOverride", { userAgent: opts.ua ?? (mobile ? UA : DESKTOP_UA), platform: mobile ? "Linux armv8l" : "Linux x86_64" });
       await send("Emulation.setEmulatedMedia", { features: [{ name: "prefers-reduced-motion", value: "reduce" }] });
       // headless Chromium has no pointing device (hover: none): a desktop page gets a mouse's media features
       await send("Page.addScriptToEvaluateOnNewDocument", { source: mobile ? init : `${init}\n;window.__mf.touch.install("mouse");` });
@@ -268,7 +295,32 @@ export async function chromium(): Promise<Engine> {
           const r = await send("Page.captureScreenshot", { format: "png", ...(clip ? { clip: { x: clip.x, y: clip.y, width: clip.w, height: clip.h, scale: 1 } } : {}) });
           fs.writeFileSync(file, Buffer.from(r.data as string, "base64"));
         },
+        async finger(x, y, dx, dy, { steps = 14, ms = 220, resting } = {}) {
+          const at = (i: number) => [{ x: x + (dx * i) / steps, y: y + (dy * i) / steps }];
+          await send("Input.dispatchTouchEvent", { type: "touchStart", touchPoints: at(0) });
+          for (let i = 1; i <= steps; i++) {
+            await Bun.sleep(ms / steps);
+            await send("Input.dispatchTouchEvent", { type: "touchMove", touchPoints: at(i) });
+          }
+          if (resting) {
+            await Bun.sleep(80);
+            await resting();
+          }
+          await send("Input.dispatchTouchEvent", { type: "touchEnd", touchPoints: [] });
+        },
+        async hold(x, y, ms) {
+          // Chromium makes no long press of dispatched touches; of a mouse it turns into touches itself it does. Such a
+          // mouse event can stay unanswered, so neither is waited for.
+          const mouse = (type: string) => void send("Input.dispatchMouseEvent", { type, x, y, button: "left", clickCount: 1 }).catch(() => undefined);
+          await send("Emulation.setEmitTouchEventsForMouse", { enabled: true, configuration: "mobile" });
+          mouse("mousePressed");
+          await Bun.sleep(ms);
+          mouse("mouseReleased");
+          await Bun.sleep(200);
+          await send("Emulation.setEmitTouchEventsForMouse", { enabled: false });
+        },
         async close() {
+          cdp.on.delete(`${sessionId}/Fetch.requestPaused`);
           await cdp.send("Target.closeTarget", { targetId }).catch(() => undefined);
           await cdp.send("Target.disposeBrowserContext", { browserContextId }).catch(() => undefined);
         },

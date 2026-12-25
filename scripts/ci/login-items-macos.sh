@@ -17,7 +17,7 @@
 #   (b)     the daemon is killed by PID (checked) and stays down; `launchctl kickstart -k` brings it back
 #           within 60 s. Then the same after `bootout` + `bootstrap`, which is what a login does to a
 #           RunAtLoad agent: the closest thing to a reboot a CI job can do.
-#   (d)     host.autoResumeSet {bringBack:false} (Settings → Auto-resume) removes the agent and its file.
+#   (d)     host.autoResumeSet {bringBack:false} (Settings → Agents) removes the agent and its file.
 #   (e)     host.autoResumeSet {bringBack:true} installs it again, and the new agent starts the daemon too.
 #   (f)     logs: everything in $LOGIN_ITEMS_LOGS (default $RUNNER_TEMP/login-items-logs), whatever happens.
 #
@@ -447,7 +447,7 @@ check_periodic() {
 # ── (d), (e) the setting ────────────────────────────────────────────────────────────────────────
 check_off_on() {
   local before
-  group "(d) Settings → Auto-resume → Bring agents back after a reboot: off"
+  group "(d) Settings → Agents → Bring agents back after a reboot: off"
   if [ -z "$(daemon_pids)" ]; then
     fact "no daemon runs at this point (a check before failed): one is started, so the setting can be called"
     call host.autoResume

@@ -14,11 +14,10 @@
  *   c. with auto-send on (1 round): bob's comment goes to the agent by itself, from "PR feedback"; a stranger's
  *      comment and an organization member's who may only read stay waiting, untrusted, never auto-sent; the gh
  *      account's own comment (its numeric id) is ignored;
- *   d. the next comment of someone who may write (carol) is past the round cap: held, and the agent's card asks in
- *      Needs you about it alone (never about outsiders' comments); dave's comment changes what the card sends, and
- *      an answer to the card as it was is refused;
- *   e. Send on the card as it is sends carol's and dave's in one message; the card stops asking and the round
- *      count starts over; the stranger's and the member's still wait, and go by tap, marked untrusted;
+ *   d. the next comments of people who may write (carol, dave) are past the round cap: held, the agent at rest in
+ *      Review, never in Needs you;
+ *   e. Send takes exactly the comments it names, carol's and dave's in one message; the round count starts over;
+ *      the stranger's and the member's still wait, and go by tap, marked untrusted;
  *   f. marked done, the agent gets nothing by auto-send: eve's comment waits for the user with Revive & address.
  *
  * With `issues`, an agent started from issue #412 instead (as Dispatch starts one: `forge.issue`, then
@@ -293,44 +292,23 @@ async function main(): Promise<number> {
 	check((await rowsWith(agentId, "PRFB-STRANGER")).length === 0 && (await rowsWith(agentId, "PRFB-MONA")).length === 0, "c. …and neither was sent by itself");
 	check(!items().some((i) => i.author === "labuser") && (await rowsWith(agentId, "PRFB-OWN")).length === 0, "c. the gh account's own comment is ignored", items());
 
-	// d. past the round cap: held, and the card asks in Needs you; what it sends changes with dave's comment
+	// d. past the round cap: held, the agent at rest in Review
 	lineComment(103, "carol", "MEMBER", "PRFB-CAROL: rename parseHost to parseAuthority.");
 	const carol = await waitFor("carol's comment as an item", 30_000, () => items().find((i) => i.author === "carol"));
 	check(!!carol && carol.trusted === true && carol.held === true, "d. carol's comment (she may write) is held: the round cap is reached", carol);
-	const asks = await waitFor("the agent's card to ask", 30_000, () => agentOf(agentId).column === "needs" && agentOf(agentId).needs);
-	check(
-		String(asks?.requestId).startsWith(`prfb:agent:${agentId}:`) && asks.options?.map((o: Json) => o.label).join("/") === "Send it/Dismiss",
-		"d. the agent's card asks in Needs you about carol's alone (Send it · Dismiss), never the outsiders'",
-		asks,
-	);
 	await sleep(3 * ROUND_MS);
 	check((await rowsWith(agentId, "PRFB-CAROL")).length === 0 && feedbackTurns() === 2, "d. nothing more went by itself", { turns: feedbackTurns() });
+	check(agentOf(agentId).column === "review" && !agentOf(agentId).needs, "d. the agent rests in Review, not in Needs you", { column: agentOf(agentId).column, needs: agentOf(agentId).needs });
 	lineComment(104, "dave", "COLLABORATOR", "PRFB-DAVE: a maintainer's note on the same line.");
-	const moved = await waitFor("the card to show dave's comment", 30_000, () => {
-		const n = agentOf(agentId).needs;
-		return n?.requestId && n.requestId !== asks?.requestId && n;
-	});
-	check(moved?.options?.[0]?.label === "Send all 2", "d. dave's comment changes what the card sends (Send all 2)", moved);
-	const stale = await call("agent.answer", { agentId, requestId: asks?.requestId, answer: { choices: ["send"], cancel: false, chat: false } }).then(
-		() => "sent",
-		(e: Error & { code?: string }) => `${e.code} ${e.message}`,
-	);
-	check(stale.startsWith("not_found") && stale.includes("changed"), "d. Send on the card as it was is refused", stale);
-	await sleep(2 * ROUND_MS);
-	check((await rowsWith(agentId, "PRFB-CAROL")).length === 0 && items().length === 4, "d. …and nothing went", items().length);
+	const dave = await waitFor("dave's comment as an item", 30_000, () => items().find((i) => i.author === "dave"));
 
-	// e. Send on the card as it is: carol's and dave's go in one message; the outsiders' wait, then go by tap, marked
-	await call("agent.answer", { agentId, requestId: moved?.requestId, answer: { choices: ["send"], cancel: false, chat: false } });
-	await waitFor("the agent's turn with what the card showed", 60_000, async () => (await rowsWith(agentId, "PRFB-CAROL")).length > 0);
-	const card = await rowsWith(agentId, "PRFB-CAROL");
-	const cardText = String(card[0]?.text ?? "");
-	check(card.length === 1 && cardText.includes("PRFB-DAVE") && !cardText.includes("PRFB-STRANGER") && !cardText.includes("PRFB-MONA"), "e. the card sent carol's and dave's in one message, no outsider's", { rows: card.length });
-	await waitFor("the card to stop asking", 30_000, () => agentOf(agentId).column !== "needs");
-	check(
-		agentOf(agentId).column !== "needs" && items().map((i) => i.author).sort().join(",") === "drive-by,mona",
-		"e. the card stops asking; the stranger's and the member's still wait",
-		{ column: agentOf(agentId).column, items: items() },
-	);
+	// e. Send takes the comments it names: carol's and dave's go in one message; the outsiders' wait, then go by tap, marked
+	await call("prFeedback.send", { agentId, ids: [carol?.id, dave?.id] });
+	await waitFor("the agent's turn with the two comments", 60_000, async () => (await rowsWith(agentId, "PRFB-CAROL")).length > 0);
+	const two = await rowsWith(agentId, "PRFB-CAROL");
+	const twoText = String(two[0]?.text ?? "");
+	check(two.length === 1 && twoText.includes("PRFB-DAVE") && !twoText.includes("PRFB-STRANGER") && !twoText.includes("PRFB-MONA"), "e. carol's and dave's went in one message, no outsider's", { rows: two.length });
+	check(items().map((i) => i.author).sort().join(",") === "drive-by,mona", "e. the stranger's and the member's still wait", items());
 	check(feedback().pulls?.find((p: Json) => p.number === 7)?.rounds === 0, "e. the user's send starts the round count over", feedback().pulls);
 	await waitFor("the agent's turn to end", 60_000, () => agentOf(agentId).column === "review");
 	await call("prFeedback.send", { agentId, ids: items().map((i) => i.id) });

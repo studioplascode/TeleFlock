@@ -6,7 +6,9 @@
 #      (shared by all three), then the three platforms. The steps of a stage run side by side;
 #      their output lines are prefixed with the step ([windows] …) and each step's full output is
 #      kept in dist-release/logs/<step>.log. Platforms whose packages can be reused (below) are
-#      not built.
+#      not built. Between the stages scripts/ci/restyles.ts opens the frontend just built in
+#      headless Chromium: when an agent's update restyles the whole page there (or the check
+#      can't run), no platform is built and nothing is published.
 #   2. verifies every package: checksums, updater signatures against tauri.conf.json's key and
 #      this version, the APK's signing certificate, that arm64-v8a is its only ABI and that it
 #      holds every native library (the app's, libtf_tailnet, the speech engine's two)
@@ -136,7 +138,7 @@ summary() {
   set +e
   if [ ${#NOTE[@]} -gt 0 ]; then
     log "time per step (wall clock; the steps of a stage run side by side):"
-    for s in frontend tf-hostd "${PLATFORMS[@]}" verify; do
+    for s in frontend restyles tf-hostd "${PLATFORMS[@]}" verify; do
       [ -n "${NOTE[$s]+set}" ] || continue
       printf '  %-9s %7s  %s\n' "$s" "$(if [ -n "${TOOK[$s]:-}" ]; then mmss "${TOOK[$s]}"; fi)" "${NOTE[$s]}"
     done
@@ -243,7 +245,7 @@ for p in "${PLATFORMS[@]}"; do
     log "$p: reusing dist-release/ ($WHY)"
   else
     [ "$REBUILD" = 0 ] || WHY="--rebuild"
-    NOTE[$p]="built: $WHY"
+    NOTE[$p]="not built, the run stopped before it: $WHY"
     BUILD+=("$p")
   fi
 done
@@ -256,11 +258,23 @@ if [ ${#BUILD[@]} -gt 0 ]; then
   NOTE[frontend]=built NOTE[tf-hostd]=built
   start_job frontend bun run build
   start_job tf-hostd scripts/build-hostd.sh
-  wait_jobs frontend tf-hostd
-  [ ${#FAILED[@]} -eq 0 ] || die "${FAILED[*]} failed (logs in $LOGS/)"
+  wait_jobs frontend
+  gate=()
+  if [ ${#FAILED[@]} -eq 0 ]; then
+    # Beside tf-hostd's build, which takes longer: the gate counts elements, not time. A platform's
+    # stamp (below) therefore says that the frontend in its packages passed.
+    NOTE[restyles]="passed: updates restyle only what shows them"
+    start_job restyles bun scripts/ci/restyles.ts dist
+    gate=(restyles)
+  fi
+  failed=("${FAILED[@]}")
+  wait_jobs "${gate[@]}" tf-hostd
+  failed+=("${FAILED[@]}")
+  [ ${#failed[@]} -eq 0 ] || die "${failed[*]} failed (logs in $LOGS/): no platform was built, nothing is published"
   log "platforms: ${BUILD[*]}"
   for p in "${BUILD[@]}"; do
     rm -f "$OUT/.built-$p" # its packages are about to be replaced
+    NOTE[$p]="built: ${NOTE[$p]#*: }"
     start_job "$p" env SKIP_FRONTEND=1 SKIP_HOSTD=1 "scripts/build-$p.sh"
   done
   wait_jobs "${BUILD[@]}"

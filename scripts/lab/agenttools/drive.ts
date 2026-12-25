@@ -370,7 +370,7 @@ async function phase(p: Phase): Promise<void> {
 	const off = await call("host.agentToolsSet", { read: "off", dispatch: "off", automations: "off", notify: "off" });
 	check(`${p}: host.agentToolsSet turns every group off`, Object.values(off).every(v => v === "off"), off);
 	const refused = await run(boss, { step: `${p}:off-dispatch`, tool: "teleflock_dispatch", args: { task: "ATL-WORKER: never started.", name: `atl-${p}-never` }, argv: `teleflock_dispatch 'ATL-WORKER: never started.' --name atl-${p}-never` });
-	check(`${p}: with dispatch off the call is refused, the model reads why (no error, no question)`, !!refused && !refused.isError && !refused.needs && refused.text.startsWith("Starting agents is turned off for agents on this host (TeleFlock → Settings → Agent tools). Tell the user what you wanted to do, or do it another way; do not try again."), refused?.text);
+	check(`${p}: with dispatch off the call is refused, the model reads why (no error, no question)`, !!refused && !refused.isError && !refused.needs && refused.text.startsWith("Starting agents is turned off for agents on this host (TeleFlock → Settings → Agents). Tell the user what you wanted to do, or do it another way; do not try again."), refused?.text);
 	check(`${p}: …and no agent or branch was made`, !(await agents()).some(x => x.name === `atl-${p}-never`) && !git("branch", "--list").includes(`atl-${p}-never`));
 	const unread = await run(boss, { step: `${p}:off-read`, tool: "teleflock_agents", argv: "teleflock_agents" });
 	check(`${p}: with reads off teleflock_agents is refused too`, !!unread && !unread.isError && unread.text.startsWith("Reading TeleFlock (board, usage, activity, automations) is turned off for agents on this host"), unread?.text);
