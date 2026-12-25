@@ -123,8 +123,13 @@ function askOf(id: string, s: Seed, since: number): NeedsYou {
   };
 }
 
+/** How long the director leaves an agent alone whose question the user dismissed. */
+const DISMISSED_REST_MS = 5 * 60_000;
+
 export class DemoReplies {
   private enabled = true;
+  /** When the user dismissed an agent's question, per agent. */
+  private readonly dismissedAt = new Map<string, number>();
   /** Per seeded agent: its replies and open follow-ups, kept while suggested replies are off. */
   private readonly kept = new Map<string, { replies?: TurnReplies; followUps: FollowUp[] }>();
 
@@ -167,6 +172,12 @@ export class DemoReplies {
     this.host.changed(a.id);
   }
 
+  /** The user dismissed this agent's question just now: a message from another device would look like Dismiss had sent it. */
+  holds(sim: AgentSim): boolean {
+    const at = this.dismissedAt.get(sim.agent.id);
+    return at !== undefined && this.host.now() - at < DISMISSED_REST_MS;
+  }
+
   /** Handles the replies methods and the answers to its asks; `undefined` lets the host answer. */
   call(method: string, p: Record<string, unknown>): unknown {
     const replyAnswer = method === "agent.answer" && typeof p.requestId === "string" && p.requestId.startsWith("reply:");
@@ -198,7 +209,10 @@ export class DemoReplies {
     if (!answer.cancel && !text) throw apiError("invalid_params", "pick a reply or write your own");
     k.replies = undefined;
     this.apply(sim.agent);
-    if (answer.cancel) return {};
+    if (answer.cancel) {
+      this.dismissedAt.set(id, this.host.now());
+      return {};
+    }
     return this.host.prompt({ agentId: id, text, images: [], delivery: "auto" });
   }
 

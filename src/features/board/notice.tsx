@@ -3,8 +3,12 @@ import { motion } from "motion/react";
 import { createContext, type ReactNode, useCallback, useContext, useLayoutEffect, useMemo, useState } from "react";
 import { cn, spring } from "@/design";
 
-/** One line of the board's notice box (the strips share one box instead of stacking boxes). */
-export const noticeRow = "flex items-center gap-3 px-4 py-2 text-xs max-md:px-3";
+/**
+ * One line of the board's notice box (the strips share one box instead of stacking boxes). As tall without a
+ * button as with one: a host going back and forth between "reconnects in 3s" (Retry) and "connecting…" doesn't
+ * move the board under it.
+ */
+export const noticeRow = "box-content flex min-h-8 items-center gap-3 px-4 py-2 text-xs max-md:px-3";
 
 /** The notice box: one box however many rows, gone when empty. */
 export const noticeBox = "divide-y divide-line overflow-hidden rounded-lg bg-ink/[0.02] shadow-[inset_0_0_0_1px_var(--color-line-2)] empty:hidden";

@@ -21,17 +21,21 @@ import { boardSetupGap, type SetupGap as Gap } from "./setupGap";
 
 /** A reconnect over this fast shows no notice: it would only push the board down and up again. */
 const BLIP_MS = 4000;
+/** A notice on show this long (the host is offline) stays while its host connects: taking it away would move the board too. */
+const ON_SHOW_MS = 1000;
 
-/** `busy` (a connection attempt, or parked in the background) hasn't lasted {@link BLIP_MS}; a return to the app counts anew. */
-function useBlip(busy: boolean, paused: boolean): boolean {
+/**
+ * No notice yet: the host just lost its connection and is `connecting` again, or the app just started, for less than
+ * {@link BLIP_MS}; or it is `paused` while the app is in the background (a return to the app counts anew).
+ */
+function useBlip(stale: boolean, connecting: boolean, paused: boolean): boolean {
   const [blip, setBlip] = useState(true);
   useEffect(() => {
-    setBlip(true);
-    if (!busy) return;
-    const timer = setTimeout(() => setBlip(false), BLIP_MS);
+    if (!stale || paused) return setBlip(true);
+    const timer = setTimeout(() => setBlip(false), connecting ? BLIP_MS : ON_SHOW_MS);
     return () => clearTimeout(timer);
-  }, [busy, paused]);
-  return busy && blip;
+  }, [stale, connecting, paused]);
+  return blip && (connecting || paused);
 }
 
 /** A host that isn't online: its cards below are its cached snapshot, read-only until it reconnects. */
@@ -40,8 +44,7 @@ function StaleHost({ hostId, order }: { hostId: string; order: number }) {
   const st = useHosts((s) => s.status[hostId]);
   const name = useHosts((s) => s.profiles.find((p) => p.id === hostId)?.name ?? hostId);
   const now = useNow(1000);
-  const paused = st?.paused === true;
-  const blip = useBlip(phaseBusy(st?.phase) || paused, paused);
+  const blip = useBlip(stale, phaseBusy(st?.phase), st?.paused === true);
   const view = useNoticeView(`stale:${hostId}`, stale && st && !blip ? noticeRank("stale", order) : null);
   if (!view || !st) return null;
   const retryIn = st.nextRetryAt ? Math.max(0, Math.ceil((st.nextRetryAt - now) / 1000)) : null;
