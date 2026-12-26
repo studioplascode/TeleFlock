@@ -32,7 +32,8 @@ const agent = (over: Record<string, unknown> = {}) =>
   ({ hostId: "h", key: "h::a", id: "a", name: "cache-fix", title: "Add a cache", repo: "shop", branch: "feat/cache", live: { line: "edit src/cache/store.ts" }, omp: { goal: { objective: "Cache pages" } }, ...over }) as unknown as AgentView;
 
 /** The app's state: the agent, and its session when it is open. */
-const state = (a: AgentView, session?: Record<string, unknown>) => ({ agents: { "h::a": a }, sessions: session ? { "h::a": { itemIds: [], items: {}, btw: {}, ...session } } : {} }) as unknown as CoreState;
+const state = (a: AgentView, session?: Record<string, unknown>, hostdVersion = "0.10.2") =>
+  ({ hosts: { h: { state: { info: { hostdVersion } } } }, agents: { "h::a": a }, sessions: session ? { "h::a": { itemIds: [], items: {}, btw: {}, ...session } } : {} }) as unknown as CoreState;
 const rows = (...list: (Pick<TranscriptItem, "kind"> & Record<string, unknown>)[]) => {
   const items = list.map((r, i) => ({ id: `i${i}`, at: i, ...r }) as unknown as TranscriptItem);
   return { itemIds: items.map((i) => i.id), items: Object.fromEntries(items.map((i) => [i.id, i])) };
@@ -100,11 +101,16 @@ describe("a message to an agent", () => {
 
   test("with a host before 0.10.3 it is read from the rows the app holds, and the host isn't asked again for a while", async () => {
     const open = rows({ kind: "user", text: "The second one", synthetic: false }, { kind: "assistant", text: "Redis it is." }, { kind: "tool", tool: "bash", title: "bun test", status: "ok" });
-    host(old, state(agent(), open));
+    let st = state(agent(), open);
+    host(old, st, { state: () => st });
     const c = await rambleContext(BOX);
     expect(c.conversation).toEqual({ messages: [{ by: "user", text: "The second one" }, { by: "agent", text: "Redis it is." }], tools: ["bash: bun test"] });
     await primeContext(BOX, 0);
     expect(asked).toHaveLength(1);
+    // Its new tf-hostd has arrived: it is asked at once.
+    st = state(agent(), open, "0.10.4");
+    await primeContext(BOX, 0);
+    expect(asked).toHaveLength(2);
     // From the board, with no session open: what was told before there was any of this.
     host(old, state(agent()));
     expect(Object.keys(await rambleContext(BOX)).sort()).toEqual(["target", "vocabulary", "work"]);

@@ -27,7 +27,7 @@ const FRESH_MS = 3_000;
 const OLD_MS = 10 * 60_000;
 /** Copies kept: a box is seldom the only one dictated into. */
 const KEPT = 12;
-/** Hosts that answered `unknown_method` (before 0.10.3) are not asked again for this long. */
+/** Hosts that answered `unknown_method` (before 0.10.3) are not asked again for this long, unless their tf-hostd changed. */
 const NO_CONTEXT_MS = 10 * 60_000;
 
 interface Told {
@@ -69,6 +69,8 @@ export function setContextIo(next: Partial<ContextIo> | null): void {
 }
 
 const keyOf = (t: VocabTarget) => [t.hostId, t.agentId, t.subagentId, t.btwId, t.cwd].map((p) => p ?? "").join("\u0001");
+/** A host with the tf-hostd it runs: an app may meet it before its update has arrived. */
+const buildOf = (hostId: string) => `${hostId}\u0001${io.state().hosts[hostId]?.state.info.hostdVersion ?? ""}`;
 
 /** A side conversation as an exchange: its newest questions and answers. */
 function sideExchange(turns: BtwThread["turns"]): DictationExchange {
@@ -86,12 +88,13 @@ async function read({ hostId, agentId, subagentId, btwId, cwd }: VocabTarget): P
     return thread ? { exchange: sideExchange(thread.turns) } : null;
   }
   if (!agentId && !cwd) return null;
-  if ((noContext.get(hostId) ?? 0) <= io.now()) {
+  const build = buildOf(hostId);
+  if ((noContext.get(build) ?? 0) <= io.now()) {
     try {
       return await io.about(hostId, agentId ? { agentId, ...(subagentId ? { subagentId } : {}) } : { cwd });
     } catch (e) {
       if (!isApiError(e) || e.code !== "unknown_method") throw e;
-      noContext.set(hostId, io.now() + NO_CONTEXT_MS);
+      noContext.set(build, io.now() + NO_CONTEXT_MS);
     }
   }
   if (!agentId || !subagentId) return null;
