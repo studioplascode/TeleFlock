@@ -13,7 +13,8 @@ use serde::{Deserialize, Serialize};
 use tf_proto::{
     ApiError, Forge, Millis, PR_FEEDBACK_MAX_ROUNDS, PR_FEEDBACK_ROUNDS, PrFeedbackAside,
     PrFeedbackConfig, PrFeedbackInfo, PrFeedbackItem, PrFeedbackKind, PrFeedbackPull,
-    PrFeedbackRepo, PrFeedbackRepoRef, PrFeedbackRepoSet, PrReviewVerdict, SeenComment,
+    PrFeedbackRepo, PrFeedbackRepoRef, PrFeedbackRepoSet, PrReviewVerdict, ReviewRequests,
+    SeenComment,
 };
 use tracing::warn;
 
@@ -33,6 +34,8 @@ const BOTS_MAX: usize = 30;
 const BOT_NAME_MAX: usize = 100;
 /// Most repositories with settings.
 const REPOS_MAX: usize = 200;
+/// What a repository's reviews look at besides, in the user's words.
+const FOCUS_MAX: usize = 4 * 1024;
 /// Handled feedback is remembered this long (a later look never brings it back), by its source
 /// and ids only: its text goes when it is handled.
 pub const KEEP_HANDLED_MS: Millis = 14 * 24 * 3_600_000;
@@ -116,6 +119,10 @@ pub struct RepoSettings {
     /// The issues its agents were started from are followed too.
     #[serde(default = "yes")]
     pub issues: bool,
+    /// An agent reviews what the user is asked to review in it (`crate::reviews`); `None`: never
+    /// switched on. GitHub only.
+    #[serde(default)]
+    pub reviews: Option<ReviewRequests>,
 }
 
 fn default_rounds() -> u32 {
@@ -136,6 +143,7 @@ impl RepoSettings {
             max_rounds: PR_FEEDBACK_ROUNDS,
             bots: DEFAULT_BOTS.iter().map(|b| b.to_string()).collect(),
             issues: true,
+            reviews: None,
         }
     }
 
@@ -894,6 +902,15 @@ impl StoreData {
         self.enabled && self.settings(forge, repo).is_some_and(|r| r.on && r.issues)
     }
 
+    /// The GitHub repositories whose review requests an agent takes first, with how: watched, and
+    /// their `reviews` on.
+    pub fn reviewed(&self) -> impl Iterator<Item = (&str, &ReviewRequests)> {
+        self.repos
+            .iter()
+            .filter(|r| self.enabled && r.on && r.forge == Forge::Github)
+            .filter_map(|r| Some((r.repo.as_str(), r.reviews.as_ref().filter(|v| v.on)?)))
+    }
+
     /// The app sees `i` while it waits: its repository is watched (and follows issues, for an
     /// issue's comment).
     fn shows(&self, i: &Item) -> bool {
@@ -920,6 +937,8 @@ impl StoreData {
                     max_rounds: r.max_rounds,
                     bots: r.bots.clone(),
                     issues: r.issues,
+                    reviews: (r.forge == Forge::Github)
+                        .then(|| r.reviews.clone().unwrap_or(REVIEWS_OFF)),
                 })
                 .collect(),
             suggested: suggested
@@ -986,6 +1005,20 @@ impl StoreData {
                 }
                 if let Some(n) = set.max_rounds {
                     r.max_rounds = n;
+                }
+                if let Some(v) = &set.reviews {
+                    let said = |s: &Option<String>| {
+                        s.as_deref()
+                            .map(str::trim)
+                            .filter(|s| !s.is_empty())
+                            .map(str::to_string)
+                    };
+                    r.reviews = Some(ReviewRequests {
+                        on: v.on,
+                        model: said(&v.model),
+                        thinking: v.thinking,
+                        focus: said(&v.focus),
+                    });
                 }
                 if let Some(bots) = &set.bots {
                     let mut seen = HashSet::new();
@@ -2542,6 +2575,14 @@ fn hold_or_resume(i: &mut Item, paused: bool, take: bool) {
     }
 }
 
+/// Review requests in a repository where nobody switched them on.
+const REVIEWS_OFF: ReviewRequests = ReviewRequests {
+    on: false,
+    model: None,
+    thinking: None,
+    focus: None,
+};
+
 /// A repository's changes are checked before any is made.
 fn check_repo_set(set: &PrFeedbackRepoSet) -> Result<(), ApiError> {
     let name = set.repo.trim();
@@ -2564,6 +2605,22 @@ fn check_repo_set(set: &PrFeedbackRepoSet) -> Result<(), ApiError> {
         return Err(invalid(format!(
             "auto-send takes 1 to {PR_FEEDBACK_MAX_ROUNDS} rounds per pull request"
         )));
+    }
+    if let Some(v) = &set.reviews {
+        if set.forge == Some(Forge::Gitlab) {
+            return Err(invalid(
+                "agents take review requests on GitHub only, not a GitLab project's",
+            ));
+        }
+        if v.focus.as_ref().is_some_and(|f| f.trim().len() > FOCUS_MAX) {
+            return Err(invalid(format!(
+                "what reviews should also look at is at most {} KiB",
+                FOCUS_MAX / 1024
+            )));
+        }
+        if let Some(m) = v.model.as_deref().map(str::trim).filter(|m| !m.is_empty()) {
+            crate::ops::agent::check_launch_model(m)?;
+        }
     }
     if let Some(bots) = &set.bots {
         if bots.len() > BOTS_MAX {

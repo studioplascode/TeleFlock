@@ -1,0 +1,436 @@
+#!/usr/bin/env bun
+/**
+ * Review requests lab stand-in for gh (setup.sh copies it into <lab>/bin, first on the PATH of tf-hostd and of the
+ * agents' shells): GitHub as the account it is signed in with, `labuser` (id 4242), sees the repository lab/repo.
+ * What GitHub knows is on disk, where drive.ts changes it:
+ *
+ *   <lab>/github/<owner>/<name>.git   the repositories, real bare ones. `refs/pull/<n>/head` in lab/repo is a pull
+ *                                     request's head: for a branch of lab/repo a symbolic ref to that branch, so a
+ *                                     push to it moves the pull request as on GitHub
+ *   <lab>/gh/pull-<n>.json            a pull request ({@link Pull}): what git doesn't say about it
+ *   <lab>/gh/reviews-<n>.json         its reviews as GitHub's REST API lists them, oldest first (absent: none)
+ *   <lab>/gh/permissions.json         {login: admin|maintain|write|triage|read} of its collaborators; everyone else may
+ *                                     read it, as any public repository
+ *   <lab>/gh/posts.jsonl              every call that would write on GitHub: {at, method, path, fields}
+ *
+ * The calls it plays:
+ *   gh api [--hostname github.com] [--include] [--header 'If-None-Match: <etag>'] [--paginate] [--jq EXPR] <path>
+ *     user · repos/lab/repo · repos/lab/repo/collaborators/<login>/permission
+ *     repos/lab/repo/pulls?state=…&sort=…&direction=…&per_page=…&page=…   as GitHub lists them:
+ *                                  `maintainer_can_modify`, `mergeable` and the counts only come with one pull request
+ *     repos/lab/repo/pulls/<n> · …/pulls/<n>/reviews · …/pulls/<n>/comments, …/issues/<n>/comments (always none)
+ *   gh api --method POST repos/lab/repo/pulls/<n>/reviews -f event=APPROVE -f commit_id=<sha> -f body=…
+ *     records the review and takes its author off the pull request's requested reviewers, as GitHub does; 422 for
+ *     one's own pull request and for a commit that is not in it
+ *   gh pr view <n> --repo lab/repo [--comments | --json <fields>] · gh pr diff <n> --repo lab/repo
+ *   gh repo view [lab/repo] --json <fields>: without a name the folder's `origin`
+ *   gh --version · gh auth status [--json hosts]
+ * Everything else is refused, `status=unsupported` in the log, which drive.ts takes as a failure.
+ *
+ * What it prints, where, and its exit codes are those of the real gh 2.106.1 against the same answers. Three of them
+ * are easy to get wrong: `--include` answers 304 with exit 1 and `gh: HTTP 304`; of GitHub's 422 stderr has the message
+ * only, its `errors` are in the answer on stdout; off a terminal `pr view --comments` leaves the description out.
+ * Every call is one line in <lab>/logs/gh.log: when, GitHub's status, gh's exit code, its arguments.
+ */
+import { appendFileSync, existsSync, readFileSync, readdirSync, realpathSync, renameSync, writeFileSync } from "node:fs";
+import { dirname, join } from "node:path";
+
+type Json = Record<string, any>;
+/** `<lab>/gh/pull-<n>.json`. */
+interface Pull {
+	number: number;
+	title: string;
+	body: string;
+	author: string;
+	state: "open" | "closed";
+	draft: boolean;
+	/** The repository and branch it comes from, and the branch of lab/repo it merges into. */
+	head: { repo: string; ref: string };
+	base: string;
+	/** The logins and the teams asked for a review. */
+	reviewers: string[];
+	teams: string[];
+	maintainerCanModify: boolean;
+	createdAt: string;
+	updatedAt: string;
+	mergedAt?: string;
+	closedAt?: string;
+}
+
+const REPO = "lab/repo";
+const ME = "labuser";
+const lab = join(dirname(realpathSync(process.argv[1]!)), "..");
+const data = join(lab, "gh");
+const args = process.argv.slice(2);
+
+/** Ends the call: `status` is GitHub's (none where it isn't asked over REST). */
+function finish(code: number, stdout = "", stderr = "", status: number | "-" | "unsupported" = "-"): never {
+	appendFileSync(join(lab, "logs/gh.log"), `${new Date().toISOString()} status=${status} exit=${code} args=${args.join(" ").replace(/\s+/g, " ")}\n`);
+	process.stdout.write(stdout);
+	if (stderr) process.stderr.write(`${stderr}\n`);
+	process.exit(code);
+}
+const unsupported = (): never => finish(1, "", `lab gh: unsupported: ${args.join(" ")}`, "unsupported");
+
+function read<T>(file: string, none: T): T {
+	return existsSync(join(data, file)) ? (JSON.parse(readFileSync(join(data, file), "utf8")) as T) : none;
+}
+function write(file: string, value: unknown): void {
+	writeFileSync(join(data, `${file}.gh.tmp`), `${JSON.stringify(value, null, 1)}\n`);
+	renameSync(join(data, `${file}.gh.tmp`), join(data, file));
+}
+
+/** git in lab/repo's bare repository. */
+function git(...argv: string[]): string {
+	const p = Bun.spawnSync(["git", "--git-dir", join(lab, `github/${REPO}.git`), ...argv]);
+	if (p.exitCode !== 0) finish(1, "", `lab gh: git ${argv.join(" ")}: ${p.stderr.toString().trim()}`);
+	return p.stdout.toString();
+}
+const commit = (ref: string) => git("rev-parse", `${ref}^{commit}`).trim();
+
+// ── GitHub's REST answers ──────────────────────────────────────────────────────────────────────
+const user = (login: string): Json => ({ login, id: login === ME ? 4242 : login.length * 1000 + login.charCodeAt(0), type: "User", site_admin: false, html_url: `https://github.com/${login}` });
+/** GitHub's base permission reads `maintain` as `write` and `triage` as `read`. */
+const BASE: Record<string, string> = { maintain: "write", triage: "read" };
+const collaborators = () => read<Record<string, string>>("permissions.json", {});
+const roleOf = (login: string): string => collaborators()[login] ?? "read";
+
+function repository(name: string): Json {
+	const [owner, short] = name.split("/") as [string, string];
+	return {
+		id: name === REPO ? 777 : 778,
+		name: short,
+		full_name: name,
+		owner: user(owner),
+		private: false,
+		visibility: "public",
+		fork: name !== REPO,
+		html_url: `https://github.com/${name}`,
+		clone_url: `https://github.com/${name}.git`,
+		ssh_url: `git@github.com:${name}.git`,
+		default_branch: "main",
+	};
+}
+const side = (repo: string, ref: string, sha: string): Json => ({ label: `${repo.split("/")[0]}:${ref}`, ref, sha, user: user(repo.split("/")[0]!), repo: repository(repo) });
+
+const pulls = (): Pull[] =>
+	readdirSync(data)
+		.filter(f => /^pull-\d+\.json$/.test(f))
+		.map(f => read<Pull>(f, undefined as never));
+const pull = (n: string): Pull | undefined => read<Pull | undefined>(`pull-${n}.json`, undefined);
+const reviewsOf = (n: number) => read<Json[]>(`reviews-${n}.json`, []);
+
+/** Its files with their counts, from the merge base as GitHub counts them. */
+function files(p: Pull): { path: string; additions: number; deletions: number }[] {
+	return git("diff", "--numstat", `refs/heads/${p.base}...refs/pull/${p.number}/head`)
+		.split("\n")
+		.filter(Boolean)
+		.map(l => l.split("\t"))
+		.map(([additions, deletions, path]) => ({ path: path!, additions: Number(additions) || 0, deletions: Number(deletions) || 0 }));
+}
+const sum = (list: { additions: number; deletions: number }[], key: "additions" | "deletions") => list.reduce((n, f) => n + f[key], 0);
+/** GitHub's `updated_at` moves with a push too. */
+const updatedAt = (p: Pull): string => {
+	const pushed = new Date(git("log", "-1", "--format=%cI", `refs/pull/${p.number}/head`).trim()).toISOString().replace(/\.\d+Z$/, "Z");
+	return pushed > p.updatedAt ? pushed : p.updatedAt;
+};
+
+/** A pull request as `GET …/pulls` lists it, or `whole` as `GET …/pulls/<n>` answers it. */
+function rest(p: Pull, whole: boolean): Json {
+	const listed = {
+		url: `https://api.github.com/repos/${REPO}/pulls/${p.number}`,
+		id: 9000 + p.number,
+		node_id: `PR_lab${p.number}`,
+		html_url: `https://github.com/${REPO}/pull/${p.number}`,
+		number: p.number,
+		state: p.state,
+		locked: false,
+		title: p.title,
+		user: user(p.author),
+		body: p.body,
+		created_at: p.createdAt,
+		updated_at: updatedAt(p),
+		closed_at: p.closedAt ?? null,
+		merged_at: p.mergedAt ?? null,
+		merge_commit_sha: null,
+		assignee: null,
+		assignees: [],
+		requested_reviewers: p.reviewers.map(user),
+		requested_teams: p.teams.map(slug => ({ id: slug.length, name: slug, slug, html_url: `https://github.com/orgs/lab/teams/${slug}` })),
+		labels: [],
+		milestone: null,
+		draft: p.draft,
+		head: side(p.head.repo, p.head.ref, commit(`refs/pull/${p.number}/head`)),
+		base: side(REPO, p.base, commit(`refs/heads/${p.base}`)),
+		author_association: p.author in collaborators() ? "COLLABORATOR" : "NONE",
+		auto_merge: null,
+		active_lock_reason: null,
+	};
+	if (!whole) return listed;
+	const changed = files(p);
+	return {
+		...listed,
+		merged: !!p.mergedAt,
+		mergeable: p.state === "open" ? true : null,
+		rebaseable: p.state === "open" ? true : null,
+		mergeable_state: p.draft ? "draft" : "blocked",
+		merged_by: null,
+		comments: 0,
+		review_comments: 0,
+		maintainer_can_modify: p.maintainerCanModify,
+		commits: Number(git("rev-list", "--count", `refs/heads/${p.base}..refs/pull/${p.number}/head`)),
+		additions: sum(changed, "additions"),
+		deletions: sum(changed, "deletions"),
+		changed_files: changed.length,
+	};
+}
+
+interface Answer {
+	status: number;
+	body: unknown;
+}
+const ok = (body: unknown): Answer => ({ status: 200, body });
+const refused = (status: number, message: string, errors?: string[]): Answer => ({ status, body: { message, ...(errors ? { errors } : {}), documentation_url: "https://docs.github.com/rest", status: String(status) } });
+
+/** `POST …/pulls/<n>/reviews`. */
+function review(p: Pull, fields: Json): Answer {
+	const state = { APPROVE: "APPROVED", REQUEST_CHANGES: "CHANGES_REQUESTED", COMMENT: "COMMENTED" }[String(fields.event)] ?? "PENDING";
+	if (p.author === ME && state !== "COMMENTED") return refused(422, "Unprocessable Entity", [`Can not ${state === "APPROVED" ? "approve" : "request changes on"} your own pull request`]);
+	const head = commit(`refs/pull/${p.number}/head`);
+	const at = String(fields.commit_id ?? head);
+	if (!git("rev-list", `refs/heads/${p.base}..refs/pull/${p.number}/head`).split("\n").includes(at)) return refused(422, "Unprocessable Entity", ["The commit is not part of the pull request"]);
+	const all = reviewsOf(p.number);
+	const made = {
+		id: 70000 + p.number * 10 + all.length,
+		node_id: `PRR_lab${p.number}_${all.length}`,
+		user: user(ME),
+		body: String(fields.body ?? ""),
+		state,
+		html_url: `https://github.com/${REPO}/pull/${p.number}#pullrequestreview-${70000 + p.number * 10 + all.length}`,
+		pull_request_url: `https://api.github.com/repos/${REPO}/pulls/${p.number}`,
+		author_association: "COLLABORATOR",
+		submitted_at: new Date().toISOString().replace(/\.\d+Z$/, "Z"),
+		commit_id: at,
+	};
+	write(`reviews-${p.number}.json`, [...all, made]);
+	if (state !== "PENDING") write(`pull-${p.number}.json`, { ...p, reviewers: p.reviewers.filter(l => l !== ME), updatedAt: made.submitted_at });
+	return ok(made);
+}
+
+/** GitHub's REST API for what the calls of the head comment ask. */
+function api(method: string, path: string, fields: Json): Answer | undefined {
+	const url = new URL(path, "https://api.github.com/");
+	const query = (key: string) => url.searchParams.get(key) ?? (method === "GET" && fields[key] !== undefined ? String(fields[key]) : undefined);
+	function page<T>(list: T[]): T[] {
+		const per = Number(query("per_page") ?? 30);
+		return list.slice((Number(query("page") ?? 1) - 1) * per).slice(0, per);
+	}
+	const at = url.pathname.slice(1);
+	if (method === "GET" && at === "user") return ok({ ...user(ME), name: "Lab User" });
+	if (at !== `repos/${REPO}` && !at.startsWith(`repos/${REPO}/`)) return at.startsWith("repos/") ? refused(404, "Not Found") : undefined;
+	const sub = at.slice(`repos/${REPO}/`.length);
+	if (method === "GET" && !sub) {
+		const may = (...roles: string[]) => roles.includes(roleOf(ME));
+		return ok({ ...repository(REPO), permissions: { admin: may("admin"), maintain: may("admin", "maintain"), push: may("admin", "maintain", "write"), triage: !may("read"), pull: true } });
+	}
+	const login = /^collaborators\/([^/]+)\/permission$/.exec(sub)?.[1];
+	if (method === "GET" && login) return ok({ permission: BASE[roleOf(login)] ?? roleOf(login), role_name: roleOf(login), user: user(login) });
+	if (method === "GET" && sub === "pulls") {
+		const state = query("state") ?? "open";
+		const sort = query("sort") ?? "created";
+		const list = pulls().filter(p => state === "all" || p.state === state).map(p => rest(p, false));
+		// Oldest first; GitHub's own order is the newest first by creation, else the oldest first.
+		list.sort((a, b) => (sort === "updated" && a.updated_at.localeCompare(b.updated_at)) || a.number - b.number);
+		if ((query("direction") ?? (sort === "created" ? "desc" : "asc")) === "desc") list.reverse();
+		return ok(page(list));
+	}
+	const [, kind, n, what] = /^(pulls|issues)\/(\d+)(?:\/([a-z_]+))?$/.exec(sub) ?? [];
+	const p = n ? pull(n) : undefined;
+	if (n && !p) return refused(404, "Not Found");
+	if (!p) return undefined;
+	if (method === "GET" && kind === "pulls" && !what) return ok(rest(p, true));
+	if (method === "GET" && kind === "pulls" && what === "reviews") return ok(page(reviewsOf(p.number)));
+	if (method === "GET" && what === "comments") return ok([]);
+	if (method === "POST" && kind === "pulls" && what === "reviews") return review(p, fields);
+	return undefined;
+}
+
+/** gh's `--jq`: strings raw, everything else on one line with its keys sorted. */
+function jq(expr: string, body: string): string {
+	const p = Bun.spawnSync(["jq", "-rcS", expr], { stdin: Buffer.from(body) });
+	if (p.exitCode !== 0) finish(1, "", `failed to parse jq expression: ${p.stderr.toString().trim()}`);
+	return p.stdout.toString();
+}
+
+const REASON: Record<number, string> = { 200: "OK", 304: "Not Modified", 404: "Not Found", 422: "Unprocessable Entity" };
+
+function apiCall(): never {
+	let host = "github.com";
+	let method: string | undefined;
+	let include = false;
+	let expr: string | undefined;
+	let etag: string | undefined;
+	let path: string | undefined;
+	const fields: Json = {};
+	const input = (file: string) => readFileSync(file === "-" ? "/dev/stdin" : file, "utf8");
+	for (let i = 1; i < args.length; i++) {
+		const next = () => args[++i] ?? unsupported();
+		const field = (typed: boolean) => {
+			const [, key, value] = /^([^=]+)=([\s\S]*)$/.exec(next()) ?? unsupported();
+			// `-F` reads a file (`@…`) and takes true, false, null and whole numbers for what they are.
+			fields[key!] = !typed ? value : value!.startsWith("@") ? input(value!.slice(1)) : /^(true|false|null|-?\d+)$/.test(value!) ? JSON.parse(value!) : value;
+		};
+		const a = args[i]!;
+		if (a === "--hostname") host = next();
+		else if (a === "--method" || a === "-X") method = next().toUpperCase();
+		else if (a === "--include" || a === "-i") include = true;
+		// Every list here fits on its first page.
+		else if (a === "--paginate") continue;
+		else if (a === "--jq" || a === "-q") expr = next();
+		else if (a === "--header" || a === "-H") etag = /^if-none-match:\s*(.+)$/i.exec(next())?.[1] ?? etag;
+		else if (a === "--raw-field" || a === "-f") field(false);
+		else if (a === "--field" || a === "-F") field(true);
+		else if (a === "--input") Object.assign(fields, JSON.parse(input(next())));
+		else if (a.startsWith("-") || path) unsupported();
+		else path = a.replace(/^\//, "");
+	}
+	if (host !== "github.com" || !path) return unsupported();
+	method ??= Object.keys(fields).length ? "POST" : "GET";
+	if (method !== "GET") appendFileSync(join(data, "posts.jsonl"), `${JSON.stringify({ at: new Date().toISOString(), method, path, fields })}\n`);
+	const answer = api(method, path, fields);
+	if (!answer) return unsupported();
+	let { status } = answer;
+	let body = JSON.stringify(answer.body);
+	const tag = `W/"${new Bun.CryptoHasher("sha256").update(body).digest("hex")}"`;
+	if (method === "GET" && status === 200 && etag === tag) {
+		status = 304;
+		body = "";
+	}
+	let head = "";
+	if (include) {
+		const headers: Record<string, string> = {
+			...(status === 304 ? {} : { "Content-Type": "application/json; charset=utf-8" }),
+			Date: new Date().toUTCString(),
+			...(status === 200 || status === 304 ? { Etag: tag } : {}),
+			"X-Ratelimit-Limit": "5000",
+			"X-Ratelimit-Remaining": "4990",
+			"X-Ratelimit-Reset": String(Math.floor(Date.now() / 1000) + 3600),
+		};
+		head = `HTTP/2.0 ${status} ${REASON[status]}\n${Object.entries(headers).map(([k, v]) => `${k}: ${v}\r\n`).join("")}\r\n`;
+	}
+	if (status === 304) finish(1, head, "gh: HTTP 304", status);
+	if (status !== 200) finish(1, head + body, `gh: ${(answer.body as Json).message} (HTTP ${status})`, status);
+	finish(0, head + (expr ? jq(expr, body) : body), "", status);
+}
+
+// ── gh's own commands ──────────────────────────────────────────────────────────────────────────
+/** The value of an option among the arguments. */
+const option = (...names: string[]): string | undefined => {
+	const i = args.findIndex(a => names.includes(a));
+	return i < 0 ? undefined : args[i + 1];
+};
+/** `--json <fields>`: those of `all`, as gh prints them. */
+function fieldsOf(all: Json): never {
+	const wanted = option("--json")!.split(",").sort();
+	const unknown = wanted.find(f => !(f in all));
+	if (unknown) finish(1, "", `Unknown JSON field: "${unknown}"\nAvailable fields:\n${Object.keys(all).sort().map(f => `  ${f}`).join("\n")}`);
+	const line = `${JSON.stringify(Object.fromEntries(wanted.map(f => [f, all[f]])))}\n`;
+	const expr = option("--jq", "-q");
+	finish(0, expr ? jq(expr, line) : line);
+}
+
+function prView(p: Pull): never {
+	const reviews = reviewsOf(p.number);
+	const latest = [...new Map(reviews.map(r => [r.user.login, r])).values()];
+	const reviewer = (r: Json): Json => ({ id: r.node_id, author: { login: r.user.login }, authorAssociation: r.author_association, body: r.body, submittedAt: r.submitted_at, includesCreatedEdit: false, reactionGroups: [], state: r.state, commit: { oid: r.commit_id } });
+	const changed = files(p);
+	const state = p.mergedAt ? "MERGED" : p.state === "closed" ? "CLOSED" : "OPEN";
+	if (args.includes("--json")) {
+		const [owner, name] = p.head.repo.split("/") as [string, string];
+		return fieldsOf({
+			number: p.number,
+			id: `PR_lab${p.number}`,
+			url: `https://github.com/${REPO}/pull/${p.number}`,
+			title: p.title,
+			body: p.body,
+			state,
+			closed: p.state === "closed",
+			isDraft: p.draft,
+			author: { id: `U_${p.author}`, is_bot: false, login: p.author, name: "" },
+			baseRefName: p.base,
+			baseRefOid: commit(`refs/heads/${p.base}`),
+			headRefName: p.head.ref,
+			headRefOid: commit(`refs/pull/${p.number}/head`),
+			headRepository: { id: `R_${owner}`, name, nameWithOwner: "" },
+			headRepositoryOwner: { id: `O_${owner}`, login: owner },
+			isCrossRepository: p.head.repo !== REPO,
+			maintainerCanModify: p.maintainerCanModify,
+			mergeable: p.state === "open" ? "MERGEABLE" : "UNKNOWN",
+			mergeStateStatus: p.draft ? "DRAFT" : latest.some(r => r.state === "APPROVED") ? "CLEAN" : "BLOCKED",
+			reviewDecision: latest.some(r => r.state === "CHANGES_REQUESTED") ? "CHANGES_REQUESTED" : latest.some(r => r.state === "APPROVED") ? "APPROVED" : "REVIEW_REQUIRED",
+			reviewRequests: [...p.reviewers.map(login => ({ __typename: "User", login })), ...p.teams.map(slug => ({ __typename: "Team", name: slug, slug: `lab/${slug}` }))],
+			latestReviews: latest.map(reviewer),
+			reviews: reviews.map(reviewer),
+			comments: [],
+			statusCheckRollup: [],
+			additions: sum(changed, "additions"),
+			deletions: sum(changed, "deletions"),
+			changedFiles: changed.length,
+			files: changed.map(f => ({ ...f, changeType: "" })),
+			labels: [],
+			createdAt: p.createdAt,
+			updatedAt: updatedAt(p),
+			mergedAt: p.mergedAt ?? null,
+			closedAt: p.closedAt ?? null,
+			mergedBy: null,
+			autoMergeRequest: null,
+		});
+	}
+	const words: Record<string, string> = { APPROVED: "Approved", CHANGES_REQUESTED: "Changes requested", COMMENTED: "Commented" };
+	if (args.includes("--comments")) finish(0, reviews.map(r => `author:\t${r.user.login}\nassociation:\t${r.author_association.toLowerCase()}\nedited:\tfalse\nstatus:\t${words[r.state]?.toLowerCase()}\n--\n${r.body}\n--\n`).join(""));
+	const asked = [...latest.map(r => `${r.user.login} (${words[r.state]})`), ...[...p.reviewers, ...p.teams.map(t => `lab/${t}`)].map(l => `${l} (Requested)`)];
+	const about = { title: p.title, state: p.draft && state === "OPEN" ? "DRAFT" : state, author: p.author, labels: "", assignees: "", reviewers: asked.join(", "), projects: "", milestone: "", number: p.number, url: `https://github.com/${REPO}/pull/${p.number}`, additions: sum(changed, "additions"), deletions: sum(changed, "deletions"), "auto-merge": "disabled" };
+	finish(0, `${Object.entries(about).map(([k, v]) => `${k}:\t${v}\n`).join("")}--\n${p.body}\n`);
+}
+
+function prCall(): never {
+	const n = /^\d+$/.exec(args[2] ?? "")?.[0];
+	if (!n) finish(1, "", `no pull requests found for branch "${Bun.spawnSync(["git", "rev-parse", "--abbrev-ref", "HEAD"]).stdout.toString().trim()}"`);
+	if (option("--repo", "-R") !== REPO) return unsupported();
+	const p = pull(n);
+	if (!p) finish(1, "", `GraphQL: Could not resolve to a PullRequest with the number of ${n}. (repository.pullRequest)`);
+	if (args[1] === "view") prView(p);
+	finish(0, git("diff", `refs/heads/${p.base}...refs/pull/${p.number}/head`));
+}
+
+function repoView(): never {
+	const given = args[2]?.startsWith("-") ? undefined : args[2];
+	const origin = given ? undefined : Bun.spawnSync(["git", "config", "--get", "remote.origin.url"]).stdout.toString().trim();
+	const name = given ?? /^(?:https:\/\/github\.com\/|git@github\.com:)(.+?)(?:\.git)?$/.exec(origin ?? "")?.[1];
+	if (!name) finish(1, "", origin ? "none of the git remotes configured for this repository point to a known GitHub host. To tell gh about a new GitHub host, please use `gh auth login`" : "no git remotes found");
+	if (name !== REPO) finish(1, "", `GraphQL: Could not resolve to a Repository with the name '${name}'. (repository)`);
+	fieldsOf({
+		nameWithOwner: REPO,
+		name: "repo",
+		owner: { id: "O_lab", login: "lab" },
+		url: `https://github.com/${REPO}`,
+		defaultBranchRef: { name: "main" },
+		mergeCommitAllowed: true,
+		squashMergeAllowed: true,
+		rebaseMergeAllowed: true,
+		viewerDefaultMergeMethod: "SQUASH",
+		deleteBranchOnMerge: true,
+		viewerPermission: roleOf(ME).toUpperCase(),
+	});
+}
+
+const call = `${args[0] ?? ""} ${args[1] ?? ""}`;
+if (args[0] === "api") apiCall();
+if (call === "pr view" || call === "pr diff") prCall();
+if (call === "repo view" && args.includes("--json")) repoView();
+if (args[0] === "--version") finish(0, "gh version 2.106.1 (lab)\n");
+if (call === "auth status") {
+	if (args.includes("--json")) finish(0, `${JSON.stringify({ hosts: { "github.com": [{ state: "success", active: true, host: "github.com", login: ME, tokenSource: "keyring", scopes: "repo, read:org", gitProtocol: "https" }] } })}\n`);
+	finish(0, `github.com\n  ✓ Logged in to github.com account ${ME} (keyring)\n  - Active account: true\n`);
+}
+unsupported();

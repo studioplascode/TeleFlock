@@ -138,21 +138,7 @@ async fn local(
         wanted.push(format!("refs/heads/{}", pr.base_ref));
     }
     if !wanted.is_empty() {
-        // Objects only: no ref of the user's repository moves, FETCH_HEAD included.
-        let mut args = vec![
-            "fetch".to_string(),
-            "--no-tags".into(),
-            "--no-write-fetch-head".into(),
-            "--quiet".into(),
-            remote.to_string(),
-        ];
-        args.extend(wanted);
-        let out = git::git_remote(&root, &args, FETCH)
-            .await
-            .map_err(|e| e.message)?;
-        if !out.ok() {
-            return Err(format!("git fetch: {}", out.message()));
-        }
+        fetch_objects(&root, remote, &wanted).await?;
         if !has_commit(&root, head).await {
             return Err("the head commit is not in the checkout".into());
         }
@@ -207,6 +193,31 @@ async fn local(
         head: Some(head.to_string()),
         root: Some(root.display().to_string()),
     })
+}
+
+/// Fetches `refs` of `remote` into the repository at `root`, objects only: no ref of the user's
+/// repository moves, FETCH_HEAD included.
+pub(crate) async fn fetch_objects(
+    root: &Path,
+    remote: &str,
+    refs: &[String],
+) -> Result<(), String> {
+    let mut args = vec![
+        "fetch",
+        "--no-tags",
+        "--no-write-fetch-head",
+        "--quiet",
+        remote,
+    ];
+    args.extend(refs.iter().map(String::as_str));
+    let out = git::git_remote(root, &args, FETCH)
+        .await
+        .map_err(|e| e.message)?;
+    if out.ok() {
+        Ok(())
+    } else {
+        Err(format!("git fetch: {}", out.message()))
+    }
 }
 
 /// `gh pr diff`: GitHub's own diff; no side of a file can be read then (no `root`).

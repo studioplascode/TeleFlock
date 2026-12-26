@@ -11,7 +11,8 @@ export type PrFeedbackConfig = {
  */
 enabled: boolean, repos: Array<PrFeedbackRepo>, 
 /**
- * Repositories of this host's agents (their checkouts' forge remotes) without settings yet.
+ * Repositories open on this host (its workspaces' and agents' checkouts, by their forge
+ * remote) without settings yet; hosts before 0.10.4 name only those agents work in.
  */
 suggested: Array<PrFeedbackRepoRef>, 
 /**

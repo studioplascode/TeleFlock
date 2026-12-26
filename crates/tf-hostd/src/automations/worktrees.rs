@@ -336,7 +336,7 @@ mod tests {
     use crate::ops::cleanup::remove::{Go, in_order, precheck, registration};
     use crate::ops::cleanup::scan::{self, BoardNow};
     use crate::ops::git::tests::sh;
-    use crate::ops::worktree::remove_registered;
+    use crate::ops::worktree::{REMOVE_CHECKOUT, remove_registered};
     use std::sync::Mutex;
     use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
     use tf_proto::{AutomationRunStatus, AutomationTrigger, CleanupExpect};
@@ -448,7 +448,7 @@ mod tests {
         };
         let board = || BoardNow { workspaces: vec![], agents: vec![], autos: None };
         match in_order(async { Ok(()) }, "automation-worktrees-test", root, path, &expect, false, false, board).await? {
-            Go::Git => remove_registered(path, root, false, false, || Ok(())).await,
+            Go::Git => remove_registered(path, root, false, false, REMOVE_CHECKOUT, || Ok(())).await,
             other => panic!("{other:?}"),
         }
     }

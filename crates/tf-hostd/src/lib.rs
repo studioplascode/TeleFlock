@@ -46,6 +46,7 @@ pub mod recovery;
 pub mod refusal;
 pub mod replies;
 pub mod restart;
+pub mod reviews;
 pub mod secrets;
 pub mod secure;
 pub mod sends;

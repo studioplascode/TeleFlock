@@ -97,6 +97,7 @@ fn switched_on(auto_send: bool) -> StoreData {
         max_rounds: None,
         bots: None,
         issues: None,
+        reviews: None,
         remove: false,
     };
     d.configure(Some(true), Some(&set)).unwrap();
@@ -335,6 +336,7 @@ fn repo_set(on: bool, auto_send: bool, issues: bool) -> PrFeedbackRepoSet {
         max_rounds: None,
         bots: None,
         issues: Some(issues),
+        reviews: None,
         remove: false,
     }
 }

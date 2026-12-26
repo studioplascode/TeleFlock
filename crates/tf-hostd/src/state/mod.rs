@@ -184,6 +184,9 @@ struct Store {
     notifier: std::sync::OnceLock<crate::notify::Notifier>,
     /// Suggested replies and follow-ups (`crate::replies`, §3.42); set once by the session's context.
     replies: std::sync::OnceLock<crate::replies::Replies>,
+    /// Review requests (`crate::reviews`, §3.39), which tell the user themselves what the turns of
+    /// their agents came to; set once by the session's context.
+    reviews: std::sync::OnceLock<Arc<crate::reviews::Service>>,
 }
 
 /// Cheap, cloneable handle to the store of one herdr session.
@@ -235,6 +238,7 @@ impl StateHandle {
                 auto_answer: std::sync::OnceLock::new(),
                 notifier: std::sync::OnceLock::new(),
                 replies: std::sync::OnceLock::new(),
+                reviews: std::sync::OnceLock::new(),
             }),
         }
     }
@@ -259,6 +263,11 @@ impl StateHandle {
     /// The session's suggested replies, once its context set them.
     pub fn replies(&self) -> Option<crate::replies::Replies> {
         self.inner.replies.get().cloned()
+    }
+
+    /// Hands the store the daemon's review requests (once, by the session's context).
+    pub(crate) fn set_reviews(&self, reviews: Arc<crate::reviews::Service>) {
+        let _ = self.inner.reviews.set(reviews);
     }
 
     /// Hands the store the chats folder (once, by the session's context): every agent built in a
@@ -309,6 +318,13 @@ impl StateHandle {
     pub fn omp_sessions_in_use(&self) -> Option<HashSet<String>> {
         let m = self.lock();
         (m.mirror.ok && m.built_once).then(|| m.omp_of.values().cloned().collect())
+    }
+
+    /// The board was built from a herdr snapshot and its herdr is up: an agent missing from it is
+    /// gone.
+    pub fn knows_agents(&self) -> bool {
+        let m = self.lock();
+        m.mirror.ok && !m.mirror.gone && m.built_once
     }
 
     /// Sends `snapshot` + registers the client for patches (on hello). A client connecting also
@@ -754,6 +770,22 @@ impl StateHandle {
             apply_snapshot(self, snap);
         }
         self.rebuild();
+    }
+
+    /// Tests elsewhere in the crate: agent `id` has been at work for five seconds.
+    #[cfg(all(test, unix))]
+    pub(crate) fn works_since(&self, id: &str) {
+        let mut m = self.lock();
+        let since = m.tracks.get_mut(id).and_then(|t| t.working_since.as_mut());
+        *since.expect("herdr says it works") -= 5_000;
+    }
+
+    /// Tests elsewhere in the crate: the folder `cwd` is in the repository `info`, as the repository
+    /// loop reads it.
+    #[cfg(test)]
+    pub(crate) fn repo_at(&self, cwd: &str, info: RepoInfo) {
+        let entry = RepoEntry { info: Some(info), top: None, at: Some(Instant::now()) };
+        self.lock().repos.insert(cwd.to_string(), entry);
     }
 
     /// Archives / un-archives an agent (persisted, also keyed by its omp session).
@@ -1250,7 +1282,9 @@ impl StateHandle {
                 if stopped_turns.contains(&agent.id) {
                     acts.push((agent.id.clone(), agent.name.clone(), ActivityKind::Stopped, found::TURN_STOPPED.into(), agent.live.line.clone()));
                 } else {
-                    notes.push(build::finished_notification(&agent, now));
+                    if !store.reviews.get().is_some_and(|r| r.tells_of(&store.session, &agent)) {
+                        notes.push(build::finished_notification(&agent, now));
+                    }
                     acts.push((agent.id.clone(), agent.name.clone(), ActivityKind::Finished, agent.title.clone(), agent.live.line.clone()));
                 }
             }

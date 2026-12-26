@@ -342,6 +342,8 @@ async fn async_main(paths: Paths, relay_port: u16, bound: crate::ipc::Bound) -> 
     crate::devservers::start(&daemon);
     // PR feedback: outside feedback on agents' pull requests finds its agent, while it is on (§3.46).
     crate::prfeedback::start(&daemon);
+    // Review requests: an agent reviews what the user is asked to review first, where it is on (§3.39).
+    crate::reviews::start(&daemon);
     // Auto-resume tickets (limits, restarts): due ones resume with no app connected.
     crate::recovery::start(&daemon);
     // Limit stops reported by 2.1.0 bridges, their `context` guard (§3.22).

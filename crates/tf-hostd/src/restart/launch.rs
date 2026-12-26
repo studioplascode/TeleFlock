@@ -126,16 +126,16 @@ fn alive(_pid: u32) -> bool {
 }
 
 #[cfg(all(test, unix))]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     use std::sync::{Arc, Mutex};
 
     use serde_json::{json, Value};
     use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 
-    /// A herdr that answers `agent.get` for pane `w1:p1` from `phases` (one per call, the last
-    /// repeating) and records every `agent.rename`.
-    async fn fake_herdr(dir: &std::path::Path, phases: Vec<Value>, renames: Arc<Mutex<Vec<(String, String)>>>) -> HerdrClient {
+    /// A herdr on `dir`'s `herdr.sock` that answers `agent.get` for pane `w1:p1` from `phases` (one
+    /// per call, the last repeating) and records every `agent.rename`.
+    pub(crate) async fn fake_herdr(dir: &std::path::Path, phases: Vec<Value>, renames: Arc<Mutex<Vec<(String, String)>>>) -> HerdrClient {
         let path = dir.join("herdr.sock");
         let listener = tokio::net::UnixListener::bind(&path).unwrap();
         let calls = Arc::new(Mutex::new(0usize));
@@ -178,7 +178,7 @@ mod tests {
         HerdrClient::discover_with(Some("tf-lab-lifeboat-unit"), opts).await.unwrap()
     }
 
-    fn agent(name: Option<&str>, kind: Option<&str>, pending: bool) -> Value {
+    pub(crate) fn agent(name: Option<&str>, kind: Option<&str>, pending: bool) -> Value {
         json!({"pane_id": "w1:p1", "terminal_id": "t-2", "name": name, "agent": kind, "agent_status": "working", "launch_pending": pending})
     }
 

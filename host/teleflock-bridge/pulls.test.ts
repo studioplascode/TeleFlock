@@ -131,11 +131,13 @@ describe("present_pull_requests against a fake hostd", () => {
 		expect(description).toContain("7 for !7");
 		const r = await omp.run({ pulls: [12, 13], order: [13, 12], title: "Board polish", callId: "forged" });
 		expect(r).toEqual({ content: [{ type: "text", text: "Presented 2 pull requests of o/r" }], details: { set: "ps1" } });
-		await omp.run({ pulls: [14] }, { kind: "sub", id: "3", name: "Explorer" });
+		// A review goes as the model wrote it: hostd reads its words.
+		const reviews = [{ pull: 14, verdict: "Approve", summary: "Sound.", findings: [{ title: "Leaks the timer", severity: "critical", path: "src/a.ts", line: 3 }] }];
+		await omp.run({ pulls: [14], reviews }, { kind: "sub", id: "3", name: "Explorer" });
 		const calls = hostd.lines.filter(l => l.t === "call").map(({ method, params, agent }) => ({ method, params, agent }));
 		expect(calls).toEqual([
 			{ method: "pulls", params: { pulls: [12, 13], order: [13, 12], title: "Board polish", callId: "toolu_42" }, agent: { kind: "main", id: "Main" } },
-			{ method: "pulls", params: { pulls: [14], callId: "toolu_42" }, agent: { kind: "sub", id: "3", name: "Explorer" } },
+			{ method: "pulls", params: { pulls: [14], reviews, callId: "toolu_42" }, agent: { kind: "sub", id: "3", name: "Explorer" } },
 		]);
 	});
 

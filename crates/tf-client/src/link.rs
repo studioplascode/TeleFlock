@@ -116,7 +116,8 @@ pub fn timeout_for(method: &str) -> Duration {
     match method {
         "term.open" => TERM_OPEN_TIMEOUT,
         // `agent.archive {archived: false}` and a message resume a parked agent, a review's and PR feedback's too.
-        "agent.start" | "agent.resume" | "agent.archive" | "agent.prompt" | "host.resume" | "pulls.send" | "prFeedback.send"
+        "agent.start" | "agent.resume" | "agent.archive" | "agent.prompt" | "host.resume" | "pulls.send" | "pulls.askChanges" | "pulls.reviewStart"
+        | "prFeedback.send"
         // A suggested reply may start the agent on a newer omp first; the others may relaunch it
         // (a restart ticket brings an ended agent back).
         | "agent.answer" | "agent.retry" | "agent.autoResumeNow" | "agent.useAccount"
@@ -124,7 +125,9 @@ pub fn timeout_for(method: &str) -> Duration {
         | "move.abort" => LAUNCH_TIMEOUT,
         // An automation may keep a worktree of its own.
         "worktree.create" | "automation.run" | "automation.save" | "automation.delete" => WORKTREE_TIMEOUT,
-        "git.commit" | "git.push" | "gh.prCreate" | "gh.prMerge" | "pulls.merge" | "worktree.remove" | "cleanup.remove" => REPO_CHANGE_TIMEOUT,
+        "git.commit" | "git.push" | "gh.prCreate" | "gh.prMerge" | "pulls.merge" | "pulls.approve" | "worktree.remove" | "cleanup.remove" => {
+            REPO_CHANGE_TIMEOUT
+        }
         "accounts.link" | "accounts.unlink" | "accounts.prefer" => ACCOUNTS_CHANGE_TIMEOUT,
         "hostSync.export" | "hostSync.plan" | "hostSync.seal" => HOST_SYNC_TIMEOUT,
         "hostSync.apply" => HOST_SYNC_APPLY_TIMEOUT,

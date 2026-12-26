@@ -5,7 +5,9 @@
 //!    last 7 days (not moved to another host), with the forge repository of their checkout
 //!    (`forge::detect`: the remote the branch tracks, else `origin`, …) and their branch; the
 //!    session's presented pull request sets (§3.40, not dismissed, changed in the last 14 days)
-//!    add the pull requests each agent presented.
+//!    add the pull requests each agent presented. A pull request an agent reviews for the user
+//!    (`crate::reviews`) is never its own, by branch or by presentation: the feedback on it is its
+//!    author's.
 //! 2. **Owners.** Per watched repository with a claim: its open pull requests (GitHub: one list,
 //!    conditional; GitLab: one list). One whose head branch is in the repository itself and is an
 //!    agent's branch, or that an agent presented, is that agent's: the one that presented it, else
@@ -62,6 +64,8 @@ struct Claim {
     branch: Option<String>,
     /// Pull requests it presented: (forge, repository key, numbers).
     presented: Vec<(Forge, String, Vec<u32>)>,
+    /// GitHub pull requests it reviews for the user (repository, number): others' work.
+    reviews: Vec<(String, u32)>,
 }
 
 impl Claim {
@@ -79,6 +83,15 @@ impl Claim {
         self.presented
             .iter()
             .any(|(f, r, n)| *f == forge && r.eq_ignore_ascii_case(repo) && n.contains(&number))
+    }
+
+    /// It only reviews the pull request.
+    fn reviews(&self, forge: Forge, repo: &str, number: u32) -> bool {
+        forge == Forge::Github
+            && self
+                .reviews
+                .iter()
+                .any(|(r, n)| *n == number && r.eq_ignore_ascii_case(repo))
     }
 
     fn branch_of(&self, forge: Forge, repo: &str, pull: &OpenPull) -> bool {
@@ -123,6 +136,7 @@ fn pick<'a>(
 ) -> Option<(&'a Claim, bool)> {
     let mut cands: Vec<(&Claim, bool)> = claims
         .iter()
+        .filter(|c| !c.reviews(forge, repo, pull.number))
         .filter_map(|c| {
             let presented = c.presents(forge, repo, pull.number);
             (presented || c.branch_of(forge, repo, pull)).then_some((*c, presented))
@@ -137,6 +151,14 @@ fn pick<'a>(
         )
     });
     cands.into_iter().next()
+}
+
+/// Tests elsewhere in the crate: the agent on `ctx`'s board that gets the feedback on `pull`.
+#[cfg(all(test, unix))]
+pub(crate) async fn goes_to(ctx: &Ctx, repo: &str, pull: &OpenPull) -> Option<String> {
+    let claims = claims_of(ctx, &ctx.state.snapshot().agents, now_ms()).await;
+    let claims: Vec<&Claim> = claims.iter().collect();
+    pick(&claims, Forge::Github, repo, pull, None).map(|(c, _)| c.agent_name.clone())
 }
 
 /// What a repository's look found: the account the agents write with, and new feedback by pull
@@ -290,6 +312,7 @@ pub(super) async fn round(svc: &Arc<Service>, daemon: &Arc<Daemon>) {
 /// The claims of one session's board.
 async fn claims_of(ctx: &Ctx, agents: &[Agent], now: Millis) -> Vec<Claim> {
     let mut out = Vec::new();
+    let reviews = crate::reviews::reviewed_by(&ctx.paths.home, &ctx.herdr_session, agents);
     for a in agents.iter().filter(|a| eligible(a, now)) {
         let repo = match a.cwd.as_deref().map(Path::new).filter(|d| d.is_dir()) {
             Some(dir) => crate::forge::detect(dir)
@@ -312,10 +335,19 @@ async fn claims_of(ctx: &Ctx, agents: &[Agent], now: Millis) -> Vec<Claim> {
             repo,
             branch: a.branch.clone(),
             presented: Vec::new(),
+            reviews: reviews
+                .iter()
+                .filter(|r| r.agent_id == a.id)
+                .map(|r| (r.repo.clone(), r.number))
+                .collect(),
         });
     }
     for set in crate::ops::pulls::sets(&ctx.paths.home, &ctx.herdr_session) {
         if set.status == PullSetStatus::Dismissed || now - set.updated_at > PRESENTED_RECENT_MS {
+            continue;
+        }
+        // Someone else's pull request, presented with the agent's review of it.
+        if set.request.is_some() {
             continue;
         }
         if let Some(c) = out.iter_mut().find(|c| c.agent_id == set.agent_id) {

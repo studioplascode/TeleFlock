@@ -82,6 +82,7 @@ fn store(auto_send: bool) -> StoreData {
         max_rounds: Some(2),
         bots: None,
         issues: None,
+        reviews: None,
         remove: false,
     };
     d.configure(Some(true), Some(&set)).unwrap();
@@ -257,6 +258,7 @@ fn settings_are_checked_whole_and_start_off() {
         max_rounds: None,
         bots: None,
         issues: None,
+        reviews: None,
         remove: false,
     };
     for (bad, why) in [
@@ -324,6 +326,77 @@ fn settings_are_checked_whole_and_start_off() {
     assert!(d.repos.is_empty());
 }
 
+/// Review requests are switched on per GitHub repository and count while it is watched. A file from
+/// before they existed reads as off.
+#[test]
+fn review_requests_are_a_repositorys_switch() {
+    let how = ReviewRequests {
+        on: true,
+        model: Some(" @slow ".into()),
+        thinking: None,
+        focus: Some(" \n".into()),
+    };
+    let set = |reviews: ReviewRequests| PrFeedbackRepoSet {
+        repo: REPO.into(),
+        forge: None,
+        on: Some(true),
+        auto_send: None,
+        max_rounds: None,
+        bots: None,
+        issues: None,
+        reviews: Some(reviews),
+        remove: false,
+    };
+    let mut d = StoreData::default();
+    let gitlab = PrFeedbackRepoSet {
+        repo: "gitlab.com/acme/app".into(),
+        forge: Some(Forge::Gitlab),
+        ..set(how.clone())
+    };
+    let long = ReviewRequests {
+        focus: Some("x".repeat(4097)),
+        ..how.clone()
+    };
+    let model = ReviewRequests {
+        model: Some("@slow --yolo".into()),
+        ..how.clone()
+    };
+    for (bad, why) in [
+        (gitlab.clone(), "on GitHub only"),
+        (set(long), "at most 4 KiB"),
+        (set(model), "model must be"),
+    ] {
+        let e = d.configure(Some(true), Some(&bad)).unwrap_err();
+        assert!(e.message.contains(why), "{}", e.message);
+    }
+    assert!(!d.enabled && d.repos.is_empty());
+
+    d.configure(Some(true), Some(&set(how))).unwrap();
+    d.configure(None, Some(&PrFeedbackRepoSet { reviews: None, ..gitlab })).unwrap();
+    let kept = ReviewRequests {
+        on: true,
+        model: Some("@slow".into()),
+        thinking: None,
+        focus: None,
+    };
+    assert_eq!(d.reviewed().collect::<Vec<_>>(), [(REPO, &kept)]);
+    let shown = |d: &StoreData| -> Vec<Option<bool>> {
+        let repos = d.config(Vec::new()).repos;
+        repos.iter().map(|r| r.reviews.as_ref().map(|v| v.on)).collect()
+    };
+    assert_eq!(shown(&d), [Some(true), None], "GitLab's has no such switch");
+
+    let mut before = serde_json::to_value(&d).unwrap();
+    before["repos"][0].as_object_mut().unwrap().remove("reviews");
+    let before: StoreData = serde_json::from_value(before).unwrap();
+    assert_eq!(before.reviewed().count(), 0);
+    assert_eq!(shown(&before), [Some(false), None]);
+
+    d.configure(Some(false), None).unwrap();
+    assert_eq!(d.reviewed().count(), 0, "nothing is watched");
+    assert_eq!(shown(&d), [Some(true), None]);
+}
+
 #[test]
 fn the_app_sees_what_waits_while_its_repository_is_on() {
     let mut d = store(false);
@@ -346,6 +419,7 @@ fn the_app_sees_what_waits_while_its_repository_is_on() {
         max_rounds: None,
         bots: None,
         issues: None,
+        reviews: None,
         remove: false,
     };
     d.configure(None, Some(&off)).unwrap();
@@ -850,6 +924,7 @@ async fn delivery_lab_until(
             max_rounds: None,
             bots: None,
             issues: None,
+            reviews: None,
             remove: false,
         };
         d.configure(Some(true), Some(&set)).unwrap();
@@ -1063,6 +1138,7 @@ fn gitlab_feedback_routes_like_githubs() {
         max_rounds: None,
         bots: None,
         issues: None,
+        reviews: None,
         remove: false,
     };
     d.configure(Some(true), Some(&set)).unwrap();
@@ -1239,6 +1315,7 @@ fn auto_on(svc: &Service) {
             max_rounds: None,
             bots: None,
             issues: None,
+            reviews: None,
             remove: false,
         };
         d.configure(None, Some(&set)).unwrap();
@@ -1492,6 +1569,7 @@ fn a_listed_gitlab_bot_needs_gitlabs_word() {
         max_rounds: None,
         bots: Some(vec!["review-bot".into()]),
         issues: None,
+        reviews: None,
         remove: false,
     };
     d.configure(Some(true), Some(&set)).unwrap();

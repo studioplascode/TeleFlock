@@ -3,6 +3,7 @@ import type { Forge } from "./Forge";
 import type { PullEntry } from "./PullEntry";
 import type { PullSend } from "./PullSend";
 import type { PullSetFinished } from "./PullSetFinished";
+import type { PullSetRequest } from "./PullSetRequest";
 import type { PullSetStatus } from "./PullSetStatus";
 
 /**
@@ -62,4 +63,8 @@ sent?: PullSend,
  * Every pull request is merged or closed (hosts ≥ 0.10.1); presenting the set again with
  * an open one ends it.
  */
-finished?: PullSetFinished, };
+finished?: PullSetFinished, 
+/**
+ * It is someone else's pull request the user was asked to review (hosts ≥ 0.10.4).
+ */
+request?: PullSetRequest, };

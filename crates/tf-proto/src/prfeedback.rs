@@ -24,6 +24,7 @@
 
 use crate::Millis;
 use crate::forge::Forge;
+use crate::model::ThinkingLevel;
 
 /// The rounds auto-send hands one pull request's feedback to its agent before the user decides,
 /// in a repository switched on without a number of its own.
@@ -213,6 +214,21 @@ wire_struct! {
 }
 
 wire_struct! {
+    /// What happens in a watched repository when someone asks the user to review a pull request
+    /// (architecture §3.39; hosts ≥ 0.10.4).
+    pub struct ReviewRequests {
+        /// An agent reviews it first and presents it with its review (off unless switched on).
+        pub on: bool,
+        /// The agent's model as `AgentSpec.model` takes it (absent: omp's default), and its thinking
+        /// level.
+        pub model: Option<String>,
+        pub thinking: Option<ThinkingLevel>,
+        /// What else to look at in this repository, in the user's words: part of every review's task.
+        pub focus: Option<String>,
+    }
+}
+
+wire_struct! {
     /// One repository's PR feedback settings.
     pub struct PrFeedbackRepo {
         pub repo: String,
@@ -229,6 +245,9 @@ wire_struct! {
         /// switched off).
         #[serde(default = "crate::prfeedback::on")]
         pub issues: bool,
+        /// Review requests in it (hosts ≥ 0.10.4; absent from older ones, and for GitLab projects,
+        /// which have none).
+        pub reviews: Option<ReviewRequests>,
     }
 }
 
@@ -243,7 +262,8 @@ wire_struct! {
         /// PR feedback is on for this host (off by default); repositories still need theirs on.
         pub enabled: bool,
         pub repos: Vec<PrFeedbackRepo>,
-        /// Repositories of this host's agents (their checkouts' forge remotes) without settings yet.
+        /// Repositories open on this host (its workspaces' and agents' checkouts, by their forge
+        /// remote) without settings yet; hosts before 0.10.4 name only those agents work in.
         pub suggested: Vec<PrFeedbackRepoRef>,
         /// The bots a repository switched on starts with.
         pub default_bots: Vec<String>,
@@ -271,6 +291,8 @@ wire_struct! {
         pub bots: Option<Vec<String>>,
         /// Follow the issues its agents were started from.
         pub issues: Option<bool>,
+        /// The whole of it (hosts ≥ 0.10.4).
+        pub reviews: Option<ReviewRequests>,
         /// Forget the repository's settings.
         #[serde(default, skip_serializing_if = "std::ops::Not::not")]
         #[ts(as = "Option<bool>", optional)]

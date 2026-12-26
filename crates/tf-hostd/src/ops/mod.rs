@@ -161,6 +161,7 @@ impl Ctx {
         crate::autoanswer::start_session(&ctx);
         // Suggested replies and follow-ups (§3.42): before the board's first build.
         crate::replies::start_session(&ctx);
+        crate::reviews::start_session(&ctx);
         crate::state::start(&ctx).await;
         // Unread notifications of before a restart (§3.21): they ask the board that is up now.
         ctx.notify.resume(&ctx.state, session);

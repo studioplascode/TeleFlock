@@ -74,10 +74,36 @@ pub fn glab_bin() -> Result<PathBuf, ApiError> {
     git::resolve_bin("glab").ok_or_else(no_glab)
 }
 
+/// A test's own `gh`: it runs in the test's folder, and wherever its arguments name the test's
+/// GitHub host.
+#[cfg(test)]
+pub(crate) struct TestGh {
+    pub host: String,
+    pub dir: PathBuf,
+    pub bin: PathBuf,
+}
+
+#[cfg(test)]
+pub(crate) static TEST_GHS: std::sync::Mutex<Vec<TestGh>> = std::sync::Mutex::new(Vec::new());
+
+#[cfg(test)]
+fn gh_for(cwd: &Path, args: &[&str]) -> Result<PathBuf, ApiError> {
+    let all = TEST_GHS.lock().unwrap();
+    let own = all
+        .iter()
+        .find(|t| cwd.starts_with(&t.dir) || args.iter().any(|a| a.contains(&t.host)));
+    own.map(|t| t.bin.clone()).map_or_else(gh_bin, Ok)
+}
+
+#[cfg(not(test))]
+fn gh_for(_: &Path, _: &[&str]) -> Result<PathBuf, ApiError> {
+    gh_bin()
+}
+
 /// Runs gh in `cwd`. Non-zero exits are returned (callers decide); a missing gh, spawn failures
 /// and timeouts are errors.
 pub(crate) async fn gh(cwd: &Path, args: &[&str], timeout: Duration) -> Result<CmdOut, ApiError> {
-    let bin = gh_bin()?;
+    let bin = gh_for(cwd, args)?;
     git::run_cmd(&bin, args, Some(cwd), GH_ENV, None, timeout)
         .await
         .map_err(|e| match e.kind() {

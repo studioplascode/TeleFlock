@@ -32,6 +32,10 @@
 //! The app sees the waiting items in `HostInfo.prFeedback`. They never put their agent in Needs you:
 //! it rests in Review with them. A notification is answered through `agent.answer` with its
 //! `prfb:…` request id ([`answer`]).
+//!
+//! A repository's settings also say whether an agent reviews what the user is asked to review in it
+//! (`RepoSettings.reviews`): that is `crate::reviews`' work. The feedback on those pull requests is
+//! their authors', so the agent that reviews one never owns it here ([`watch`]).
 
 pub mod github;
 pub mod gitlab;
@@ -45,7 +49,10 @@ mod issue_tests;
 mod tests;
 mod watch;
 
-use std::collections::HashMap;
+#[cfg(all(test, unix))]
+pub(crate) use watch::goes_to;
+
+use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicI64, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, OnceLock, Weak};
@@ -57,7 +64,7 @@ use tf_proto::model::{ActivityKind, Agent};
 use tf_proto::{
     AgentIssue, AnswerParams, ApiError, Delivery, Empty, Forge, HostMethod, PrFeedbackEdited,
     PrFeedbackItemsParams, PrFeedbackRepoRef, PrFeedbackSendParams, PrFeedbackSendResult,
-    PromptParams,
+    PromptParams, ReviewRequests,
 };
 use tokio_util::sync::CancellationToken;
 use tracing::{info, warn};
@@ -133,9 +140,9 @@ pub fn start(daemon: &Arc<Daemon>) {
     tokio::spawn(svc.run(every, daemon.shutdown.child_token()));
 }
 
-/// The watch's interval: a minute; a lab home may shorten it with `TF_HOSTD_PR_FEEDBACK_EVERY`
-/// (seconds, at least 2).
-fn every(paths: &crate::paths::Paths) -> Duration {
+/// The watch's interval, and the review requests' (`crate::reviews`): a minute; a lab home may
+/// shorten it with `TF_HOSTD_PR_FEEDBACK_EVERY` (seconds, at least 2).
+pub(crate) fn every(paths: &crate::paths::Paths) -> Duration {
     if paths.is_default_home() {
         return EVERY;
     }
@@ -143,6 +150,16 @@ fn every(paths: &crate::paths::Paths) -> Duration {
         .ok()
         .and_then(|s| s.parse::<u64>().ok())
         .map_or(EVERY, |s| Duration::from_secs(s.max(2)))
+}
+
+/// The repositories whose review requests an agent takes first, with how
+/// ([`store::StoreData::reviewed`]).
+pub(crate) fn reviewed(home: &Path) -> Vec<(String, ReviewRequests)> {
+    service(home).read(|d| {
+        d.reviewed()
+            .map(|(repo, how)| (repo.to_string(), how.clone()))
+            .collect()
+    })
 }
 
 /// An agent started in `ctx`'s session from `issues` (`AgentSpec.issues`, `ops::agent::start_agent`;
@@ -424,6 +441,7 @@ pub async fn handle(ctx: &Ctx, req: HostMethod, client: &ClientHandle) -> Result
                 svc.kick.notify_one();
             }
             svc.publish_all(ctx).await;
+            crate::reviews::settings_changed(ctx).await;
             to_value(config(ctx, &svc).await)
         }
         M::PrFeedbackSend(p) => to_value(send(ctx, &svc, p, client).await?),
@@ -448,7 +466,7 @@ pub async fn handle(ctx: &Ctx, req: HostMethod, client: &ClientHandle) -> Result
                         .map(|o| o.agent_id.clone())
                         .collect()
                 });
-                let live: std::collections::HashSet<String> = agents
+                let live: HashSet<String> = agents
                     .into_iter()
                     .filter(|id| ctx.state.agent(id).is_some_and(|a| !done(&a)))
                     .collect();
@@ -482,22 +500,26 @@ pub async fn handle(ctx: &Ctx, req: HostMethod, client: &ClientHandle) -> Result
     }
 }
 
-/// `prFeedback.config`: the settings, and the repositories of this host's agents without settings.
+/// `prFeedback.config`: the settings, and the repositories open on this host without settings.
 async fn config(ctx: &Ctx, svc: &Service) -> tf_proto::PrFeedbackConfig {
     let mut suggested: Vec<PrFeedbackRepoRef> = Vec::new();
     let ctxs = match ctx.daemon() {
         Some(d) => d.all_ctxs().await,
         None => vec![ctx.arc()],
     };
-    let mut dirs: Vec<String> = ctxs
+    // A checkout nobody works in counts too: a review request needs no more (§3.39).
+    let boards: Vec<_> = ctxs.iter().map(|c| c.state.snapshot()).collect();
+    let open = boards
         .iter()
-        .flat_map(|c| c.state.snapshot().agents)
+        .flat_map(|b| &b.workspaces)
+        .map(|w| w.repo.as_ref().map_or(&w.cwd, |r| &r.root));
+    let at_work = boards
+        .iter()
+        .flat_map(|b| &b.agents)
         .filter(|a| a.parked.is_none() && !a.chat)
-        .filter_map(|a| a.cwd)
-        .collect();
-    dirs.sort();
-    dirs.dedup();
-    for dir in dirs.iter().take(40) {
+        .filter_map(|a| a.cwd.as_ref());
+    let mut seen = HashSet::new();
+    for dir in open.chain(at_work).filter(|d| seen.insert(*d)).take(40) {
         let Ok(Some(repo)) = crate::forge::detect(Path::new(dir)).await else {
             continue;
         };

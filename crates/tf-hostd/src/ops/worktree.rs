@@ -21,7 +21,7 @@ const DIRTY_BUDGET: Duration = Duration::from_secs(2);
 const QUICK: Duration = Duration::from_secs(10);
 /// Budget for `git worktree remove`: it deletes the whole checkout (a `node_modules` tree on a slow
 /// disk takes a while, and a killed git leaves half a checkout), within the app's 30 s request timeout.
-const REMOVE_CHECKOUT: Duration = Duration::from_secs(25);
+pub(crate) const REMOVE_CHECKOUT: Duration = Duration::from_secs(25);
 /// Budget for fetching a new branch's remote base; past it the worktree forks from the ref as
 /// is. Short: `worktree.create` (fetch + herdr checkout + agent start) must answer well within
 /// the app's 30 s request timeout even when the remote silently drops traffic (ssh also gets
@@ -455,8 +455,15 @@ pub(crate) async fn remove_checkout(path: &Path, repo_root: Option<&Path>, force
 
 /// `git worktree remove [--force]` of the linked worktree at `path`, from the main worktree
 /// `main`, for a caller that read its facts right before (Cleanup's final check): no reads of its
-/// own, only `guard` (synchronous, the last look before git runs).
-pub(crate) async fn remove_registered(path: &Path, main: &Path, force: bool, trust: bool, guard: impl FnOnce() -> Result<(), ApiError>) -> Result<(), ApiError> {
+/// own, only `guard` (synchronous, the last look before git runs). git has `within` for it.
+pub(crate) async fn remove_registered(
+    path: &Path,
+    main: &Path,
+    force: bool,
+    trust: bool,
+    within: Duration,
+    guard: impl FnOnce() -> Result<(), ApiError>,
+) -> Result<(), ApiError> {
     let target = path.display().to_string();
     let mut args = if trust { vec!["-c", "safe.directory=*"] } else { vec![] };
     args.extend(["worktree", "remove"]);
@@ -465,7 +472,7 @@ pub(crate) async fn remove_registered(path: &Path, main: &Path, force: bool, tru
     }
     args.push(target.as_str());
     guard()?;
-    let out = git::git(main, &args, REMOVE_CHECKOUT).await?;
+    let out = git::git(main, &args, within).await?;
     if out.ok() { Ok(()) } else { Err(remove_failure(&out.message())) }
 }
 

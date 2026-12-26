@@ -157,6 +157,7 @@ mod tests {
             reviewed_head: None,
             reviewed_at: None,
             state: None,
+            review: None,
         }
     }
 

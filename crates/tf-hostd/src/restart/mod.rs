@@ -2437,9 +2437,12 @@ async fn start_fresh(
     // The card stays (and its claim is released): see above.
     drop(claim);
     let name = &rec.name;
-    // The issues the card's agent started from and the user's note on it go on with the new one (a
-    // new omp session: no resume of it finds them).
+    // The issues the card's agent started from, the review it was at and the user's note on it go
+    // on with the new one (a new omp session: no resume of it finds them).
     crate::prfeedback::hand_over(ctx, agent_id, &new_id, name);
+    if !new_id.is_empty() {
+        crate::reviews::hand_over(ctx, agent_id, rec.session_id.as_deref(), &new_id);
+    }
     ctx.state.note_starts_over(rec, &new_id);
     info!(agent = %new_id, was = %agent_id, %name, prompts = e.prompts.len(), images = e.images.len(), "started again as a new agent (its first turn ended before omp saved the session)");
     let detail = if e.first_prompt().is_none() && e.images.is_empty() {

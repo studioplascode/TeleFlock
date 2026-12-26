@@ -378,6 +378,14 @@ crate::herdr_health::down_error(session) -> Option<ApiError> // `herdr_down` whi
   repository at a time; a rate limit pauses that forge host (60 s doubling to 15 min) and the last
   answers serve with `stale`. Read-only: nothing here writes to a forge.
 
+- **pulls.\*** (`pulls/`, architecture §3.40): the sets of pull requests agents presented
+  (`present_pull_requests` → `Present::prepare`, which reads each one from the forge anew and checks
+  `reviews` in `review.rs`, then `present`): `get`, `diff`, `image`, `update`, `send`, `merge`. Every
+  other read goes through one cache per daemon (`github.rs`), every change through the store
+  (`store.rs`, `<home>/pulls.json`). `approve`, `askChanges`, `reviewStart` and `reviewSkip` are
+  `crate::reviews`' (§3.39): someone else's pull request, reviewed for the user; it changes such a
+  set through `change_request` and `sent_request` only.
+
 - **hostSync.\*** (`hostsync/`, `mcp/sync.rs`, architecture §3.24): make this host like another.
   `export` (source): omp's global layer as written (`omp config list --scope global`, omp ≥ 18.13.3),
   user MCP servers masked, sign-ins of `omp auth export` by identity hash; nothing secret. `plan`

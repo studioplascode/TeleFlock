@@ -17,6 +17,11 @@
 //! their own (`finished`, a [`PullEntry`]'s `state`), never in a new [`PullSetStatus`]: an app of
 //! 0.10.0 reads every message whole and would drop one with a status it doesn't know. `status` is
 //! then never `review`, so that app takes a finished set as put aside.
+//!
+//! Hosts ≥ 0.10.4 also present other people's pull requests, the ones the user is asked to review
+//! (architecture §3.39): an agent of the user's reviews each first ([`PullAgentReview`]) and the set
+//! says whose it is ([`PullSetRequest`]). Their words come in new optional fields alone, for the
+//! same reason: an approved one is `dismissed` to an older app.
 
 use crate::Millis;
 use crate::forge::{Forge, ForgeCli};
@@ -25,6 +30,8 @@ use crate::session::ChangedFile;
 
 /// Most pull requests in one set.
 pub const PULLS_PER_SET: usize = 20;
+/// Most findings in an agent's review of one pull request.
+pub const FINDINGS_PER_REVIEW: usize = 50;
 
 wire_enum! {
     /// Whose turn a set is (Gerrit's attention set, for one user): `review` waits on the user,
@@ -35,6 +42,145 @@ wire_enum! {
 wire_enum! {
     /// The user's verdict on one pull request, given in TeleFlock (not a GitHub review).
     pub enum PullVerdict { Approved, Changes }
+}
+
+wire_enum! {
+    /// What the agent that reviewed a pull request advises, in GitHub's three words for a review.
+    pub enum PullAdvice { Approve, Changes, Comment }
+}
+
+wire_enum! {
+    /// How much a finding matters: `blocker` must not be merged as it is, `major` should be fixed
+    /// before the merge, `minor` may follow it, `nit` is a matter of taste.
+    pub enum FindingSeverity { Blocker, Major, Minor, Nit }
+}
+
+wire_struct! {
+    /// One thing an agent found in a pull request.
+    pub struct PullFinding {
+        /// Its number in this review, from 1 (`pulls.askChanges` names findings by it).
+        pub id: u32,
+        pub severity: FindingSeverity,
+        /// What is wrong, in one line.
+        pub title: String,
+        /// Why, and what to do about it (Markdown).
+        pub body: Option<String>,
+        /// The file it is in, as the pull request names it, and the line there (in its new version).
+        pub path: Option<String>,
+        pub line: Option<u32>,
+    }
+}
+
+wire_struct! {
+    /// An agent's review of a pull request, given when it presented it (`present_pull_requests`'
+    /// `reviews`, bridge 2.14.0; hosts ≥ 0.10.4).
+    pub struct PullAgentReview {
+        pub advice: PullAdvice,
+        /// What the change does and how sound it is (Markdown, ≤ 8 KiB).
+        pub summary: String,
+        /// Most serious first; at most [`FINDINGS_PER_REVIEW`].
+        #[serde(default)]
+        pub findings: Vec<PullFinding>,
+        /// The head commit it reviewed (the pull request's when it was presented).
+        pub head: Option<String>,
+        pub at: Millis,
+    }
+}
+
+wire_struct! {
+    /// The user's approval of someone else's pull request, given on the forge.
+    pub struct PullApproval {
+        pub at: Millis,
+        /// The commit approved.
+        pub head: Option<String>,
+        /// The TeleFlock device it came from (`pulls.approve`); absent: it was given on the forge.
+        pub device: Option<String>,
+    }
+}
+
+wire_struct! {
+    /// What becomes of a review's agent and worktree once its pull request is approved, merged or
+    /// closed: the agent is marked done, its worktree and branch go.
+    pub struct ReviewClosing {
+        /// It is over: both went, or the worktree stays (`kept`). Under way until then.
+        pub done: bool,
+        /// Why the worktree stays, in words ("2 uncommitted files in it"): no commit that is nowhere
+        /// else is ever deleted, and no file git would show as changed or new. Files git ignores go
+        /// with the worktree, as with every one Cleanup removes.
+        pub kept: Option<String>,
+        /// The worktree that stays (`cleanup.remove` takes it).
+        pub path: Option<String>,
+    }
+}
+
+wire_struct! {
+    /// The set is someone else's pull request the user was asked to review; its agent reviewed it for
+    /// them (architecture §3.39; hosts ≥ 0.10.4). It holds that one pull request.
+    pub struct PullSetRequest {
+        /// Who made the pull request (the forge's login).
+        pub author: String,
+        /// When the user was asked (when tf-hostd first saw it, the host's clock).
+        pub asked_at: Millis,
+        /// Why the agent can't push changes to the pull request's branch, in words (a fork that lets
+        /// no maintainer edit it; the user may only read the repository). Absent: it can.
+        pub no_push: Option<String>,
+        /// The user approved it: `status` is never `review` then.
+        pub approved: Option<PullApproval>,
+        /// Once it is approved, merged or closed.
+        pub closing: Option<ReviewClosing>,
+    }
+}
+
+wire_enum! {
+    /// Where a review request stands until its agent has presented the pull request.
+    pub enum ReviewRequestState {
+        /// It waits for the user's word ([`ReviewRequest::wait`]).
+        Waiting,
+        /// Its agent starts once another one is through (a few review at a time).
+        Queued,
+        /// Its worktree is made, its agent starts.
+        Starting,
+        /// Its agent reviews the pull request.
+        Reviewing,
+        /// No agent has it: the start failed, or the agent ended without presenting it
+        /// ([`ReviewRequest::error`]).
+        Failed,
+    }
+}
+
+wire_enum! {
+    /// Why no agent starts on a review request by itself.
+    pub enum ReviewWait {
+        /// It was there already when review requests were switched on for the repository.
+        Before,
+        /// It is a draft: its agent starts by itself once it is ready for review.
+        Draft,
+        /// Its code comes from outside: its author may not push to the repository, or its branch is
+        /// in a fork that isn't theirs. An agent reads its changes then, and runs none of its code.
+        Outside,
+    }
+}
+
+wire_struct! {
+    /// A pull request the user is asked to review and that no agent has presented yet (hosts ≥
+    /// 0.10.4). Once one has, its set takes its place ([`PullSet::request`]).
+    pub struct ReviewRequest {
+        /// As [`PullSet::repo`].
+        pub repo: String,
+        pub number: u32,
+        pub title: String,
+        pub url: String,
+        /// Who made the pull request.
+        pub author: String,
+        /// When tf-hostd first saw the request.
+        pub at: Millis,
+        pub state: ReviewRequestState,
+        pub wait: Option<ReviewWait>,
+        pub error: Option<String>,
+        /// The agent on it, from `reviewing` on.
+        pub agent_id: Option<String>,
+        pub agent_name: Option<String>,
+    }
 }
 
 wire_struct! {
@@ -59,6 +205,8 @@ wire_struct! {
         /// Its state when tf-hostd last read it, as [`PullRequest`]'s (hosts ≥ 0.10.1): a `MERGED`
         /// or `CLOSED` one leaves the merge order and the review counts.
         pub state: Option<String>,
+        /// The agent's own review of it (hosts ≥ 0.10.4).
+        pub review: Option<PullAgentReview>,
     }
 }
 
@@ -143,6 +291,8 @@ wire_struct! {
         /// Every pull request is merged or closed (hosts ≥ 0.10.1); presenting the set again with
         /// an open one ends it.
         pub finished: Option<PullSetFinished>,
+        /// It is someone else's pull request the user was asked to review (hosts ≥ 0.10.4).
+        pub request: Option<PullSetRequest>,
     }
 }
 
@@ -173,6 +323,11 @@ wire_struct! {
         pub session_id: Option<String>,
         /// As [`PullSet`]'s (hosts ≥ 0.10.1).
         pub finished: Option<PullSetFinished>,
+        /// As [`PullSet`]'s (hosts ≥ 0.10.4).
+        pub request: Option<PullSetRequest>,
+        /// What the agent advises on a review request, and how much it found (hosts ≥ 0.10.4).
+        pub advice: Option<PullAdvice>,
+        pub findings: Option<u32>,
     }
 }
 
@@ -190,6 +345,14 @@ wire_struct! {
         #[serde(default, skip_serializing_if = "Vec::is_empty")]
         #[ts(as = "Option<Vec<ForgeCli>>", optional)]
         pub forges: Vec<ForgeCli>,
+        /// Pull requests the user is asked to review and that no agent has presented yet, the oldest
+        /// first (hosts ≥ 0.10.4).
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        #[ts(as = "Option<Vec<ReviewRequest>>", optional)]
+        pub requests: Vec<ReviewRequest>,
+        /// In how many watched repositories an agent reviews what the user is asked to review
+        /// (`PrFeedbackRepo.reviews`; hosts ≥ 0.10.4, whose word that they can is that it is there).
+        pub review_repos: Option<u32>,
     }
 }
 
@@ -515,6 +678,50 @@ wire_struct! {
 }
 
 wire_struct! {
+    /// `pulls.approve` (hosts ≥ 0.10.4): the user approves the pull request they were asked to review,
+    /// on the forge, with the account its CLI is signed in with on the host. Its agent is marked done
+    /// and its worktree goes ([`PullSetRequest::closing`]).
+    pub struct PullApproveParams {
+        pub id: String,
+        pub number: u32,
+        /// The head commit the user looked at: `stale` when the branch moved since.
+        pub head: String,
+        /// Goes on the forge with the approval (Markdown).
+        pub comment: Option<String>,
+    }
+}
+
+wire_struct! {
+    /// `pulls.askChanges` (hosts ≥ 0.10.4): what the user wants changed in the pull request they were
+    /// asked to review goes to their agent, which pushes it to the pull request's branch and presents
+    /// it again. Its author is asked nothing.
+    pub struct PullAskChangesParams {
+        pub id: String,
+        pub number: u32,
+        /// The agent's findings to see to ([`PullFinding::id`]).
+        #[serde(default)]
+        pub findings: Vec<u32>,
+        /// The user's own words.
+        pub message: Option<String>,
+        /// The head commit the user looked at.
+        pub head: Option<String>,
+        /// Compose the message without sending it.
+        #[serde(default)]
+        pub dry_run: bool,
+    }
+}
+
+wire_struct! {
+    /// A review request: `pulls.reviewStart` (an agent reviews it now, whatever it waited for; one that
+    /// presented it looks at what is new since) and `pulls.reviewSkip` (no agent does; it leaves the
+    /// list until the user is asked again). Hosts ≥ 0.10.4.
+    pub struct ReviewRequestRef {
+        pub repo: String,
+        pub number: u32,
+    }
+}
+
+wire_struct! {
     pub struct PullMergeResult {
         /// Merged now.
         pub merged: bool,
@@ -601,6 +808,8 @@ mod tests {
                 signed_in: None,
                 hosts: vec!["gitlab.com".into()],
             }],
+            requests: vec![],
+            review_repos: None,
         };
         let back: PullsInfo = serde_json::from_value(serde_json::to_value(&info).unwrap()).unwrap();
         assert_eq!(back, info);

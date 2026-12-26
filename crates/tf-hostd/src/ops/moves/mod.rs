@@ -31,6 +31,9 @@ mod url;
 #[cfg(test)]
 mod tests;
 
+pub(crate) use facts::{commit_exists, is_ancestor, rev};
+pub(crate) use target::refused;
+
 /// How often packed moves are checked for an app that stopped asking.
 const SWEEP: Duration = Duration::from_secs(60);
 

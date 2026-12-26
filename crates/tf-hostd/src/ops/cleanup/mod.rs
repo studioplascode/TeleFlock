@@ -31,12 +31,15 @@ use serde_json::Value;
 use tf_proto::{ApiError, HostMethod};
 
 use crate::clients::ClientHandle;
+use crate::ops::worktree::REMOVE_CHECKOUT;
 use crate::ops::{Ctx, to_value};
 
 pub async fn handle(ctx: &Ctx, req: HostMethod, client: &ClientHandle) -> Result<Value, ApiError> {
     match req {
         HostMethod::CleanupWorktrees(p) => to_value(scan::report(ctx, &p).await),
-        HostMethod::CleanupRemove(p) => to_value(remove::remove(ctx, &p, client).await?),
+        HostMethod::CleanupRemove(p) => {
+            to_value(remove::remove(ctx, &p, client, REMOVE_CHECKOUT).await?)
+        }
         HostMethod::CleanupPlanReq(p) => to_value(discard::plan(ctx, &p).await?),
         HostMethod::CleanupPrunePlanReq(p) => to_value(prune::plan(ctx, &p).await?),
         HostMethod::CleanupPruneReq(p) => to_value(prune::start(ctx, &p).await?),

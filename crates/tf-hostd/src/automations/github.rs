@@ -1829,11 +1829,11 @@ fn parse_release(v: &Value) -> Option<Item> {
 }
 
 /// A string field (`""` when absent or null).
-pub(super) fn text<'a>(v: &'a Value, key: &str) -> &'a str {
+pub(crate) fn text<'a>(v: &'a Value, key: &str) -> &'a str {
     v.get(key).and_then(Value::as_str).unwrap_or_default()
 }
 
-pub(super) fn text_at<'a>(v: &'a Value, pointer: &str) -> &'a str {
+pub(crate) fn text_at<'a>(v: &'a Value, pointer: &str) -> &'a str {
     v.pointer(pointer).and_then(Value::as_str).unwrap_or_default()
 }
 
@@ -1893,7 +1893,7 @@ pub(super) fn head(s: &str, max: usize) -> &str {
 
 /// `s` on one line: whitespace runs (line breaks too) as one space, control characters left out
 /// ([`printable`]).
-pub(super) fn line(s: &str) -> String {
+pub(crate) fn line(s: &str) -> String {
     let mut out = String::new();
     for word in s.split_whitespace() {
         let word = printable(word);
@@ -1915,7 +1915,7 @@ pub(crate) fn lines(s: &str) -> impl Iterator<Item = &str> {
 }
 
 /// Whether a shell reads `s` as one plain word: `[A-Za-z0-9._/+-]+`, not an option (`-…`).
-pub(super) fn shell_word(s: &str) -> bool {
+pub(crate) fn shell_word(s: &str) -> bool {
     !s.is_empty() && !s.starts_with('-') && s.chars().all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | '/' | '+' | '-'))
 }
 

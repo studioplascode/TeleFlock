@@ -320,6 +320,7 @@ mod tests {
             reviewed_head: reviewed.map(str::to_string),
             reviewed_at: None,
             state: None,
+            review: None,
         }
     }
 
@@ -344,6 +345,7 @@ mod tests {
             notification_id: None,
             sent: None,
             finished: None,
+            request: None,
         }
     }
 

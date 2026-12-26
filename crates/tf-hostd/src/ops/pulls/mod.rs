@@ -14,6 +14,9 @@
 //! * GitLab merge requests (hosts ≥ 0.10.0) take the same paths through glab ([`gitlab`]). A set is
 //!   on GitLab when its repository is (`crate::forge`: the checkout's remote, a merge request's
 //!   URL, a GitLab host); everything else is GitHub, as it always was.
+//! * A pull request the user was asked to review is presented by the agent that reviewed it for them,
+//!   with its review ([`review`]); `crate::reviews` finds those, starts their agents and takes the
+//!   user's answer (`PullSet.request`, `pulls.approve`, `pulls.askChanges`).
 
 pub mod diff;
 pub mod github;
@@ -21,6 +24,7 @@ pub mod gitlab;
 pub mod image;
 pub mod message;
 pub mod plan;
+mod review;
 pub mod store;
 #[cfg(test)]
 mod tests;
@@ -36,10 +40,10 @@ use serde::Deserialize;
 use serde_json::{Value, json};
 use tf_proto::model::{ActivityKind, HostPage, Notification, NotifyAction, NotifyKind};
 use tf_proto::{
-    ApiError, CheckBucket, Delivery, Forge, HostMethod, ImageBlob, MergeMethod, PULLS_PER_SET,
-    PromptParams, PullDiff, PullDiffParams, PullEntry, PullImageParams, PullMergeParams,
-    PullMergeResult, PullPlan, PullRequest, PullSend, PullSendParams, PullSendResult, PullSet,
-    PullSetList, PullSetStatus, PullSetView, PullsInfo,
+    ApiError, CheckBucket, Delivery, Empty, Forge, HostMethod, ImageBlob, MergeMethod,
+    PULLS_PER_SET, PromptParams, PullDiff, PullDiffParams, PullEntry, PullImageParams,
+    PullInstructions, PullMergeParams, PullMergeResult, PullPlan, PullRequest, PullSend,
+    PullSendParams, PullSendResult, PullSet, PullSetList, PullSetStatus, PullSetView, PullsInfo,
 };
 use tracing::info;
 
@@ -49,6 +53,7 @@ use crate::clients::ClientHandle;
 use crate::forge::cli::{gh, gh_failure, glab, glab_down, glab_failure};
 use crate::forge::{self, Repo};
 use crate::ops::{Ctx, to_value};
+use crate::prfeedback;
 use crate::util::{clip, new_id, now_ms};
 use github::Cache;
 use store::{Presented, Store, StoreData};
@@ -56,6 +61,14 @@ pub(crate) use watch::look_now_and_then;
 
 /// Pull requests read from GitHub at once.
 const PARALLEL: usize = 4;
+/// GitHub takes a moment to see a push: so often, and this long apart, a pull request is read again
+/// while it lacks commits that its agent made because the user wanted something changed.
+const PUSH_READS: u32 = 3;
+const PUSH_WAIT: Duration = if cfg!(test) {
+    Duration::from_millis(50)
+} else {
+    Duration::from_millis(1_500)
+};
 /// A merge can wait for GitHub's checks of the base branch. Public for the app's request timeouts
 /// (tf-client `timeout_for`), which must outlast it.
 pub const MERGE_TIMEOUT: Duration = Duration::from_secs(180);
@@ -212,7 +225,7 @@ impl Pulls {
 
 /// `HostInfo.pulls` of herdr session `session` (`ops::host::probe_info`).
 pub fn info(home: &Path, session: &str) -> PullsInfo {
-    info_of(&service(home), session)
+    info_of(&service(home), home, session)
 }
 
 /// The sets of herdr session `session`, newest first (as `pulls.list` answers).
@@ -220,10 +233,15 @@ pub fn sets(home: &Path, session: &str) -> Vec<PullSet> {
     service(home).read(|d| d.list(session))
 }
 
-/// The session's sets, with the forge CLIs on the host: gh, and glab when it is installed or a set
-/// is on GitLab.
-fn info_of(svc: &Pulls, session: &str) -> PullsInfo {
+/// The session's sets, with the review requests no agent has presented yet and the forge CLIs on
+/// the host: gh, and glab when it is installed or a set is on GitLab. Both stores' `rev`s only move
+/// forward, and so does their sum.
+fn info_of(svc: &Pulls, home: &Path, session: &str) -> PullsInfo {
     let mut info = svc.read(|d| d.info(session, now_ms()));
+    let (rev, requests) = crate::reviews::requests(home, session);
+    info.rev += rev;
+    info.requests = requests;
+    info.review_repos = Some(prfeedback::reviewed(home).len() as u32);
     let gitlab = forge::cli_status(Forge::Gitlab);
     let shown = gitlab.installed || info.sets.iter().any(|s| s.forge == Some(Forge::Gitlab));
     info.forges = std::iter::once(forge::cli_status(Forge::Github))
@@ -234,7 +252,93 @@ fn info_of(svc: &Pulls, session: &str) -> PullsInfo {
 
 /// Every device of the session sees the change (`HostInfo.pulls`).
 fn publish(ctx: &Ctx, svc: &Pulls) {
-    ctx.state.set_pulls(Some(info_of(svc, &ctx.herdr_session)));
+    let info = info_of(svc, &ctx.paths.home, &ctx.herdr_session);
+    ctx.state.set_pulls(Some(info));
+}
+
+/// [`publish`], for a change of the review requests' (`crate::reviews`).
+pub(crate) fn publish_requests(ctx: &Ctx) {
+    publish(ctx, &service(&ctx.paths.home));
+}
+
+/// The session's set `id`.
+pub(crate) fn set(ctx: &Ctx, id: &str) -> Result<PullSet, ApiError> {
+    service(&ctx.paths.home).read(|d| d.get(&ctx.herdr_session, id).cloned())
+}
+
+/// Changes the set `id` of a review request and shows it ([`StoreData::change_request`]).
+pub(crate) async fn change_request(
+    ctx: &Ctx,
+    id: &str,
+    f: impl FnOnce(&mut PullSet),
+) -> Option<PullSet> {
+    let svc = service(&ctx.paths.home);
+    let set = svc
+        .with(|d| d.change_request(&ctx.herdr_session, id, f))
+        .await?;
+    publish(ctx, &svc);
+    Some(set)
+}
+
+/// What went to a review request's agent about the set `id`: it is the agent's turn, and what
+/// announced the set is read on every device (`by`: the one it was answered on).
+pub(crate) async fn sent_request(
+    ctx: &Ctx,
+    id: &str,
+    text: String,
+    by: &str,
+    f: impl FnOnce(&mut PullSet),
+) -> Result<PullSet, ApiError> {
+    let svc = service(&ctx.paths.home);
+    let send = PullSend {
+        at: now_ms(),
+        device: by.to_string(),
+        instructions: NOTHING_TO_MERGE,
+        order: Vec::new(),
+        text,
+    };
+    let session = &ctx.herdr_session;
+    let set = svc
+        .with(|d| {
+            let sent = d.sent(session, id, send)?;
+            Ok::<_, ApiError>(d.change_request(session, id, f).unwrap_or(sent))
+        })
+        .await?;
+    announced_read(ctx, &set, by);
+    publish(ctx, &svc);
+    Ok(set)
+}
+
+/// A review request's agent merges nothing.
+const NOTHING_TO_MERGE: PullInstructions = PullInstructions {
+    merge: false,
+    wait_ci: false,
+    fix_conflicts: false,
+    delete_branch: false,
+    method: None,
+};
+
+/// Pull request `n` of the GitHub repository `repo` as it is now, noted in every set that has it.
+pub(crate) async fn reread(ctx: &Ctx, repo: &str, n: u32) {
+    let svc = service(&ctx.paths.home);
+    let at = SetRepo {
+        forge: None,
+        name: repo,
+    };
+    svc.cache.forget(at, n).await;
+    if let Ok(f) = svc.cache.pull(&ctx.paths.home, at, n, false).await {
+        note(ctx, &svc, at, &[f.pr], at.words().site()).await;
+    }
+}
+
+/// May the account gh is signed in with push to the GitHub repository `repo`? GitHub's word for its
+/// permission (`READ`, `TRIAGE`, `WRITE`, …); `None`: it can't be asked now.
+pub(crate) async fn viewer_permission(home: &Path, repo: &str) -> Option<String> {
+    let at = SetRepo {
+        forge: None,
+        name: repo,
+    };
+    service(home).cache.repo(home, at).await?.viewer_permission
 }
 
 /// The session's sets go with their agents' omp sessions to the cards that run them now (herdr gave
@@ -263,6 +367,7 @@ pub fn follow(ctx: &Ctx) {
 /// the device that merged, else the forge).
 async fn note(ctx: &Ctx, svc: &Pulls, repo: SetRepo<'_>, pulls: &[PullRequest], by: &str) {
     let seen = svc.with(|d| d.seen(repo, pulls, now_ms())).await;
+    let finished = !seen.finished.is_empty();
     for (session, notification) in seen.finished {
         ctx.notify
             .read_everywhere(&session, notification.into_iter().collect(), by);
@@ -270,10 +375,14 @@ async fn note(ctx: &Ctx, svc: &Pulls, repo: SetRepo<'_>, pulls: &[PullRequest], 
     if seen.changed {
         publish(ctx, svc);
     }
+    if finished {
+        // A review request's agent is through with it.
+        crate::reviews::stir(&ctx.paths.home);
+    }
 }
 
 /// The user dealt with the set: the notification that announced it is read on every device.
-fn announced_read(ctx: &Ctx, set: &PullSet, by: &str) {
+pub(crate) fn announced_read(ctx: &Ctx, set: &PullSet, by: &str) {
     ctx.notify.read_everywhere(
         &ctx.herdr_session,
         set.notification_id.clone().into_iter().collect(),
@@ -330,6 +439,16 @@ pub async fn handle(ctx: &Ctx, req: HostMethod, client: &ClientHandle) -> Result
         }
         M::PullsSend(p) => to_value(send(ctx, &svc, p, client).await?),
         M::PullsMerge(p) => to_value(merge(ctx, &svc, p, client).await?),
+        M::PullsApprove(p) => to_value(crate::reviews::approve(ctx, p, client).await?),
+        M::PullsAskChanges(p) => to_value(crate::reviews::ask_changes(ctx, p, client).await?),
+        M::PullsReviewStart(p) => {
+            crate::reviews::start_request(ctx, &p, client).await?;
+            to_value(Empty {})
+        }
+        M::PullsReviewSkip(p) => {
+            crate::reviews::skip_request(ctx, &p, client).await?;
+            to_value(Empty {})
+        }
         other => Err(ApiError::new(
             "unknown_method",
             format!("{} is not a pull request method", other.name()),
@@ -350,6 +469,19 @@ async fn read_all(
         .buffered(PARALLEL)
         .collect()
         .await
+}
+
+/// [`read_all`], whatever the cache has.
+async fn read_anew(
+    svc: &Pulls,
+    dir: &Path,
+    repo: SetRepo<'_>,
+    numbers: &[u32],
+) -> Vec<(u32, Result<github::Fetched, ApiError>)> {
+    for n in numbers {
+        svc.cache.forget(repo, *n).await;
+    }
+    read_all(svc, dir, repo, numbers, false).await
 }
 
 /// `pulls.get`.
@@ -435,6 +567,18 @@ async fn send(
     follow(ctx);
     let set = svc.read(|d| d.get(&ctx.herdr_session, &p.id).cloned())?;
     let words = Words::of(set.forge);
+    if let Some(r) = &set.request {
+        // An app from before 0.10.4 would tell the agent to merge someone else's work.
+        return Err(invalid(format!(
+            "@{} asked you to review this {}: nothing about it goes to {} this way",
+            r.author,
+            words.noun(),
+            set.agent_name
+        ))
+        .with_hint(
+            "Update TeleFlock on this device to approve it or have it changed from here, or answer on GitHub",
+        ));
+    }
     let dir = gh_dir(&set, &ctx.paths.home);
     let numbers: Vec<u32> = set.pulls.iter().map(|e| e.number).collect();
     let (reads, repo) = tokio::join!(
@@ -528,7 +672,7 @@ async fn send(
     })
 }
 
-fn is_sha(s: &str) -> bool {
+pub(crate) fn is_sha(s: &str) -> bool {
     (7..=64).contains(&s.len()) && s.bytes().all(|b| b.is_ascii_hexdigit())
 }
 
@@ -751,6 +895,8 @@ struct PresentArgs {
     title: Option<String>,
     note: Option<String>,
     set: Option<String>,
+    /// The agent's own reviews of them (bridge 2.14.0).
+    reviews: Vec<review::ReviewArg>,
     /// The tool call's id, added by the bridge (its transcript row).
     #[serde(rename = "callId")]
     call_id: Option<String>,
@@ -870,6 +1016,8 @@ fn names(r: &Repo, name: &str) -> bool {
 pub struct Present {
     presented: Presented,
     pulls: Vec<PullRequest>,
+    /// The caller reviews it for the user, who was asked to.
+    asked: Option<crate::reviews::Asked>,
 }
 
 impl Present {
@@ -994,13 +1142,41 @@ impl Present {
                 deps.entry(n).or_default().push(m);
             }
         }
+        let own = c.agent.cwd.as_deref().map(Path::new);
+        let mut reviews = review::parse(&a.reviews, &numbers, words, own, now_ms())?;
         let mut found = resolve_repo(c, a.repo.as_deref(), url_repo, bang).await?;
+        let github = found.forge.is_none().then_some(found.repo.as_str());
+        let asked = crate::reviews::asked(c, github, &numbers, a.set.as_deref(), &reviews).await?;
         let svc = service(&c.ctx.paths.home);
         let dir = found
             .cwd
             .clone()
             .unwrap_or_else(|| c.ctx.paths.home.clone());
-        let pulls = read_presented(&svc, &dir, &mut found, &order).await?;
+        let mut pulls = read_presented(&svc, &dir, &mut found, &order).await?;
+        if let Some(a) = &asked {
+            for _ in 0..PUSH_READS {
+                if !a.ahead(&pulls[0].head_oid).await {
+                    break;
+                }
+                tokio::time::sleep(PUSH_WAIT).await;
+                pulls = read_presented(&svc, &dir, &mut found, &order).await?;
+            }
+        }
+        for pr in &pulls {
+            if let Some(r) = reviews.get_mut(&pr.number) {
+                r.head = match &asked {
+                    Some(a) => a.head(&pr.head_oid).await,
+                    None => Some(pr.head_oid.clone()).filter(|h| !h.is_empty()),
+                };
+            }
+        }
+        let (title, set, request) = match &asked {
+            Some(a) => (Some(a.title(&pulls[0].title)), a.set(), Some(a.request())),
+            None => {
+                let set = a.set.map(|s| s.trim().to_string());
+                (title, set.filter(|s| !s.is_empty()), None)
+            }
+        };
         let entries = pulls
             .iter()
             .map(|pr| PullEntry {
@@ -1013,6 +1189,7 @@ impl Present {
                 reviewed_head: None,
                 reviewed_at: None,
                 state: Some(pr.state.clone()),
+                review: reviews.remove(&pr.number),
             })
             .collect();
         let presented = Presented {
@@ -1026,13 +1203,18 @@ impl Present {
             forge: found.forge,
             cwd: found.cwd.map(|d| d.display().to_string()),
             pulls: entries,
-            ended_at: pulls.iter().filter_map(|p| p.merged_at.or(p.closed_at)).max(),
-            set: a
-                .set
-                .map(|s| s.trim().to_string())
-                .filter(|s| !s.is_empty()),
+            ended_at: pulls
+                .iter()
+                .filter_map(|p| p.merged_at.or(p.closed_at))
+                .max(),
+            set,
+            request,
         };
-        Ok(Present { presented, pulls })
+        Ok(Present {
+            presented,
+            pulls,
+            asked,
+        })
     }
 }
 
@@ -1066,16 +1248,17 @@ impl Resolved {
     }
 }
 
-/// Every presented pull request, read before anything is recorded. A GitLab checkout's project that
-/// lacks the merge requests may be a fork: they are then looked for in the project it was forked
-/// from, where its merge requests go (as gh looks in a fork's parent).
+/// Every presented pull request as it is now (the agent may have pushed to it just before), read
+/// before anything is recorded. A GitLab checkout's project that lacks the merge requests may be a
+/// fork: they are then looked for in the project it was forked from, where its merge requests go (as
+/// gh looks in a fork's parent).
 async fn read_presented(
     svc: &Pulls,
     dir: &Path,
     found: &mut Resolved,
     order: &[u32],
 ) -> Result<Vec<PullRequest>, ApiError> {
-    let reads = read_all(svc, dir, found.set_repo(), order, false).await;
+    let reads = read_anew(svc, dir, found.set_repo(), order).await;
     let missing = reads
         .iter()
         .any(|(_, r)| r.as_ref().is_err_and(|e| e.code == "not_found"));
@@ -1089,7 +1272,7 @@ async fn read_presented(
             forge: found.forge,
             name: &name,
         };
-        let again = read_all(svc, dir, parent_repo, order, false).await;
+        let again = read_anew(svc, dir, parent_repo, order).await;
         if again.iter().all(|(_, r)| r.is_ok()) {
             let pulls = again
                 .into_iter()
@@ -1372,23 +1555,37 @@ pub async fn present(c: &Caller, p: Present, how: String) -> Result<Reply, ApiEr
     let now = now_ms();
     let session = c.ctx.herdr_session.clone();
     let words = Words::of(p.presented.forge);
+    // An approval on its way to GitHub is through before the set changes.
+    let _turn = match &p.asked {
+        Some(a) => Some(a.turn().await?),
+        None => None,
+    };
     let (set, new) = svc
         .with(|d| d.present(&session, p.presented, || new_id("ps"), now))
         .await?;
     let count = set.pulls.len();
+    if let Some(a) = &p.asked {
+        a.presented(&c.ctx, &set);
+    }
     if set.finished.is_none() {
         let notification = new_id("n");
-        let body = if set.version > 1 {
-            format!("{} · version {}", set.title, set.version)
-        } else {
-            set.title.clone()
+        let (title, body) = match &p.asked {
+            Some(a) => a.ready(&set),
+            None => (
+                format!("{} wants you to review {}", c.who(), words.count(count)),
+                if set.version > 1 {
+                    format!("{} · version {}", set.title, set.version)
+                } else {
+                    set.title.clone()
+                },
+            ),
         };
         c.ctx.state.broadcast_notification(Notification {
             id: notification.clone(),
             at: now,
             kind: NotifyKind::Info,
             agent_id: c.agent.id.clone(),
-            title: format!("{} wants you to review {}", c.who(), words.count(count)),
+            title,
             body,
             request_id: None,
             actions: vec![NotifyAction {
@@ -1441,7 +1638,9 @@ pub async fn present(c: &Caller, p: Present, how: String) -> Result<Reply, ApiEr
     if plan.cycle {
         lines.push("Your dependencies contradict each other: no order keeps them all.".into());
     }
-    lines.push(if set.finished.is_some() {
+    lines.push(if let Some(a) = &p.asked {
+        a.told(&set).await
+    } else if set.finished.is_some() {
         format!(
             "They are all merged or closed already, so the set is listed as finished and the user was not asked to review it. To present open {}s as its next version, call present_pull_requests again with set \"{}\".",
             words.noun(),
@@ -1465,12 +1664,16 @@ pub async fn present(c: &Caller, p: Present, how: String) -> Result<Reply, ApiEr
         details["forge"] = json!(f);
     }
     info!(set = %set.id, version = set.version, agent = %c.agent.id, count, "pull requests presented");
+    let did = match &p.asked {
+        Some(a) => a.did(&set),
+        None => format!("Presented {} for review", words.count(count)),
+    };
     Ok(Reply {
         text: lines.join("\n"),
         details,
         activity: Some((
             ActivityKind::Asked,
-            format!("Presented {} for review", words.count(count)),
+            did,
             format!("{} · {} · {how}", set.title, set.repo),
         )),
         notify: None,

@@ -10,7 +10,7 @@ use serde::{Deserialize, Serialize};
 use tf_proto::model::Agent;
 use tf_proto::{
     ApiError, Forge, Millis, PullEntry, PullRequest, PullReviewEdit, PullSend, PullSet,
-    PullSetFinished, PullSetStatus, PullSetSummary, PullVerdict, PullsInfo,
+    PullSetFinished, PullSetRequest, PullSetStatus, PullSetSummary, PullVerdict, PullsInfo,
 };
 use tracing::warn;
 
@@ -64,13 +64,26 @@ impl Stored {
             }
             (false, Some(_)) => {
                 set.finished = None;
-                set.status = self.turn.take().unwrap_or(PullSetStatus::Review);
+                let turn = self.turn.take().unwrap_or(PullSetStatus::Review);
+                set.status = if over(set) {
+                    PullSetStatus::Dismissed
+                } else {
+                    turn
+                };
                 set.updated_at = now;
                 true
             }
             _ => false,
         }
     }
+}
+
+/// A review request the user is through with: approved, or its agent and worktree go. It is never
+/// their turn again, whatever becomes of the pull request.
+fn over(set: &PullSet) -> bool {
+    set.request
+        .as_ref()
+        .is_some_and(|r| r.approved.is_some() || r.closing.is_some())
 }
 
 /// Merged or closed when tf-hostd last read it.
@@ -214,6 +227,8 @@ pub struct Presented {
     pub ended_at: Option<Millis>,
     /// The id of the set this presents again.
     pub set: Option<String>,
+    /// It is a pull request the user was asked to review (`crate::reviews`).
+    pub request: Option<PullSetRequest>,
 }
 
 fn not_found(id: &str) -> ApiError {
@@ -271,7 +286,9 @@ impl StoreData {
     /// else by the title the agent gave, for the same agent, forge and repository). A next version is the
     /// user's turn again, a finished set's too (unless every pull request it names is merged or
     /// closed); it keeps the user's order where they had changed it (new pull requests go last, in the
-    /// agent's order), and every pull request's review. Returns the set and whether it is new.
+    /// agent's order), and every pull request's review. The agent's own review stays until it gives
+    /// a newer one. A review request's next version answers what the user asked for: their verdict
+    /// and note go. Returns the set and whether it is new.
     pub fn present(
         &mut self,
         session: &str,
@@ -328,15 +345,21 @@ impl StoreData {
                     .filter(|n| !order.contains(n))
                     .collect();
                 order.extend(rest);
+                let answered = p.request.is_some();
                 let pulls = order
                     .iter()
                     .filter_map(|n| p.pulls.iter().find(|e| e.number == *n))
                     .map(|e| match kept.get(&e.number) {
+                        Some(k) if answered => PullEntry {
+                            review: e.review.clone().or_else(|| k.review.clone()),
+                            ..e.clone()
+                        },
                         Some(k) => PullEntry {
                             verdict: k.verdict,
                             note: k.note.clone(),
                             reviewed_head: k.reviewed_head.clone(),
                             reviewed_at: k.reviewed_at,
+                            review: e.review.clone().or_else(|| k.review.clone()),
                             ..e.clone()
                         },
                         None => e.clone(),
@@ -363,6 +386,7 @@ impl StoreData {
                     updated_at: now,
                     notification_id: None,
                     finished: None,
+                    request: p.request,
                     ..old.clone()
                 };
                 self.sets[i] = Stored {
@@ -393,6 +417,7 @@ impl StoreData {
                     notification_id: None,
                     sent: None,
                     finished: None,
+                    request: p.request,
                 };
                 self.sets.push(Stored {
                     herdr_session: session.to_string(),
@@ -520,7 +545,7 @@ impl StoreData {
                 e.reviewed_at = reviewed.then_some(now);
             }
         }
-        if let Some(status) = status {
+        if let Some(status) = status.filter(|_| !over(set)) {
             // A finished set is nobody's turn, whatever an app before 0.10.1 offers for it.
             match set.finished {
                 Some(_) => stored.turn = Some(status),
@@ -531,6 +556,21 @@ impl StoreData {
         let out = set.clone();
         self.rev += 1;
         Ok(out)
+    }
+
+    /// Changes the set `id` of a review request (`crate::reviews`): its approval, its closing, whose
+    /// turn it is. `None`: there is no such set any more.
+    pub(crate) fn change_request(
+        &mut self,
+        session: &str,
+        id: &str,
+        f: impl FnOnce(&mut PullSet),
+    ) -> Option<PullSet> {
+        let set = &mut self.stored_mut(session, id).ok()?.set;
+        f(set);
+        let out = set.clone();
+        self.rev += 1;
+        Some(out)
     }
 
     /// What the forge says of pull requests of `repo` now, noted in every set that has them: their
@@ -685,6 +725,8 @@ impl StoreData {
             rev: self.rev,
             sets,
             forges: Vec::new(),
+            requests: Vec::new(),
+            review_repos: None,
         }
     }
 }
@@ -729,6 +771,17 @@ pub fn summary(s: &PullSet) -> PullSetSummary {
         call_id: s.call_id.clone(),
         session_id: s.session_id.clone(),
         finished: s.finished.clone(),
+        request: s.request.clone(),
+        advice: s
+            .request
+            .as_ref()
+            .and(s.pulls.first())
+            .and_then(|e| Some(e.review.as_ref()?.advice)),
+        findings: s
+            .request
+            .as_ref()
+            .and(s.pulls.first())
+            .and_then(|e| Some(e.review.as_ref()?.findings.len() as u32)),
     }
 }
 

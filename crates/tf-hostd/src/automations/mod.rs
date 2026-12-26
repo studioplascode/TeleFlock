@@ -151,7 +151,7 @@ async fn enter(lock: &tokio::sync::Mutex<()>, pace: Pace) -> Option<tokio::sync:
 /// A worktree's branch or folder is taken: by an existing branch, one checked out elsewhere, or a
 /// folder at herdr's path (a run of another automation with the same slug made it meanwhile); the
 /// next free name is tried.
-fn name_in_use(e: &ApiError) -> bool {
+pub(crate) fn name_in_use(e: &ApiError) -> bool {
     matches!(e.code.as_str(), "branch_exists" | "branch_in_use" | "path_exists")
 }
 
@@ -163,7 +163,7 @@ pub fn pick_name(base: &str, board: &[String], claimed: &HashSet<String>, avoid:
 }
 
 /// herdr refused the agent name (`agent_name_taken`).
-fn name_taken(e: &ApiError) -> bool {
+pub(crate) fn name_taken(e: &ApiError) -> bool {
     e.message.starts_with(tf_herdr::code::AGENT_NAME_TAKEN)
 }
 
@@ -1295,9 +1295,14 @@ fn trigger_kinds(glab: bool) -> Vec<AutomationTriggerKind> {
 /// never becomes the base.
 async fn pr_base(cwd: &std::path::Path, hit: &github::Hit) -> Option<String> {
     let branch = hit.head_branch()?;
-    let out = crate::ops::git::git(cwd, &["config", "--get-regexp", r"^remote\..*\.url$"], Duration::from_secs(10)).await.ok().filter(|o| o.ok())?;
-    let remote = remote_of(&out.stdout_str(), hit.forge, &hit.repo)?;
+    let remote = remote_in(cwd, hit.forge, &hit.repo).await?;
     Some(format!("{remote}/{branch}"))
+}
+
+/// The remote of the checkout at `cwd` whose URL names `repo` of `forge` ([`remote_of`]).
+pub(crate) async fn remote_in(cwd: &std::path::Path, forge: Forge, repo: &str) -> Option<String> {
+    let out = crate::ops::git::git(cwd, &["config", "--get-regexp", r"^remote\..*\.url$"], Duration::from_secs(10)).await.ok().filter(|o| o.ok())?;
+    remote_of(&out.stdout_str(), forge, repo)
 }
 
 /// The remote whose URL names `repo` of `forge` (`github::remote_repo`, `gitlab::remote_repo`),

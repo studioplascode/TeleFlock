@@ -68,7 +68,8 @@ use scan::BoardNow;
 
 const QUICK: Duration = Duration::from_secs(10);
 
-pub async fn remove(ctx: &Ctx, p: &CleanupRemoveParams, client: &ClientHandle) -> Result<Empty, ApiError> {
+/// `within`: how long git may take to delete it.
+pub async fn remove(ctx: &Ctx, p: &CleanupRemoveParams, client: &ClientHandle, within: Duration) -> Result<Empty, ApiError> {
     let path = resolve_path(&p.path)?;
     if let Some(d) = &p.discard {
         let expect = p.expect.as_ref().ok_or_else(|| ApiError::new("invalid_params", "cleanup.remove with discard needs expect: what the user confirmed"))?;
@@ -119,7 +120,7 @@ pub async fn remove(ctx: &Ctx, p: &CleanupRemoveParams, client: &ClientHandle) -
     match in_order(slow, &ctx.herdr_session, &root, &path, expect, p.force, p.trust, || BoardNow::of(ctx)).await? {
         Go::Gone => {}
         Go::Herdr(workspace) => through_herdr(&ctx.herdr, &path, &workspace, p.force, p.trust, |what| changed(&path, &what)).await?,
-        Go::Git => remove_registered(&path, &root, p.force, p.trust, || still_a_checkout(&path)).await?,
+        Go::Git => remove_registered(&path, &root, p.force, p.trust, within, || still_a_checkout(&path)).await?,
     }
     Ok(removed(ctx, &path))
 }
@@ -169,7 +170,9 @@ pub(crate) async fn in_order(
     trust: bool,
     board: impl FnOnce() -> BoardNow,
 ) -> Result<Go, ApiError> {
-    if let Some(listed) = expect.repo_root.as_deref().filter(|r| !same_path(Path::new(r), root)) {
+    if let Some(listed) = expect.repo_root.as_deref()
+        && !same_repo(Path::new(listed), root).await
+    {
         return Err(changed(path, &format!("its folder is a checkout of {} now, not of {listed}, where the page listed it", root.display())));
     }
     slow.await?;
@@ -197,6 +200,15 @@ pub(crate) async fn in_order(
     }
     let held = b.workspaces.iter().find(|w| w.worktree.as_ref().is_some_and(|t| same_path(Path::new(&t.path), path)));
     Ok(held.map_or(Go::Git, |w| Go::Herdr(w.id.clone())))
+}
+
+/// Both folders are of one repository. The main checkout of a bare one is any of its worktrees.
+async fn same_repo(a: &Path, b: &Path) -> bool {
+    if same_path(a, b) {
+        return true;
+    }
+    let (a, b) = tokio::join!(scan::common_dir(a), scan::common_dir(b));
+    a.zip(b).is_some_and(|(a, b)| same_path(&a, &b))
 }
 
 /// A removal through herdr's workspace `workspace` (which closes it), its last looks right before:
@@ -936,7 +948,7 @@ mod tests {
             };
             let empty = || BoardNow { workspaces: Vec::new(), agents: Vec::new(), autos: None };
             match in_order(slow, "cleanup-test", &root, &wt, &expect, false, false, empty).await? {
-                Go::Git => remove_registered(&wt, &root, false, false, || still_a_checkout(&wt)).await,
+                Go::Git => remove_registered(&wt, &root, false, false, QUICK, || still_a_checkout(&wt)).await,
                 other => panic!("{other:?}"),
             }
         });

@@ -78,8 +78,8 @@ use crate::prfeedback::{
     PrFeedbackSendResult,
 };
 use crate::pulls::{
-    PullDiff, PullDiffParams, PullImageParams, PullMergeParams, PullMergeResult, PullSendParams, PullSendResult, PullSet, PullSetGetParams,
-    PullSetList, PullSetUpdateParams, PullSetView,
+    PullApproveParams, PullAskChangesParams, PullDiff, PullDiffParams, PullImageParams, PullMergeParams, PullMergeResult, PullSendParams,
+    PullSendResult, PullSet, PullSetGetParams, PullSetList, PullSetUpdateParams, PullSetView, ReviewRequestRef,
 };
 use crate::radar::{RadarIgnoreParams, RadarIndex, RadarSettingsParams};
 use crate::rules::{RuleBuiltinParams, RuleEnableParams, RuleList, RuleRemoveParams, RuleSaveParams, RulesChanged, RulesListParams};
@@ -2253,6 +2253,12 @@ methods!(HostMethod, "HostMethods", {
     "pulls.update" => PullsUpdate(PullSetUpdateParams) -> PullSet;
     "pulls.send" => PullsSend(PullSendParams) -> PullSendResult;
     "pulls.merge" => PullsMerge(PullMergeParams) -> PullMergeResult;
+    // Review requests (reviews/, §3.39, hosts ≥ 0.10.4): someone else's pull request, reviewed by an
+    // agent first, approved on the forge or changed by that agent; a request started by hand, or left.
+    "pulls.approve" => PullsApprove(PullApproveParams) -> PullSet;
+    "pulls.askChanges" => PullsAskChanges(PullAskChangesParams) -> PullSendResult;
+    "pulls.reviewStart" => PullsReviewStart(ReviewRequestRef) -> Empty;
+    "pulls.reviewSkip" => PullsReviewSkip(ReviewRequestRef) -> Empty;
 
     // Collision radar (radar/, §3.44, hosts ≥ 0.10.0): the worktrees of this session's running,
     // waiting and Review agents with their changed files and lines (`HostInfo.radar.rev` says when

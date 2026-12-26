@@ -231,6 +231,7 @@ fn entry(n: u32) -> PullEntry {
         reviewed_head: None,
         reviewed_at: None,
         state: None,
+        review: None,
     }
 }
 
@@ -248,6 +249,7 @@ fn presented(title: Option<&str>, numbers: &[u32]) -> Presented {
         pulls: numbers.iter().map(|n| entry(*n)).collect(),
         ended_at: None,
         set: None,
+        request: None,
     }
 }
 

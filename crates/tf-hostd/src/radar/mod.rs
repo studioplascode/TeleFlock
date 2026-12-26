@@ -39,6 +39,7 @@ use tracing::{debug, warn};
 use crate::daemon::Daemon;
 use crate::ops::git::RepoTop;
 use crate::ops::{Ctx, to_value};
+use crate::reviews::{self, Reviewed};
 use crate::util::now_ms;
 
 /// How often the sessions' boards are looked at.
@@ -276,7 +277,8 @@ impl Radar {
 
         // The worktrees the session's agents work in.
         let mut agents: BTreeMap<PathBuf, (PathBuf, Vec<&Agent>)> = BTreeMap::new();
-        for a in state.agents.iter().filter(|a| active(a)) {
+        let reviewed = reviews::reviewed_by(&ctx.paths.home, &ctx.herdr_session, &state.agents);
+        for a in state.agents.iter().filter(|a| active(a, &reviewed)) {
             let Some(cwd) = a.cwd.as_deref() else {
                 continue;
             };
@@ -544,12 +546,15 @@ impl Work {
     }
 }
 
-/// An agent whose worktree the radar reads: running, waiting or in Review, not a chat.
-fn active(a: &Agent) -> bool {
+/// An agent whose worktree the radar reads: running, waiting or in Review, not a chat. Not one of
+/// `reviewed` either: what an agent that reviews a pull request for the user has in its worktree is
+/// the author's work.
+fn active(a: &Agent, reviewed: &[Reviewed]) -> bool {
     matches!(a.column, Column::Running | Column::Needs | Column::Review)
         && !a.archived
         && !a.chat
         && a.cwd.as_deref().is_some_and(|c| !c.is_empty())
+        && !reviewed.iter().any(|r| r.agent_id == a.id)
 }
 
 /// What tells that a worktree's agents changed something: their diff stats, lanes, turns, branch.
@@ -643,16 +648,28 @@ mod tests {
     /// Running, waiting and Review agents count; done, archived and chats don't.
     #[test]
     fn which_agents_count() {
-        assert!(active(&agent("a", Column::Running, "/w")));
-        assert!(active(&agent("a", Column::Needs, "/w")));
-        assert!(active(&agent("a", Column::Review, "/w")));
-        assert!(!active(&agent("a", Column::Done, "/w")));
+        assert!(active(&agent("a", Column::Running, "/w"), &[]));
+        assert!(active(&agent("a", Column::Needs, "/w"), &[]));
+        assert!(active(&agent("a", Column::Review, "/w"), &[]));
+        assert!(!active(&agent("a", Column::Done, "/w"), &[]));
         let mut archived = agent("a", Column::Review, "/w");
         archived.archived = true;
-        assert!(!active(&archived));
+        assert!(!active(&archived, &[]));
         let mut chat = agent("a", Column::Running, "/w");
         chat.chat = true;
-        assert!(!active(&chat));
+        assert!(!active(&chat, &[]));
+    }
+
+    /// The pull request an agent reviews for the user is no work of its own.
+    #[test]
+    fn an_agent_that_reviews_does_not_count() {
+        let reviewed = [Reviewed {
+            agent_id: "r".into(),
+            repo: "acme/app".into(),
+            number: 142,
+        }];
+        assert!(!active(&agent("r", Column::Running, "/w"), &reviewed));
+        assert!(active(&agent("a", Column::Running, "/w"), &reviewed));
     }
 
     /// An edit moves the signature (its diff stat), so the worktree is read again after the

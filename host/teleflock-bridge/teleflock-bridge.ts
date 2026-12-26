@@ -245,8 +245,12 @@ import type {
  *            as steer" does; `undoMessage` and the tree know it as the user's.
  *          - `btwAside` (`caps.btwAside`): `btw {aside: true}` asks in the side conversation omp ≥
  *            19.8.2 keeps for the agent's run, one question after the other.
+ *  2.14.0: TeleFlock 0.10.4 (docs/bridge-protocol.md "Bridge 2.14.0").
+ *          - (no flag) `present_pull_requests` takes `reviews`: the agent's own review of a pull
+ *            request it presents (someone else's, which the user was asked to review), with a verdict,
+ *            a summary and findings by file and line. hostd checks them.
  */
-const BRIDGE_VERSION = "2.13.0";
+const BRIDGE_VERSION = "2.14.0";
 const PROTOCOL = 1;
 const RETRY_MS = 5_000;
 const TICK_MS = 1_000;
@@ -9759,9 +9763,10 @@ export function registerAgentTools(pi: ExtensionAPI, run: (method: string, param
 // docs/bridge-protocol.md "Bridge 2.10.0", architecture §3.40. An agent shows the user a set of
 // GitHub pull requests it opened; the user reviews them in TeleFlock (description, changes, CI,
 // conflicts between them) and answers with one message: what to merge in which order, what to
-// change. The tool is one agent-tool `call` (method `pulls`) through the owner copy, with the tool
-// call's id (`callId`) so TeleFlock can show the set on the call's transcript row. hostd reads every
-// pull request through gh before it records the set, and answers older hostds' way with
+// change. 2.14.0: a pull request the agent reviewed for the user comes with that review (`reviews`,
+// architecture §3.39). The tool is one agent-tool `call` (method `pulls`) through the owner copy, with
+// the tool call's id (`callId`) so TeleFlock can show the set on the call's transcript row. hostd
+// reads every pull request through gh before it records the set, and answers older hostds' way with
 // `unknown_method`, which the tool tells the model in words.
 
 const PULLS_DESCRIPTION = [
@@ -9769,6 +9774,7 @@ const PULLS_DESCRIPTION = [
 	"Use it once you have opened pull requests the user should review, especially several related ones. Give `pulls` (their numbers) of one repository: `repo` as owner/name or a folder on this host, by default your own repository. When the order matters, suggest a merge `order` and `depends_on` (pull requests that must merge before another; stacked pull requests are found from their branches). Add a short `title` and a `note` in Markdown: what the set does, what to look at, the risks.",
 	"GitLab merge requests work the same way: give their iids (7 for !7), and `repo` as a folder whose remote is on GitLab (your own repository is the default), the project's URL, or host/group/name (gitlab.com/group/sub/name). Their checks are the pipeline's jobs and GitLab's approvals stand in for reviews (needs TeleFlock 0.10.0 or newer on this host).",
 	"The user's decision comes later as a message: don't merge the pull requests before it, and end your turn unless you have other work. After changing them as asked, present the set again (`set`: the id this returns) so the user reviews the new version.",
+	"Someone else's pull request that you reviewed for the user goes here too, with your review of it in `reviews`: the user decides with it in front of them. It stays in TeleFlock, nothing of it is posted.",
 ].join("\n");
 
 interface PullsSchemaField extends ToolSchemaField {
@@ -9780,6 +9786,26 @@ interface PullsSchema {
 	number(): PullsSchemaField;
 	array(item: unknown): ToolSchemaField;
 }
+
+/** `reviews` as the model fills it in. `verdict` and `severity` are plain strings: hostd takes them as
+ *  models write them (`critical` for a blocker) and says which there are when it knows one not. */
+function reviewsParameter(z: PullsSchema): ToolSchemaField {
+	const finding = z.object({
+		title: z.string().describe("What is wrong, in one line (≤ 200 characters)."),
+		severity: z.string().describe("blocker (must not be merged as it is), major (fix it before the merge), minor (may follow it) or nit (taste)."),
+		path: z.string().optional().describe("The file it is in, relative to the repository."),
+		line: z.number().int().optional().describe("The line, in the file's new version."),
+		body: z.string().optional().describe("Why it matters and what to do about it, Markdown (≤ 4 KiB)."),
+	});
+	const review = z.object({
+		pull: z.number().int().describe("Its number, one of `pulls`."),
+		verdict: z.string().describe("approve, request_changes or comment."),
+		summary: z.string().describe("What the change does and how sound it is, Markdown (≤ 8 KiB)."),
+		findings: z.array(finding).describe("What you found, at most 50; empty when there is nothing."),
+	});
+	return z.array(review).optional().describe("Your own review of pull requests you looked at for the user, one for each. Leave it out for your own pull requests.");
+}
+
 /** omp's `pi.zod` with what `present_pull_requests` declares. */
 const isPullsSchema = (v: unknown): v is PullsSchema => isToolSchema(v) && typeof Reflect.get(v as object, "array") === "function";
 
@@ -9811,6 +9837,7 @@ export function registerPullsTool(pi: ExtensionAPI, run: (params: Json, signal?:
 		title: z.string().optional().describe("A short name for the set (≤ 120 characters)."),
 		note: z.string().optional().describe("For the user, Markdown (≤ 8 KiB): what the set does, what to look at, risks."),
 		set: z.string().optional().describe("Present this set again (the id an earlier call returned): its next version, after changes."),
+		reviews: reviewsParameter(z),
 	});
 	const tool = {
 		name: "present_pull_requests",
