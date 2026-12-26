@@ -46,9 +46,12 @@ export function CardButton({ tone, phone = false, hint, icon, busy = false, chil
   );
 }
 
-/** On a line that gives way, a long name keeps room for both its ends, a short one stays whole. */
+/**
+ * On a line that gives way, a long name keeps room for both its ends, a short one stays whole. It gives way so much more
+ * than the words after it that they lose nothing, not a fraction of a pixel (which would cut them), before it has.
+ */
 export function nameRoom(name: string): string {
-  return name.length > 16 ? "min-w-[16ch]" : "shrink-0";
+  return name.length > 16 ? "min-w-[13ch] shrink-[9999]" : "shrink-0";
 }
 
 /** A phrase on one line: a long name in it gives way first, in its middle, then the words after it; `whole`: those never do. */
@@ -58,7 +61,7 @@ export function Words({ whole = false, ...phrase }: Phrase & { whole?: boolean }
     <span className="flex max-w-full min-w-0 overflow-hidden whitespace-pre" title={textOf(phrase)}>
       {before && <span className="shrink-0">{before}</span>}
       {name && <CutName name={name} title={undefined} className={whole ? undefined : nameRoom(name)} />}
-      <span className={whole ? "shrink-0" : "min-w-0 shrink-[0.01] overflow-hidden text-ellipsis"}>{after}</span>
+      <span className={whole ? "shrink-0" : "min-w-0 shrink overflow-hidden text-ellipsis"}>{after}</span>
     </span>
   );
 }

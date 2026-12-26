@@ -1,7 +1,7 @@
 import { describe, expect, test } from "bun:test";
 import type { AgentView } from "@/core";
 import type { AccountLimits, AutoAnswerCountdown, Automation } from "@/core/gen";
-import { type Gap, gapWords, type Hours, hoursOf, type HoursHost, isQuiet, leadOf, linesOf, lineTime, ownWords, placeOf, textOf, ticksOf } from "./hours";
+import { backWords, type Gap, gapWords, type Hours, hoursOf, type HoursHost, isQuiet, leadOf, linesOf, lineTime, ownWords, placeOf, textOf, ticksOf } from "./hours";
 
 const MIN = 60_000;
 /** On this computer's clock: the card tells the time in it. */
@@ -21,6 +21,8 @@ function agent(name: string, p: Partial<AgentView> = {}, omp: Record<string, unk
 }
 /** Half done after `min` minutes: back in as many. */
 const halfway = (min: number) => ({ progress: { pct: 50, at: NOW, since: NOW - min * MIN } });
+/** `pct` done at that, but it should have been done half an hour ago. */
+const past = (pct: number) => ({ progress: { pct, at: NOW - 30 * MIN - (100 - pct) * MIN, since: NOW - 30 * MIN - 100 * MIN } });
 const asks = (name: string, countdown: Partial<AutoAnswerCountdown>) =>
   agent(name, { column: "needs", needs: { requestId: "r1" } as AgentView["needs"], autoAnswer: { countdown: { requestId: "r1", status: "counting", picks: ["SQLite"], ...countdown } } as AgentView["autoAnswer"] });
 const stopped = (name: string, resumeIn: number, p: Partial<NonNullable<AgentView["autoResume"]>> = {}) =>
@@ -65,7 +67,7 @@ const lead = (h: Hours) => textOf(leadOf(h, NOW));
 const list = (h: Hours) => linesOf(h, NOW).map((l) => `${lineTime(l, NOW)} ${textOf(l)}`);
 
 describe("who is back when", () => {
-  test("soonest first by each one's own estimate; one without an estimate, or past it, is only counted", () => {
+  test("soonest first by each one's own estimate, then those past theirs, then those that say nothing", () => {
     const h = hoursOf(
       [
         host([
@@ -74,24 +76,35 @@ describe("who is back when", () => {
           agent("no-estimate"),
           // a minute in: too early to tell
           agent("just-started", {}, { progress: { pct: 2, at: NOW, since: NOW - 30_000 } }),
-          // should have been done half an hour ago
-          agent("over", {}, { progress: { pct: 50, at: NOW - 40 * MIN, since: NOW - 50 * MIN } }),
+          agent("over", {}, past(50)),
+          agent("nearly", {}, past(85)),
         ]),
       ],
       NOW,
     );
-    expect(h.backs.map((b) => [b.name, (b.at - NOW) / MIN])).toEqual([
-      ["ci", 24],
-      ["migration", 60],
-    ]);
-    expect(h.silent).toEqual(["no-estimate", "just-started", "over"]);
+    expect(h.backs.map((b) => `${b.name}: ${backWords(b)}`)).toEqual(["ci: ~14:48", "migration: ~15:24", "nearly: past its estimate · 85%", "over: past its estimate · 50%", "just-started: no estimate yet", "no-estimate: no estimate yet"]);
     expect(lead(h)).toBe("First back: ci, around 14:48");
+    expect(list(h)).toEqual(["~15:24 migration finishes", "late nearly, 85% done", "late over, 50% done"]);
   });
 
   test("an estimate that has just passed is any minute now", () => {
     const h = hoursOf([host([agent("ci", {}, { progress: { pct: 50, at: NOW - 21 * MIN, since: NOW - 41 * MIN } })])], NOW);
-    expect(h.backs).toMatchObject([{ name: "ci", due: true }]);
+    expect(h.backs).toMatchObject([{ name: "ci", state: "due" }]);
     expect(lead(h)).toBe("First back: ci, any minute now");
+  });
+
+  test("agents past their estimates come before one that needs hours, and none of them is told as the first back", () => {
+    const long = agent("long", {}, { progress: { pct: 10, at: NOW, since: NOW - 60 * MIN } });
+    const h = hoursOf([host([long, agent("a", {}, past(70)), agent("b", {}, past(55))])], NOW);
+    expect(h.backs.map((b) => b.name)).toEqual(["a", "b", "long"]);
+    expect(lead(h)).toBe("2 agents are past their estimates");
+    expect(list(h)).toEqual(["late a, 70% done", "late b, 55% done"]);
+    // Alone it is the first line itself.
+    const one = hoursOf([host([agent("a", {}, past(70))])], NOW);
+    expect([lead(one), list(one)]).toEqual(["a is past its estimate", []]);
+    // What happens at a time comes first.
+    const own = hoursOf([host([agent("a", {}, past(70)), asks("push", { deadline: NOW + 12 * MIN })])], NOW);
+    expect([lead(own), list(own)]).toEqual(["Next: push auto-picks its ★, at 14:36", ["late a, 70% done"]]);
   });
 
   test("beyond two hours the bar runs to the edge, and the list leaves it out", () => {

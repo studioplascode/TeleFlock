@@ -1,6 +1,6 @@
 import type { AgentView } from "@/core";
 import type { AccountLimits, Automation } from "@/core/gen";
-import { estimatedEnd, timeLeft } from "@/core/progress";
+import { estimatedEnd, roundPct, type TimeLeft, timeLeft } from "@/core/progress";
 import { providerName } from "@/features/accounts/providers";
 import { currentCountdown } from "@/features/autoAnswer/format";
 import { clock, limitStalls } from "@/features/beforeYouGo/forecast";
@@ -30,9 +30,12 @@ export interface HoursHost {
 export interface Back {
   key: string;
   name: string;
+  /** That end is ahead, has just passed (any minute now) or passed a while ago; or it says nothing (yet). */
+  state: TimeLeft["kind"] | "unsaid";
+  /** The end it estimates; now, while it says nothing. */
   at: number;
-  /** That end has just passed: any minute now. */
-  due: boolean;
+  /** How far along it says it is. */
+  pct?: number;
 }
 
 /** A provider's limit while agents have to wait for it: one, however many hosts draw on it. */
@@ -64,10 +67,8 @@ export interface Own {
 }
 
 export interface Hours {
-  /** Working agents that say when they are done, soonest first (beyond the two hours too). */
+  /** The working agents: those back within the two hours, soonest first, those past their estimates, those that need longer, those that say nothing. */
   backs: Back[];
-  /** The names of those that don't say. */
-  silent: string[];
   gaps: Gap[];
   /** Within the two hours, soonest first. */
   own: Own[];
@@ -77,10 +78,16 @@ export interface Hours {
 
 const soonest = <T extends { at: number }>(list: readonly T[]): T | undefined => list.reduce<T | undefined>((a, b) => (a && a.at <= b.at ? a : b), undefined);
 
+/** Whom to expect first: an agent past its estimate says no time, but rather sooner than one that needs hours. */
+function turnOf(b: Back, until: number): number {
+  if (b.state === "unsaid") return 3;
+  if (b.state === "over") return 1;
+  return b.at < until ? 0 : 2;
+}
+
 export function hoursOf(hosts: readonly HoursHost[], now: number): Hours {
   const until = now + SPAN_MS;
   const backs: Back[] = [];
-  const silent: string[] = [];
   const own: Own[] = [];
   /** By provider: agents a limit stopped, and when it lets them go on (once a reset tells). */
   const stopped = new Map<string, { agents: number; backAt?: number }>();
@@ -103,11 +110,10 @@ export function hoursOf(hosts: readonly HoursHost[], now: number): Hours {
       continue;
     } else if (a.column === "running") {
       const retryAt = omp?.retry?.retryAt;
-      const end = omp?.progress && estimatedEnd(omp.progress);
-      const left = omp?.progress && timeLeft(omp.progress, now);
+      const estimate = omp?.progress;
+      const left = estimate && timeLeft(estimate, now);
       if (retryAt !== undefined && retryAt > now + MIN && retryAt < until) add("retries", retryAt);
-      else if (end !== undefined && left && left.kind !== "over") backs.push({ key, name, at: end, due: left.kind === "due" });
-      else silent.push(name);
+      else backs.push(left ? { key, name, state: left.kind, at: estimatedEnd(estimate) ?? now, pct: roundPct(estimate.pct) } : { key, name, state: "unsaid", at: now });
     } else if (a.column === "needs") {
       const cd = currentCountdown(a);
       if (cd?.status === "counting" && cd.deadline !== undefined) add(cd.decline ? "declines" : cd.earlier ? "answers" : "picks", cd.deadline);
@@ -137,12 +143,28 @@ export function hoursOf(hosts: readonly HoursHost[], now: number): Hours {
     ),
   );
   const byTime = (a: { at: number; name: string }, b: { at: number; name: string }) => a.at - b.at || a.name.localeCompare(b.name);
-  return { backs: backs.sort(byTime), silent, gaps, own: own.sort(byTime), next: { automation: soonest(runs), reset: soonest(resets) } };
+  // Past their estimates the furthest along comes first: how long ago they should have been done says less.
+  const byTurn = (a: Back, b: Back) => turnOf(a, until) - turnOf(b, until) || (a.state === "over" ? (b.pct ?? 0) - (a.pct ?? 0) : 0) || byTime(a, b);
+  return { backs: backs.sort(byTurn), gaps, own: own.sort(byTime), next: { automation: soonest(runs), reset: soonest(resets) } };
 }
 
 /** Nothing works, stops or happens by itself in the next two hours. */
 export function isQuiet(h: Hours): boolean {
-  return h.backs.length + h.silent.length + h.gaps.length + h.own.length === 0;
+  return h.backs.length + h.gaps.length + h.own.length === 0;
+}
+
+/** When a working agent is back, for its row: "~14:48", "any minute", "past its estimate · 85%", "no estimate yet". */
+export function backWords(b: Back): string {
+  switch (b.state) {
+    case "left":
+      return `~${clock(b.at)}`;
+    case "due":
+      return "any minute";
+    case "over":
+      return `past its estimate · ${b.pct}%`;
+    case "unsaid":
+      return "no estimate yet";
+  }
 }
 
 /** Where a moment is on the time line, 0 (now) to 1 (in two hours). */
@@ -182,25 +204,30 @@ export function ownWords({ kind, name }: Own): Phrase {
   return { name, after: DOES[kind] };
 }
 
-const agents = (n: number) => (n === 1 ? "1 agent waits" : `${n} agents wait`);
+const agents = (n: number, short = false) => (short ? `${n} wait${n === 1 ? "s" : ""}` : n === 1 ? "1 agent waits" : `${n} agents wait`);
 
 /** The time alone says when within the next hours, past midnight too; a week's window needs its day: "Mon 09:00". */
 const backClock = (at: number, now: number) => (at - now < 12 * 60 * MIN ? clock(at) : formatClock(at, now, { hourCycle: "h23" }));
 
-/** "empty ~14:52 to 15:58 · 3 agents wait" */
-export function gapWords(g: Gap, now: number): string {
+/** "empty ~14:52 to 15:58 · 3 agents wait"; `short`: "· 3 wait". */
+export function gapWords(g: Gap, now: number, short = false): string {
   const from = g.outAt > now ? ` ~${clock(g.outAt)}` : "";
   const to = g.backAt === undefined ? "" : ` to ${backClock(g.backAt, now)}`;
-  return `empty${from && !to ? " from" : ""}${from}${to} · ${agents(g.agents)}`;
+  return `empty${from && !to ? " from" : ""}${from}${to} · ${agents(g.agents, short)}`;
 }
+
+/** The agent says when: its estimated end is ahead, or has just passed. */
+export const saysWhen = (b: Back): boolean => b.state === "due" || b.state === "left";
 
 /** The card's first line: who is back first, else what is next. */
 export function leadOf(h: Hours, now: number): Phrase {
   const [back] = h.backs;
-  if (back) return { before: "First back: ", name: back.name, after: back.due ? ", any minute now" : `, around ${clock(back.at)}` };
+  if (back && saysWhen(back)) return { before: "First back: ", name: back.name, after: back.state === "due" ? ", any minute now" : `, around ${clock(back.at)}` };
   const [own] = h.own;
   if (own) return { before: "Next: ", name: own.name, after: `${DOES[own.kind]}, ${own.about ? "around" : "at"} ${clock(own.at)}` };
-  if (h.silent.length > 0) return h.silent.length === 1 ? { name: h.silent[0], after: " is at work, no estimate" } : { after: `${h.silent.length} agents at work, no estimate` };
+  const over = h.backs.filter((b) => b.state === "over").length;
+  if (back && over > 0) return over === 1 ? { name: back.name, after: " is past its estimate" } : { after: `${over} agents are past their estimates` };
+  if (back) return h.backs.length === 1 ? { name: back.name, after: " is at work, no estimate" } : { after: `${h.backs.length} agents at work, no estimate` };
   // Nobody works, and whom the limit stopped goes on after the two hours only.
   const [gap] = h.gaps;
   if (gap) return { after: `${gap.name} is empty${gap.backAt === undefined ? "" : `, back ${backClock(gap.backAt, now)}`}` };
@@ -212,6 +239,8 @@ export interface Line extends Phrase {
   id: string;
   at: number;
   about: boolean;
+  /** Past its estimate: `at` was the time. */
+  late?: boolean;
   icon: "back" | "pick" | "out" | "reset" | "resume" | "start";
   /** What it opens. */
   to: { agent: string } | "usage" | "automations";
@@ -221,11 +250,14 @@ export const OWN_ICON: Record<Own["kind"], Line["icon"]> = { picks: "pick", answ
 
 const some = (names: readonly string[]) => (names.length < 3 ? names.join(" and ") : `${names[0]} and ${names.length - 1} more`);
 
-/** Everything within the two hours as lines, soonest first, without what the lead (`leadOf`) already says. */
+/** Everything within the two hours as lines, soonest first, then the agents past their estimates; without what the lead (`leadOf`) already says. */
 export function linesOf(h: Hours, now: number): Line[] {
   const until = now + SPAN_MS;
-  const lines: Line[] = h.backs.slice(1).flatMap((b) => (b.at < until ? [{ id: `back:${b.key}`, at: b.at, about: true, icon: "back" as const, name: b.name, after: " finishes", to: { agent: b.key } }] : []));
-  let own = h.backs.length > 0 ? h.own : h.own.slice(1);
+  const [first] = h.backs;
+  const led = first !== undefined && saysWhen(first);
+  const back = (b: Back) => ({ id: `back:${b.key}`, at: b.at, about: true, icon: "back" as const, name: b.name, to: { agent: b.key } });
+  const lines: Line[] = h.backs.slice(led ? 1 : 0).flatMap((b) => (saysWhen(b) && b.at < until ? [{ ...back(b), after: " finishes" }] : []));
+  let own = led ? h.own : h.own.slice(1);
   for (const g of h.gaps) {
     lines.push({ id: `out:${g.provider}`, at: g.outAt, about: true, icon: "out", after: `${g.name} ${g.outAt > now ? "runs out" : "is empty"}, ${agents(g.agents)}`, to: "usage" });
     const { backAt } = g;
@@ -235,10 +267,13 @@ export function linesOf(h: Hours, now: number): Line[] {
     lines.push({ id: `reset:${g.provider}`, at: backAt, about: false, icon: "reset", after: `${g.name} is back${with_.length > 0 ? `, ${some(with_.map((o) => o.name))} resume${with_.length === 1 ? "s" : ""}` : ""}`, to: "usage" });
   }
   lines.push(...own.map((o): Line => ({ ...ownWords(o), id: `own:${o.id}`, at: o.at, about: o.about, icon: OWN_ICON[o.kind], to: o.key ? { agent: o.key } : "automations" })));
-  return lines.sort((a, b) => a.at - b.at);
+  // One alone past its estimate, with nothing else to say, is the lead.
+  const late = h.backs.filter((b) => b.state === "over");
+  if (led || h.own.length > 0 || late.length > 1) lines.push(...late.map((b): Line => ({ ...back(b), at: now, late: true, after: `, ${b.pct}% done` })));
+  return lines.sort((a, b) => Number(!!a.late) - Number(!!b.late) || a.at - b.at);
 }
 
-/** "now", "~14:48", "15:58" */
-export function lineTime({ at, about }: Pick<Line, "at" | "about">, now: number): string {
-  return at <= now ? "now" : `${about ? "~" : ""}${clock(at)}`;
+/** "now", "~14:48", "15:58"; "late" for an agent past its estimate. */
+export function lineTime({ at, about, late }: Pick<Line, "at" | "about" | "late">, now: number): string {
+  return late ? "late" : at <= now ? "now" : `${about ? "~" : ""}${clock(at)}`;
 }

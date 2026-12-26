@@ -313,12 +313,14 @@ swipe on a touch screen (a pan on the panel, `startsSwipe`), a click. Nothing tu
   green and Rebase (`startFix`), Send all N (`sendFeedback`, untrusted ones ask first), replies to tap (`QuickAnswer`),
   Mark done with its Undo, Delete worktree. **Later** puts the entry off for 3 hours or until its agent worked again, with
   Undo in the toast; with nothing else left, "put off until 17:40 · Show".
-- **The next two hours** (`hours.ts`, pure): a bar per working agent up to its own estimate (`OmpInfo.progress`; without
-  one, or past it, it is only counted), a limit from when it runs out to its reset with how many agents wait (`limitStalls`
-  of Before you go, once per provider however many hosts draw on it, and tickets of agents it already stopped), and what
-  happens by itself: decide for me's picks and declines, resumes, retries, automations. One column and the phone list the
-  same, soonest first. "Quiet" with the next automation and limit reset when there is nothing. **Going away…** opens Before
-  you go.
+- **The next two hours** (`hours.ts`, pure): a row per working agent, five in all, the others counted: a bar up to its own
+  estimate (`OmpInfo.progress`), soonest first, then those past their estimates ("past its estimate · 85%", the furthest
+  along first), those that need longer, those without one yet; a limit from when it runs out to its reset with how many
+  agents wait (`limitStalls` of Before you go, once per provider however many hosts draw on it, and tickets of agents it
+  already stopped), and what happens by itself: decide for me's picks and declines, resumes, retries, automations. The
+  phone draws the same with rows a finger can hit, in the height the card has anyway; one column lists it, agents past
+  their estimates last ("late"). "Quiet" with the next automation and limit reset when there is nothing. **Going away…**
+  opens Before you go.
 - **Kept on this device** (`store.ts`, `tf.board.nextUp`): what was passed over and put off, by agent key; it follows an
   agent resumed under a new id and loses those that are gone.
 - **What it asks**, only while it is on screen: the pull requests, through the cards' cache and queue (`PrProbe`), and

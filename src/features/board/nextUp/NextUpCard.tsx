@@ -190,7 +190,7 @@ function NothingWaits({ card, size }: { card: CardState; size: CardSize }) {
       {away && <p className="mt-1 truncate text-xs text-mute">{away}</p>}
       {online && (
         <div className="mt-2.5 flex min-h-0 flex-1 flex-col border-t border-line pt-2">
-          <HoursSide card={card} size={size === "wide" ? "narrow" : size} max={3} />
+          <HoursSide card={card} size={size === "wide" ? "narrow" : size} rows={3} />
         </div>
       )}
     </div>
@@ -198,7 +198,7 @@ function NothingWaits({ card, size }: { card: CardState; size: CardSize }) {
 }
 
 function Body({ card, size }: { card: CardState; size: CardSize }) {
-  if (card.side === "hours") return <HoursSide card={card} size={size} max={6} />;
+  if (card.side === "hours") return <HoursSide card={card} size={size} rows={size === "narrow" ? 6 : 5} />;
   return card.front ? <NextSide card={card} front={card.front} size={size} /> : <NothingWaits card={card} size={size} />;
 }
 

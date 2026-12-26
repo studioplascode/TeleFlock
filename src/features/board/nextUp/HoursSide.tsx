@@ -7,7 +7,7 @@ import { formatClock } from "@/features/session/resume/words";
 import { ACTIONS } from "@/features/shell/vocab";
 import { openAgent } from "../agentActions";
 import { CardButton, type CardSize, HEADLINE, useHeightFit, Words } from "./CardParts";
-import { type Back, type Gap, gapWords, type Hours, isQuiet, leadOf, type Line, linesOf, lineTime, OWN_ICON, type Own, ownWords, placeOf, textOf, ticksOf } from "./hours";
+import { type Back, backWords, type Gap, gapWords, type Hours, isQuiet, leadOf, type Line, linesOf, lineTime, OWN_ICON, type Own, ownWords, placeOf, saysWhen, textOf, ticksOf } from "./hours";
 import type { CardState } from "./useCard";
 import { useHours } from "./useHours";
 
@@ -29,18 +29,18 @@ function Mark({ icon }: { icon: Line["icon"] }) {
   return <Icon className={cn("size-3 shrink-0", className)} aria-hidden />;
 }
 
-/* ───────────────────────── the list: one board column, a phone ───────────────────────── */
+/* ───────────────────────── the list: one board column ───────────────────────── */
 
 /** The two hours as lines, soonest first; at most `max`, the last of them saying how many more. */
-function List({ hours, now, max, phone }: { hours: Hours; now: number; max: number; phone: boolean }) {
+function List({ hours, now, max }: { hours: Hours; now: number; max: number }) {
   const lines = linesOf(hours, now);
   const shown = lines.length > max ? lines.slice(0, max - 1) : lines;
   if (lines.length === 0) return null;
   return (
-    <ul className={cn("mt-2 flex shrink-0 flex-col text-xs text-ink-2", phone ? "text-base" : "gap-1")}>
+    <ul className="mt-2 flex shrink-0 flex-col gap-1 text-xs text-ink-2">
       {shown.map((l) => (
         <li key={l.id}>
-          <button type="button" onClick={() => open(l.to)} className={cn("flex w-full items-center gap-1.5 rounded-xs text-left focus-ring hover:text-ink", phone && "min-h-8")}>
+          <button type="button" onClick={() => open(l.to)} className="flex w-full items-center gap-1.5 rounded-xs text-left focus-ring hover:text-ink">
             <time className="w-[6ch] shrink-0 font-mono text-2xs text-mute tabular" dateTime={new Date(l.at).toISOString()}>
               {lineTime(l, now)}
             </time>
@@ -49,17 +49,15 @@ function List({ hours, now, max, phone }: { hours: Hours; now: number; max: numb
           </button>
         </li>
       ))}
-      {shown.length < lines.length && <li className="text-2xs font-semibold text-mute">{lines.length - shown.length} more in these two hours</li>}
+      {shown.length < lines.length && <li className="text-2xs font-semibold text-mute">{lines.length - shown.length} more</li>}
     </ul>
   );
 }
 
-/* ───────────────────────── the time line: two board columns ───────────────────────── */
+/* ───────────────────────── the time line: two board columns, a phone ───────────────────────── */
 
-/** How many rows a tile has under the axis. */
-const ROWS = 5;
-/** Names, then the two hours; as wide as the longest name asks (`--label`). */
-const ROW = "grid h-[17px] w-full grid-cols-[var(--label)_minmax(0,1fr)] items-center text-left";
+/** Names, then the two hours; as wide as the longest name asks (`--label`), as tall as a finger needs (`--row`). */
+const ROW = "grid h-(--row) w-full grid-cols-[var(--label)_minmax(0,1fr)] items-center text-left";
 
 function Row({ label, title, onClick, children }: { label: string; title: string; onClick: () => void; children: ReactNode }) {
   return (
@@ -72,13 +70,17 @@ function Row({ label, title, onClick, children }: { label: string; title: string
   );
 }
 
-/** A working agent up to the end it estimates; the bar fades out, for it is a guess. */
+/** A working agent up to the end it estimates; the bar fades out, for it is a guess. Past that end, or without one, there is only the start of a bar. */
 function BackRow({ b, now }: { b: Back; now: number }) {
-  const when = b.due ? "any minute" : `~${clock(b.at)}`;
+  const when = backWords(b);
+  const timed = saysWhen(b);
   return (
-    <Row label={b.name} title={`${b.name}, by its own estimate: ${when}`} onClick={() => openAgent(b.key)}>
-      <span className="tf-glide-width h-[9px] min-w-2 rounded-l-full bg-run [mask-image:linear-gradient(90deg,#000_55%,transparent)]" style={{ width: pct(placeOf(b.at, now)) }} />
-      <span className="shrink-0 pl-1.5 font-mono text-mute tabular">{when}</span>
+    <Row label={b.name} title={timed ? `${b.name}, by its own estimate: ${when}` : `${b.name}: ${when}`} onClick={() => openAgent(b.key)}>
+      <span
+        className={cn("tf-glide-width h-[9px] min-w-2 rounded-l-full", b.state === "unsaid" ? "bg-ink/25" : "bg-run", timed ? "[mask-image:linear-gradient(90deg,#000_55%,transparent)]" : "[mask-image:linear-gradient(90deg,rgb(0_0_0/.6),transparent)]")}
+        style={{ width: pct(timed ? placeOf(b.at, now) : 0.09) }}
+      />
+      <span className={cn("min-w-0 truncate pl-1.5 text-mute", timed && "shrink-0 font-mono tabular")}>{when}</span>
     </Row>
   );
 }
@@ -86,12 +88,12 @@ function BackRow({ b, now }: { b: Back; now: number }) {
 const gapLabel = (g: Gap) => (g.window ? `${g.name} ${g.window}` : g.name);
 
 /** A limit: drawn on until it runs out, then the time without it. */
-function GapRow({ g, now }: { g: Gap; now: number }) {
+function GapRow({ g, now, phone }: { g: Gap; now: number; phone: boolean }) {
   const out = placeOf(g.outAt, now);
   const back = g.backAt === undefined ? 1 : placeOf(g.backAt, now);
-  const words = gapWords(g, now);
+  const words = gapWords(g, now, phone);
   return (
-    <Row label={gapLabel(g)} title={`${gapLabel(g)}: ${words}`} onClick={() => navigate({ name: "usage" })}>
+    <Row label={gapLabel(g)} title={`${gapLabel(g)}: ${gapWords(g, now)}`} onClick={() => navigate({ name: "usage" })}>
       <span className="h-[3px] rounded-full bg-ink/30" style={{ flex: `0 1 ${pct(out)}` }} />
       {/* never narrower than its words: near the end of the two hours it is drawn from earlier on */}
       <span
@@ -140,20 +142,21 @@ function OwnRow({ own, now }: { own: readonly Own[]; now: number }) {
   );
 }
 
-function Bars({ hours, now }: { hours: Hours; now: number }) {
+/** `more`: working agents without a row of their own. */
+function Bars({ hours, now, phone, more }: { hours: Hours; now: number; phone: boolean; more: number }) {
   const { backs, gaps, own } = hours;
   const ticks = ticksOf(now).map((at) => ({ at, x: placeOf(at, now) }));
   const longest = Math.max(...backs.map((b) => b.name.length), ...gaps.map((g) => gapLabel(g).length), own.length > 0 ? "by itself +9".length : 0);
   return (
-    <div className="relative mt-2 flex shrink-0 flex-col gap-[3px] text-2xs" style={{ "--label": `min(30%, ${longest}ch + 8px)` } as CSSProperties}>
+    <div className={cn("relative mt-2 flex shrink-0 flex-col", phone ? "text-xs" : "gap-[3px] text-2xs")} style={{ "--label": `min(${phone ? 40 : 30}%, ${longest}ch + 8px)`, "--row": phone ? "32px" : "17px" } as CSSProperties}>
       <div className="pointer-events-none absolute top-[17px] right-0 bottom-0 left-(--label)" aria-hidden>
         {ticks.map(({ at, x }) => (
           <i key={at} className="absolute inset-y-0 w-px bg-line" style={{ left: pct(x) }} />
         ))}
       </div>
-      <div className={ROW} aria-hidden>
-        <span />
-        <span className="relative h-full font-mono text-[9.5px] leading-[17px] text-mute">
+      <div className={cn(ROW, "h-[17px]")}>
+        <span className="truncate pr-2 text-2xs font-semibold text-mute">{phone && more > 0 && `+${more} at work`}</span>
+        <span className="relative h-full font-mono text-[9.5px] leading-[17px] text-mute" aria-hidden>
           <span className="absolute left-0">now</span>
           {/* one beside "now" has no room for its words; at the edge they end there */}
           {ticks.map(
@@ -170,7 +173,7 @@ function Bars({ hours, now }: { hours: Hours; now: number }) {
         <BackRow key={b.key} b={b} now={now} />
       ))}
       {gaps.map((g) => (
-        <GapRow key={g.provider} g={g} now={now} />
+        <GapRow key={g.provider} g={g} now={now} phone={phone} />
       ))}
       {own.length > 0 && <OwnRow own={own} now={now} />}
     </div>
@@ -203,41 +206,37 @@ export function noHostWords({ hosts }: CardState): string {
   return [...hosts.values()].includes("coming") ? "Connecting…" : "No host is online";
 }
 
-/** The next two hours: bars where there is room for them, else a list of at most `max` lines, fewer where they don't fit. */
-export function HoursSide({ card, size, max }: { card: CardState; size: CardSize; max: number }) {
+/** The next two hours: a time line of `rows` rows, in one board column a list of as many lines, fewer where they don't fit. */
+export function HoursSide({ card, size, rows }: { card: CardState; size: CardSize; rows: number }) {
   const { hours, now } = useHours(card.up, card.watched);
   const phone = size === "phone";
   const ref = useRef<HTMLDivElement>(null);
-  const lead = textOf(leadOf(hours, now));
-  const step = useHeightFit(ref, size === "wide" ? 0 : max - 2, lead);
+  const phrase = leadOf(hours, now);
+  const lead = textOf(phrase);
+  const step = useHeightFit(ref, size === "narrow" ? rows - 2 : 0, lead);
   if (card.up.length === 0) return <p className={cn(HEADLINE, phone && "text-lg")}>{noHostWords(card)}</p>;
   // The limits and what happens by itself have their rows; the working agents get the others.
   const gaps = hours.gaps.slice(0, 2);
-  const backs = hours.backs.slice(0, ROWS - gaps.length - Math.min(1, hours.own.length));
+  const backs = hours.backs.slice(0, Math.max(1, rows - gaps.length - Math.min(1, hours.own.length)));
   const more = hours.backs.length - backs.length;
-  const notes = [
-    card.entries.length === 0 && "nothing waits for you",
-    more > 0 && `${more} more at work`,
-    hours.backs.length > 0 && hours.silent.length > 0 && `${hours.silent.length} without an estimate`,
-  ];
+  const notes = [card.entries.length === 0 && "nothing waits for you", more > 0 && `${more} more at work`];
+  const quiet = isQuiet(hours);
   return (
     <div ref={ref} className="flex min-h-0 min-w-0 flex-1 flex-col">
       <div className="flex min-w-0 shrink-0 items-baseline gap-3">
-        <p className={cn(HEADLINE, "line-clamp-2 min-w-0", size === "wide" && "max-w-full shrink-0", phone && "text-lg")} title={lead}>
-          {lead}
-        </p>
+        {phone && !quiet ? (
+          // One line: the rows below need the room.
+          <p className={cn(HEADLINE, "min-w-0 flex-1")}>
+            <Words {...phrase} />
+          </p>
+        ) : (
+          <p className={cn(HEADLINE, "line-clamp-2 min-w-0", size === "wide" && "max-w-full shrink-0", phone && "text-lg")} title={lead}>
+            {lead}
+          </p>
+        )}
         {size === "wide" && <span className="ml-auto min-w-0 truncate text-2xs font-semibold text-mute">{notes.filter(Boolean).join(" · ")}</span>}
       </div>
-      {isQuiet(hours) ? (
-        <QuietBody next={hours.next} now={now} phone={phone} />
-      ) : hours.backs.length + hours.gaps.length + hours.own.length === 0 ? (
-        // The lead only counts them.
-        hours.silent.length > 1 && <p className={cn("mt-1 line-clamp-2 text-xs text-mute", phone && "text-base")}>{hours.silent.join(", ")}</p>
-      ) : size === "wide" ? (
-        <Bars hours={{ ...hours, backs, gaps }} now={now} />
-      ) : (
-        <List hours={hours} now={now} max={max - step} phone={phone} />
-      )}
+      {quiet ? <QuietBody next={hours.next} now={now} phone={phone} /> : size === "narrow" ? <List hours={hours} now={now} max={rows - step} /> : <Bars hours={{ ...hours, backs, gaps }} now={now} phone={phone} more={more} />}
     </div>
   );
 }
