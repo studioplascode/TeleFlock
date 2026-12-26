@@ -2,6 +2,7 @@
 import type { ApiError } from "./ApiError";
 import type { ConnPhase } from "./ConnPhase";
 import type { HostKeyInfo } from "./HostKeyInfo";
+import type { HostdUpdate } from "./HostdUpdate";
 
 export type ConnStatus = { phase: ConnPhase, since: number, latencyMs?: number, 
 /**
@@ -12,6 +13,12 @@ authUrl?: string,
  * Human status line (e.g. `Uploading tf-hostd 0.1.0…`).
  */
 message?: string, error?: ApiError, attempt: number, nextRetryAt?: number, lastOnlineAt?: number, hostdVersion?: string, 
+/**
+ * This app's tf-hostd is on its way to the host (apps ≥ 0.10.4): the first one there, or none
+ * this app can work with, in phase `deploying`; else in phase `online`, while the older one on the
+ * host (`hostdVersion`) serves until the new one takes over.
+ */
+hostdUpdate?: HostdUpdate, 
 /**
  * Unconfirmed host key (phase `hostKey`).
  */

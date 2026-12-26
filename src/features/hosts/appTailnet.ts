@@ -1,5 +1,5 @@
 import type { ApiError, ConnPhase, ConnStatus } from "@/core/gen";
-import { connSummary, isPaused } from "@/features/shell/status";
+import { connSummary, isPaused, orbPhase } from "@/features/shell/status";
 
 /** The route of a host the Android app's own Tailscale node carries (`ConnStatus.appTailnet`). */
 export const APP_TAILNET = "Tailscale (in TeleFlock)";
@@ -17,11 +17,11 @@ const DOING: Partial<Record<ConnPhase, string>> = {
 
 /**
  * A host card's state line: "Tailscale (in TeleFlock): connected · 41 ms" while the app's own node carries
- * the connection, `connSummary` otherwise (and for errors, a paused or a stopped connection, which say
- * what happened rather than the route).
+ * the connection, `connSummary` otherwise (and for errors, a paused, a stopped or a silent connection,
+ * which say what happened rather than the route).
  */
 export function hostConnLine(status: ConnStatus | undefined): string {
-  const doing = status?.appTailnet && !isPaused(status) ? DOING[status.phase] : undefined;
+  const doing = status?.appTailnet && !isPaused(status) && orbPhase(status) === status.phase ? DOING[status.phase] : undefined;
   if (!status || !doing) return connSummary(status);
   // A no-break space keeps the unit with its number when the line wraps.
   const latency = status.phase === "online" && status.latencyMs !== undefined ? ` · ${Math.round(status.latencyMs)}\u00a0ms` : "";

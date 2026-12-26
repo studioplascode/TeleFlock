@@ -105,7 +105,7 @@ docker run --rm \
   -v "$ROOT:$ROOT" -v "$CARGO_TARGET_DIR:$CARGO_TARGET_DIR" -v "$TF_HOSTD_DIST:$TF_HOSTD_DIST:ro" -w "$ROOT" \
   -v "$HOME/.cargo/registry:/opt/cargo/registry" -v "$HOME/.cargo/git:/opt/cargo/git" \
   -v "$CARGO_TARGET_DIR/.tauri-cache:/root/.cache/tauri" \
-  -e CARGO_TARGET_DIR -e TF_HOSTD_DIST -e NO_STRIP=true -e APPIMAGE_EXTRACT_AND_RUN=1 \
+  -e CARGO_TARGET_DIR -e TF_HOSTD_DIST -e TF_RELEASE -e NO_STRIP=true -e APPIMAGE_EXTRACT_AND_RUN=1 \
   "$BUILDER" bun tauri build --bundles deb,appimage \
   --config '{"build":{"beforeBuildCommand":""},"bundle":{"createUpdaterArtifacts":false}}'
 

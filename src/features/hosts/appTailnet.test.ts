@@ -12,6 +12,10 @@ describe("hostConnLine", () => {
     expect(hostConnLine(st({ appTailnet: true, phase: "connecting", message: "Tailscale (in TeleFlock): connecting…" }))).toBe("Tailscale (in TeleFlock): connecting");
   });
 
+  test("a host that went silent is not called connected", () => {
+    expect(hostConnLine(st({ appTailnet: true, latencyMs: 40.6, silentSince: 5 }))).toBe("Not answering");
+  });
+
   test("a paused host, a failed one and the device's own network say what they always said", () => {
     expect(hostConnLine(st({ appTailnet: true, phase: "offline", message: "Paused while TeleFlock is in the background", paused: true }))).toBe("Paused");
     expect(hostConnLine(st({ appTailnet: true, phase: "error", error: err("transport.tailnetNotReady") }))).toBe("Error · Tailscale not ready");

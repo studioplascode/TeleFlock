@@ -8,15 +8,16 @@ use std::sync::{Arc, Mutex, Weak};
 use std::time::{Duration, Instant};
 
 use tf_proto::{
-    ApiError, AppEvent, ClientInfo, ClientMsg, ConnPhase, ConnStatus, HostKeyInfo, HostKind, HostProfile, HostState, Millis,
+    ApiError, AppEvent, ClientInfo, ClientMsg, ConnPhase, ConnStatus, HostKeyInfo, HostKind, HostProfile, HostState, HostdUpdate, Millis,
     Notification, PROTOCOL_VERSION, ServerMsg, StatePatch, TermEvent,
 };
 use tf_transport::{
     Cmd, ConnectOptions, HostKeyDecision, HostKeyPolicy, Transport, TransportError, TransportEvent, WslKeepalive,
 };
 use tokio::sync::{Notify, mpsc, watch};
+use tokio::task::JoinHandle;
 
-use crate::deploy;
+use crate::deploy::{self, HOSTD_VERSION, Plan, Sent};
 use crate::engine::{Inner, session_host};
 use crate::link::{Link, LinkSink};
 use crate::sessions::{self, Sessions};
@@ -111,6 +112,7 @@ fn idle_status() -> ConnStatus {
         next_retry_at: None,
         last_online_at: None,
         hostd_version: None,
+        hostd_update: None,
         host_key: None,
         app_tailnet: None,
         paused: None,
@@ -556,18 +558,27 @@ pub(crate) async fn run(inner: Weak<Inner>, rt: Arc<HostRt>, mut rx: mpsc::Unbou
 
 /// Closes link + transport, ends open terminals, marks state stale, flushes the caches.
 async fn teardown(eng: &Arc<Inner>, rt: &Arc<HostRt>) {
-    let link = rt.link.lock().unwrap().take();
-    if let Some(link) = link {
-        link.bye();
-        link.close("disconnected");
-    }
-    rt.sessions.link_down();
-    rt.online.send_replace(false);
+    drop_link(eng, rt, "disconnected");
     let transport = rt.transport.lock().unwrap().take();
     if let Some(t) = transport {
         // Bounded: never let a wedged transport block the host task.
         let _ = tokio::time::timeout(Duration::from_secs(3), t.close()).await;
     }
+    eng.refresh_badge();
+    eng.flush_cache(rt).await;
+    // Bounded like the transport close: a slow disk must not hold up a reconnect.
+    let _ = tokio::time::timeout(Duration::from_secs(5), sessions::persist_all(session_host(eng, rt))).await;
+}
+
+/// Closes the link to tf-hostd (the transport stays), ends open terminals, marks state stale.
+fn drop_link(eng: &Inner, rt: &HostRt, reason: &str) {
+    let link = rt.link.lock().unwrap().take();
+    if let Some(link) = link {
+        link.bye();
+        link.close(reason);
+    }
+    rt.sessions.link_down();
+    rt.online.send_replace(false);
     let terms: Vec<String> = {
         let mut v = rt.view.lock().unwrap();
         v.live = false;
@@ -580,14 +591,134 @@ async fn teardown(eng: &Arc<Inner>, rt: &Arc<HostRt>) {
             ev: TermEvent::Closed { reason: "connection lost".into() },
         });
     }
-    eng.refresh_badge();
-    eng.flush_cache(rt).await;
-    // Bounded like the transport close: a slow disk must not hold up a reconnect.
-    let _ = tokio::time::timeout(Duration::from_secs(5), sessions::persist_all(session_host(eng, rt))).await;
 }
 
 fn transport_err(e: tf_transport::TransportError) -> ApiError {
     e.into()
+}
+
+/// How long a host whose older tf-hostd could serve is given to take the new one first: a quick connection is
+/// done by then and connects once instead of twice.
+const SOON: Duration = Duration::from_secs(5);
+/// How long after the host's first word it is clear whether it will be ([`SOON`]).
+const SOON_KNOWN: Duration = Duration::from_millis(1500);
+/// How long the switch to the new tf-hostd waits for a moment without requests: longer than the longest may take
+/// (`link::WORKTREE_TIMEOUT`). The older one's end is theirs too: a commit whose hooks run, a worktree on its way.
+const SETTLES: Duration = Duration::from_secs(15 * 60);
+/// Pauses before a failed update is tried again while the older tf-hostd serves (the last one repeats).
+const RETRY_UPDATE: [Duration; 3] = [Duration::from_secs(30), Duration::from_secs(120), Duration::from_secs(600)];
+
+/// Shows how far this app's tf-hostd is.
+fn show_sent(eng: &Weak<Inner>, rt: &Weak<HostRt>) -> impl Fn(Sent) + Send + Sync + 'static {
+    let (eng, rt) = (eng.clone(), rt.clone());
+    move |s| {
+        let (Some(eng), Some(rt)) = (eng.upgrade(), rt.upgrade()) else { return };
+        let left_ms = s.left.map(|d| d.as_millis().min(Millis::MAX as u128) as Millis);
+        eng.update_status(&rt, |st| {
+            st.hostd_update = Some(HostdUpdate { version: HOSTD_VERSION.into(), sent: s.bytes, total: s.total, left_ms, error: None });
+        });
+    }
+}
+
+/// This app's tf-hostd on its way to a host that an older one serves meanwhile. Ends with its owner, the connection:
+/// the host keeps what arrived, and the next one goes on from there.
+struct Update {
+    task: JoinHandle<()>,
+    sent: watch::Receiver<Option<Sent>>,
+}
+
+impl Drop for Update {
+    fn drop(&mut self) {
+        self.task.abort();
+    }
+}
+
+impl Update {
+    fn start(eng: &Arc<Inner>, rt: &Arc<HostRt>, t: Arc<dyn Transport>, kind: HostKind, relay_port: u16, mut plan: Plan) -> Self {
+        let (tx, sent) = watch::channel(None);
+        let (weng, wrt) = (Arc::downgrade(eng), Arc::downgrade(rt));
+        let artifacts = eng.artifacts().clone();
+        let task = tokio::spawn(async move {
+            let show = show_sent(&weng, &wrt);
+            let progress = move |s| {
+                show(s);
+                tx.send_replace(Some(s));
+            };
+            let mut pauses = RETRY_UPDATE.into_iter();
+            let mut pause = RETRY_UPDATE[0];
+            loop {
+                let Err(e) = plan.carry_out(&*t, &progress).await else { return };
+                if let Ok(p) = deploy::plan(&*t, kind, relay_port, &artifacts).await {
+                    let missed = std::mem::replace(&mut plan, p);
+                    // Another device brought it meanwhile, or the attempt of an earlier connection got there after all.
+                    if missed.brings_hostd() && !plan.brings_hostd() {
+                        continue;
+                    }
+                }
+                let (Some(eng), Some(rt)) = (weng.upgrade(), wrt.upgrade()) else { return };
+                log::warn!("host {}: {} serves on, bringing tf-hostd {HOSTD_VERSION} failed: {e}", rt.id, plan.installed);
+                let gone = is_fatal(&e);
+                eng.update_status(&rt, |s| {
+                    let u = s.hostd_update.get_or_insert(HostdUpdate { version: HOSTD_VERSION.into(), sent: 0, total: 0, left_ms: None, error: None });
+                    u.left_ms = None;
+                    u.error = Some(e);
+                });
+                drop((eng, rt));
+                if gone {
+                    // It fails the same way every time; the next connection looks again.
+                    std::future::pending::<()>().await;
+                }
+                pause = pauses.next().unwrap_or(pause);
+                tokio::time::sleep(pause).await;
+                // Another device may have brought one meanwhile.
+                match deploy::plan(&*t, kind, relay_port, &artifacts).await {
+                    Ok(p) => plan = p,
+                    Err(e) => log::warn!("looking at the host again failed: {e}"),
+                }
+            }
+        });
+        Update { task, sent }
+    }
+
+    /// Waits for it on a quick connection; whether it is there.
+    async fn soon(&mut self) -> bool {
+        let started = Instant::now();
+        let mut heard = None;
+        loop {
+            if tokio::time::timeout(Duration::from_millis(250), &mut self.task).await.is_ok() {
+                return true;
+            }
+            let sent = *self.sent.borrow();
+            if sent.is_some() {
+                heard.get_or_insert_with(Instant::now);
+            }
+            let known = heard.is_some_and(|h| h.elapsed() >= SOON_KNOWN) || started.elapsed() > SOON;
+            if known && sent.and_then(|s| s.left).is_none_or(|l| started.elapsed() + l > SOON) {
+                return false;
+            }
+        }
+    }
+
+    /// Resolves once it is there (once: `None`, or asked again, never).
+    async fn arrived(update: Option<&mut Update>) {
+        match update {
+            Some(u) if !u.task.is_finished() => {
+                if (&mut u.task).await.is_err() {
+                    std::future::pending().await
+                }
+            }
+            Some(_) => {}
+            None => std::future::pending().await,
+        }
+    }
+}
+
+/// Why the app is done with a link to tf-hostd.
+enum Served {
+    /// The connection or tf-hostd ended (the reason).
+    Ended(String),
+    /// This app's own tf-hostd is there and takes over.
+    Updated,
 }
 
 async fn connect_and_serve(
@@ -614,8 +745,7 @@ async fn connect_and_serve(
 
     // Transport events → status.
     let (ev_tx, mut ev_rx) = mpsc::channel::<TransportEvent>(32);
-    // Set (with the reason) when the transport reports it was lost.
-    let lost: Arc<(Notify, Mutex<Option<String>>)> = Arc::default();
+    let lost: Arc<Lost> = Arc::default();
     {
         let inner = Arc::downgrade(eng);
         let rtw = Arc::downgrade(rt);
@@ -675,26 +805,83 @@ async fn connect_and_serve(
 
     eng.set_phase(rt, ConnPhase::Deploying, Some("Checking host…".into()));
     let relay_port = profile.relay_port.unwrap_or(tf_proto::DEFAULT_RELAY_PORT);
-    let progress = {
-        let inner = Arc::downgrade(eng);
-        let rtw = Arc::downgrade(rt);
-        move |m: String| {
-            if let (Some(eng), Some(rt)) = (inner.upgrade(), rtw.upgrade()) {
-                eng.update_status(&rt, |s| s.message = Some(m));
-            }
+    let plan = deploy::plan(&*transport, profile.kind, relay_port, eng.artifacts()).await?;
+    let (hostd, newer) = (plan.hostd.clone(), plan.newer);
+    if newer {
+        log::info!("host {}: {} is newer than this app's tf-hostd; using it", rt.id, plan.installed);
+    }
+    if plan.brings_hostd() {
+        eng.update_status(rt, |s| s.message = Some(uploading()));
+    }
+    let mut update = None;
+    if plan.stand_in() {
+        let installed = plan.installed.clone();
+        let mut u = Update::start(eng, rt, transport.clone(), profile.kind, relay_port, plan);
+        if !u.soon().await {
+            log::info!("host {}: {installed} serves until tf-hostd {HOSTD_VERSION} is there", rt.id);
+            update = Some(u);
         }
-    };
-    let deployed = deploy::deploy(&*transport, profile.kind, relay_port, eng.artifacts(), &progress).await?;
-    if let Some(newer) = &deployed.newer {
-        log::info!("host {}: {newer} is newer than this app's tf-hostd; using it", rt.id);
+    } else {
+        plan.carry_out(&*transport, &show_sent(&Arc::downgrade(eng), &Arc::downgrade(rt))).await?;
     }
 
+    loop {
+        // A daemon of another build goes on after an upload, also one whose connection ended before this.
+        let replace = !newer && update.is_none();
+        let served = serve(eng, rt, profile, &*transport, &hostd, replace, update.as_mut(), &online_at, &lost).await;
+        match (served, &mut update) {
+            (Ok(Served::Ended(reason)), _) => return Ok(reason),
+            (Ok(Served::Updated), _) => log::info!("host {}: tf-hostd {HOSTD_VERSION} is there and takes over", rt.id),
+            // The older tf-hostd doesn't get along with this app after all.
+            (Err(e), u @ Some(_)) if !transport_lost(&lost) => {
+                log::warn!("host {}: waiting for tf-hostd {HOSTD_VERSION}, the installed one fails: {e}", rt.id);
+                // In front from here, from where it is: its errors are the connection's again.
+                *u = None;
+                eng.set_phase(rt, ConnPhase::Deploying, Some(uploading()));
+                let plan = deploy::plan(&*transport, profile.kind, relay_port, eng.artifacts()).await?;
+                plan.carry_out(&*transport, &show_sent(&Arc::downgrade(eng), &Arc::downgrade(rt))).await?;
+            }
+            (Err(e), _) => return Err(e),
+        }
+        update = None;
+        drop_link(eng, rt, "tf-hostd is updated");
+    }
+}
+
+fn uploading() -> String {
+    format!("Uploading tf-hostd {HOSTD_VERSION}…")
+}
+
+/// Set (with the reason) and notified when the transport reports that it was lost.
+type Lost = (Notify, Mutex<Option<String>>);
+
+fn transport_lost(lost: &Lost) -> bool {
+    lost.1.lock().unwrap().is_some()
+}
+
+/// Attaches to tf-hostd at `hostd` and serves the app until the link ends, or until this app's own tf-hostd (`update`)
+/// is there to take over.
+#[allow(clippy::too_many_arguments)]
+async fn serve(
+    eng: &Arc<Inner>,
+    rt: &Arc<HostRt>,
+    profile: &HostProfile,
+    transport: &dyn Transport,
+    hostd: &str,
+    replace: bool,
+    mut update: Option<&mut Update>,
+    online_at: &Mutex<Option<Instant>>,
+    lost: &Lost,
+) -> Result<Served, ApiError> {
     eng.set_phase(rt, ConnPhase::Starting, Some("Starting tf-hostd…".into()));
-    let mut argv = vec![deployed.hostd.clone(), "attach".into(), "--session".into(), profile.herdr_session.clone()];
+    if update.is_none() {
+        eng.update_status(rt, |s| s.hostd_update = None);
+    }
+    let mut argv = vec![hostd.to_string(), "attach".into(), "--session".into(), profile.herdr_session.clone()];
     if let Some(p) = profile.relay_port {
         argv.extend(["--relay-port".into(), p.to_string()]);
     }
-    if deployed.replaced {
+    if replace {
         argv.push("--replace".into());
     }
     let mut child = transport.spawn(&Cmd::new(argv)).await.map_err(transport_err)?;
@@ -713,7 +900,10 @@ async fn connect_and_serve(
         herdr_session: profile.herdr_session.clone(),
     };
     let sink = Arc::new(Sink { inner: Arc::downgrade(eng), rt: Arc::downgrade(rt), link_id: AtomicU64::new(0) });
-    let link = Link::establish(stdin, stdout, child.stderr.take(), hello, sink.clone()).await?;
+    let link = tokio::select! {
+        link = Link::establish(stdin, stdout, child.stderr.take(), hello, sink.clone()) => link?,
+        () = Update::arrived(update.as_deref_mut()) => return Ok(Served::Updated),
+    };
     sink.link_id.store(link.id, Ordering::SeqCst);
     *rt.link.lock().unwrap() = Some(link.clone());
     *online_at.lock().unwrap() = Some(Instant::now());
@@ -738,23 +928,28 @@ async fn connect_and_serve(
     // The TeleFlock Browser: requests on its board, attachments made again.
     crate::browser::link_up(eng, &rt.id, &link);
 
-    let reason = tokio::select! {
-        r = link.closed() => r,
+    let served = tokio::select! {
+        r = link.closed() => Served::Ended(r),
         st = child.wait() => match st {
             Ok(st) => {
                 let tail = link.stderr_tail();
-                format!("tf-hostd attach exited (code {:?}){}", st.code, if tail.is_empty() { String::new() } else { format!(": {tail}") })
+                Served::Ended(format!("tf-hostd attach exited (code {:?}){}", st.code, if tail.is_empty() { String::new() } else { format!(": {tail}") }))
             }
-            Err(e) => ApiError::from(e).message,
+            Err(e) => Served::Ended(ApiError::from(e).message),
         },
-        _ = lost.0.notified() => {
-            lost.1.lock().unwrap().clone().unwrap_or_else(|| "connection lost".into())
-        }
+        _ = lost.0.notified() => Served::Ended(lost.1.lock().unwrap().clone().unwrap_or_else(|| "connection lost".into())),
+        () = async {
+            Update::arrived(update).await;
+            // Between two things the user does, if there is a moment.
+            link.settled(Duration::from_secs(1), SETTLES).await;
+        } => Served::Updated,
     };
-    link.close(&reason);
+    if let Served::Ended(reason) = &served {
+        link.close(reason);
+    }
     // Dropping the child kills `attach` if it is still running.
     drop(child);
-    Ok(reason)
+    Ok(served)
 }
 
 #[cfg(test)]

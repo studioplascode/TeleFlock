@@ -2,7 +2,7 @@ import { Pencil, Server } from "lucide-react";
 import { type ReactNode, useEffect, useRef, useState } from "react";
 import { navigate, useCore, useHosts, useUi } from "@/core";
 import { Button, cn, Popover, PopoverContent, PopoverTrigger, StatusOrb } from "@/design";
-import { connSummary, orbPhase, PHASE_STATUS, phaseLabel } from "@/features/shell/status";
+import { connSummary, hostdProgress, orbPhase, PHASE_STATUS, phaseLabel } from "@/features/shell/status";
 import { APP_TAILNET } from "./appTailnet";
 import { hostAccent, KIND_META, kindBadge, profileAddress } from "./kinds";
 
@@ -47,8 +47,7 @@ export function HostBadge({ hostId, className }: { hostId: string; className?: s
   if (!multi) return null;
 
   const name = profile?.name ?? hostId;
-  const phase = status?.phase ?? "idle";
-  const online = phase === "online";
+  const orb = orbPhase(status);
   const later = (to: boolean, ms: number) => {
     window.clearTimeout(timer.current);
     timer.current = window.setTimeout(() => setOpen(to), ms);
@@ -97,7 +96,7 @@ export function HostBadge({ hostId, className }: { hostId: string; className?: s
         >
           <span className="h-2.5 w-1 shrink-0 rounded-full" style={{ background: hostAccent(profile?.color) }} aria-hidden />
           <span className="truncate">{name}</span>
-          {orbPhase(status) !== "online" && <StatusOrb status={PHASE_STATUS[orbPhase(status)]} size={6} label={null} />}
+          {orb !== "online" && <StatusOrb status={PHASE_STATUS[orb]} size={6} label={null} />}
         </button>
       </PopoverTrigger>
       <PopoverContent
@@ -118,11 +117,12 @@ export function HostBadge({ hostId, className }: { hostId: string; className?: s
           {detail(
             "State",
             <span className="inline-flex items-center gap-1.5">
-              <StatusOrb status={PHASE_STATUS[orbPhase(status)]} size={7} label={null} />
+              <StatusOrb status={PHASE_STATUS[orb]} size={7} label={null} />
               {phaseLabel(status)}
-              {online && status?.latencyMs !== undefined && <span className="font-mono text-mute">· {connSummary(status)}</span>}
+              {orb === "online" && status?.latencyMs !== undefined && <span className="font-mono text-mute">· {connSummary(status)}</span>}
             </span>,
           )}
+          {hostdProgress(status) && detail("Update", `tf-hostd ${status?.hostdUpdate?.version} · ${hostdProgress(status)?.words}`)}
           {status?.appTailnet && detail("Route", APP_TAILNET)}
           {profile && detail("Address", <span className="font-mono">{profileAddress(profile)}</span>)}
           {info?.hostname && detail("Hostname", <span className="font-mono">{info.hostname}</span>)}

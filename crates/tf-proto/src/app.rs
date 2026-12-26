@@ -142,6 +142,23 @@ wire_struct! {
 }
 
 wire_struct! {
+    /// This app's tf-hostd on its way to the host (`ConnStatus.hostdUpdate`; apps ≥ 0.10.4).
+    pub struct HostdUpdate {
+        /// The version that comes.
+        pub version: String,
+        /// Bytes the host has, of `total` (packed: about a third of the binary).
+        #[ts(type = "number")]
+        pub sent: u64,
+        #[ts(type = "number")]
+        pub total: u64,
+        /// About how long the rest takes at the speed so far. Absent: not known yet.
+        pub left_ms: Option<Millis>,
+        /// Why the last attempt failed. The older tf-hostd goes on serving, and the app tries again.
+        pub error: Option<ApiError>,
+    }
+}
+
+wire_struct! {
     pub struct ConnStatus {
         pub phase: ConnPhase,
         pub since: Millis,
@@ -155,6 +172,10 @@ wire_struct! {
         pub next_retry_at: Option<Millis>,
         pub last_online_at: Option<Millis>,
         pub hostd_version: Option<String>,
+        /// This app's tf-hostd is on its way to the host (apps ≥ 0.10.4): the first one there, or none
+        /// this app can work with, in phase `deploying`; else in phase `online`, while the older one on the
+        /// host (`hostdVersion`) serves until the new one takes over.
+        pub hostd_update: Option<HostdUpdate>,
         /// Unconfirmed host key (phase `hostKey`).
         pub host_key: Option<HostKeyInfo>,
         /// The connection goes through Tailscale in TeleFlock (the Android app's own Tailscale

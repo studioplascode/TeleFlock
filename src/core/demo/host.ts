@@ -162,6 +162,19 @@ function readDiskKnob(): DemoDiskKnob {
   }
 }
 
+/**
+ * `?demo&hostd=…`: this app's tf-hostd on its way to forge (`ConnStatus.hostdUpdate`). `update`: an older one
+ * serves until it is there; `first`: nothing serves meanwhile; `failed`: it couldn't be put in place.
+ */
+function readHostdKnob(): "update" | "first" | "failed" | null {
+  try {
+    const v = typeof location === "undefined" ? null : new URLSearchParams(location.search).get("hostd");
+    return v === "update" || v === "first" || v === "failed" ? v : null;
+  } catch {
+    return null;
+  }
+}
+
 /** `?demo&next=empty`: forge's agents in Review are done, all but those that go on by themselves, so the board's Next up is empty. */
 function readNextKnob(): boolean {
   try {
@@ -1171,14 +1184,43 @@ export class DemoHost implements SimHost {
     this.herdr.stop();
   }
 
+  /** This app's tf-hostd arrives at a phone's speed, from `share` of it on, then `done`. */
+  private bringHostd(share: number, done: () => void): void {
+    const total = 12_249_539;
+    const hostdUpdate = { version: DEMO_VERSION, sent: Math.round(total * share), total, leftMs: Math.round(((1 - share) * total) / 160) };
+    this.status = { ...this.status, hostdUpdate };
+    this.env.emit({ type: "hostStatus", hostId: this.id, status: this.status });
+    this.schedule(500, () => (share < 1 ? this.bringHostd(Math.min(1, share + 80_000 / total), done) : done()));
+  }
+
   private connectSequence(withAuth: boolean): void {
+    const hostd = this.variant === "forge" && !this.everOnline ? readHostdKnob() : null;
     this.setPhase("connecting", { message: `Connecting to ${this.info.hostname}…` });
     this.schedule(350, () => {
       this.setPhase("authenticating", { message: "Tailscale SSH (tailnet identity)" });
+      if (hostd === "first") {
+        this.schedule(350, () => {
+          this.setPhase("deploying", { message: `Uploading tf-hostd ${DEMO_VERSION}…` });
+          this.bringHostd(0, () => this.connectSequence(withAuth));
+          this.everOnline = true;
+        });
+        return;
+      }
       this.schedule(withAuth ? 300 : 350, () => {
         this.setPhase("starting", { message: "tf-hostd attach --session default" });
         this.schedule(400, () => {
           this.setPhase("online");
+          if (hostd === "failed") {
+            const error = { code: "io_error", message: "upload bin/tf-hostd failed (exit 1): zstd: error 25 : Write error : No space left on device", retryable: true };
+            this.status = { ...this.status, hostdVersion: "0.10.2", hostdUpdate: { version: DEMO_VERSION, sent: 0, total: 0, error } };
+            this.env.emit({ type: "hostStatus", hostId: this.id, status: this.status });
+          } else if (hostd === "update") {
+            this.status = { ...this.status, hostdVersion: "0.10.2" };
+            this.bringHostd(0, () => {
+              this.setPhase("starting", { message: "Starting tf-hostd…" });
+              this.schedule(900, () => this.setPhase("online"));
+            });
+          }
           if (this.variant === "studio") {
             this.schedule(90_000, () => {
               this.setPhase("reconnecting", { attempt: 1, nextRetryAt: this.now() + 4000, message: "Network changed; reconnecting", error: { code: "not_connected", message: "SSH channel closed (network changed)", retryable: true } });

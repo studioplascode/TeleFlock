@@ -280,6 +280,9 @@ impl Inner {
             // Only a connection that stands can be silent; the phase that ends it tells the rest.
             v.status.silent_since = None;
         }
+        if !matches!(v.status.phase, ConnPhase::Deploying | ConnPhase::Starting | ConnPhase::Online) {
+            v.status.hostd_update = None;
+        }
         if v.status != before {
             self.send(AppEvent::HostStatus { host_id: rt.id.clone(), status: v.status.clone() });
         }
@@ -2561,7 +2564,7 @@ mod tests {
         wait_seen(&mut rx, &mut seen, |e| matches!(e, AppEvent::HostSnapshot { rev: 1, state, .. } if state.agents.len() == 2)).await;
         wait_seen(&mut rx, &mut seen, |e| matches!(e, AppEvent::Notify { .. })).await;
         let log = std::fs::read_to_string(home.path().join("attach.log")).unwrap();
-        assert_eq!(log.trim(), "attach --session tf-lab --relay-port 47999");
+        assert_eq!(log.trim(), "attach --session tf-lab --relay-port 47999 --replace");
         assert!(std::fs::read_to_string(home.path().join("omp-overlay.yml")).unwrap().contains("127.0.0.1:47999"));
         assert!(home.path().join("ext/teleflock-bridge.ts").is_file());
         for _ in 0..50 {

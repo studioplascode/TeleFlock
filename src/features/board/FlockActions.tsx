@@ -8,7 +8,7 @@ import { openChat } from "@/features/dispatch/openChat";
 import { openNewAgent } from "@/features/workspace/NewAgentDialog";
 import { haptic } from "@/features/shell/haptics";
 import { closeSheet, openSheet } from "@/features/shell/sheets";
-import { connSummary, hostsHealth, orbPhase, PHASE_LABEL, PHASE_STATUS } from "@/features/shell/status";
+import { connSummary, hostdProgress, hostsHealth, orbPhase, PHASE_LABEL, PHASE_STATUS } from "@/features/shell/status";
 import { ACTIONS } from "@/features/shell/vocab";
 import { useRepoNames } from "./BoardToolbar";
 import { SORTS, useBoard } from "./boardStore";
@@ -21,6 +21,8 @@ import { repoAccent } from "./RepoTag";
 export function connWords(status: ConnStatus | undefined, now: number): string {
   if (!status) return PHASE_LABEL.idle.toLowerCase();
   if (status.phase === "reconnecting" && status.nextRetryAt) return `reconnecting in ${Math.max(0, Math.ceil((status.nextRetryAt - now) / 1000))}s`;
+  const progress = status.phase === "deploying" ? hostdProgress(status) : undefined;
+  if (progress) return `updating tf-hostd · ${progress.words}`;
   const word = PHASE_LABEL[status.phase].toLowerCase();
   return status.lastOnlineAt && status.phase !== "online" ? `${word} · ${formatAge(now - status.lastOnlineAt)}` : word;
 }

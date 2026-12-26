@@ -379,7 +379,7 @@ async fn after_connect(eng: &Arc<Inner>, profile: &HostProfile, t: &dyn Transpor
             steps.push("hostd", "tf-hostd", DiagStatus::Fail, Some(e.message.clone()), Some(start.elapsed()));
             false
         }
-        Ok(bin) if probe.version == expected && probe.hostd_sha == bin.sha => {
+        Ok(bin) if bin.is_installed(&probe) => {
             steps.push("hostd", "tf-hostd", DiagStatus::Ok, Some(probe.version.clone()), Some(start.elapsed()));
             true
         }

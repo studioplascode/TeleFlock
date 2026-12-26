@@ -78,7 +78,7 @@ impl Host {
         if std::fs::hard_link(bin, &installed).is_err() {
             std::fs::copy(bin, &installed).unwrap();
         }
-        std::fs::write(tf.join("bin/tf-hostd.sha256"), sha).unwrap();
+        std::fs::write(tf.join("bin/tf-hostd.sha256"), format!("{sha} unreleased")).unwrap();
         let srv = TestServer::start(KEY_A, AuthMode::Accept, home.0.clone()).await;
         Host { home, srv, tf, bin: installed }
     }

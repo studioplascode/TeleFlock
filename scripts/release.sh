@@ -275,7 +275,8 @@ if [ ${#BUILD[@]} -gt 0 ]; then
   for p in "${BUILD[@]}"; do
     rm -f "$OUT/.built-$p" # its packages are about to be replaced
     NOTE[$p]="built: ${NOTE[$p]#*: }"
-    start_job "$p" env SKIP_FRONTEND=1 SKIP_HOSTD=1 "scripts/build-$p.sh"
+    # TF_RELEASE: hosts with a tf-hostd of this version keep it (crates/tf-client/src/deploy.rs).
+    start_job "$p" env TF_RELEASE=1 SKIP_FRONTEND=1 SKIP_HOSTD=1 "scripts/build-$p.sh"
   done
   wait_jobs "${BUILD[@]}"
   # The stamps say what the packages were built from: not if HEAD moved, or a clean tree got

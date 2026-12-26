@@ -138,13 +138,20 @@ pub struct NotifyStyle { pub sound: bool, pub silent: bool /* quiet hours */, pu
   10 s (`Inner::rings`; live ones keep to it on phones only). The hello asks for `notifyKinds` (a kind this core does not know reads as `info`) and
   `notifyMissed`. Every new link first hears what was read here in the last 24 h (`notifyRead`).
 * Deploy: `uname -sm` → triple; upload `<home>/bin/tf-hostd`, `<home>/ext/teleflock-bridge.ts`,
-  `<home>/omp-overlay.yml` (+ `.sha256` stamps) when the version line or content differ. Remote uploads
-  land in a temp file whose sha256 (`sha256sum`/`shasum -a 256`) must match before the `mv`, and an
+  `<home>/omp-overlay.yml` (+ `.sha256` stamps) when the version line or content differ (release packages, `TF_RELEASE`:
+  a tf-hostd by its version alone). Uploads travel packed as the host can unpack them (zstd, gzip) and
+  land in a file of their own whose sha256 (`sha256sum`/`shasum -a 256`) must match before the `mv`, and an
   uploaded tf-hostd must report the expected `--version` line first (else `version_mismatch`, the
   installed one stays); the extension and the overlay share one exec;
   `TF_HOSTD_BIN` (the embedder's `hostd_bins_override`) is honoured by debug app builds only;
   `<home>` = `$TF_HOSTD_HOME` or `~/.teleflock`. Attach: `tf-hostd attach --session S
-  [--relay-port P] [--replace]` (`--replace` after an upload).
+  [--relay-port P] [--replace]` (`--replace` unless the host's is newer or serves meanwhile, below).
+* Uploading tf-hostd over a slow link (`deploy.rs` `HOSTD_SCRIPT`, `feed`, `Pace`; `conn.rs` `Update`, `serve`): what
+  arrived stays on the host for the next attempt, no more is under way than the link carries in about 0.4 s, and a
+  tf-hostd ≥ 0.10.0 on the same protocol serves the app until its own is there, which takes over on the same
+  connection. `ConnStatus.hostd_update` says how far it is, or why the last attempt failed. Rules and numbers:
+  architecture §5.2 "Deploy". `cargo test -p tf-client --lib deploy::`, `--test hostd_update`; lab
+  `scripts/lab/hostupdate/`.
 * Shared hosts never downgrade: when the installed tf-hostd is newer than this build
   (`deploy::host_is_newer`; another device runs a newer app), nothing is uploaded and the app attaches
   to it as is (`Deployed.newer`). A protocol it doesn't speak fails with `version_mismatch` and an

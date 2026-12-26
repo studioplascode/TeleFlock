@@ -1,13 +1,14 @@
-import { Copy, ExternalLink, Fingerprint, KeyRound, Moon, Network, Pencil, Plug, RefreshCw, ServerCrash, ShieldCheck, WifiOff, X } from "lucide-react";
+import { ArrowUpCircle, Copy, ExternalLink, Fingerprint, KeyRound, Moon, Network, Pencil, Plug, RefreshCw, ServerCrash, ShieldCheck, TriangleAlert, WifiOff, X } from "lucide-react";
 import { AnimatePresence, motion } from "motion/react";
 import { useState } from "react";
 import { Button, cn, dismissToast, formatAge, Shimmer, Spinner, spring, toast, useNow } from "@/design";
 import { core, navigate, onAppEvent, useHosts, useUi } from "@/core";
 import type { ApiError, ConnPhase, ConnStatus, HostKeyInfo, SetupIssue } from "@/core/gen";
+import { formatBytes } from "@/core/upload";
 import { openSetting } from "@/features/settings/links";
 import { errorHint, errorMessage } from "@/features/shell/errors";
 import { haptic } from "@/features/shell/haptics";
-import { isPaused, PHASE_LABEL, phaseLabel } from "@/features/shell/status";
+import { hostdProgress, isPaused, PHASE_LABEL, phaseLabel } from "@/features/shell/status";
 import { useAppInfo } from "./appInfo";
 import { tailnetFix } from "./appTailnet";
 import { connDiagnostics } from "./connDiagnostics";
@@ -148,28 +149,78 @@ export function connectAndFollow(hostId: string, name: string): void {
   );
 }
 
-function Stepper({ phase, message }: { phase: ConnPhase; message?: string }) {
+function Stepper({ status }: { status: ConnStatus }) {
+  const { phase, message, hostdUpdate: update } = status;
   const at = Math.max(0, PATH.indexOf(phase));
+  // tf-hostd's upload is the one step that can take minutes (a phone's uplink): it says how far it is.
+  const progress = phase === "deploying" ? hostdProgress(status) : undefined;
   return (
     <div className="flex flex-col gap-2.5">
-      <div className="flex items-center gap-1.5" role="progressbar" aria-valuemin={0} aria-valuemax={PATH.length - 1} aria-valuenow={at} aria-valuetext={PHASE_LABEL[phase]}>
+      <div className="flex items-center gap-1.5" role="progressbar" aria-valuemin={0} aria-valuemax={PATH.length - 1} aria-valuenow={at} aria-valuetext={progress ? `${PHASE_LABEL[phase]}, ${progress.words}` : PHASE_LABEL[phase]}>
         {PATH.slice(0, -1).map((p, i) => (
           <span key={p} className="relative h-1.5 flex-1 overflow-hidden rounded-full bg-ink/8">
             <motion.span
-              className={cn("absolute inset-0 origin-left rounded-full bg-run", i === at && "tf-loop animate-pulse")}
+              className={cn("absolute inset-0 origin-left rounded-full bg-run", i === at && !progress && "tf-loop animate-pulse")}
               initial={false}
-              animate={{ scaleX: i < at ? 1 : i === at ? 0.55 : 0 }}
+              animate={{ scaleX: i < at ? 1 : i === at ? (progress?.share ?? 0.55) : 0 }}
               transition={spring.gentle}
             />
           </span>
         ))}
       </div>
-      <div className="flex items-center gap-2 text-sm">
-        <Spinner size={14} />
-        <Shimmer className="font-semibold">{message ?? `${PHASE_LABEL[phase]}…`}</Shimmer>
+      <div className="flex items-start gap-2 text-sm">
+        <Spinner size={14} className="mt-[3px]" />
+        <div className="min-w-0">
+          <Shimmer className="font-semibold">{message ?? `${PHASE_LABEL[phase]}…`}</Shimmer>
+          {progress && update && (
+            <p className="mt-0.5 text-xs text-mute tabular">
+              {progress.words} · {formatBytes(update.sent)} of {formatBytes(update.total)}
+            </p>
+          )}
+        </div>
       </div>
     </div>
   );
+}
+
+/**
+ * A connected host that works through the tf-hostd it had, while this app's own is on its way there (or the last
+ * attempt failed); it takes over by itself. Nothing otherwise.
+ */
+export function HostdUpdateRow({ hostId, status }: { hostId: string; status: ConnStatus | undefined }) {
+  const progress = hostdProgress(status);
+  const update = status?.hostdUpdate;
+  if (!status || !update) return null;
+  const { error } = update;
+  const serving = status.hostdVersion ? `Version ${status.hostdVersion}` : "The older one";
+  return (
+    <div role="status" className="flex flex-col gap-2 rounded-md bg-ink/[0.035] px-3 py-2.5 text-xs shadow-hairline">
+      <div className="flex flex-wrap items-center gap-x-2 gap-y-1">
+        {error ? <TriangleAlert className="size-4 shrink-0 text-warn" aria-hidden /> : <ArrowUpCircle className="size-4 shrink-0 text-accent-hi" aria-hidden />}
+        <span className="min-w-0 flex-1 font-semibold text-ink-2">{error ? `Couldn't update tf-hostd to ${update.version}` : `Updating tf-hostd to ${update.version}`}</span>
+        {progress && <span className="text-2xs font-semibold text-mute tabular">{progress.words}</span>}
+        {error && (
+          <Button size="sm" variant="secondary" onClick={() => void disconnect(hostId).then(() => connect(hostId))}>
+            Try now
+          </Button>
+        )}
+      </div>
+      {!error && (
+        <span className="relative h-1 overflow-hidden rounded-full bg-ink/8" aria-hidden>
+          <motion.span className="absolute inset-0 origin-left rounded-full bg-accent" initial={false} animate={{ scaleX: progress?.share ?? 0 }} transition={spring.gentle} />
+        </span>
+      )}
+      <p className="text-2xs leading-relaxed text-mute">
+        {error ? `${sentence(error.message)} ${error.hint ? `${sentence(error.hint)} ` : ""}${serving} keeps working; TeleFlock tries again ${error.retryable ? "in a while" : "at the next connection"}.` : `${serving} keeps working until it is there.`}
+      </p>
+    </div>
+  );
+}
+
+/** `text` as a sentence of its own: a capital first, a full stop last. */
+function sentence(text: string): string {
+  const t = text.trim();
+  return t.charAt(0).toUpperCase() + t.slice(1) + (/[.!?…]$/.test(t) ? "" : ".");
 }
 
 /**
@@ -471,7 +522,7 @@ export function ConnStatusCard({ hostId, status, className }: { hostId: string; 
   else if (phase === "hostKey") body = <HostKey hostId={hostId} info={status.hostKey} />;
   else if (phase === "reconnecting") body = <Reconnecting hostId={hostId} status={status} />;
   else if (phase === "error") body = <Failed hostId={hostId} status={status} />;
-  else if (phase !== "online") body = <Stepper phase={phase} message={status.message} />;
+  else if (phase !== "online") body = <Stepper status={status} />;
   return (
     <AnimatePresence mode="popLayout" initial={false}>
       {body && (

@@ -11,7 +11,7 @@ import { AlertsPage } from "@/features/notify/HostAlerts";
 import { PrFeedbackPage } from "@/features/prFeedback/PrFeedbackSettings";
 import { MobileHeader } from "@/features/shell/MobileHeader";
 import { PageScroll } from "@/features/shell/PageScroll";
-import { PHASE_TEXT, phaseBusy } from "@/features/shell/status";
+import { hostdProgress, PHASE_TEXT, phaseBusy } from "@/features/shell/status";
 import { AgentsPage } from "./AgentsPage";
 import { AppearancePage } from "./Appearance";
 import { PAGES, SETTING_IDS, SETTINGS, worded } from "./catalog";
@@ -168,12 +168,13 @@ function HostNotice({ page }: { page: SettingsPage }) {
   const here = SETTING_IDS.filter((id) => SETTINGS[id].page === page);
   const missing = here.filter((id) => !hostHas(id, host));
   if (missing.length === 0) return null;
+  const progress = hostdProgress(status);
   return (
     <Notice icon={<ArrowUpCircle />}>
       <b className="text-ink">
         {host.name} runs TeleFlock {host.version}.
       </b>{" "}
-      It is too old for {missing.length === here.length ? "these settings" : andList(missing.map((id) => `“${worded(SETTINGS[id].label)}”`))}. TeleFlock updates it when it connects to it again.
+      It is too old for {missing.length === here.length ? "these settings" : andList(missing.map((id) => `“${worded(SETTINGS[id].label)}”`))}. {progress ? `TeleFlock is updating it: ${progress.words}.` : "TeleFlock updates it when it connects to it again."}
     </Notice>
   );
 }

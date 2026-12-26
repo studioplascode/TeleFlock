@@ -6096,6 +6096,7 @@ dependencies = [
  "bytes",
  "chrono",
  "dirs",
+ "flate2",
  "futures-util",
  "httparse",
  "libc",

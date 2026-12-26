@@ -347,6 +347,8 @@ static NEXT_LINK: AtomicU64 = AtomicU64::new(1);
 pub struct Link {
     out: mpsc::UnboundedSender<String>,
     pending: Mutex<HashMap<u64, Pending>>,
+    /// How many messages went out ([`Link::settled`]).
+    sent: AtomicU64,
     next_id: AtomicU64,
     closed_tx: watch::Sender<Option<String>>,
     stderr_tail: Arc<Mutex<VecDeque<String>>>,
@@ -551,6 +553,7 @@ impl Link {
         let link = Arc::new(Link {
             out: out_tx,
             pending: Mutex::new(HashMap::new()),
+            sent: AtomicU64::new(0),
             next_id: AtomicU64::new(1),
             closed_tx,
             stderr_tail: tail,
@@ -647,10 +650,25 @@ impl Link {
         tail_text(&self.stderr_tail)
     }
 
+    /// Waits until the app has sent nothing and waited for no answer for `quiet`, `most` at the longest.
+    pub async fn settled(&self, quiet: Duration, most: Duration) {
+        let end = Instant::now() + most;
+        let mut since = Instant::now();
+        let mut sent = self.sent.load(Ordering::Relaxed);
+        while Instant::now() < end.min(since + quiet) {
+            tokio::time::sleep(Duration::from_millis(50)).await;
+            let now = self.sent.load(Ordering::Relaxed);
+            if now != sent || !self.pending.lock().unwrap().is_empty() {
+                (sent, since) = (now, Instant::now());
+            }
+        }
+    }
+
     fn send(&self, msg: &ClientMsg) -> Result<(), ApiError> {
         if self.is_closed() {
             return Err(not_connected());
         }
+        self.sent.fetch_add(1, Ordering::Relaxed);
         self.out.send(line(msg)).map_err(|_| not_connected())
     }
 

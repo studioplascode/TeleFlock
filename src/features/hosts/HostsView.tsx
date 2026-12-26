@@ -32,10 +32,10 @@ import { HostSyncMenuItem } from "@/features/hostSync/entry";
 import { errorMessage } from "@/features/shell/errors";
 import { useHealthHistory } from "@/features/shell/healthHistory";
 import { MobileHeader } from "@/features/shell/MobileHeader";
-import { PHASE_STATUS, phaseLabel } from "@/features/shell/status";
+import { orbPhase, PHASE_STATUS, phaseLabel } from "@/features/shell/status";
 import { OMP_PAGES, VIEWS } from "@/features/shell/vocab";
 import { hostConnLine } from "./appTailnet";
-import { ConnStatusCard, disconnect } from "./ConnStatusCard";
+import { ConnStatusCard, disconnect, HostdUpdateRow } from "./ConnStatusCard";
 import { TONE_TEXT } from "./HostMetrics";
 import { formatUptime, hostMetrics, type MetricTone } from "./metrics";
 import { hostAccent, KIND_META, kindBadge, normalizeGroup, profileAddress } from "./kinds";
@@ -219,6 +219,7 @@ function HostCard({ profile, status, index }: { profile: HostProfile; status: Co
   const ref = useRef<HTMLDivElement>(null);
   const phase = status?.phase ?? "idle";
   const online = phase === "online";
+  const orb = orbPhase(status);
   const active = phase !== "idle" && phase !== "offline" && phase !== "error";
   // `info` only: the card doesn't re-render (and re-measure the page's layout) on every 5 Hz host patch.
   const issues = useCore((s) => s.hosts[profile.id]?.state.info.setup.issues);
@@ -240,7 +241,7 @@ function HostCard({ profile, status, index }: { profile: HostProfile; status: Co
   }, [online, known, pending, seen, issueCount, profile.id]);
   const Kind = KIND_META[profile.kind].icon;
   return (
-    <motion.div ref={ref} {...fadeRise} transition={{ ...spring.smooth, delay: index * 0.05 }} layout layoutDependency={`${phase}/${setupOpen}/${issueCount}`} className="min-w-0 scroll-mt-4">
+    <motion.div ref={ref} {...fadeRise} transition={{ ...spring.smooth, delay: index * 0.05 }} layout layoutDependency={`${phase}/${setupOpen}/${issueCount}/${status?.hostdUpdate ? (status.hostdUpdate.error ? 2 : 1) : 0}`} className="min-w-0 scroll-mt-4">
       <Tile className="flex flex-col gap-4 p-5 max-md:gap-3 max-md:p-3.5">
         <div className="flex items-start gap-3">
           <span
@@ -248,7 +249,7 @@ function HostCard({ profile, status, index }: { profile: HostProfile; status: Co
             style={{ background: `linear-gradient(135deg, ${hostAccent(profile.color)}, rgb(255 255 255 / 0.08))` }}
           >
             <Kind />
-            <StatusOrb status={PHASE_STATUS[phase]} size={10} className="absolute -right-1 -bottom-1 rounded-full ring-3 ring-tile-2" label={phaseLabel(status)} />
+            <StatusOrb status={PHASE_STATUS[orb]} size={10} className="absolute -right-1 -bottom-1 rounded-full ring-3 ring-tile-2" label={phaseLabel(status)} />
           </span>
           <div className="min-w-0 flex-1">
             <div className="flex min-w-0 flex-wrap items-center gap-x-2 gap-y-1">
@@ -259,7 +260,7 @@ function HostCard({ profile, status, index }: { profile: HostProfile; status: Co
             <div className="mt-0.5 flex min-w-0 flex-wrap items-center gap-x-2 text-xs text-mute">
               <span className="max-w-full min-w-0 truncate font-mono">{profileAddress(profile)}</span>
               <span aria-hidden>·</span>
-              <span className={cn("font-semibold", online ? "text-done" : phase === "error" ? "text-error" : phase === "authRequired" || phase === "hostKey" ? "text-sun-2" : "text-mute")}>{hostConnLine(status)}</span>
+              <span className={cn("font-semibold", orb === "online" ? "text-done" : phase === "error" ? "text-error" : phase === "authRequired" || phase === "hostKey" ? "text-sun-2" : "text-mute")}>{hostConnLine(status)}</span>
             </div>
           </div>
           {active && (
@@ -323,6 +324,7 @@ function HostCard({ profile, status, index }: { profile: HostProfile; status: Co
 
         {online && (
           <>
+            <HostdUpdateRow hostId={profile.id} status={status} />
             <Counts hostId={profile.id} />
             <Health hostId={profile.id} />
             <TopAgents hostId={profile.id} />

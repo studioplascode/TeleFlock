@@ -257,7 +257,8 @@ async fn replace_if_stale(paths: &Paths) {
     }
     let ours = exe_identity();
     let Some(info) = control(paths, "info", false).await else { return };
-    if info["exe"].as_str() == Some(ours.as_str()) {
+    // (a daemon that was starting as its binary was replaced may name the new one as its own)
+    if info["exe"].as_str() == Some(ours.as_str()) && info["version"].as_str() == Some(crate::version_line().as_str()) {
         return;
     }
     let running = info["version"].as_str().unwrap_or("?");

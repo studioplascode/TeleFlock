@@ -52,9 +52,25 @@ export function orbPhase(status: ConnStatus | undefined): ConnPhase {
   return status?.phase === "online" && status.silentSince !== undefined ? "reconnecting" : (status?.phase ?? "idle");
 }
 
-/** The phase's label, "Paused" for a parked host. */
+/** The phase's label, "Paused" for a parked host, "Not answering" for a connected one that went silent. */
 export function phaseLabel(status: ConnStatus | undefined): string {
-  return isPaused(status) ? "Paused" : PHASE_LABEL[status?.phase ?? "idle"];
+  if (isPaused(status)) return "Paused";
+  return orbPhase(status) !== "online" && status?.phase === "online" ? "Not answering" : PHASE_LABEL[status?.phase ?? "idle"];
+}
+
+/** "about 40 s left", "about 3 min left". */
+function leftWords(ms: number): string {
+  const s = ms / 1000;
+  return s < 10 ? "a few seconds left" : s <= 90 ? `about ${Math.ceil(s / 10) * 10} s left` : `about ${Math.round(s / 60)} min left`;
+}
+
+/** How far this app's tf-hostd is on its way to the host (`ConnStatus.hostdUpdate`); undefined while none is, or nothing is known of it. */
+export function hostdProgress(status: ConnStatus | undefined): { share: number; percent: string; words: string } | undefined {
+  const u = status?.hostdUpdate;
+  if (!u || u.error || u.total <= 0) return undefined;
+  const share = Math.min(1, u.sent / u.total);
+  const percent = `${Math.floor(share * 100)}%`;
+  return { share, percent, words: u.leftMs !== undefined && share < 1 ? `${percent} · ${leftWords(u.leftMs)}` : percent };
 }
 
 /** "<host> …" for a host that isn't online (board notice, a session shown from its saved copy). */
@@ -112,10 +128,12 @@ const ERROR_REASON: Record<string, string> = {
   "transport.tailnetUnavailable": "Tailscale unavailable",
 };
 
-/** Short latency/phase text for pills: "14 ms" online, "Not answering", "Error · unreachable", "Paused" for a parked host, otherwise the phase label. */
+/** Short latency/phase text for pills: "14 ms" online, "Not answering", "Updating 42%", "Error · unreachable", "Paused" for a parked host, otherwise the phase label. */
 export function connSummary(status: ConnStatus | undefined): string {
   if (!status) return PHASE_LABEL.idle;
-  if (status.phase === "online") return status.silentSince !== undefined ? "Not answering" : status.latencyMs !== undefined ? `${Math.round(status.latencyMs)} ms` : "Online";
+  if (orbPhase(status) === "online" && status.latencyMs !== undefined) return `${Math.round(status.latencyMs)} ms`;
+  const progress = status.phase === "deploying" ? hostdProgress(status) : undefined;
+  if (progress) return `Updating ${progress.percent}`;
   const reason = status.phase === "error" && status.error ? ERROR_REASON[status.error.code] : undefined;
   return reason ? `${PHASE_LABEL.error} · ${reason}` : phaseLabel(status);
 }

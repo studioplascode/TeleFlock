@@ -385,6 +385,7 @@ export type * from "./HostSaveParams";
 export type * from "./HostSecrets";
 export type * from "./HostState";
 export type * from "./HostStatusEntry";
+export type * from "./HostdUpdate";
 export type * from "./HostsListResult";
 export type * from "./IdleRecap";
 export type * from "./IdleShell";

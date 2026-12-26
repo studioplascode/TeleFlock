@@ -70,6 +70,8 @@ jobs:
       contents: read
     env:
       TF_HOSTD_DIST: ${{ github.workspace }}/target/hostd-dist
+      # A release package: hosts with a tf-hostd of this version keep it (crates/tf-client/src/deploy.rs).
+      TF_RELEASE: ${{ github.ref_type == 'tag' && '1' || '' }}
     steps:
       - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
         with:

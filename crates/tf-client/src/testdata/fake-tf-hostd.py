@@ -32,7 +32,7 @@ if hello.get("t") != "hello":
 sys.stderr.write("tf-hostd: attached session %s\n" % hello["herdrSession"])
 sys.stderr.flush()
 features = [f for f in hello["client"].get("features") or [] if f == "presence"]
-out({"t": "welcome", "protocol": 1, "hostdVersion": "fake", "clientId": "c%d" % (2 if second else 1), "features": features})
+out({"t": "welcome", "protocol": 1, "hostdVersion": VERSION.split()[1], "clientId": "c%d" % (2 if second else 1), "features": features})
 with open(os.path.join(HOME, "state.json")) as f:
     state = json.load(f)
 out({"t": "snapshot", "rev": 1, "state": state})

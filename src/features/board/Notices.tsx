@@ -14,7 +14,7 @@ import { connAction } from "@/features/hosts/ConnStatusCard";
 import { HerdrNotice } from "@/features/hosts/HerdrNotice";
 import { setupHash } from "@/features/hosts/setupFocus";
 import { OmpRecommendNotice } from "@/features/ompSettings/RecommendNotice";
-import { PHASE_TEXT, phaseBusy } from "@/features/shell/status";
+import { hostdProgress, PHASE_TEXT, phaseBusy } from "@/features/shell/status";
 import { Term } from "@/features/shell/Term";
 import { connWords } from "./FlockActions";
 import { NoticeLine, NoticeTray, noticeRank, noticeRise as rise, noticeRow as row, useNoticeView } from "./notice";
@@ -83,6 +83,7 @@ function OfflineHost({ hostId, why, order }: { hostId: string; why: Offline; ord
   const view = useNoticeView(`${why}:${hostId}`, noticeRank(why, order));
   if (!view || !st) return null;
   const retryIn = st.nextRetryAt ? Math.max(0, Math.ceil((st.nextRetryAt - now) / 1000)) : null;
+  const progress = st.phase === "deploying" ? hostdProgress(st)?.words : undefined;
   const action = connAction(st, hostId);
   const orb = <StatusOrb status={why === "person" ? "error" : "idle"} size={8} label={null} className="shrink-0" />;
   const act = action && (
@@ -105,7 +106,7 @@ function OfflineHost({ hostId, why, order }: { hostId: string; why: Offline; ord
       {/* The text wraps inside its own column; the action stays pinned on the right (no extra row on phones). */}
       <p className="flex min-w-0 flex-1 flex-wrap items-baseline gap-x-3 gap-y-0.5">
         <span className={cn("text-mute", phaseBusy(st.phase) && "tf-shimmer-text")}>
-          <b className="text-ink">{name}</b> {st.phase === "reconnecting" && retryIn !== null ? `reconnects in ${retryIn}s` : PHASE_TEXT[st.phase]}
+          <b className="text-ink">{name}</b> {st.phase === "reconnecting" && retryIn !== null ? `reconnects in ${retryIn}s` : progress ? `is updating tf-hostd: ${progress}` : PHASE_TEXT[st.phase]}
           {" · "}
           showing its snapshot{st.lastOnlineAt ? ` from ${formatAge(now - st.lastOnlineAt)}` : ""} · what you send its agents waits until it reconnects
         </span>
