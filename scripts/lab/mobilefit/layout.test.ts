@@ -5,6 +5,7 @@
  * MobileFit's detection (page.js `detect()`: what is cut, past the screen or on top of something, text or a box drawn
  * outside the painted box it is in, text over other text or over a control, and on the boards each card inside its
  * own section). A failure lists every finding with its scene, size, text scale, kind, element, text and detail.
+ * And what a finger does to the Flock's cards (touch.ts): each stays in its place, a scroll opens no menu.
  *
  *   bun test scripts/lab/mobilefit
  *   MOBILEFIT_URL=http://127.0.0.1:1437/ bun test scripts/lab/mobilefit    # against a demo server already running
@@ -16,6 +17,7 @@
 import { afterAll, beforeAll, describe, expect, test } from "bun:test";
 import { chromium, cleanup, type Engine, findChrome, initScript, type Json, NO_CHROME, prepare, type Scene, serve, type Viewport } from "./harness";
 import { FLOCK, SESSION, scenes } from "./scenes.js";
+import { TOUCH, touch } from "./touch";
 
 const PHONES: Viewport[] = [
   { w: 360, h: 800 },
@@ -140,6 +142,9 @@ const CASES: Case[] = [
   { name: "dispatch-desktop", surface: "Dispatch", url: "?demo#/dispatch", ready: 'textarea[aria-label="Task"]', desktop: true },
 ];
 
+/** The gestures a phone's Flock is scrolled with all day; the others are run by hand (touch.ts). */
+const GESTURES = TOUCH.filter((c) => c.name === "slots" || c.name === "menu");
+
 /** Pages at a time: enough to keep one Chromium busy while vite answers. */
 const LANES = 3;
 
@@ -206,7 +211,7 @@ if (!chrome) console.warn(`scripts/lab/mobilefit/layout.test.ts skipped: ${NO_CH
 describe.skipIf(!chrome)("layout at common resolutions", () => {
   let engine: Engine | undefined;
   // each case's findings, which its test awaits; the cases run LANES at a time from the start, in this order
-  const results = new Map(CASES.map((c) => [c.name, Promise.withResolvers<string[]>()]));
+  const results = new Map([...CASES, ...GESTURES].map((c) => [c.name, Promise.withResolvers<string[]>()]));
   // handled here: a case can fail before its test awaits it
   for (const r of results.values()) r.promise.catch(() => undefined);
 
@@ -214,11 +219,11 @@ describe.skipIf(!chrome)("layout at common resolutions", () => {
     try {
       const [base, browser] = await Promise.all([serve(process.env.MOBILEFIT_URL), chromium()]);
       engine = browser;
-      const queue = [...CASES];
+      const queue = [...CASES.map((c) => ({ name: c.name, run: () => visit(browser, base, c) })), ...GESTURES.map((c) => ({ name: c.name, run: () => touch(browser, base, c) }))];
       const lane = async (): Promise<void> => {
         for (let c = queue.shift(); c; c = queue.shift()) {
           const r = results.get(c.name) as PromiseWithResolvers<string[]>;
-          await visit(browser, base, c).then(r.resolve, r.reject);
+          await c.run().then(r.resolve, r.reject);
         }
       };
       void Promise.all(Array.from({ length: LANES }, lane));
@@ -232,7 +237,7 @@ describe.skipIf(!chrome)("layout at common resolutions", () => {
     cleanup();
   });
 
-  for (const c of CASES) {
+  for (const c of [...CASES, ...GESTURES]) {
     test(
       `${c.name}: ${c.surface}`,
       async () => {

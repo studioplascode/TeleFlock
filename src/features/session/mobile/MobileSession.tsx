@@ -1,11 +1,11 @@
 import { CheckCheck, ChevronRight, GitCompare, MoreVertical, PanelBottomOpen } from "lucide-react";
-import { AnimatePresence, animate, motion, useDragControls, useMotionValue, useTransform, type PanInfo } from "motion/react";
+import { AnimatePresence, animate, motion, useMotionValue, useTransform } from "motion/react";
 import { type ReactNode, type RefObject, useEffect, useLayoutEffect, useRef, useState } from "react";
 import { shallow } from "zustand/shallow";
 import { useShallow } from "zustand/react/shallow";
 import { agentKey as makeKey, navigate, parseAgentKey, useAgent, useColumnKeys, useCore, useHosts, useHostStale, useInbox } from "@/core";
 import { isChat } from "@/core/chats";
-import { AgentGlyph, BottomSheet, Button, cn, IconButton, Skeleton, spring, startsSwipe, StatusPill, useCalmMotion, useIdleReady, useSideways, useStepFit } from "@/design";
+import { AgentGlyph, BottomSheet, Button, cn, IconButton, Skeleton, spring, startsSwipe, StatusPill, useCalmMotion, useIdleReady, useSideDrag, useSideways, useStepFit } from "@/design";
 import { MobileHeader } from "@/features/shell/MobileHeader";
 import { haptic } from "@/features/shell/haptics";
 import { useFirstUse } from "@/features/shell/hints";
@@ -336,7 +336,6 @@ export function MobileSession({ hostId, agentId }: { hostId: string; agentId: st
   const width = useRef(0);
   // The transcript rows mount after the slide-in (time-sliced), so the push animation stays smooth.
   const ready = useIdleReady(useCalmMotion() ? 0 : SLIDE_MS);
-  const controls = useDragControls();
 
   // New agent slid in: settle at the centre.
   useEffect(() => {
@@ -357,14 +356,18 @@ export function MobileSession({ hostId, agentId }: { hostId: string; agentId: st
     });
   };
 
-  const onDragEnd = (_: unknown, info: PanInfo) => {
-    const forward = info.offset.x < -SWIPE_PX || info.velocity.x < -SWIPE_VELOCITY;
-    const back = info.offset.x > SWIPE_PX || info.velocity.x > SWIPE_VELOCITY;
-    if ((forward && next) || (back && prev)) hintDone.current?.();
-    if (forward) go(next, 1);
-    else if (back) go(prev, -1);
-    else void animate(x, 0, { type: "spring", bounce: 0.3, visualDuration: 0.35 });
-  };
+  const swipe = useSideDrag(x, {
+    bounds: { left: 0, right: 0 },
+    give: { left: next ? 0.9 : 0.15, right: prev ? 0.9 : 0.15 },
+    onEnd: (drag) => {
+      const forward = drag !== null && (drag.offset < -SWIPE_PX || drag.velocity < -SWIPE_VELOCITY);
+      const back = drag !== null && (drag.offset > SWIPE_PX || drag.velocity > SWIPE_VELOCITY);
+      if ((forward && next) || (back && prev)) hintDone.current?.();
+      if (forward) go(next, 1);
+      else if (back) go(prev, -1);
+      else void animate(x, 0, { type: "spring", bounce: 0.3, visualDuration: 0.35 });
+    },
+  });
 
   const status = useShownStatus(agent);
   const omp = agent?.omp != null && agent.omp.link === "live";
@@ -449,24 +452,16 @@ export function MobileSession({ hostId, agentId }: { hostId: string; agentId: st
         className="relative min-h-0 flex-1 overflow-x-clip"
       >
         <motion.div
-          drag="x"
-          dragControls={controls}
-          dragListener={false}
-          dragDirectionLock
-          dragConstraints={{ left: 0, right: 0 }}
-          dragElastic={{ left: next ? 0.9 : 0.15, right: prev ? 0.9 : 0.15 }}
-          onDragEnd={onDragEnd}
           style={{ x, opacity: fade }}
-          // Sideways pans belong to the pager. With `dragListener={false}` motion doesn't set
-          // touch-action itself, and a scroller re-enables every pan for what is in it, so the ones
-          // that scroll up and down leave sideways pans out too, else the browser would claim the
-          // swipe (pointercancel). Whatever scrolls sideways keeps its pans: code, tables, diffs,
-          // formulas, rows of chips.
+          // Sideways pans belong to the pager. A scroller re-enables every pan for what is in it, so
+          // the ones that scroll up and down leave sideways pans out too, else the browser would
+          // claim the swipe (pointercancel). Whatever scrolls sideways keeps its pans: code, tables,
+          // diffs, formulas, rows of chips.
           className="relative flex h-full min-h-0 flex-col px-2 pb-1.5 touch-pan-y [&_.overflow-y-auto]:touch-pan-y"
           onPointerDown={(e) => {
             // Page from anywhere else except text inputs, so typing and selecting never swipe.
             if (!startsSwipe(e) || (e.target as Element).closest("textarea, input, [data-no-swipe]")) return;
-            controls.start(e);
+            swipe(e);
           }}
         >
           <Peek agentKey={prev} side="left" />

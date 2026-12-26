@@ -14,7 +14,7 @@ export { watchNear } from "./lib/inView";
 export { textZoom, unzoomed, useTextZoom } from "./lib/textZoom";
 export { openDialogs, useDialogFocus, useFocusReturn } from "./lib/focus";
 export { ownPress } from "./lib/keys";
-export { scrolledSideways, startsSwipe } from "./lib/sideways";
+export { scrolledSideways, startsSwipe, useSideDrag } from "./lib/sideways";
 export { isTauri, isAndroid, isWindows, onPhone, phoneLayout, hasCustomWindowChrome } from "./lib/platform";
 export { saveBlob, savesThroughDialog } from "./lib/download";
 export { isWindowActive, isWindowVisible, onWindowActive, onWindowVisible, useWindowActive, useWindowVisible } from "./lib/windowActive";

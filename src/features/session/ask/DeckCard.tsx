@@ -1,8 +1,8 @@
 import { Check, RotateCcw, SkipForward, X } from "lucide-react";
-import { animate, motion, useDragControls, useMotionValue, useTransform } from "motion/react";
+import { animate, motion, useMotionValue, useTransform } from "motion/react";
 import { useEffect, useRef, useState } from "react";
 import type { AskStep, SwipeCard, UiRequest } from "@/core/gen";
-import { Kbd, cn, startsSwipe } from "@/design";
+import { Kbd, cn, startsSwipe, useSideDrag } from "@/design";
 import { AddCardNote, type AnswerFieldProps, type CardNote, CardNoteField } from "@/features/inbox/AnswerFields";
 import { SendingSpinner, isTyping, quietButton } from "@/features/inbox/AnswerParts";
 import { byOption } from "@/features/inbox/given";
@@ -13,6 +13,8 @@ type DeckSide = "yes" | "no";
 /** Let go this far (px) or this fast (px/s) and the card is thrown to that side. */
 const THROW_AT = 110;
 const THROW_SPEED = 650;
+/** A card that comes back to the middle. */
+const SETTLE = { type: "spring", stiffness: 380, damping: 30 } as const;
 
 export interface DeckCardProps {
   request: UiRequest;
@@ -47,7 +49,6 @@ export interface DeckCardProps {
 export function DeckCard({ request, card, step, field, note, compact, hotkeys, disabled, pending, imageSrc, onSide, onSkip, onUndo }: DeckCardProps) {
   const { question, words } = field;
   const x = useMotionValue(0);
-  const drag = useDragControls();
   const rotate = useTransform(x, [-260, 260], [-11, 11]);
   const yesShown = useTransform(x, [16, THROW_AT], [0, 1]);
   const noShown = useTransform(x, [-THROW_AT, -16], [1, 0]);
@@ -67,11 +68,20 @@ export function DeckCard({ request, card, step, field, note, compact, hotkeys, d
     });
   };
 
+  const swipe = useSideDrag(x, {
+    onEnd: (drag) => {
+      // Back to the middle, unless it is thrown from here.
+      void animate(x, 0, SETTLE);
+      if (drag && (drag.offset > THROW_AT || drag.velocity > THROW_SPEED)) throwTo("yes");
+      else if (drag && (drag.offset < -THROW_AT || drag.velocity < -THROW_SPEED)) throwTo("no");
+    },
+  });
+
   const given = useRef(disabled);
   useEffect(() => {
     if (given.current && !disabled) {
       setThrown(null);
-      void animate(x, 0, { type: "spring", stiffness: 380, damping: 30 });
+      void animate(x, 0, SETTLE);
     }
     given.current = disabled;
   }, [disabled, x]);
@@ -133,16 +143,7 @@ export function DeckCard({ request, card, step, field, note, compact, hotkeys, d
           // on code or a table that scrolls sideways in it.
           onPointerDown={(e) => {
             e.stopPropagation();
-            if (!busy && startsSwipe(e)) drag.start(e);
-          }}
-          drag={busy ? false : "x"}
-          dragControls={drag}
-          dragListener={false}
-          dragSnapToOrigin={thrown === null}
-          dragElastic={0.7}
-          onDragEnd={(_, info) => {
-            if (info.offset.x > THROW_AT || info.velocity.x > THROW_SPEED) throwTo("yes");
-            else if (info.offset.x < -THROW_AT || info.velocity.x < -THROW_SPEED) throwTo("no");
+            if (!busy && startsSwipe(e)) swipe(e);
           }}
           style={{ x, rotate }}
           initial={{ opacity: 0, y: 18, scale: 0.96 }}

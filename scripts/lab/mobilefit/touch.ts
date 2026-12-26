@@ -336,6 +336,77 @@ export const TOUCH: TouchCase[] = [
     },
   },
   {
+    name: "slots",
+    surface: "Flock: the page moves under a finger on a card, and every card stays in its place",
+    url: "?demo#/",
+    ready: FLOCK,
+    async check(t) {
+      // The touched card and the one above it are the first two in Review, whose data stands still. `__turn(on)`: the
+      // one above gains or loses a line. (The module is the page's own: only the page can load it.)
+      await t.page.run(`
+        const { coreStore } = await import("/src/core/store/store.ts");
+        const [above, touched] = [...document.querySelectorAll('section[aria-label="Review"] [data-swipe-row]')];
+        window.__touched = touched;
+        window.__turn = (on) => coreStore.setState((s) => ({ agents: { ...s.agents, [above.dataset.swipeRow]: { ...s.agents[above.dataset.swipeRow], title: on ? "A title that takes both of the lines a card on a phone has for it" : "Short" } } }));
+        __turn(false);`);
+      const hold = (): Promise<Spot> =>
+        t.page.run(`
+          __touched.scrollIntoView({ block: "center" });
+          await __mf.settle(400);
+          const r = __touched.getBoundingClientRect();
+          return { x: 200, y: r.top + r.height / 2 };`);
+      const placed = async (gesture: string) => {
+        await Bun.sleep(700);
+        const off: number[] = await t.page.run(`return [...document.querySelectorAll("[data-swipe-row]")].map((r) => Math.round(r.lastElementChild.getBoundingClientRect().top - r.getBoundingClientRect().top));`);
+        t.check(off.length > 4, `the Flock shows ${off.length} cards`);
+        t.check(off.every((y) => y === 0), `after ${gesture} cards are off their places by ${off.filter((y) => y !== 0).join(", ")} px`);
+      };
+      const at = await hold();
+      await t.finger(at, 30, 2, { steps: 4, ms: 80, resting: () => t.page.run("__turn(true); await __mf.h.frames(4);") });
+      await placed("a swipe the page moved under");
+      await t.page.run("__turn(false);");
+      // a scroll: the page moves right after the first move the page hears of, before the browser takes the finger
+      const over = await hold();
+      await t.page.run(`addEventListener("pointermove", () => requestAnimationFrame(() => __turn(true)), { once: true, capture: true });`);
+      await t.finger(over, 2, -140);
+      await placed("a scroll the page moved under");
+    },
+  },
+  {
+    name: "menu",
+    surface: "Flock: a scroll that starts on a card's ⋯ scrolls, a tap on it opens the menu",
+    url: "?demo#/",
+    ready: FLOCK,
+    async check(t) {
+      const more = `document.querySelectorAll('section[aria-label="Review"] button[aria-label^="More actions"]')[1]`;
+      const hold = (): Promise<Spot> =>
+        t.page.run(`
+          const b = ${more};
+          b.scrollIntoView({ block: "center" });
+          await __mf.settle(600);
+          const r = b.getBoundingClientRect();
+          return { x: r.left + r.width / 2, y: r.top + r.height / 2 };`);
+      const seen = `return { menus: document.querySelectorAll('[role="menu"]').length, top: Math.round(${more}.getBoundingClientRect().top) };`;
+      const at = await hold();
+      const was = await t.page.run(seen);
+      let now = was;
+      // the finger rests until the list has followed it, two seconds at most
+      const followed = `for (let i = 0; i < 120 && ${more}.getBoundingClientRect().top > ${was.top - 80}; i++) await __mf.h.frames(1); ${seen}`;
+      await t.finger(at, 0, -140, { resting: async () => void (now = await t.page.run(followed)) });
+      t.check(now.menus === 0, "a scroll that started on ⋯ opened the card's menu");
+      t.check(was.top - now.top >= 80, `a scroll of 140 px that started on ⋯ moved the list by ${was.top - now.top} px`);
+      const tap = async (spot: Spot) => {
+        await t.finger(spot, 0, 0, { steps: 1, ms: 50 });
+        await Bun.sleep(400);
+        return (await t.page.run(seen)).menus;
+      };
+      await Bun.sleep(700);
+      t.check((await tap(await hold())) === 1, "a tap on ⋯ did not open the card's menu");
+      await t.shot("open");
+      t.check((await tap({ x: 30, y: 60 })) === 0, "a tap beside the menu did not close it");
+    },
+  },
+  {
     name: "edge",
     surface: "iPhone: the left edge goes back, but not from code scrolled to its middle",
     url: "?demo#/",
