@@ -110,7 +110,7 @@ const FLIGHT_STALLED: Omit<Case, "name" | "surface"> = {
  * running chat row among running, review and done rows, every screen of it on the narrowest phone; a session (header
  * chips, the chat's chip, the composer); Inbox; Dispatch; pull request review (the list, a set's plan, telling the
  * agent, a sent and a finished set, a pull request's tabs, its verdict, the transcript's card), every screen of each;
- * and their desktop twins.
+ * a review request (the agent's findings, one under its line, what to change, approved); and their desktop twins.
  */
 const CASES: Case[] = [
   { name: "flock", surface: "Flock: two hosts, every section open, every screen", ...FLOCK_OPEN, sizes: PHONES.slice(0, 1), scroll: true },
@@ -135,6 +135,12 @@ const CASES: Case[] = [
   { ...scene("pulls-pr-checks"), sizes: PHONES.slice(0, 1), large: true },
   { ...scene("pulls-pr-merge-menu"), sizes: PHONES.slice(0, 1) },
   { ...scene("pulls-set-merged"), sizes: PHONES.slice(0, 1) },
+  { ...scene("request"), large: true },
+  { ...scene("request-finding"), sizes: PHONES.slice(0, 1), large: true },
+  { ...scene("request-change"), sizes: PHONES.slice(0, 1), large: true },
+  { ...scene("request-approve"), sizes: PHONES.slice(0, 1), large: true },
+  { ...scene("request-approved"), sizes: PHONES.slice(0, 1), large: true },
+  { ...scene("request"), name: "request-desktop", surface: "Review request: the agent's review beside the pull request", desktop: true, scroll: false },
   { ...scene("pulls"), name: "pulls-desktop", desktop: true, scroll: false },
   { ...scene("pulls-pr"), name: "pulls-pr-desktop", surface: "Pull request set: the plan beside a description with pictures", desktop: true, scroll: false },
   { ...scene("pulls-set-sent"), name: "pulls-set-sent-desktop", desktop: true, scroll: false },

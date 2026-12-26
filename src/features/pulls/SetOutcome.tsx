@@ -11,7 +11,7 @@ import { useAllSets } from "./SetRow";
  * bottom): what was sent, until something changes, and what comes next once the set is finished.
  */
 
-function Outcome({ icon, tone, title, when, children }: { icon: ReactNode; tone: string; title: string; when: string; children?: ReactNode }) {
+export function Outcome({ icon, tone, title, when, children }: { icon: ReactNode; tone: string; title: string; when: string; children?: ReactNode }) {
   return (
     <div className="flex min-w-0 items-start gap-2.5">
       <span className={cn("grid size-8 shrink-0 place-items-center rounded-full [&_svg]:size-4", tone)} aria-hidden>

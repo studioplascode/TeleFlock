@@ -39,6 +39,7 @@ describe("the search of Settings", () => {
       ["auto answer", "decideForMe"],
       ["rate limit", "limitResume"],
       ["pr comments", "prFeedback"],
+      ["requested review", "reviewRequests"],
       ["disk full", "worktrees"],
       ["mcp", "ompMcp"],
       ["api key", "ompAccounts"],

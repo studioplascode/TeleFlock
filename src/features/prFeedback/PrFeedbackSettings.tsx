@@ -3,6 +3,7 @@ import { useState } from "react";
 import { core } from "@/core";
 import type { PrFeedbackConfig, PrFeedbackConfigSetParams, PrFeedbackRepo, PrFeedbackRepoRef } from "@/core/gen";
 import { Button, cn, Select, Switch } from "@/design";
+import { ReviewRequestsSection } from "@/features/pulls/ReviewRequestsSettings";
 import { useChange, useHostScope, useHostSetting } from "@/features/settings/host";
 import { CommitInput, HostSwitch, Row, Section, SettingRow } from "@/features/settings/parts";
 
@@ -38,6 +39,7 @@ export function PrFeedbackPage() {
         </SettingRow>
       </Section>
       {value?.enabled && <Repositories config={value} save={save} />}
+      <ReviewRequestsSection config={value} save={save} />
     </>
   );
 }
@@ -48,7 +50,7 @@ function Repositories({ config, save }: { config: PrFeedbackConfig; save: Save }
   const repos: Repo[] = [...config.repos, ...config.suggested];
   return (
     <Section title="Repositories to watch">
-      {repos.length === 0 && <p className="py-3 text-xs text-mute-2">No agent on this host works in a GitHub or GitLab repository yet.</p>}
+      {repos.length === 0 && <p className="py-3 text-xs text-mute-2">No GitHub or GitLab repository is open on this host yet.</p>}
       {repos.map((r) => (
         <RepoRow key={keyOf(r)} repo={r} save={save} />
       ))}

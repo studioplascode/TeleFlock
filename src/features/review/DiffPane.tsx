@@ -3,7 +3,7 @@ import { Check, ChevronLeft, ChevronRight, ChevronsDownUp, ChevronsUpDown, Colum
 import { type ReactNode, type RefObject, useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { Button, IconButton, SegmentedControl, Skeleton, Tooltip, cn, spring } from "@/design";
 import { MobileHeader } from "@/features/shell/MobileHeader";
-import { type DiffLayout, DiffViewer, type MarkdownView } from "./diff/DiffViewer";
+import { type DiffLayout, type DiffNotes, DiffViewer, type MarkdownView } from "./diff/DiffViewer";
 import type { MediaView } from "./diff/MediaPreview";
 import type { DiffFile } from "./diff/parse";
 import { FileTree } from "./FileTree";
@@ -106,7 +106,7 @@ export interface DiffReview {
   /** Phones always show unified; split view always wraps. */
   effectiveLayout: DiffLayout;
   effectiveWrap: boolean;
-  scrollTo?: { path: string; nonce: number };
+  scrollTo?: { path: string; note?: string; nonce: number };
   topFile?: string;
   setTopFile: (path: string | undefined) => void;
   /** What the file list is filtered by, while the review is open. */
@@ -114,8 +114,8 @@ export interface DiffReview {
   setFilter: (text: string) => void;
   /** The file a phone shows full screen (its history entry: Back returns to the list). */
   openFile: string | null;
-  /** Desktop: scroll the viewer to the file; phones: open it. */
-  jump: (path: string) => void;
+  /** Desktop: scroll the viewer to the file; phones: open it. At one of its notes (`DiffNotes`), when named. */
+  jump: (path: string, note?: string) => void;
   totals: { a: number; r: number };
   allCollapsed: boolean;
   /** Counts the file list's changes: a file without a blob id may hold other bytes after one. */
@@ -155,7 +155,7 @@ export function useDiffReview(input: readonly DiffFile[], mobile: boolean): Diff
   const viewed = useMemo(() => new Set(files.filter((f) => viewedSigs.get(f.path) === viewSig(f)).map((f) => f.path)), [files, viewedSigs]);
   const [layout, setLayout] = useState<DiffLayout>("unified");
   const [wrap, setWrap] = useState(mobile);
-  const [scrollTo, setScrollTo] = useState<{ path: string; nonce: number }>();
+  const [scrollTo, setScrollTo] = useState<{ path: string; note?: string; nonce: number }>();
   const [topFile, setTopFile] = useState<string>();
   const [filter, setFilter] = useState("");
   const effectiveLayout = mobile ? "unified" : layout;
@@ -172,14 +172,17 @@ export function useDiffReview(input: readonly DiffFile[], mobile: boolean): Diff
 
   const totals = useMemo(() => files.reduce((t, f) => ({ a: t.a + f.added, r: t.r + f.removed }), { a: 0, r: 0 }), [files]);
   const allCollapsed = files.length > 0 && files.every((f) => collapsed.has(f.path));
-  const jump = (path: string) => {
+  const jump = (path: string, note?: string) => {
     if (collapsed.has(path)) toggle(path);
     if (mobile) {
+      // A phone's page of a file starts at its top.
+      setScrollTo(note === undefined ? undefined : { path, note, nonce: Date.now() });
       const state = { ...(window.history.state as object | null), tfReviewFile: path };
-      if (openFile) window.history.replaceState(state, "");
+      // Back from a note's file leads to where the note was picked, not to the list of files.
+      if (openFile || note !== undefined) window.history.replaceState(state, "");
       else window.history.pushState(state, "");
       setOpenFile(path);
-    } else setScrollTo({ path, nonce: Date.now() });
+    } else setScrollTo({ path, note, nonce: Date.now() });
   };
   const toggleViewed = (path: string) => {
     const f = files.find((x) => x.path === path);
@@ -297,7 +300,7 @@ export function DiffControls({ review }: { review: DiffReview }) {
 }
 
 /** The desktop files rail: the tree of changed files, following the viewer. */
-export function DiffFilesRail({ review, filterRef }: { review: DiffReview; filterRef?: RefObject<HTMLInputElement | null> }) {
+export function DiffFilesRail({ review, notes, filterRef }: { review: DiffReview; notes?: ReadonlyMap<string, number>; filterRef?: RefObject<HTMLInputElement | null> }) {
   return (
     <motion.aside
       key="files"
@@ -312,17 +315,18 @@ export function DiffFilesRail({ review, filterRef }: { review: DiffReview; filte
         <span className="kicker">Files</span>
         <span className="text-2xs font-bold text-mute-2 tabular">{review.files.length}</span>
       </div>
-      <FileTree files={review.files} active={review.topFile} collapsed={review.collapsed} viewed={review.viewed} onSelect={review.jump} filterRef={filterRef} filter={review.filter} onFilter={review.setFilter} className="min-h-0 flex-1" />
+      <FileTree files={review.files} active={review.topFile} collapsed={review.collapsed} viewed={review.viewed} notes={notes} onSelect={review.jump} filterRef={filterRef} filter={review.filter} onFilter={review.setFilter} className="min-h-0 flex-1" />
     </motion.aside>
   );
 }
 
 /** The desktop viewer over every file of the review; without `markdown`, Markdown files stay diffs (no Rendered switch). */
-export function DiffBody({ review, markdown, media, busy }: { review: DiffReview; markdown?: MarkdownView; media: MediaView; busy: boolean }) {
+export function DiffBody({ review, notes, markdown, media, busy }: { review: DiffReview; notes?: DiffNotes; markdown?: MarkdownView; media: MediaView; busy: boolean }) {
   const r = review;
   return (
     <DiffViewer
       files={r.files}
+      notes={notes}
       markdown={markdown}
       media={media}
       layout={r.effectiveLayout}
@@ -344,7 +348,7 @@ export function DiffBody({ review, markdown, media, busy }: { review: DiffReview
  * A phone's file, full screen: its diff, then previous / Mark viewed / next. `place` names the file's
  * folder, else what the review is of (the workspace, the pull request).
  */
-export function MobileFilePage({ review, file, markdown, media, busy, place }: { review: DiffReview; file: DiffFile; markdown?: MarkdownView; media: MediaView; busy: boolean; place: ReactNode }) {
+export function MobileFilePage({ review, file, notes, markdown, media, busy, place }: { review: DiffReview; file: DiffFile; notes?: DiffNotes; markdown?: MarkdownView; media: MediaView; busy: boolean; place: ReactNode }) {
   const { files, wrap, setWrap, collapsed, toggle, viewed, toggleViewed, jump } = review;
   const i = files.indexOf(file);
   const prev = files[i - 1];
@@ -364,7 +368,7 @@ export function MobileFilePage({ review, file, markdown, media, busy, place }: {
         }
       />
       <div className="min-h-0 flex-1 px-2">
-        <DiffViewer key={file.path} files={[file]} markdown={markdown} media={media} layout="unified" wrap={wrap} collapsed={collapsed} onToggle={toggle} onWrap={() => setWrap(() => true)} compact busy={busy} className="h-full" />
+        <DiffViewer key={file.path} files={[file]} notes={notes} markdown={markdown} media={media} layout="unified" wrap={wrap} collapsed={collapsed} onToggle={toggle} onWrap={() => setWrap(() => true)} scrollTo={review.scrollTo} compact busy={busy} className="h-full" />
       </div>
       <nav className="flex shrink-0 items-center gap-2 px-3 pt-1.5 pb-2" aria-label="File navigation">
         <IconButton label={prev ? `Previous: ${prev.path}` : "No previous file"} variant="secondary" disabled={!prev} onClick={() => prev && jump(prev.path)} className="size-10">

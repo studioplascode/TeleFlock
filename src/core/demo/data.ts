@@ -169,6 +169,8 @@ export const WORKSPACES: WorkspaceDef[] = [
   { id: "w4", repo: "teleflock", branch: "feat/kanban-board", worktree: true, order: 1, shellPane: true },
   { id: "w5", repo: "teleflock", branch: "feat/android-push", worktree: true, order: 2 },
   { id: "w6", repo: "teleflock", branch: "fix/ssh-reconnect", worktree: true, order: 3 },
+  // review-163's: someone else's pull request the user was asked to review (reviewRequests.ts).
+  { id: "w21", repo: "teleflock", branch: "review/pr-163", worktree: true, order: 3.5 },
   { id: "w2", repo: "api-gateway", branch: "main", worktree: false, order: 4 },
   { id: "w7", repo: "api-gateway", branch: "perf/connection-pool", worktree: true, order: 5 },
   { id: "w8", repo: "api-gateway", branch: "feat/rate-limits", worktree: true, order: 6 },
@@ -320,6 +322,12 @@ export const AGENTS: AgentDef[] = [
     line: "✓ 31 tests passed · MR !23 (pipeline running)",
     files: [f("src/linear.ts", 142, 18), f("src/linear.test.ts", 88, 0, "added"), f("README.md", 12, 3)],
     todos: [phase("Linear sync", [["Map todo states to Linear workflow states", "completed"], ["Sync on todo change", "completed"], ["Tests", "completed"], ["Open the merge request", "completed"]])],
+  },
+  {
+    // It reviewed @maya's pull request, which the user was asked to review (reviewRequests.ts).
+    id: "review-163", kind: "omp", workspace: "w21", column: "review", model: "opus-5", thinking: "high", since: 360, age: 1440, ctxPct: 24, cost: 1.12,
+    title: "Review #163: Keep uploads alive across a reconnect",
+    line: "#163 is in TeleFlock for your decision",
   },
   {
     // Finished: its work is committed and pushed, and pull request #34 is green (host.ts).

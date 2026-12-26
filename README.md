@@ -165,6 +165,10 @@ A diff viewer (unified or split) for any worktree. Images, video, audio and PDFs
 
 <img src="docs/assets/readme/review.webp" alt="Review screen with file list and split diff" width="100%">
 
+**Asked for a review?** Switch on review requests for a repository in Settings → Pull requests, and when someone asks you to review a pull request there, an agent of yours reviews it first: in a worktree of its own it reads every changed file where it is used, runs the checks that cover it, and then shows you the pull request with its verdict and its findings, each under its line in the diff. You have the last word. **Approve on GitHub** marks the agent done and removes its worktree. What you want changed, picked from the findings or in your own words, your agent pushes to the pull request's branch itself and shows you again; the author is asked nothing. A pull request with code from outside, from someone who can't push to the repository, waits for your tap, and its code is only read, never run.
+
+<img src="docs/assets/readme/review-request.webp" alt="A pull request somebody asked you to review: what your agent found on the left, two findings picked to be changed, one of them under its line in the diff" width="100%">
+
 ### Hosts you don't have to babysit
 
 - **Move an agent to another host.** "My laptop is going to sleep": the branch is pushed, uncommitted changes and the session (subagents and documents included) are carried over, and the agent resumes on the other host in its worktree. If any step fails, nothing is half-moved.
@@ -199,7 +203,7 @@ Settings → Appearance has seven themes: TeleFlock (the default), **Daylight** 
 
 ### Settings
 
-**Settings** has two halves: what this computer or phone keeps for itself (appearance, notifications, new agents, dictation, the browser, updates) and what each host keeps for all your devices and agents (what agents may do, what happens when they stop or ask, pull request feedback, alerts and push, cleanup, omp). Every page says where it is saved. The search at the top (`/`) finds a setting by what you would call it ("dark mode", "sound", "do not disturb") and opens it; `Ctrl+K` finds the same ones.
+**Settings** has two halves: what this computer or phone keeps for itself (appearance, notifications, new agents, dictation, the browser, updates) and what each host keeps for all your devices and agents (what agents may do, what happens when they stop or ask, pull request feedback, review requests, alerts and push, cleanup, omp). Every page says where it is saved. The search at the top (`/`) finds a setting by what you would call it ("dark mode", "sound", "do not disturb") and opens it; `Ctrl+K` finds the same ones.
 
 **Settings → Sync** gives all your computers the same settings, and all your phones a set of their own, through a host you choose: change the theme, a template or a dictation word on one and the others follow, also after a while offline. It is off until you turn it on. Hosts and how you sign in to them, passwords and keys are never part of it; the page lists what is.
 
@@ -241,6 +245,7 @@ GitHub, through the GitHub CLI (`gh`), is the primary and complete target. Repos
 | Make it green / Rebase and resolve | ✓ (omp's `/green`) | ✓ (a prompt that watches `glab ci`; omp's `/green` knows only GitHub Actions) |
 | Cleanup: delete merged and closed worktrees | ✓ | ✓ |
 | Pull request review (present, changes, checks, merge order, merge) | ✓ reviews and review decision, auto-merge | ✓ approvals (n of m), merge when the pipeline succeeds; stacks by target branch only |
+| Review requests: an agent reviews first | ✓ when you are asked by name | not yet |
 | Automation triggers | pull requests, issues, releases; who may start a run by author association; ETag polling | merge requests, issues, releases (no drafts or pre-releases); by role in the project; polled by time window |
 | Flock Wrapped: merged | your merged pull requests | your merged merge requests |
 | Quick capture and Share | issue and pull request links | issue and merge request links |

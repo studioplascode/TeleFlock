@@ -1,7 +1,7 @@
 import { BellOff, Brain, Sparkles, Trash2 } from "lucide-react";
 import { AnimatePresence, motion, useAnimate } from "motion/react";
 import { type ReactNode, useEffect, useState } from "react";
-import { navigate, useAgent, useCore, useHostStale, useHosts } from "@/core";
+import { useAgent, useCore, useHostStale, useHosts } from "@/core";
 import { isChat } from "@/core/chats";
 import type { Agent, Column } from "@/core/gen";
 import {
@@ -39,6 +39,7 @@ import { AutoResumeBadge } from "./AutoResumeBadge";
 import { AgentHeartbeat, AgentOrb, ConnectLinkButton, ContextMeter, LiveLine, QuietChip, SubagentsDone, TpsSparkline, useQuiet } from "./LiveBits";
 import { ParkedChip } from "./ParkedChip";
 import { FeedbackChip } from "@/features/prFeedback/FeedbackChip";
+import { reviewAgent, useReviewLabel } from "@/features/pulls/reviewAgent";
 import { RetryLine } from "./RetryLine";
 import { retryOf } from "./retry";
 import { RecapLine, RestingLine } from "./RecapLine";
@@ -190,8 +191,8 @@ function ReviewBody({ agent, agentKey }: { agent: Agent & { hostId: string }; ag
   const memo = useShipMemo((s) => s.byWorkspace[`${agent.hostId}/${agent.workspaceId}`]);
   const dirty = repo?.dirty ?? 0;
   const ahead = repo?.ahead ?? 0;
-  // uncommitted / unpushed work always comes first; past that only Review's last reading knows the PR stage
-  const next = localStep({ dirty, ahead }) ?? (memo?.pr !== undefined ? memo.next : ACTIONS.review.label);
+  // someone else's pull request it reviewed for the user comes first; then its own uncommitted / unpushed work; past that only Review's last reading knows the PR stage
+  const next = useReviewLabel(agent) ?? localStep({ dirty, ahead }) ?? (memo?.pr !== undefined ? memo.next : ACTIONS.review.label);
   const stage = dirty > 0 ? 0 : ahead > 0 ? 1 : (memo?.stage ?? 0);
   const ticket = agent.parked?.ended && agent.autoResume ? ticketActions(agent.autoResume, { ended: agent.parked.ended }) : null;
   const stop = (e: { stopPropagation(): void }) => e.stopPropagation();
@@ -226,7 +227,7 @@ function ReviewBody({ agent, agentKey }: { agent: Agent & { hostId: string }; ag
               type="button"
               data-status="review"
               className="h-7 max-w-full truncate rounded-sm st-bg px-2.5 text-2xs font-extrabold pressable focus-ring hover:brightness-110"
-              onClick={() => navigate({ name: "review", hostId: agent.hostId, workspaceId: agent.workspaceId })}
+              onClick={() => reviewAgent(agent)}
             >
               {next}
             </button>

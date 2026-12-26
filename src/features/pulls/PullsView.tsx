@@ -2,7 +2,7 @@ import { motion } from "motion/react";
 import { Archive, ArchiveRestore, ChevronDown, ChevronUp, ExternalLink, GitPullRequest, RefreshCw, Send, TriangleAlert } from "lucide-react";
 import { type ReactNode, useCallback, useEffect, useMemo, useState } from "react";
 import { agentKey, navigate, openLink, useCore, useHosts } from "@/core";
-import { BottomSheet, Button, Chip, EmptyState, IconButton, PageHeader, Skeleton, StatusOrb, Tooltip, cn, fadeRise, formatAge, useIsMobile } from "@/design";
+import { BottomSheet, Button, Chip, EmptyState, IconButton, PageHeader, Skeleton, StatusOrb, Tooltip, cn, fadeRise, formatAge, useIsMobile, useNow } from "@/design";
 import { Markdown } from "@/features/session/markdown/Markdown";
 import { MobileHeader } from "@/features/shell/MobileHeader";
 import { usePullSet } from "./api";
@@ -10,6 +10,8 @@ import { MergeMenu } from "./MergeMenu";
 import { endOf, finishOf, forgeWords, type HostSet, hostReviewsMergeRequests, landingWords, openWords, SET_TONE, SET_WORDS, setState, showsSent, waits } from "./model";
 import { EndedPulls, MergeOrder, TellAgent } from "./PlanPanel";
 import { PullDetail, type PullTab, VerdictBar } from "./PullDetail";
+import { RequestSet } from "./RequestSet";
+import { RequestsSection, ReviewsHint, useRequests } from "./RequestsSection";
 import { FinishedSet, SentReview } from "./SetOutcome";
 import { SetRow, useAllSets } from "./SetRow";
 import { useSetReview } from "./useSetReview";
@@ -30,12 +32,14 @@ function DealtWith({ sets, children }: { sets: readonly HostSet[]; children: (s:
 }
 
 /**
- * `#/pulls`: the sets that wait for the user on every host, longest waiting first, and folded below
- * them what is dealt with; hosts whose TeleFlock predates the feature say so.
+ * `#/pulls`: the sets that wait for the user on every host, longest waiting first, below them the
+ * review requests no agent has presented yet, and folded what is dealt with; hosts whose TeleFlock
+ * predates the feature say so.
  */
 function SetsList() {
   const mobile = useIsMobile();
   const sets = useAllSets();
+  const requests = useRequests();
   const profiles = useHosts((h) => h.profiles);
   // A string, not a new array per store read: `useCore` would render forever.
   const older = useCore((s) =>
@@ -56,7 +60,7 @@ function SetsList() {
   const body = (
     <div className="flex flex-col gap-2.5">
       {waiting.map(row)}
-      {waiting.length === 0 && (
+      {waiting.length === 0 && requests.length === 0 && (
         <div className="card-surface rounded-xl">
           <EmptyState
             icon={<GitPullRequest />}
@@ -69,7 +73,9 @@ function SetsList() {
           />
         </div>
       )}
+      <RequestsSection requests={requests} compact={mobile} hostName={name} />
       <DealtWith sets={dealt}>{row}</DealtWith>
+      <ReviewsHint />
       {older && <p className="px-1 text-2xs text-mute">{older}: update TeleFlock on the host (0.10.0) to review pull requests there.</p>}
     </div>
   );
@@ -136,6 +142,7 @@ function SetView({ hostId, setId, pr: picked }: { hostId: string; setId: string;
   const agent = view && agentKey(hostId, view.set.agentId);
   const agentGone = useCore((s) => !!agent && !s.agents[agent]);
   const landing = useCore((s) => landingWords(agent ? s.agents[agent] : undefined, s.hosts[hostId]?.state.info.hostdVersion));
+  const now = useNow(60_000);
   const heads = useMemo(() => new Map(view?.pulls.map((p) => [p.number, p.headOid]) ?? []), [view?.pulls]);
   const review = useSetReview(hostId, view?.set, heads, q.patch);
   const [tab, setTab] = useState<PullTab>("description");
@@ -177,7 +184,7 @@ function SetView({ hostId, setId, pr: picked }: { hostId: string; setId: string;
   const pr = view.pulls.find((p) => p.number === selected);
   const openAgent = () => navigate({ name: "agent", hostId, agentId: set.agentId });
   const finished = finishOf(view);
-  const state = setState({ status: set.status, finished });
+  const state = setState({ status: set.status, finished, request: set.request });
   const ended = set.pulls.filter((e) => endOf(view, e)).length;
   const sent = !finished && showsSent(set) ? set.sent : undefined;
   const status = (
@@ -238,6 +245,72 @@ function SetView({ hostId, setId, pr: picked }: { hostId: string; setId: string;
           <Archive />
         </IconButton>
       </Tooltip>
+    );
+
+  const header = (
+    <header className="flex items-center gap-3">
+      <div className="grid size-10 shrink-0 place-items-center rounded-md bg-omp text-on-accent shadow-glow-accent">
+        <GitPullRequest className="size-5" />
+      </div>
+      <div className="flex min-w-0 flex-1 flex-col gap-1">
+        <h1 className="truncate font-display text-2xl leading-tight font-bold">
+          Review <span className="text-accent-ink">{set.title}</span>
+        </h1>
+        <div className="flex min-w-0 items-center gap-2.5 text-2xs text-mute">
+          {status}
+          {set.request && (
+            <>
+              <span className="shrink-0">
+                <span className="font-semibold text-ink-2">@{set.request.author}</span> asked you {formatAge(now - set.request.askedAt)}
+              </span>
+              <span className="text-line-3">·</span>
+            </>
+          )}
+          {agentGone ? (
+            <span className="truncate font-semibold text-ink-2" title={`${set.agentName} is no longer on the board`}>
+              {set.agentName}
+            </span>
+          ) : (
+            <button type="button" className="focus-ring truncate rounded-xs font-semibold text-ink-2 hover:underline" onClick={openAgent}>
+              {set.agentName}
+            </button>
+          )}
+          <span className="text-line-3">·</span>
+          <span className="truncate font-mono">{set.repo}</span>
+          {!set.request && (
+            <>
+              <span className="text-line-3">·</span>
+              <span className="shrink-0">{openWords(w, set.pulls.length, ended)}</span>
+            </>
+          )}
+        </div>
+      </div>
+      <Tooltip content={`Ask ${w.site} again`}>
+        <IconButton label="Refresh" size="sm" onClick={() => q.reload(true)}>
+          <RefreshCw className={cn(q.loading && "animate-spin tf-keep")} />
+        </IconButton>
+      </Tooltip>
+      {!set.request?.approved && putAside}
+    </header>
+  );
+  if (set.request && pr)
+    return (
+      <RequestSet
+        hostId={hostId}
+        view={view}
+        request={set.request}
+        pr={pr}
+        picked={picked !== undefined}
+        mobile={mobile}
+        loading={q.loading}
+        finished={finished}
+        header={header}
+        notes={notes}
+        agentGone={agentGone}
+        onAgent={openAgent}
+        onSet={q.patch}
+        reload={q.reload}
+      />
     );
 
   // ------------------------------------------------------------------ phone
@@ -318,38 +391,7 @@ function SetView({ hostId, setId, pr: picked }: { hostId: string; setId: string;
   // ------------------------------------------------------------------ desktop
   return (
     <div className="flex h-full flex-col gap-3 p-4">
-      <header className="flex items-center gap-3">
-        <div className="grid size-10 shrink-0 place-items-center rounded-md bg-omp text-on-accent shadow-glow-accent">
-          <GitPullRequest className="size-5" />
-        </div>
-        <div className="flex min-w-0 flex-1 flex-col gap-1">
-          <h1 className="truncate font-display text-2xl leading-tight font-bold">
-            Review <span className="text-accent-ink">{set.title}</span>
-          </h1>
-          <div className="flex min-w-0 items-center gap-2.5 text-2xs text-mute">
-            {status}
-            {agentGone ? (
-              <span className="truncate font-semibold text-ink-2" title={`${set.agentName} is no longer on the board`}>
-                {set.agentName}
-              </span>
-            ) : (
-              <button type="button" className="focus-ring truncate rounded-xs font-semibold text-ink-2 hover:underline" onClick={openAgent}>
-                {set.agentName}
-              </button>
-            )}
-            <span className="text-line-3">·</span>
-            <span className="truncate font-mono">{set.repo}</span>
-            <span className="text-line-3">·</span>
-            <span className="shrink-0">{openWords(w, set.pulls.length, ended)}</span>
-          </div>
-        </div>
-        <Tooltip content={`Ask ${w.site} again`}>
-          <IconButton label="Refresh" size="sm" onClick={() => q.reload(true)}>
-            <RefreshCw className={cn(q.loading && "animate-spin tf-keep")} />
-          </IconButton>
-        </Tooltip>
-        {putAside}
-      </header>
+      {header}
       <div className="flex min-h-0 flex-1 gap-3">
         <aside className="tile flex w-[360px] shrink-0 flex-col gap-3 overflow-y-auto overscroll-contain p-3" aria-label="Merge plan">
           {set.note && <AgentNote note={set.note} agentName={set.agentName} />}

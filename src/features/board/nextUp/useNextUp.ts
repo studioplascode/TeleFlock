@@ -83,6 +83,9 @@ export interface NextUp {
 
 const NO_COMMENTS: ReadonlyMap<string, WaitingGroup> = new Map();
 
+/** The pull request in the worktree of an agent that reviews it for the user: its author's to fix and to merge, so nothing of it is left to do here. */
+const SOMEONES = { sure: true } as const;
+
 /** Everything Next up holds, over the hosts in view. */
 export function useNextUp(): NextUp {
   const hosts = useHostUses();
@@ -110,8 +113,9 @@ export function useNextUp(): NextUp {
     const all = entriesOf(
       seen.map((x): Facts => {
         const { hostId, id, key } = x.agent;
-        const pr = prs[key] ?? { sure: false };
-        return { ...x, ...pr, sure: pr.sure && hosts.get(hostId) === "up", comments: comments.get(`${hostId}\n${id}`), sets: sets.filter((s) => s.hostId === hostId && s.agentId === id && waits(s)) };
+        const mine = sets.filter((s) => s.hostId === hostId && s.agentId === id);
+        const pr = (mine.some((s) => s.request) ? SOMEONES : prs[key]) ?? { sure: false };
+        return { ...x, ...pr, sure: pr.sure && hosts.get(hostId) === "up", comments: comments.get(`${hostId}\n${id}`), sets: mine.filter(waits) };
       }),
     );
     const away = all.filter((e) => hosts.get(e.agent.hostId) === "away");

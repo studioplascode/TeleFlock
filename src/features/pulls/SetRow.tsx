@@ -1,7 +1,8 @@
-import { GitPullRequest } from "lucide-react";
+import { GitPullRequest, ScanSearch } from "lucide-react";
 import { navigate, useCore } from "@/core";
 import { Chip, cn, formatAge, useNow } from "@/design";
 import { collectSets, endedWords, forgeWords, type HostSet, hostReviewsPulls, openWords, sameSets, SET_TONE, SET_WORDS, setState, waits } from "./model";
+import { adviceLine } from "./request";
 
 /*
  * The light parts the Inbox, the sidebar and the transcript share with the Pull requests page:
@@ -28,18 +29,21 @@ export function usePullsNav(): number | undefined {
 
 /**
  * One set in a list: title, agent, repository, how many pull requests (merge requests), whose turn
- * (or how it ended), how long. `compact` (phones): one column, so nothing beside it cuts the title.
+ * (or how it ended), how long; a pull request the user was asked to review: who made it, and what the
+ * agent says of it. `compact` (phones): one column, so nothing beside it cuts the title.
  */
 export function SetRow({ s, hostName, compact }: { s: HostSet; hostName?: string; compact?: boolean }) {
   const now = useNow(60_000);
   const state = setState(s);
   const total = s.numbers.length;
   const ended = s.ended ?? 0;
-  const count = s.finished ? endedWords(s.finished.merged, total - s.finished.merged) : openWords(forgeWords(s.forge), total, ended);
-  const from = `${s.agentName} · ${s.repo}`;
+  const { request } = s;
+  const count = request ? (adviceLine(s) ?? "someone else's") : s.finished ? endedWords(s.finished.merged, total - s.finished.merged) : openWords(forgeWords(s.forge), total, ended);
+  const from = `${request ? `@${request.author} asks · ` : ""}${s.agentName} · ${s.repo}`;
   const host = hostName ? ` · ${hostName}` : "";
   const chip = <Chip tone={SET_TONE[state]}>{SET_WORDS[state]}</Chip>;
-  const progress = `${state === "review" ? `${s.reviewed}/${total - ended} reviewed · ` : ""}${formatAge(now - (s.finished?.at ?? s.updatedAt))}`;
+  const progress = `${state === "review" && !request ? `${s.reviewed}/${total - ended} reviewed · ` : ""}${formatAge(now - (s.finished?.at ?? s.updatedAt))}`;
+  const Icon = request ? ScanSearch : GitPullRequest;
   return (
     <button
       type="button"
@@ -47,7 +51,7 @@ export function SetRow({ s, hostName, compact }: { s: HostSet; hostName?: string
       className={cn("card-surface focus-ring flex w-full min-w-0 gap-3 rounded-xl text-left hover:bg-ink/[0.02]", compact ? "items-start p-3" : "items-center p-4")}
     >
       <span className={cn("grid size-9 shrink-0 place-items-center rounded-md", state === "review" ? "bg-sun/14 text-sun-1" : "bg-ink/6 text-mute")}>
-        <GitPullRequest className="size-4" />
+        <Icon className="size-4" />
       </span>
       <span className="flex min-w-0 flex-1 flex-col gap-0.5">
         <span className={cn("text-sm font-bold text-ink", compact ? "[overflow-wrap:anywhere]" : "truncate")}>

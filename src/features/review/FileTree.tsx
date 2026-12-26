@@ -1,5 +1,5 @@
 import { motion } from "motion/react";
-import { Check, ChevronRight, Folder, FolderOpen, Search, X } from "lucide-react";
+import { Check, ChevronRight, Folder, FolderOpen, MessageSquareWarning, Search, X } from "lucide-react";
 import { type KeyboardEvent, type Ref, useEffect, useMemo, useRef, useState } from "react";
 import { Input, cn, spring } from "@/design";
 import { DiffBar } from "./diff/DiffViewer";
@@ -48,6 +48,8 @@ export interface FileTreeProps {
   active?: string;
   collapsed: ReadonlySet<string>;
   viewed?: ReadonlySet<string>;
+  /** How many notes (`DiffNotes`) stand in a file's changes. */
+  notes?: ReadonlyMap<string, number>;
   onSelect: (path: string) => void;
   /** Touch layout: taller rows, larger type. */
   comfortable?: boolean;
@@ -64,7 +66,7 @@ export interface FileTreeProps {
  * Keyboard: ↑/↓ move, ←/→ fold/unfold folders (or jump to the parent), Home/End, Enter opens;
  * ↓ from the filter enters the tree.
  */
-export function FileTree({ files, active, collapsed, viewed, onSelect, comfortable = false, filterRef, filter: q, onFilter: setQ, className }: FileTreeProps) {
+export function FileTree({ files, active, collapsed, viewed, notes, onSelect, comfortable = false, filterRef, filter: q, onFilter: setQ, className }: FileTreeProps) {
   const shown = useMemo(() => (q ? files.filter((f) => f.path.toLowerCase().includes(q.toLowerCase())) : files), [files, q]);
   const tree = useMemo(() => buildTree(shown), [shown]);
   const [closed, setClosed] = useState<ReadonlySet<string>>(new Set());
@@ -158,6 +160,7 @@ export function FileTree({ files, active, collapsed, viewed, onSelect, comfortab
         {fs.map((f) => {
           const on = f.path === active;
           const seen = viewed?.has(f.path);
+          const said = notes?.get(f.path);
           const name = f.path.slice(f.path.lastIndexOf("/") + 1);
           return (
             <li key={f.path} role="none">
@@ -194,6 +197,12 @@ export function FileTree({ files, active, collapsed, viewed, onSelect, comfortab
                   {name}
                 </span>
                 <span className="relative flex items-center gap-1.5">
+                  {said && (
+                    <span className="flex items-center gap-1 text-2xs font-bold text-sun-1 tabular" aria-label={said === 1 ? "1 finding" : `${said} findings`}>
+                      <MessageSquareWarning className="size-3" />
+                      {said}
+                    </span>
+                  )}
                   {seen ? (
                     <span className="flex items-center gap-1 text-2xs font-bold text-done" aria-label="viewed">
                       <Check className="size-3" strokeWidth={3} />

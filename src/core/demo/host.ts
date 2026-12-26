@@ -56,6 +56,7 @@ import { demoAiComplete, demoAiLatency } from "./ai";
 import { DemoAutomations } from "./automations";
 import { DemoBtws } from "./btw";
 import { DemoPulls } from "./pulls";
+import { REVIEWER, reviewerHistory } from "./reviewRequests";
 import { DemoPrFeedback } from "./prFeedback";
 import { DemoRadar } from "./radar";
 import { DemoAccounts } from "./accounts";
@@ -116,7 +117,7 @@ import { historyFor, longHistory } from "./seeds";
 import { BUSY_BACKDATE_MS, busyKnob, busyTurn } from "./busy";
 import { LV_BACKDATE_MS } from "./shellTrace";
 import { demoProgram, seedDemoShells, withPaneProcesses } from "./shells";
-import { DemoParking } from "./parking";
+import { DemoParking, PARK_GRACE_MS } from "./parking";
 import { DemoResume } from "./resume";
 import { DemoRefusal } from "./refusal";
 import { DemoReplies } from "./replies";
@@ -318,7 +319,8 @@ export class DemoHost implements SimHost {
   private promptIdx = 0;
   /** When the demo's own run began (end of `build`): the director files away only cards that reached Review since, never the seeded showcase cards. */
   private builtAt = Number.POSITIVE_INFINITY;
-  private nextWs = 21;
+  /** After the seeded ones. */
+  private nextWs = Math.max(...WORKSPACES.map((w) => Number(w.id.slice(1)))) + 1;
   private nextPane = 2;
   private nextTerm = 1;
   private nextPr = 143;
@@ -779,7 +781,7 @@ export class DemoHost implements SimHost {
       if (!sim.omp || def.fresh) continue;
       const to = now - (def.column === "running" ? 2000 : def.since * 1000);
       const from = now - def.age * 1000;
-      const steps = historyFor(def);
+      const steps = def.id === REVIEWER ? reviewerHistory() : historyFor(def);
       if (def.id === "push") steps.push({ t: "ui", ui: PUSH_ASK, then: pushAfter });
       if (def.id === "limits") steps.push({ t: "ui", ui: LIMITS_APPROVAL, then: limitsAfter });
       if (def.id === "reconnect") steps.push(...DemoPulls.presentSteps());
@@ -1001,6 +1003,8 @@ export class DemoHost implements SimHost {
         const info: HostInfo = { ...this.info, prFeedback };
         if (!prFeedback) delete info.prFeedback;
         this.info = info;
+        // Where agents review what the user is asked to review is one of its settings.
+        this.pulls?.changed();
         if (!this.online) return;
         this.rev += 1;
         this.env.emit({ type: "hostPatch", hostId: this.id, rev: this.rev, ops: [{ op: "info", info: { ...this.info, setup: this.setup } }] });
@@ -1035,6 +1039,25 @@ export class DemoHost implements SimHost {
       sessionOf: (agentId) => this.sims.get(agentId)?.agent.omp?.sessionId,
       agentOf: (sessionId) => [...this.sims.values()].find((s) => s.agent.omp?.sessionId === sessionId)?.agent,
       read: (ids) => this.env.notificationsRead?.(this.id, ids),
+      reviewRepos: () => this.prFeedbackSim().reviewRepos(),
+      startReview: (name, branch, text, steps) => {
+        const { agent } = this.worktreeCreate({ cwd: `${HOME}/code/teleflock`, branch, agent: { kind: "omp", name } }) as { agent: { agentId: string } };
+        this.env.clock.after(1_500, () => this.sims.get(agent.agentId)?.startTurn(text, { steps }));
+        return agent.agentId;
+      },
+      endReview: (agentId, over) => {
+        const sim = this.sims.get(agentId);
+        const path = sim?.agent.cwd;
+        if (!sim || !path) return over();
+        if (sim.busy) sim.abort();
+        this.dispatch("agent.archive", { agentId, archived: true, close: true });
+        this.env.clock.after(PARK_GRACE_MS + 1_000, () => {
+          if (!sim.agent.archived) return over(`you brought ${sim.agent.name} back`);
+          this.worktreeRemovePath(path, false, false);
+          over();
+        });
+      },
+      notify: (agentId, title, body, id) => this.notify(agentId, "info", title, body, undefined, undefined, id),
     }));
   }
 

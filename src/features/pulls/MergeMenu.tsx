@@ -29,9 +29,10 @@ type Pending = { method: MergeMethod; auto: boolean } | null;
  * auto-merge off. Every merge is confirmed and pinned to the head the user saw (GitHub refuses it
  * when the branch moved since). A GitLab merge request merges or squashes (no rebase merge), and
  * "Merge when the pipeline succeeds" stands for auto-merge. On phones it is as wide as the screen,
- * and says why it can't merge now (a pointer reads that in the tooltip).
+ * and says why it can't merge now (a pointer reads that in the tooltip). `leads`: merging is what
+ * comes next (someone else's pull request is mostly theirs to merge).
  */
-export function MergeMenu({ hostId, setId, pr, repo, forge, mobile = false, onDone }: { hostId: string; setId: string; pr: PullRequest; repo?: PullRepo; forge?: Forge; mobile?: boolean; onDone: () => void }) {
+export function MergeMenu({ hostId, setId, pr, repo, forge, mobile = false, leads = true, onDone }: { hostId: string; setId: string; pr: PullRequest; repo?: PullRepo; forge?: Forge; mobile?: boolean; leads?: boolean; onDone: () => void }) {
   const offer = mergeOffer(pr, forge);
   const w = forgeWords(forge);
   const gitlab = forge === "gitlab";
@@ -66,20 +67,21 @@ export function MergeMenu({ hostId, setId, pr, repo, forge, mobile = false, onDo
     );
   const label = offer.now ? methodWords(method, forge) : offer.auto ? autoWords : "Merge";
   const disabled = !offer.now && !offer.auto;
+  const variant = offer.now && leads ? "primary" : "secondary";
   return (
     <>
       {mobile && disabled && offer.why && <p className="text-2xs text-mute">{offer.why}.</p>}
       <div className={cn("flex min-w-0 touch-hit-cluster items-stretch [--tf-cluster-gap:0px]", mobile && "w-full")}>
         <Tooltip content={offer.why ?? (offer.now ? `${methodWords(method, forge)} into ${pr.baseRef}` : gitlab ? "GitLab merges it once its pipeline succeeds (auto-merge)" : "GitHub merges it once its checks and reviews pass (auto-merge)")}>
           <span className="min-w-0 flex-1">
-            <Button size="sm" variant={offer.now ? "primary" : "secondary"} icon={<GitMerge />} disabled={disabled} loading={busy} onClick={() => setPending({ method, auto: !offer.now })} className="w-full rounded-r-none">
+            <Button size="sm" variant={variant} icon={<GitMerge />} disabled={disabled} loading={busy} onClick={() => setPending({ method, auto: !offer.now })} className="w-full rounded-r-none">
               <span className="truncate">{label}</span>
             </Button>
           </span>
         </Tooltip>
         <DropdownMenu>
           <DropdownMenuTrigger asChild disabled={disabled || busy}>
-            <Button size="sm" variant={offer.now ? "primary" : "secondary"} aria-label="Merge options" className={cn("rounded-l-none border-l border-black/15", mobile ? "px-3.5" : "px-2")}>
+            <Button size="sm" variant={variant} aria-label="Merge options" className={cn("rounded-l-none border-l border-black/15", mobile ? "px-3.5" : "px-2")}>
               <ChevronDown />
             </Button>
           </DropdownMenuTrigger>

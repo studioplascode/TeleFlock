@@ -11,8 +11,16 @@ import { PullChanges } from "./PullChanges";
 import { PullChecks } from "./PullChecks";
 import { PullPicture } from "./PullPicture";
 import type { SetReview } from "./useSetReview";
+import type { DiffNotes } from "@/features/review/diff/DiffViewer";
 
 export type PullTab = "description" | "changes" | "checks";
+
+/** A place in the changes to bring into view: a file, or one of its notes. `nonce` tells one ask from the next. */
+export interface DiffPlace {
+  path: string;
+  note?: string;
+  nonce: number;
+}
 
 /**
  * Where a pull request stands: open or done, CI, mergeability, GitHub's review decision (GitLab's
@@ -167,7 +175,9 @@ export function PullMeta({ pr }: { pr: PullRequest }) {
 /**
  * One pull request of a set: what it is (facts, base ← head, size), the user's verdict and note and
  * merging it yourself (while it is open), then its description (TeleFlock's Markdown, with its
- * pictures), its changes (Review's diff viewer) and its checks with links to their logs.
+ * pictures), its changes (Review's diff viewer) and its checks with links to their logs. Without
+ * `review` it is its set's only one: its title and the user's word on it stand elsewhere on the page
+ * (`RequestSet`). `notes` stand in its changes.
  */
 export function PullDetail({
   hostId,
@@ -179,6 +189,9 @@ export function PullDetail({
   tab,
   onTab,
   mobile,
+  notes,
+  place,
+  merge = true,
   onChanged,
 }: {
   hostId: string;
@@ -186,10 +199,14 @@ export function PullDetail({
   pr: PullRequest;
   repo?: PullRepo;
   forge?: Forge;
-  review: SetReview;
+  review?: SetReview;
   tab: PullTab;
   onTab: (t: PullTab) => void;
   mobile: boolean;
+  notes?: DiffNotes;
+  place?: DiffPlace;
+  /** Offer to merge it. */
+  merge?: boolean;
   onChanged: () => void;
 }) {
   const body = useMemo(() => bodyText(pr.body), [pr.body]);
@@ -204,24 +221,30 @@ export function PullDetail({
       {!mobile && (
         <header className="flex min-w-0 flex-col gap-2">
           <div className="flex min-w-0 items-start gap-3">
-            <h2 className="min-w-0 flex-1 font-display text-xl leading-tight font-bold text-ink">
-              {pr.title}{" "}
-              <span className="font-mono text-lg font-semibold text-mute">
-                {w.sigil}
-                {pr.number}
-              </span>
-            </h2>
+            {review ? (
+              <h2 className="min-w-0 flex-1 font-display text-xl leading-tight font-bold text-ink">
+                {pr.title}{" "}
+                <span className="font-mono text-lg font-semibold text-mute">
+                  {w.sigil}
+                  {pr.number}
+                </span>
+              </h2>
+            ) : (
+              <div className="min-w-0 flex-1 self-center">
+                <PullFacts pr={pr} forge={forge} />
+              </div>
+            )}
             <Button size="sm" variant="ghost" icon={<ExternalLink />} onClick={() => openLink(pr.url)}>
               {w.site}
             </Button>
-            {open && <MergeMenu hostId={hostId} setId={setId} pr={pr} repo={repo} forge={forge} onDone={onChanged} />}
+            {open && merge && <MergeMenu hostId={hostId} setId={setId} pr={pr} repo={repo} forge={forge} leads={!!review} onDone={onChanged} />}
           </div>
-          <PullFacts pr={pr} forge={forge} />
+          {review && <PullFacts pr={pr} forge={forge} />}
           <PullMeta pr={pr} />
           <ForgeLimits repo={repo} />
         </header>
       )}
-      {!mobile && open && <VerdictBar pr={pr} review={review} forge={forge} />}
+      {!mobile && open && review && <VerdictBar pr={pr} review={review} forge={forge} />}
       <Tabs value={tab} defaultValue="description" onValueChange={(v) => onTab(v as PullTab)} className="flex min-h-0 flex-1 flex-col">
         <TabsList aria-label={`${w.sigil}${pr.number}`}>
           <TabsTrigger value="description">Description</TabsTrigger>
@@ -273,7 +296,7 @@ export function PullDetail({
           )}
         </TabsContent>
         <TabsContent value="changes" className="min-h-0 flex-1 pt-3">
-          {tab === "changes" && <PullChanges hostId={hostId} setId={setId} pr={pr} forge={forge} mobile={mobile} keys={!mobile} />}
+          {tab === "changes" && <PullChanges hostId={hostId} setId={setId} pr={pr} forge={forge} mobile={mobile} keys={!mobile} notes={notes} place={place} />}
         </TabsContent>
         <TabsContent value="checks" className="min-h-0 flex-1 overflow-y-auto overscroll-contain pt-2">
           <PullChecks pr={pr} forge={forge} />

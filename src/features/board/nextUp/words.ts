@@ -1,6 +1,7 @@
 import { forgeWords, prForge } from "@/core/forge";
 import { excerpt, GROUP_ROWS, groupSendLabel, whereLine, writer } from "@/features/prFeedback/model";
 import { countWords, forgeWords as setWords, mergeKind, mergeWords } from "@/features/pulls/model";
+import { adviceLine } from "@/features/pulls/request";
 import { endedWords, ticketActions } from "@/features/session/resume/words";
 import { ACTIONS } from "@/features/shell/vocab";
 import { restingLine } from "../recap";
@@ -46,8 +47,10 @@ export function factOf(e: Entry): string {
     }
     case "conflicts":
       return pr?.mergeState === "BEHIND" ? `${ref(e)} is behind ${base}` : `${ref(e)} conflicts with ${base}`;
-    case "pulls":
-      return `${setOf(e)} to review`;
+    case "pulls": {
+      const by = e.sets[0]?.request?.author;
+      return `${setOf(e)}${by ? ` by @${by}` : ""} to review`;
+    }
     case "commit":
       return `${many(e.dirty, "file")} not committed yet`;
     case "push":
@@ -138,8 +141,10 @@ export function sayingOf(e: Entry, now: number): string | undefined {
         const first = e.comments?.items[0];
         return first && `${writer(first)}: ${excerpt(first.text)}`;
       }
-      case "pulls":
-        return e.sets[0]?.title;
+      case "pulls": {
+        const [set] = e.sets;
+        return set && [adviceLine(set), set.title].filter(Boolean).join(" · ");
+      }
       // Its last line is the question itself.
       case "question":
         return said?.recap?.text;

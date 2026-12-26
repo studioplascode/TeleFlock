@@ -52,7 +52,7 @@ export const PAGES: Readonly<Record<SettingsPage, PageDef>> = {
   connections: { group: "device", label: "Connections", about: "Device name, hosts, forwarding", icon: Network },
   updates: { group: "device", label: "Updates and help", about: "New versions, what's new, hints", icon: Info },
   agents: { group: "host", label: "Agents", about: "What they may do, and what happens when they stop or wait", icon: UsersRound },
-  "pull-requests": { group: "host", label: "Pull requests", about: "Reviews and comments that reach your agents", icon: VIEWS.pulls.icon },
+  "pull-requests": { group: "host", label: "Pull requests", about: "Feedback that reaches your agents, reviews you are asked for", icon: VIEWS.pulls.icon },
   alerts: { group: "host", label: "Alerts and push", about: "Which device first, and push services for when no app is open", icon: BellRing },
   cleanup: { group: "host", label: "Cleanup", about: "Idle shells, worktrees, disk space", icon: VIEWS.cleanup.icon },
   omp: { group: "host", label: "omp", about: "Its settings, tool servers, skills, rules and accounts", icon: VIEWS.omp.icon },
@@ -526,6 +526,13 @@ const TABLE = {
     about: "Reviews and comments reach the agent that opened the pull request.",
     words: "pr feedback, pr comments, review comments, merge request, issue comments, review bots, coderabbit, auto-send, github, gitlab, repositories to watch",
     since: "0.10.0",
+  },
+  reviewRequests: {
+    page: "pull-requests",
+    label: "Review requests",
+    about: "Asked to review a pull request, an agent reviews it first and shows you what it found.",
+    words: "requested review, review request, reviewer, code review, ai review, auto review, review agent, approve pull request, requested changes, github",
+    since: "0.10.4",
   },
 
   alertRoute: {

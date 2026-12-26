@@ -7,9 +7,9 @@ others leave on the pull requests agents opened reach the agent that made them. 
 ## The flow
 
 1. **Switch it on** in Settings → Pull requests: the host's switch, then each repository of its agents (the list
-   offers the repositories the host's agents work in). A repository can add "Auto-send from collaborators and
-   review bots" with its rounds per pull request (default 3, 1–10) and its bots (CodeRabbit, Copilot, Gemini
-   Code Assist and Cursor's bot to start with).
+   offers the repositories open on the host; hosts before 0.10.4 those its agents work in). A repository can add
+   "Auto-send from collaborators and review bots" with its rounds per pull request (default 3, 1–10) and its bots
+   (CodeRabbit, Copilot, Gemini Code Assist and Cursor's bot to start with).
 2. **tf-hostd watches** the open pull requests of those repositories that come from an agent's branch (or that an
    agent presented for review, §3.40), every minute, through the automations' GitHub watch client: conditional
    requests (GitHub's 304 costs no rate limit) and one shared backoff when the rate limit is used up. GitLab merge

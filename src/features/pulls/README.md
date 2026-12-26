@@ -35,6 +35,28 @@ the user reviews them in TeleFlock and answers with one message, or merges one t
    next set waiting. `#/pulls` lists what waits for the user; sent, finished and put-aside sets fold away below it
    ("Dealt with"), and one the agent presents again waits again.
 
+## Review requests (hosts ≥ 0.10.4, GitHub)
+
+Someone asks the user to review a pull request; an agent of theirs does the full review first and presents it, and the
+user has the last word. Host side: architecture §3.39 (`tf-hostd` `reviews/`), app side: §6.48.
+
+1. **Switched on** per watched repository in Settings → Pull requests → Review requests (`PrFeedbackRepo.reviews`), off
+   by default: every review is an agent and uses the plan's limits. Only a request by name counts, not a team's.
+2. **An agent starts** in a worktree at the pull request's commit, three at most at once. What was open before the
+   switch, a draft, and a pull request with code from outside (its author can't push to the repository, or its branch is
+   in a fork that isn't theirs) wait for the user's tap on `#/pulls`; code from outside is only read, never checked out
+   or run.
+3. **It presents** the pull request with its review: approve, request changes or neither, a summary, and findings with
+   severity, file and line. The page shows them beside the pull request and in the diff under their lines.
+4. **The user decides.** *Approve on GitHub…* gives the approval for the commit they saw; the agent is then marked done
+   and its worktree removed (also when they approve on GitHub itself, or it is merged or closed), unless it has
+   uncommitted files or commits that aren't in the pull request; files git ignores go with it. *Have <agent> change it*
+   takes the findings picked and the user's words: the agent pushes to the pull request's branch and presents it again.
+   The author is asked nothing.
+
+It is not a second kind of set: `PullSet.request` marks it, and everything a set has (route, notification, Inbox,
+transcript card, versions) is the same.
+
 ## GitLab (hosts ≥ 0.10.0)
 
 GitHub is the primary target; GitLab merge requests take the same flow through `glab` on the host, reduced where
@@ -94,11 +116,16 @@ GitLab host); it then speaks of merge requests (`!7`), and the host lists what G
   form's place once the set is sent or finished.
 - `PullDetail.tsx`, `PullChecks.tsx`, `PullChanges.tsx`, `MergeMenu.tsx`: one pull request; `PullPicture.tsx`: a
   picture of its description.
+- Review requests: `request.ts` (pure: the words, the order, where one stands; tests: `request.test.ts`),
+  `RequestSet.tsx` (its page), `AgentReview.tsx` (the verdict and the findings, in the list and in the diff),
+  `RequestAnswer.tsx` (the two answers and what stands there after them), `RequestsSection.tsx` (the ones no agent has
+  presented yet), `reviewAgent.ts` (what "Review" opens for an agent), `ReviewRequestsSettings.tsx`.
 - `useSetReview.ts` (the user's review, saved on the host), `api.ts` (`usePullSet`).
 - `PullsCard.tsx` (the transcript row), `InboxSection.tsx` (the Inbox).
 - Demo: `src/core/demo/pulls.ts` (forge's "Reliable reconnects" set, with pictures, and "Rate limiter", two GitLab
   merge requests, wait; a sent set, two of its three merged, and a finished one are dealt with; studio-pc plays a host
-  before 0.10.0).
+  before 0.10.0) and `src/core/demo/reviewRequests.ts` (review-163 presented @maya's #163; a draft and an outsider's
+  pull request wait for a tap).
 
-Tests: `bun test src/features/pulls src/core/demo/pulls.test.ts`; layout at phone and desktop sizes: the `pulls*`
-scenes of `scripts/lab/mobilefit`.
+Tests: `bun test src/features/pulls src/core/demo/pulls.test.ts src/core/demo/reviewRequests.test.ts`; layout at phone
+and desktop sizes: the `pulls*` and `request*` scenes of `scripts/lab/mobilefit`.

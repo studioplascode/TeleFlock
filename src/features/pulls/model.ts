@@ -43,19 +43,19 @@ export interface HostSet extends PullSetSummary {
   hostId: string;
 }
 
-/** Where a set stands: whose turn it is, or that it is over (every pull request merged; closed when none was). */
-export type SetState = PullSetStatus | "merged" | "closed";
+/** Where a set stands: whose turn it is, or that it is over (every pull request merged; closed when none was; a review request the user approved). */
+export type SetState = PullSetStatus | "merged" | "closed" | "approved";
 
-export function setState(s: Pick<PullSetSummary, "status" | "finished">): SetState {
+export function setState(s: Pick<PullSetSummary, "status" | "finished" | "request">): SetState {
   if (s.finished) return s.finished.merged > 0 ? "merged" : "closed";
-  return s.status;
+  return s.request?.approved ? "approved" : s.status;
 }
 
-export const SET_WORDS: Record<SetState, string> = { review: "Waiting for you", sent: "Sent to the agent", dismissed: "Put aside", merged: "Merged", closed: "Closed" };
-export const SET_TONE: Record<SetState, Status | "neutral"> = { review: "needs-you", sent: "done", dismissed: "neutral", merged: "done", closed: "neutral" };
+export const SET_WORDS: Record<SetState, string> = { review: "Waiting for you", sent: "Sent to the agent", dismissed: "Put aside", merged: "Merged", closed: "Closed", approved: "Approved" };
+export const SET_TONE: Record<SetState, Status | "neutral"> = { review: "needs-you", sent: "done", dismissed: "neutral", merged: "done", closed: "neutral", approved: "done" };
 
 /** The set waits for the user's review: what the badge, the Inbox and the lists count. */
-export const waits = (s: Pick<PullSetSummary, "status" | "finished">): boolean => setState(s) === "review";
+export const waits = (s: Pick<PullSetSummary, "status" | "finished" | "request">): boolean => setState(s) === "review";
 
 /**
  * Every host's sets (`HostInfo.pulls`, hosts ≥ 0.10.0), in the hosts' order: the user's turn first,
@@ -83,6 +83,8 @@ export function sameSets(a: readonly HostSet[], b: readonly HostSet[]): boolean 
       setState(s) === setState(t) &&
       s.version === t.version &&
       s.reviewed === t.reviewed &&
+      s.advice === t.advice &&
+      s.findings === t.findings &&
       s.ended === t.ended &&
       s.updatedAt === t.updatedAt &&
       s.title === t.title
@@ -96,7 +98,7 @@ export function nextWaiting(sets: readonly HostSet[], hostId: string, id: string
 }
 
 /** What {@link presentedIn} needs of a set. */
-export type PresentedSet = Pick<HostSet, "hostId" | "id" | "repo" | "forge" | "numbers" | "status" | "finished" | "updatedAt">;
+export type PresentedSet = Pick<HostSet, "hostId" | "id" | "repo" | "forge" | "numbers" | "status" | "finished" | "request" | "updatedAt">;
 
 /**
  * The set pull (merge) request `number` of `repo` was presented in: one that waits for the user, else the newest.

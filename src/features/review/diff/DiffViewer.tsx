@@ -28,9 +28,11 @@ type Row =
   | { t: "md"; file: DiffFile; chunk: MdChunk }
   /** A binary file: its image, video, audio or PDF (both versions of a modified one), else its size. Measured. */
   | { t: "media"; file: DiffFile }
+  /** Something said about the file, under its line, else under the file's header. Measured. */
+  | { t: "note"; file: DiffFile; key: string }
   | { t: "gap"; file: DiffFile };
 
-const H = { file: 44, hunk: 32, line: 20, empty: 52, mdnote: 32, gap: 12 } as const;
+const H = { file: 44, hunk: 32, line: 20, empty: 52, mdnote: 32, gap: 12, note: 96 } as const;
 
 /** A media row's height before it is measured: by kind, twice when a phone stacks both versions. */
 function estimateMedia(file: DiffFile, compact: boolean): number {
@@ -74,7 +76,33 @@ function* runs(lines: DiffLine[]): Generator<{ ctx?: DiffLine; note?: DiffLine; 
   }
 }
 
-function buildRows(files: DiffFile[], layout: DiffLayout, collapsed: ReadonlySet<string>, rendered?: ReadonlyMap<string, RenderedDoc>): Row[] {
+/** The new version's line a row shows. */
+function lineOf(row: Row): number | undefined {
+  if (row.t === "line") return row.line.kind === "del" ? undefined : row.line.newNo;
+  return row.t === "pair" ? row.right?.newNo : undefined;
+}
+
+/** A file's rows with its notes: each after its line's row, else (no line, or none the diff shows) after the header, which is the first. */
+function withNotes(rows: Row[], file: DiffFile, places: readonly DiffNotePlace[]): Row[] {
+  if (!places.length) return rows;
+  const shown = new Set(rows.map(lineOf));
+  const note = (p: DiffNotePlace): Row => ({ t: "note", file, key: p.key });
+  const [header, ...rest] = rows;
+  const above = places.filter((p) => p.line === undefined || !shown.has(p.line));
+  return [
+    ...(header ? [header] : []),
+    ...above.map(note),
+    ...rest.flatMap((row) => {
+      const line = lineOf(row);
+      return line === undefined ? [row] : [row, ...places.filter((p) => p.line === line).map(note)];
+    }),
+  ];
+}
+
+/** The viewer's rows, from the top. */
+export function buildRows(files: DiffFile[], layout: DiffLayout, collapsed: ReadonlySet<string>, rendered?: ReadonlyMap<string, RenderedDoc>, places: readonly DiffNotePlace[] = []): Row[] {
+  if (places.length)
+    return files.flatMap((file) => withNotes(buildRows([file], layout, collapsed, rendered), file, collapsed.has(file.path) ? [] : places.filter((p) => p.path === file.path)));
   const rows: Row[] = [];
   for (const file of files) {
     rows.push({ t: "file", file });
@@ -127,8 +155,22 @@ export interface MarkdownView {
   docs: ReadonlyMap<string, RenderedDoc>;
 }
 
+/** Where a note stands: the file, and the line of its new version. */
+export interface DiffNotePlace {
+  key: string;
+  path: string;
+  line?: number;
+}
+
+/** What is said about the diff (an agent's findings), shown in it. `places` stays the same object while only what a note shows changes. */
+export interface DiffNotes {
+  places: readonly DiffNotePlace[];
+  render: (key: string) => ReactNode;
+}
+
 export interface DiffViewerProps {
   files: DiffFile[];
+  notes?: DiffNotes;
   /** Offered on Markdown files' headers; Rendered replaces their hunks with the document. */
   markdown?: MarkdownView;
   /** Binary files' previews (images, video, audio, PDF) and sizes. */
@@ -142,8 +184,8 @@ export interface DiffViewerProps {
   onToggleViewed?: (path: string) => void;
   /** Turn line wrapping on (offered by the long-line hint while lines overflow). */
   onWrap?: () => void;
-  /** Scroll so this file's header is at the top (`nonce` re-triggers for the same path). */
-  scrollTo?: { path: string; nonce: number };
+  /** Scroll so this file's header is at the top, or its `note` in the middle (`nonce` re-triggers for the same path). */
+  scrollTo?: { path: string; note?: string; nonce: number };
   /** The file whose header is pinned at the top changed. */
   onTopFile?: (path: string) => void;
   /** Narrow screens: one line-number column instead of old + new. */
@@ -165,13 +207,14 @@ function syncHScroll(el: HTMLElement, frame: HTMLElement | null) {
  * Virtualized diff: only on-screen rows render (and get highlighted), fixed row heights without wrap
  * (zero measurement), measured rows with wrap. File headers stay pinned while their hunks scroll.
  */
-export function DiffViewer({ files, markdown, media, layout, wrap, collapsed, onToggle, viewed, onToggleViewed, onWrap, scrollTo, onTopFile, compact = false, busy = false, className }: DiffViewerProps) {
+export function DiffViewer({ files, notes, markdown, media, layout, wrap, collapsed, onToggle, viewed, onToggleViewed, onWrap, scrollTo, onTopFile, compact = false, busy = false, className }: DiffViewerProps) {
   // TanStack Virtual mutates one virtualizer instance per scroll; compiler memoization would freeze it.
   "use no memo";
   const frameRef = useRef<HTMLDivElement>(null);
   const scrollRef = useRef<HTMLDivElement>(null);
   const rendered = markdown?.mode === "rendered" ? markdown.docs : undefined;
-  const rows = useMemo(() => buildRows(files, layout, collapsed, rendered), [files, layout, collapsed, rendered]);
+  const places = notes?.places;
+  const rows = useMemo(() => buildRows(files, layout, collapsed, rendered, places), [files, layout, collapsed, rendered, places]);
   const fileRowIndex = useMemo(() => {
     const m = new Map<string, number>();
     rows.forEach((r, i) => r.t === "file" && m.set(r.file.path, i));
@@ -196,6 +239,7 @@ export function DiffViewer({ files, markdown, media, layout, wrap, collapsed, on
       const r = rows[i];
       if (!r) return i;
       if (r.t === "file" || r.t === "gap" || r.t === "empty" || r.t === "media") return `${r.t}:${r.file.path}`;
+      if (r.t === "note") return `n:${r.key}`;
       if (r.t === "hunk") return `h:${r.file.path}:${r.hunk.header}:${r.hunk.oldStart}`;
       if (r.t === "md") return `md:${r.file.path}:${r.chunk.line}`;
       return `${r.file.path}:${i}`;
@@ -230,8 +274,10 @@ export function DiffViewer({ files, markdown, media, layout, wrap, collapsed, on
   // Only a new scroll request (fresh object) scrolls; collapsing files must not re-trigger it.
   useEffect(() => {
     if (!scrollTo) return;
-    const idx = fileRowIndex.get(scrollTo.path);
-    if (idx !== undefined) virtualizer.scrollToIndex(idx, { align: "start" });
+    const { path, note } = scrollTo;
+    const at = note === undefined ? -1 : rows.findIndex((r) => r.t === "note" && r.key === note);
+    const idx = at >= 0 ? at : fileRowIndex.get(path);
+    if (idx !== undefined) virtualizer.scrollToIndex(idx, { align: at >= 0 ? "center" : "start" });
   }, [scrollTo]); // eslint-disable-line react-hooks/exhaustive-deps
 
   const items = virtualizer.getVirtualItems();
@@ -282,7 +328,7 @@ export function DiffViewer({ files, markdown, media, layout, wrap, collapsed, on
           {items.map((vi) => {
             const row = rows[vi.index];
             if (!row) return null;
-            const measured = wrap || row.t === "md" || row.t === "media";
+            const measured = wrap || row.t === "md" || row.t === "media" || row.t === "note";
             // A media row reads its files from a screen above to two below the view.
             const near = row.t === "media" && vi.end >= scrollTop - viewH && vi.start <= scrollTop + 2 * viewH;
             return (
@@ -290,11 +336,16 @@ export function DiffViewer({ files, markdown, media, layout, wrap, collapsed, on
                 key={vi.key}
                 data-index={vi.index}
                 ref={measured ? virtualizer.measureElement : undefined}
-                className="absolute inset-x-0 top-0"
+                // As wide as the view, not as the code: above the fade that says a line goes on.
+                className={cn("absolute inset-x-0 top-0", (row.t === "file" || row.t === "note") && "z-[calc(var(--z-raised)+1)]")}
                 style={{ transform: `translateY(${vi.start}px)`, height: measured ? undefined : vi.size }}
               >
                 {row.t === "file" ? (
                   <FileHeader file={row.file} collapsed={collapsed.has(row.file.path)} onToggle={onToggle} viewed={viewed?.has(row.file.path)} onToggleViewed={onToggleViewed} compact={compact} markdown={markdown} />
+                ) : row.t === "note" ? (
+                  <div className="sticky left-0 px-3 py-2 font-sans max-md:px-2" style={{ width: "var(--vw)" }}>
+                    {notes?.render(row.key)}
+                  </div>
                 ) : (
                   <RowView row={row} layout={layout} wrap={wrap} compact={compact} media={media} near={near} />
                 )}
@@ -325,7 +376,7 @@ const UNIFIED_GUTTER = 108;
 const COMPACT_GUTTER = 58;
 const SPLIT_GUTTER = 50;
 
-const RowView = memo(function RowView({ row, layout, wrap, compact, media, near }: { row: Exclude<Row, { t: "file" }>; layout: DiffLayout; wrap: boolean; compact: boolean; media: MediaView; near: boolean }) {
+const RowView = memo(function RowView({ row, layout, wrap, compact, media, near }: { row: Exclude<Row, { t: "file" | "note" }>; layout: DiffLayout; wrap: boolean; compact: boolean; media: MediaView; near: boolean }) {
   switch (row.t) {
     case "gap":
       return <div className="h-[12px]" aria-hidden />;

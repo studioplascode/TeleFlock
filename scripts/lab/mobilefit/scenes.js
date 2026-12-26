@@ -11,6 +11,9 @@ export const PULLS_LIST = 'section[aria-label="Dealt with"]';
 export const PULLS_SET = "?demo#/pulls/forge/ps-reliable";
 export const PULLS_ORDER = 'ol[aria-label="Merge order"] li';
 export const PULLS_TAB = '[role="tabpanel"][data-state="active"]';
+/** A pull request the user was asked to review: its page, and the agent's findings on it. */
+export const REQUEST = "?demo#/pulls/forge/ps-review-163";
+export const FINDINGS = 'section[aria-label="Findings"] li';
 /** Rambler on (Settings → Dictation): the composer's dictation shows its card. */
 const RAMBLER = { "tf.prefs": JSON.stringify({ state: { hints: true, aiNaming: true, rambler: true, ramblerRole: "tiny" }, version: 0 }) };
 
@@ -518,6 +521,54 @@ export const scenes = [
       await h.click("button", "Squash and merge");
       await h.waitFor('[role="dialog"]', "refuses the merge");
       await h.sleep(600);
+    },
+  },
+  { name: "request", surface: "Review request: the agent's review and findings", url: REQUEST, ready: FINDINGS, scroll: true },
+  {
+    name: "request-finding",
+    surface: "Review request: a finding under its line in the changes",
+    url: REQUEST,
+    ready: FINDINGS,
+    prepare: async (h) => {
+      await h.click(`section[aria-label="Findings"] button`, "src/core/upload/queue.ts:17");
+      await h.waitFor("aside[aria-label]", "A reconnect sends a running upload a second time");
+      await h.sleep(600);
+    },
+  },
+  {
+    name: "request-change",
+    surface: "Review request: what the agent should change",
+    url: REQUEST,
+    ready: FINDINGS,
+    prepare: async (h) => {
+      await h.click('section[aria-label="Findings"] button', "Pick all");
+      await h.click("button", /^Have it changed \(3\)/);
+      await h.waitFor('[role="dialog"]', "3 findings picked");
+      await h.sleep(600);
+    },
+  },
+  {
+    name: "request-approve",
+    surface: "Review request: approving on GitHub",
+    url: REQUEST,
+    ready: FINDINGS,
+    prepare: async (h) => {
+      await h.click("button", "Approve on GitHub…");
+      await h.waitFor('[role="dialog"]', "the commit you see");
+      await h.sleep(600);
+    },
+  },
+  {
+    name: "request-approved",
+    surface: "Review request: approved, the agent and its worktree go",
+    url: REQUEST,
+    ready: FINDINGS,
+    scroll: true,
+    prepare: async (h) => {
+      await h.click("button", "Approve on GitHub…");
+      await h.click('[role="dialog"] button', /^Approve$/);
+      await h.waitFor('section[aria-label="Approved on GitHub"]', "marked done");
+      await h.sleep(900);
     },
   },
   {

@@ -186,8 +186,8 @@ export class DemoPrFeedback {
   private rev = 1;
   private items: PrFeedbackItem[];
   private repos: PrFeedbackRepo[] = [
-    { repo: "demo/teleflock", on: true, autoSend: false, maxRounds: 3, bots: ["coderabbitai[bot]", "copilot-pull-request-reviewer[bot]"], issues: true },
-    { repo: "demo/api-gateway", on: true, autoSend: false, maxRounds: 3, bots: ["coderabbitai[bot]"], issues: true },
+    { repo: "demo/teleflock", on: true, autoSend: false, maxRounds: 3, bots: ["coderabbitai[bot]", "copilot-pull-request-reviewer[bot]"], issues: true, reviews: { on: true, focus: "Every change to the wire format needs an older host in its tests." } },
+    { repo: "demo/api-gateway", on: true, autoSend: false, maxRounds: 3, bots: ["coderabbitai[bot]"], issues: true, reviews: { on: false } },
   ];
   private pulls: PrFeedbackPull[] = [
     { agentId: "reconnect", repo: "demo/teleflock", number: 142, title: "Auto-reconnect SSH and resume herdr attach", url: "https://github.com/demo/teleflock/pull/142", autoSend: false, rounds: 0, maxRounds: 3 },
@@ -209,6 +209,11 @@ export class DemoPrFeedback {
     // Oldest first, as tf-hostd sends them.
     const items = this.items.filter((i) => on(i.repo, i.issue)).sort((a, b) => a.at - b.at);
     return { rev: this.rev, items, pulls: this.pulls.filter((p) => on(p.repo, p.issue)) };
+  }
+
+  /** In how many repositories an agent reviews what the user is asked to review (`PullsInfo.reviewRepos`). */
+  reviewRepos(): number {
+    return this.enabled ? this.repos.filter((r) => r.on && r.reviews?.on).length : 0;
   }
 
   /** gobump's notification, a few seconds in: Revive & address or Dismiss. */
@@ -273,9 +278,9 @@ export class DemoPrFeedback {
           let r = this.repos.find((x) => x.repo === set.repo);
           if (set.remove) this.repos = this.repos.filter((x) => x !== r);
           else {
-            if (!r) this.repos.push((r = { repo: set.repo, on: false, autoSend: false, maxRounds: 3, bots: ["coderabbitai[bot]", "copilot-pull-request-reviewer[bot]", "gemini-code-assist[bot]", "cursor[bot]"], issues: true }));
+            if (!r) this.repos.push((r = { repo: set.repo, on: false, autoSend: false, maxRounds: 3, bots: ["coderabbitai[bot]", "copilot-pull-request-reviewer[bot]", "gemini-code-assist[bot]", "cursor[bot]"], issues: true, reviews: { on: false } }));
             if (typeof set.maxRounds === "number" && (set.maxRounds < 1 || set.maxRounds > 10)) throw apiError("invalid_params", "auto-send takes 1 to 10 rounds per pull request");
-            Object.assign(r, Object.fromEntries(Object.entries({ on: set.on, autoSend: set.autoSend, maxRounds: set.maxRounds, bots: set.bots, issues: set.issues }).filter(([, v]) => v !== undefined)));
+            Object.assign(r, Object.fromEntries(Object.entries({ on: set.on, autoSend: set.autoSend, maxRounds: set.maxRounds, bots: set.bots, issues: set.issues, reviews: set.reviews }).filter(([, v]) => v !== undefined)));
             for (const pull of this.pulls.filter((x) => x.repo === r!.repo)) Object.assign(pull, { autoSend: r.autoSend, maxRounds: r.maxRounds });
           }
         }

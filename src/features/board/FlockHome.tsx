@@ -58,6 +58,7 @@ import { retryOf } from "./retry";
 import { AgentHeartbeat, AgentOrb, ConnectLinkButton, ContextMeter, LiveLine, QuietChip, SubagentsDone, TpsSparkline, useQuiet } from "./LiveBits";
 import { ParkedChip } from "./ParkedChip";
 import { FeedbackChip } from "@/features/prFeedback/FeedbackChip";
+import { reviewAgent, useReviewLabel } from "@/features/pulls/reviewAgent";
 import { ProgressChip } from "./ProgressChip";
 import { RecapLine } from "./RecapLine";
 import { ReplyOffer } from "@/features/replies/ReplyOffer";
@@ -307,6 +308,7 @@ function AgentRow({ agentKey, column }: { agentKey: string; column: Column }) {
   const muted = useMuted(agentKey);
   const retry = retryOf(agent);
   const quiet = useQuiet(column === "running" && !stale, agent);
+  const reviewLabel = useReviewLabel({ hostId: agent?.hostId ?? "", id: agent?.id ?? "" });
   if (!agent) return null;
   // the lane the row is drawn in leads the host state during an optimistic move
   const fresh = column === "review" && isFresh(agent);
@@ -421,9 +423,9 @@ function AgentRow({ agentKey, column }: { agentKey: string; column: Column }) {
                       data-status="review"
                       className="min-h-9 rounded-sm st-bg px-3 py-1 text-2xs font-extrabold pressable focus-ring"
                       title={ACTIONS.review.description}
-                      onClick={() => navigate({ name: "review", hostId: agent.hostId, workspaceId: agent.workspaceId })}
+                      onClick={() => reviewAgent(agent)}
                     >
-                      {ACTIONS.review.label}
+                      {reviewLabel ?? ACTIONS.review.label}
                     </button>
                   )}
                 </div>

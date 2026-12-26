@@ -1,6 +1,6 @@
 import { ArchiveRestore, ArrowRightLeft, Bell, BellOff, CheckCheck, CheckSquare, ExternalLink, GitCompare, MessageSquare, MessageSquareReply, MoreHorizontal, Play, RotateCw, Sparkles, Square, SquareTerminal, StickyNote, Timer, TimerOff, Trash2, Undo2, X } from "lucide-react";
 import type { ReactNode } from "react";
-import { navigate, useAgent, useCore, useLastEventAt } from "@/core";
+import { useAgent, useCore, useLastEventAt } from "@/core";
 import { isChat } from "@/core/chats";
 import type { Column } from "@/core/gen";
 import {
@@ -33,6 +33,7 @@ import { openDecideDialog } from "@/features/autoAnswer/DecideDialog";
 import { useCanDecide } from "@/features/autoAnswer/hooks";
 import { deleteChatAgent } from "@/features/chats/actions";
 import { useNoteFromMenu, useTakesNote } from "@/features/notes/editor";
+import { reviewAgent } from "@/features/pulls/reviewAgent";
 
 /* ───────────── the card menu (⋯ button and right-click) ───────────── */
 
@@ -103,7 +104,7 @@ function useItems(agentKey: string, lane: Column, mobile: boolean, note: () => v
   if (canDecide) items.push({ id: "decide", ...ACTIONS.decideForMe, icon: <Timer />, run: () => openDecideDialog(agentKey) });
   // a parked agent's workspace may be gone with its pane
   if ((lane === "review" || lane === "done") && canReview(agent) && !agent.parked)
-    items.push({ id: "review", ...review, icon: <GitCompare />, run: () => navigate({ name: "review", hostId: agent.hostId, workspaceId: agent.workspaceId }) });
+    items.push({ id: "review", ...review, icon: <GitCompare />, run: () => reviewAgent(agent) });
   const deleteItem = (andDone: boolean): Item | null =>
     shipped && {
       id: "deleteWorktree",

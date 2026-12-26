@@ -3,6 +3,7 @@ import { prForge } from "@/core/forge";
 import { toast } from "@/design";
 import { maySend, sendFeedback } from "@/features/prFeedback/api";
 import { GROUP_ROWS } from "@/features/prFeedback/model";
+import { reviewAgent } from "@/features/pulls/reviewAgent";
 import { dismissFix, fixBlocker, type FixKind, fixKey, fixOffer, rebaseOnto, startFix, useFixRuns } from "@/features/review/fix";
 import { askMerge, mergePr } from "@/features/review/merge";
 import { resumeNow, retryTurn } from "@/features/session/resume/actions";
@@ -12,10 +13,6 @@ import { recheckPr } from "../worktreePr";
 import type { Entry } from "./entries";
 
 /* What Next up's buttons do: the board's, Review's and the Inbox's own actions. */
-
-export function openReview({ agent }: Entry): void {
-  navigate({ name: "review", hostId: agent.hostId, workspaceId: agent.workspaceId });
-}
 
 const FIX: Partial<Record<Entry["left"], FixKind>> = { checks: "green", conflicts: "rebase" };
 
@@ -64,7 +61,7 @@ export async function act(e: Entry): Promise<void> {
     case "commit":
     case "push":
     case "review":
-      return openReview(e);
+      return reviewAgent(agent);
     case "shipped":
       await archiveWithUndo([key]);
       return;

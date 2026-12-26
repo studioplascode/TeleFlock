@@ -105,6 +105,13 @@ describe("sets across hosts", () => {
     expect(nextWaiting(sets.slice(2), "h", "sent")).toBeUndefined();
   });
 
+  test("a review request the user approved is approved, not put aside; merged once it is", () => {
+    const approved = { ...summary("theirs", "dismissed", 1), request: { author: "mara", askedAt: 0, approved: { at: 1 } } };
+    expect([setState(approved), waits(approved)]).toEqual(["approved", false]);
+    expect(setState({ ...approved, finished: { at: 2, merged: 1 } })).toBe("merged");
+    expect(waits({ ...approved, status: "review", request: { author: "mara", askedAt: 0 } })).toBe(true);
+  });
+
   test("a pull request's set: the one waiting for the user, else the newest; repositories by name on their forge", () => {
     const of = (id: string, status: PullSetSummary["status"], updatedAt: number, over: Partial<PullSetSummary> = {}) => ({ ...summary(id, status, updatedAt), hostId: "h", ...over });
     const github = { forge: "github", name: "O/R" } as const;

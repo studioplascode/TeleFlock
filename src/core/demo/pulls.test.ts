@@ -19,6 +19,10 @@ function demo() {
     sessionOf: (agentId) => `s-${agentId}`,
     agentOf: (sessionId) => cards.get(sessionId),
     read: (ids) => read.push(...ids),
+    reviewRepos: () => 1,
+    startReview: (name) => name,
+    endReview: (_, over) => over(),
+    notify: () => {},
   });
   const advance = (ms: number) => {
     now += ms;
@@ -52,6 +56,7 @@ describe("the demo's pull request review", () => {
     expect(d.pulls.info().sets.map((s) => [s.id, s.status, s.finished?.merged])).toEqual([
       ["ps-reliable", "review", undefined],
       ["ps-limiter", "review", undefined],
+      ["ps-review-163", "review", undefined],
       ["ps-pool", "sent", undefined],
       ["ps-go", "dismissed", 2],
     ]);

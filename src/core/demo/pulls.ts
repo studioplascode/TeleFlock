@@ -20,6 +20,8 @@ import type {
 } from "../gen";
 import { apiError } from "../errors";
 import { HOME } from "./data";
+import { BASE_SHA, type DemoEntry, type DemoFile, type DemoPull, check, file, passing, patchOf, pull, REPO, textAt } from "./pullParts";
+import { DemoRequests, type DemoRequestsHost } from "./reviewRequests";
 import { bash, say, type Step, think } from "./scripts";
 
 /*
@@ -36,12 +38,10 @@ import { bash, say, type Step, think } from "./scripts";
  * merging one yourself retargets what is stacked on it. The last one merged finishes its set.
  */
 
-const REPO = "demo/teleflock";
 const ROOT = `${HOME}/code/teleflock`;
 /** The GitLab set's project: a GitLab set's `repo` always names its host. */
 const GITLAB_REPO = "gitlab.com/demo/gateway";
 const GITLAB_WEB = `https://${GITLAB_REPO}`;
-const BASE_SHA = "9a1f0c3d2e4b5a6978c0d1e2f3a4b5c6d7e8f901";
 /** CI of #159 (stacked on #158) and the pipeline of !13 (stacked on !12) run this long from the demo's start. */
 const CI_MS = 45_000;
 const MERGE_STEP_MS = 6_000;
@@ -51,71 +51,9 @@ const FORGES: ForgeCli[] = [
   { forge: "gitlab", cli: "glab", installed: true, signedIn: true, hosts: ["gitlab.com"] },
 ];
 
-interface DemoFile {
-  path: string;
-  before?: string[];
-  /** A new file's lines, or the lines inserted at `at` (replacing `removed` lines of `before`). */
-  lines: string[];
-  at?: number;
-  removed?: number;
-}
-
-interface DemoPull {
-  pr: PullRequest;
-  files: DemoFile[];
-}
-
-const check = (name: string, bucket: PullCheck["bucket"], workflow = "CI", min = 2): PullCheck => ({
-  name,
-  workflow,
-  bucket,
-  state: bucket === "pass" ? "SUCCESS" : bucket === "fail" ? "FAILURE" : bucket === "pending" ? "IN_PROGRESS" : "SKIPPED",
-  url: `https://github.com/${REPO}/actions/runs/7${name.length}0${min}/job/${name.length}`,
-  startedAt: 0,
-  completedAt: bucket === "pending" ? undefined : min * 60_000,
-});
-
 const README = ["# TeleFlock", "", "Follow your omp agents from your phone and desktop.", "", "## Install", "", "Download the app for your platform.", "", "## Hosts", "", "TeleFlock runs `tf-hostd` on every host.", ""];
 const ARCH = ["# Architecture", "", "## Transport", "", "The app reaches each host over Tailscale SSH.", "", "## Hosts", "", "tf-hostd serves every device.", ""];
 const SSH_RS = ["use russh::client;", "", "pub struct Ssh {", "    session: client::Handle<Handler>,", "}", "", "impl Ssh {", "    pub async fn connect(host: &str) -> Result<Self> {", "        let session = client::connect(config(), host, Handler).await?;", "        Ok(Self { session })", "    }", "}", ""];
-
-function file(path: string, lines: string[], before?: string[], at?: number, removed = 0): DemoFile {
-  return { path, lines, before, at, removed };
-}
-
-function pull(n: number, title: string, head: string, base: string, body: string, checks: PullCheck[], files: DemoFile[], over: Partial<PullRequest> = {}): DemoPull {
-  const additions = files.reduce((s, f) => s + f.lines.length, 0);
-  const deletions = files.reduce((s, f) => s + (f.removed ?? 0), 0);
-  return {
-    files,
-    pr: {
-      number: n,
-      url: `https://github.com/${REPO}/pull/${n}`,
-      title,
-      body,
-      state: "OPEN",
-      draft: false,
-      author: "flock-dev",
-      baseRef: base,
-      baseOid: BASE_SHA,
-      headRef: head,
-      headOid: `${n}c0ffee${n}`.padEnd(40, "0"),
-      crossRepo: false,
-      mergeable: true,
-      mergeState: "CLEAN",
-      reviews: [],
-      checks,
-      additions,
-      deletions,
-      changedFiles: files.length,
-      files: files.map((f) => ({ path: f.path, additions: f.lines.length, deletions: f.removed ?? 0 })),
-      labels: ["agent"],
-      ...over,
-    },
-  };
-}
-
-const passing = (extra: PullCheck[] = []) => [check("lint", "pass"), check("test (ubuntu)", "pass", "CI", 4), check("test (macos)", "pass", "CI", 6), check("test (windows)", "pass", "CI", 7), ...extra];
 
 const upload = (id: string) => `https://github.com/user-attachments/assets/${id}`;
 const BEFORE = upload("5b1f0c62-7d3e-4a88-9c51-2f6e0a7b9d11");
@@ -287,33 +225,6 @@ function goPulls(now: number): DemoPull[] {
   ];
 }
 
-/** A unified diff of the demo files (one hunk each, three lines of context). */
-function patchOf(files: DemoFile[]): string {
-  return files
-    .map((f) => {
-      if (!f.before) return `diff --git a/${f.path} b/${f.path}\nnew file mode 100644\n--- /dev/null\n+++ b/${f.path}\n@@ -0,0 +1,${f.lines.length} @@\n${f.lines.map((l) => `+${l}`).join("\n")}\n`;
-      const at = f.at ?? f.before.length;
-      const removed = f.removed ?? 0;
-      const from = Math.max(0, at - 3);
-      const to = Math.min(f.before.length, at + removed + 3);
-      const pre = f.before.slice(from, at).map((l) => ` ${l}`);
-      const del = f.before.slice(at, at + removed).map((l) => `-${l}`);
-      const post = f.before.slice(at + removed, to).map((l) => ` ${l}`);
-      const oldLen = to - from;
-      const newLen = oldLen - removed + f.lines.length;
-      const body = [...pre, ...del, ...f.lines.map((l) => `+${l}`), ...post].join("\n");
-      return `diff --git a/${f.path} b/${f.path}\nindex 1111111..2222222 100644\n--- a/${f.path}\n+++ b/${f.path}\n@@ -${from + 1},${oldLen} +${from + 1},${newLen} @@\n${body}\n`;
-    })
-    .join("");
-}
-
-/** A file's text at the pull request's head. */
-function textAt(f: DemoFile): string {
-  if (!f.before) return `${f.lines.join("\n")}\n`;
-  const at = f.at ?? f.before.length;
-  return `${[...f.before.slice(0, at), ...f.lines, ...f.before.slice(at + (f.removed ?? 0))].join("\n")}\n`;
-}
-
 /** The plan as tf-hostd's `plan.rs` makes it. */
 export function demoPlan(entries: PullEntry[], pulls: PullRequest[]): PullPlan {
   const by = new Map(pulls.map((p) => [p.number, p]));
@@ -353,34 +264,21 @@ export function demoPlan(entries: PullEntry[], pulls: PullRequest[]): PullPlan {
   return { edges, overlaps, order: cycle ? numbers : placed, cycle };
 }
 
-export interface DemoPullsOptions {
-  now(): number;
-  after(ms: number, fn: () => void): void;
+export interface DemoPullsOptions extends DemoRequestsHost {
   publish(info: PullsInfo): void;
-  /** A message to the agent: into the turn it runs, else with the turn it then starts (the demo's merge train). */
-  deliver(agentId: string, text: string, steps: Step[]): void;
-  device(): string;
-  /** The omp session agent `agentId` runs. */
-  sessionOf(agentId: string): string | undefined;
   /** The agent that runs omp session `sessionId` now, a parked one too. */
   agentOf(sessionId: string): { id: string; name: string } | undefined;
-  /** These notifications were read on every device. */
-  read(notificationIds: string[]): void;
-}
-
-interface Entry {
-  set: PullSet;
-  pulls: Map<number, DemoPull>;
-  /** While the set is finished: the status it goes back to when a pull request opens again. */
-  turn?: PullSetStatus;
+  /** In how many repositories an agent reviews what the user is asked to review (`./prFeedback`). */
+  reviewRepos(): number;
 }
 
 const REPO_SETTINGS: PullRepo = { nameWithOwner: REPO, defaultBranch: "main", methods: ["squash", "rebase"], defaultMethod: "squash", deleteBranchOnMerge: true, viewerPermission: "ADMIN" };
 
 export class DemoPulls {
-  private readonly sets: Entry[] = [];
+  private readonly sets: DemoEntry[] = [];
   private rev = 1;
   private readonly ciDoneAt: number;
+  private readonly requests: DemoRequests;
 
   constructor(private readonly o: DemoPullsOptions) {
     const now = o.now();
@@ -471,11 +369,12 @@ export class DemoPulls {
         notificationId: "n-pulls-limiter",
       },
     });
+    this.requests = new DemoRequests(o, { add: (e) => this.sets.push(e), entry: (id) => this.entry(id), current: (e) => this.current(e), changed: () => this.changed() });
     for (const e of this.sets) this.settle(e, e.set.updatedAt);
   }
 
   /** Every pull request's state noted in its set, which is finished once none is open (tf-hostd's `Stored::settle`). */
-  private settle(e: Entry, now = this.o.now()): void {
+  private settle(e: DemoEntry, now = this.o.now()): void {
     const { set } = e;
     for (const x of set.pulls) x.state = e.pulls.get(x.number)?.pr.state ?? "OPEN";
     const done = set.pulls.every((x) => x.state !== "OPEN");
@@ -494,7 +393,7 @@ export class DemoPulls {
   }
 
   /** The set under the card its omp session has now, as tf-hostd keeps it. */
-  private current(e: Entry): PullSet {
+  private current(e: DemoEntry): PullSet {
     const a = e.set.sessionId ? this.o.agentOf(e.set.sessionId) : undefined;
     if (a) Object.assign(e.set, { agentId: a.id, agentName: a.name });
     return e.set;
@@ -505,7 +404,8 @@ export class DemoPulls {
     for (const e of this.sets) this.current(e);
     const waiting = this.sets.filter((e) => e.set.status === "review").sort((a, b) => a.set.updatedAt - b.set.updatedAt);
     const rest = this.sets.filter((e) => e.set.status !== "review" && now - e.set.updatedAt < 24 * 3600_000).sort((a, b) => b.set.updatedAt - a.set.updatedAt);
-    const summary = ({ set: s }: Entry): PullSetSummary => ({
+    const reviewRepos = this.o.reviewRepos();
+    const summary = ({ set: s }: DemoEntry): PullSetSummary => ({
       id: s.id,
       agentId: s.agentId,
       agentName: s.agentName,
@@ -524,16 +424,20 @@ export class DemoPulls {
       callId: s.callId,
       sessionId: s.sessionId,
       finished: s.finished,
+      request: s.request,
+      ...(s.request && { advice: s.pulls[0]?.review?.advice, findings: s.pulls[0]?.review?.findings.length }),
     });
-    return { rev: this.rev, sets: [...waiting, ...rest].map(summary), forges: FORGES };
+    // Copies: what is told stays as it was told.
+    return structuredClone({ rev: this.rev, sets: [...waiting, ...rest].map(summary), forges: FORGES, requests: reviewRepos ? this.requests.list() : [], reviewRepos });
   }
 
-  private changed(): void {
+  /** Tells the apps: a set changed, or in which repositories agents review. */
+  changed(): void {
     this.rev += 1;
     this.o.publish(this.info());
   }
 
-  private entry(id: unknown): Entry {
+  private entry(id: unknown): DemoEntry {
     const e = this.sets.find((x) => x.set.id === id);
     if (!e) throw apiError("not_found", `no pull request set \`${String(id)}\` in this session`);
     return e;
@@ -603,6 +507,8 @@ export class DemoPulls {
       case "pulls.merge":
         return this.merge(p);
     }
+    const answer = this.requests.call(method, p);
+    if (answer !== undefined) return answer;
     throw apiError("unknown_method", `unknown method \`${method}\``);
   }
 
@@ -631,7 +537,7 @@ export class DemoPulls {
   }
 
   /** The message as tf-hostd's `message.rs` words it (shortened). */
-  private compose(e: Entry, ins: PullInstructions, extra?: string): { text: string; order: number[] } {
+  private compose(e: DemoEntry, ins: PullInstructions, extra?: string): { text: string; order: number[] } {
     const gitlab = e.set.forge === "gitlab";
     const state = (n: number) => e.pulls.get(n)?.pr.state ?? "OPEN";
     const approved = e.set.pulls.filter((x) => x.verdict === "approved" && state(x.number) === "OPEN");
@@ -687,7 +593,7 @@ export class DemoPulls {
   }
 
   /** The agent's merge train: each approved pull request (merge request) in order, rebasing one that conflicts. */
-  private trainTurn(e: Entry, order: number[], ins: PullInstructions): Step[] {
+  private trainTurn(e: DemoEntry, order: number[], ins: PullInstructions): Step[] {
     const gitlab = e.set.forge === "gitlab";
     const tag = (n: number) => num(e.set.forge, n);
     const steps: Step[] = [think(`Merging ${order.map(tag).join(", ")} in that order, waiting for CI before each.`, 1500)];
@@ -713,7 +619,7 @@ export class DemoPulls {
   }
 
   /** `n` merged: what is stacked on it moves to main, what changes its files may conflict now. */
-  private merged(e: Entry, n: number, by: string): void {
+  private merged(e: DemoEntry, n: number, by: string): void {
     const d = e.pulls.get(n);
     if (!d || d.pr.state !== "OPEN") return;
     d.pr = { ...d.pr, state: "MERGED", mergedBy: by, mergedAt: this.o.now(), mergeable: undefined, mergeState: "UNKNOWN", autoMerge: undefined };

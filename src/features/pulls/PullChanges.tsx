@@ -5,7 +5,7 @@ import { core } from "@/core";
 import type { Forge, PullRequest } from "@/core/gen";
 import { Button, Chip, EmptyState, IconButton, Tooltip, cn } from "@/design";
 import { DiffBody, DiffControls, DiffFilesRail, DiffSkeleton, MobileFilePage, ViewedProgress, useDiffKeys, useDiffReview } from "@/features/review/DiffPane";
-import { DiffBar, type MarkdownView } from "@/features/review/diff/DiffViewer";
+import { DiffBar, type DiffNotes, type MarkdownView } from "@/features/review/diff/DiffViewer";
 import type { MediaView } from "@/features/review/diff/MediaPreview";
 import { MediaLoader } from "@/features/review/diff/mediaLoad";
 import { useMdMode } from "@/features/review/diff/mdMode";
@@ -14,14 +14,16 @@ import { useRenderedDocs } from "@/features/review/diff/useRenderedDocs";
 import { FileTree } from "@/features/review/FileTree";
 import { useHostQuery } from "@/features/workspace/shared/useHostQuery";
 import { forgeWords } from "./model";
+import type { DiffPlace } from "./PullDetail";
 
 /**
  * A pull request's changes in Review's diff viewer (`review/DiffPane`): the file tree, unified or
  * split, wrap, viewed marks, Rendered Markdown and media previews. tf-hostd makes the diff against
  * the merge base as GitHub (GitLab) shows it (`pulls.diff`); when it made it in a local checkout
- * (`root`), both sides of a file are read there at their commits (`git.show`).
+ * (`root`), both sides of a file are read there at their commits (`git.show`). `notes`: what an agent
+ * found, under its lines; `place`: the one to show.
  */
-export function PullChanges({ hostId, setId, pr, forge, mobile, keys }: { hostId: string; setId: string; pr: PullRequest; forge?: Forge; mobile: boolean; keys: boolean }) {
+export function PullChanges({ hostId, setId, pr, forge, mobile, keys, notes, place: at }: { hostId: string; setId: string; pr: PullRequest; forge?: Forge; mobile: boolean; keys: boolean; notes?: DiffNotes; place?: DiffPlace }) {
   const w = forgeWords(forge);
   const place = `${w.sigil}${pr.number}`;
   const diff = useHostQuery(hostId, "pulls.diff", { id: setId, number: pr.number });
@@ -61,6 +63,17 @@ export function PullChanges({ hostId, setId, pr, forge, mobile, keys }: { hostId
     },
   });
   const files = review.files;
+  const places = notes?.places;
+  const noted = useMemo(() => {
+    const n = new Map<string, number>();
+    for (const p of places ?? []) n.set(p.path, (n.get(p.path) ?? 0) + 1);
+    return n;
+  }, [places]);
+  // The file (its note) somebody asked for, once the diff is there.
+  const ready = files.length > 0;
+  useEffect(() => {
+    if (at && files.some((f) => f.path === at.path)) review.jump(at.path, at.note);
+  }, [at, ready]); // eslint-disable-line react-hooks/exhaustive-deps
 
   if (diff.error)
     return (
@@ -87,7 +100,7 @@ export function PullChanges({ hostId, setId, pr, forge, mobile, keys }: { hostId
 
   if (mobile) {
     const open = review.openFile ? files.find((f) => f.path === review.openFile) : undefined;
-    if (open) return <MobileFilePage review={review} file={open} markdown={markdown} media={media} busy={diff.loading} place={place} />;
+    if (open) return <MobileFilePage review={review} file={open} notes={notes} markdown={markdown} media={media} busy={diff.loading} place={place} />;
     return (
       <div className="flex h-full flex-col gap-2">
         <div className="flex min-w-0 items-center gap-2.5 px-0.5">
@@ -96,7 +109,7 @@ export function PullChanges({ hostId, setId, pr, forge, mobile, keys }: { hostId
           <ViewedProgress done={review.viewed.size} total={files.length} />
         </div>
         {diff.data.truncated && <Chip tone="needs-you">Patch truncated: very large diff</Chip>}
-        <FileTree files={files} collapsed={review.collapsed} viewed={review.viewed} onSelect={review.jump} filter={review.filter} onFilter={review.setFilter} comfortable className="min-h-0 flex-1" />
+        <FileTree files={files} collapsed={review.collapsed} viewed={review.viewed} notes={noted} onSelect={review.jump} filter={review.filter} onFilter={review.setFilter} comfortable className="min-h-0 flex-1" />
       </div>
     );
   }
@@ -125,9 +138,9 @@ export function PullChanges({ hostId, setId, pr, forge, mobile, keys }: { hostId
         </Tooltip>
       </div>
       <div className="flex min-h-0 flex-1 gap-3">
-        <AnimatePresence initial={false}>{filesRail && <DiffFilesRail review={review} filterRef={filterRef} />}</AnimatePresence>
+        <AnimatePresence initial={false}>{filesRail && <DiffFilesRail review={review} notes={noted} filterRef={filterRef} />}</AnimatePresence>
         <div className="min-h-0 min-w-0 flex-1">
-          <DiffBody review={review} markdown={markdown} media={media} busy={diff.loading} />
+          <DiffBody review={review} notes={notes} markdown={markdown} media={media} busy={diff.loading} />
         </div>
       </div>
     </div>

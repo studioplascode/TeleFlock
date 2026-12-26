@@ -109,6 +109,9 @@ describe("the words", () => {
     expect(say(facts(agent("a"), { ahead: 1 }))).toEqual(["1 commit not pushed yet", "Push 1 commit", "Push 1 commit", "Push"]);
     expect(say(facts(agent("a"), { comments: comments("mara", "sam") }))).toEqual(["2 comments on #142 wait to be sent", "2 comments to send", "Send all 2", "Send all 2"]);
     expect(say(facts(agent("a"), { sets: [set([158, 159, 160], 1)] }))[0]).toBe("2 pull requests to review");
+    const theirs = facts(agent("a"), { sets: [{ ...set([163]), request: { author: "maya", askedAt: 0 }, advice: "changes", findings: 3 }] });
+    expect(say(theirs).slice(0, 3)).toEqual(["#163 by @maya to review", "Review #163", "Review"]);
+    expect(sayingOf(entry(theirs), NOW)).toBe("wants changes · 3 findings · The reconnect stack");
     expect(say(facts(agent("a", { autoResume: ticket("manual", "restart") })))[0]).toBe("Cut off in the middle of its turn");
   });
 

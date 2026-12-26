@@ -5,6 +5,7 @@ import type { ToolItem } from "@/core/gen";
 import { cn } from "@/design";
 import { SessionCtx } from "@/features/session/context";
 import { forgeWords, SET_WORDS, setOfCall, setState } from "./model";
+import { adviceLine } from "./request";
 import { useAllSets } from "./SetRow";
 
 /** The pull request numbers a `present_pull_requests` call named (numbers, `#12`, `!12`, or URLs). */
@@ -15,9 +16,10 @@ function namedPulls(args: unknown): number[] {
 }
 
 /**
- * A finished `present_pull_requests` call (bridge 2.10.0) in the transcript: the set it presented,
- * whose turn it is now (or that it is merged), and Review, which opens it. A call whose set this
- * app doesn't know (a host before 0.10.0, the set gone) shows as the call it is (`fallback`).
+ * A finished `present_pull_requests` call (bridge 2.10.0) in the transcript: the set it presented
+ * (of someone else's pull request: what the agent says of it), whose turn it is now (or that it is
+ * merged), and Review, which opens it. A call whose set this app doesn't know (a host before 0.10.0,
+ * the set gone) shows as the call it is (`fallback`).
  */
 export function PullsCard({ item, fallback }: { item: ToolItem; fallback: ReactNode }) {
   const session = useContext(SessionCtx);
@@ -28,6 +30,7 @@ export function PullsCard({ item, fallback }: { item: ToolItem; fallback: ReactN
   const state = setState(set);
   const waiting = state === "review";
   const w = forgeWords(set.forge);
+  const numbers = set.numbers.map((n) => `${w.sigil}${n}`).join(" ");
   return (
     <button
       type="button"
@@ -43,7 +46,7 @@ export function PullsCard({ item, fallback }: { item: ToolItem; fallback: ReactN
       <span className="min-w-0 flex-1">
         <span className="block truncate text-[13.5px] font-bold text-ink">{set.title}</span>
         <span className="block truncate text-[11.5px] font-semibold text-mute-2 tabular">
-          {set.repo} · {set.numbers.map((n) => `${w.sigil}${n}`).join(" ")}
+          {set.repo} · {set.request ? `by @${set.request.author} · ${adviceLine(set) ?? ""}` : numbers}
           {set.version > 1 ? ` · v${set.version}` : ""}
         </span>
       </span>

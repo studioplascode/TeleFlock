@@ -6,6 +6,7 @@ import { isChat } from "@/core/chats";
 import { AgentGlyph, cn, CutName, fadeRise, useNow, useStepFit } from "@/design";
 import { clock } from "@/features/beforeYouGo/forecast";
 import { FeedbackChip } from "@/features/prFeedback/FeedbackChip";
+import { reviewAgent } from "@/features/pulls/reviewAgent";
 import { offeredReplies } from "@/features/replies/replies";
 import { ACTIONS } from "@/features/shell/vocab";
 import { Ticks } from "@/features/shell/Ticks";
@@ -13,7 +14,7 @@ import { formatSpanShort } from "@/features/usage/limitsUi";
 import { archiveWithUndo, deleteWorktree, openAgent } from "../agentActions";
 import { QuickAnswer } from "../QuickAnswer";
 import { RepoTag } from "../RepoTag";
-import { act, blockerOf, openReview } from "./actions";
+import { act, blockerOf } from "./actions";
 import { CardButton, type CardSize, HEADLINE, nameRoom, useHeightFit } from "./CardParts";
 import type { Entry, Left } from "./entries";
 import { takeBack, useNextUpMarks } from "./store";
@@ -71,7 +72,7 @@ function EntryButtons({ e, card, size }: { e: Entry; card: CardState; size: Card
     <div className="mt-auto flex shrink-0 flex-wrap items-center gap-1.5 pt-2">
       {!blocked && <OwnButton e={e} card={card} phone={phone} />}
       {second === "review" && (
-        <CardButton phone={phone} tone={blocked ? "look" : "plain"} hint={ACTIONS.review.description} disabled={waits} onClick={() => openReview(e)}>
+        <CardButton phone={phone} tone={blocked ? "look" : "plain"} hint={ACTIONS.review.description} disabled={waits} onClick={() => reviewAgent(e.agent)}>
           {ACTIONS.review.label}
         </CardButton>
       )}
