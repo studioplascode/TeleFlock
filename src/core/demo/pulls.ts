@@ -197,7 +197,8 @@ const GITLAB_SETTINGS: PullRepo = {
 /** `#12` on GitHub, `!12` on GitLab. */
 const num = (forge: Forge | undefined, n: number) => `${forge === "gitlab" ? "!" : "#"}${n}`;
 
-function reconnectPulls(): DemoPull[] {
+/** The pull requests of demo/teleflock that reconnect presented. */
+export function reconnectPulls(): DemoPull[] {
   return [
     pull(
       158,

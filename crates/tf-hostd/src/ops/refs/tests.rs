@@ -143,6 +143,15 @@ fn github_answers_an_item_per_number_and_none_for_a_number_that_names_nothing() 
     );
     assert_eq!(pull.review, Some(ForgeReview::ChangesRequested));
 
+    // GitHub runs an alert's title into its text; words that only start like one stay whole.
+    for (body, shown) in [
+        ("ImportantVor dem Merge\n\nWarningÄndert Rechte", "Important: Vor dem Merge Warning: Ändert Rechte"),
+        ("Notes: Importantly, Tips.", "Notes: Importantly, Tips."),
+        ("Important: read\nTipTap editor", "Important: read TipTap editor"),
+    ] {
+        assert_eq!(super::excerpt(body).as_deref(), Some(shown));
+    }
+
     let closed = at(44).unwrap();
     assert_eq!(
         (

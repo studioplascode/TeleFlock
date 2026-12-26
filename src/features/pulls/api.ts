@@ -1,10 +1,56 @@
 import { useCallback, useEffect, useRef, useState } from "react";
-import { core, toApiError, useCore } from "@/core";
-import type { ApiError, PullSet, PullSetView } from "@/core/gen";
+import { core, getHostStates, toApiError, useCore } from "@/core";
+import type { ApiError, ForgeRepoRef, PullSet, PullSetView } from "@/core/gen";
 import { useWindowVisible } from "@/design";
+import { collectSets, type PresentedSet, presentedIn } from "./model";
 
 /** How often an open set is read while the window shows (tf-hostd's cache decides what reaches GitHub). */
 export const SET_EVERY_MS = 5_000;
+
+/** The sets a host keeps (`pulls.list`, the last 30 days'), as read at a `HostInfo.pulls.rev`. */
+const kept = new Map<string, { rev: number; sets: Promise<PresentedSet[]> }>();
+
+function keptSets(hostId: string, rev: number): Promise<PresentedSet[]> {
+  const was = kept.get(hostId);
+  if (was?.rev === rev) return was.sets;
+  const sets = core
+    .host(hostId)
+    .call("pulls.list", {})
+    .then((r) => r.sets.map((s): PresentedSet => ({ ...s, hostId, numbers: s.pulls.map((p) => p.number) })));
+  kept.set(hostId, { rev, sets });
+  sets.catch(() => kept.get(hostId)?.sets === sets && kept.delete(hostId));
+  return sets;
+}
+
+/**
+ * The set a pull (merge) request was presented in on any host, if it was ({@link presentedIn}): one of those every
+ * host tells of (the waiting ones, the last day's), else an older one the hosts are asked for.
+ */
+export function usePresentedSet(repo: ForgeRepoRef | undefined, number: number | undefined): { hostId: string; setId: string } | undefined {
+  const [older, setOlder] = useState<PresentedSet>();
+  // A string: the same set is the same value.
+  const recent = useCore((s) => {
+    const set = repo && number !== undefined ? presentedIn(collectSets(s.hosts, Object.keys(s.hosts)), repo, number) : undefined;
+    return set && `${set.hostId}\u0000${set.id}`;
+  });
+  const search = !recent && repo && number !== undefined;
+  useEffect(() => {
+    setOlder(undefined);
+    if (!search) return;
+    let alive = true;
+    const hosts = Object.entries(getHostStates()).flatMap(([id, h]) => (h?.info.pulls ? [keptSets(id, h.info.pulls.rev)] : []));
+    // A host that is away or doesn't answer only leaves its own sets out.
+    void Promise.allSettled(hosts).then((all) => alive && setOlder(presentedIn(all.flatMap((r) => (r.status === "fulfilled" ? r.value : [])), repo, number)));
+    return () => {
+      alive = false;
+    };
+  }, [search, repo, number]);
+  if (recent) {
+    const [hostId = "", setId = ""] = recent.split("\u0000");
+    return { hostId, setId };
+  }
+  return older && { hostId: older.hostId, setId: older.id };
+}
 
 export interface PullSetQuery {
   view?: PullSetView;

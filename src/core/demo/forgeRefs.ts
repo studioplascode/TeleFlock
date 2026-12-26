@@ -1,6 +1,7 @@
 import type { ForgeIssue, ForgeItem, ForgeItemsParams, ForgeRefsParams, ForgeRepoRef, ForgeRole } from "@/core/gen";
 import { apiError } from "../errors";
 import { repoForge, repoForPath, type RepoDef } from "./data";
+import { reconnectPulls } from "./pulls";
 
 /*
  * Issue and pull request references on the demo's forge host (tf-hostd §3.45): teleflock on GitHub (issues, the
@@ -268,13 +269,40 @@ function itemOf(d: DemoItem, ref: ForgeRepoRef): ForgeItem {
   return { ...rest, draft: d.draft ?? false, labels: d.labels ?? [], assignees: d.assignees ?? [], crossRepo: false, detailed: true, url: `${ref.url}${page}${d.number}` };
 }
 
+/** What reconnect presented for review (./pulls), as references: their cards open the set too. */
+function presentedItems(ref: ForgeRepoRef, now: number): ForgeItem[] {
+  if (ref.name !== "demo/teleflock") return [];
+  return reconnectPulls().map(({ pr }) => ({
+    id: `#${pr.number}`,
+    kind: "pull",
+    number: pr.number,
+    title: pr.title,
+    state: "open",
+    draft: pr.draft,
+    url: pr.url,
+    author: "demo",
+    labels: [],
+    assignees: [],
+    createdAt: now - 40 * 60_000,
+    updatedAt: now - 25 * 60_000,
+    comments: 0,
+    excerpt: pr.body.replace(/^#+ .*$/gm, "").replace(/[*`]/g, "").trim().split("\n")[0],
+    headRef: pr.headRef,
+    baseRef: pr.baseRef,
+    crossRepo: false,
+    checks: pr.checksSummary,
+    review: "required",
+    detailed: true,
+  }));
+}
+
 /** `forge.refs`, `forge.items`, `forge.issue` as the forge host answers them. */
 export function demoForge(method: string, p: Record<string, unknown>, now: number): unknown {
   const { def, ref } = repoOf(p.cwd);
   const all = (ISSUES[def.name]?.(now) ?? []).map((d) => ({ d, item: itemOf(d, ref) }));
   if (method === "forge.refs") {
     const refs = (p as unknown as ForgeRefsParams).refs ?? [];
-    const items = all.filter((x) => refs.includes(x.item.id)).map((x) => x.item);
+    const items = [...all.map((x) => x.item), ...presentedItems(ref, now)].filter((i) => refs.includes(i.id));
     return { repo: ref, items, missing: refs.filter((r) => !items.some((i) => i.id === r)), stale: false };
   }
   if (method === "forge.items") {

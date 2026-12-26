@@ -1,5 +1,5 @@
 import type { HostEntry } from "@/core";
-import type { Agent, CheckBucket, Forge, MergeMethod, PullApprovals, PullCheck, PullEdge, PullEntry, PullInstructions, PullOverlap, PullRepo, PullRequest, PullSet, PullSetFinished, PullSetStatus, PullSetSummary, PullSetView } from "@/core/gen";
+import type { Agent, CheckBucket, Forge, ForgeRepoRef, MergeMethod, PullApprovals, PullCheck, PullEdge, PullEntry, PullInstructions, PullOverlap, PullRepo, PullRequest, PullSet, PullSetFinished, PullSetStatus, PullSetSummary, PullSetView } from "@/core/gen";
 import type { Status } from "@/design";
 import { versionBelow } from "@/features/hosts/version";
 
@@ -93,6 +93,22 @@ export function sameSets(a: readonly HostSet[], b: readonly HostSet[]): boolean 
 /** The set to review next: the longest waiting one other than `id` of `hostId`. */
 export function nextWaiting(sets: readonly HostSet[], hostId: string, id: string): HostSet | undefined {
   return sets.find((s) => waits(s) && !(s.hostId === hostId && s.id === id));
+}
+
+/** What {@link presentedIn} needs of a set. */
+export type PresentedSet = Pick<HostSet, "hostId" | "id" | "repo" | "forge" | "numbers" | "status" | "finished" | "updatedAt">;
+
+/**
+ * The set pull (merge) request `number` of `repo` was presented in: one that waits for the user, else the newest.
+ * A set names a repository on gitlab.com with its host, a reference without.
+ */
+export function presentedIn<S extends PresentedSet>(sets: readonly S[], repo: Pick<ForgeRepoRef, "forge" | "name">, number: number): S | undefined {
+  const name = repo.name.toLowerCase();
+  const mine = (s: S) => {
+    const of = s.repo.toLowerCase();
+    return forgeWords(s.forge) === forgeWords(repo.forge) && (of === name || (repo.forge === "gitlab" && of === `gitlab.com/${name}`)) && s.numbers.includes(number);
+  };
+  return sets.filter(mine).sort((a, b) => Number(waits(b)) - Number(waits(a)) || b.updatedAt - a.updatedAt)[0];
 }
 
 /** `5 pull requests`, `3 of 5 pull requests open` once some are merged or closed. */

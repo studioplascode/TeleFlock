@@ -1,11 +1,12 @@
 import { Bot, CircleCheck, CircleDot, CircleSlash, ExternalLink, GitBranch, GitMerge, GitPullRequest, GitPullRequestClosed, GitPullRequestDraft, MessageSquare } from "lucide-react";
 import { useEffect, useState } from "react";
-import { openLink, useCore } from "@/core";
+import { navigate, openLink, useCore } from "@/core";
 import { forgeWords } from "@/core/forge";
 import type { ChecksSummary, ForgeItem, ForgeRepoRef, ForgeReview } from "@/core/gen";
 import { Button, cn, formatAge, useNow } from "@/design";
 import { openAgent } from "@/features/board/agentActions";
 import { canonicalRemote } from "@/features/dispatch/auto";
+import { usePresentedSet } from "@/features/pulls/api";
 import { closeCard } from "./card";
 import { type RefScope, readDetail, useForgeRef, useScopeRepo } from "./store";
 
@@ -90,7 +91,8 @@ function useBranchOwner(item: ForgeItem, repo: ForgeRepoRef | undefined): { key:
 /**
  * What a reference names: kind, number and state, title, author, labels, assignees, times, the start of its
  * description; a pull or merge request's branches, checks and review, and the TeleFlock agent working on
- * its branch. Read again with its checks and review when it opens.
+ * its branch; one an agent presented opens in TeleFlock's own view. Read again with its checks and review when
+ * it opens.
  */
 export function RefCard({ scope, id }: { scope: RefScope; id: string }) {
   const item = useForgeRef(scope, id);
@@ -116,6 +118,7 @@ function ItemCard({ item, repo, reading, now }: { item: ForgeItem; repo: ForgeRe
   const words = forgeWords(repo?.forge);
   const owner = useBranchOwner(item, repo);
   const pull = item.kind === "pull";
+  const presented = usePresentedSet(pull ? repo : undefined, item.number);
   const opened = ageWords(item.createdAt, now);
   const updated = ageWords(item.updatedAt, now);
   const ended = item.state !== "open" ? ageWords(item.closedAt, now) : null;
@@ -189,14 +192,29 @@ function ItemCard({ item, repo, reading, now }: { item: ForgeItem; repo: ForgeRe
           )}
         </div>
       )}
-      <div className="flex items-center gap-2 pt-0.5">
+      <div className="flex items-center gap-1.5 pt-0.5">
         {item.comments ? (
           <span className="flex items-center gap-1 text-2xs font-semibold text-mute">
             <MessageSquare className="size-3" aria-hidden />
             {item.comments}
           </span>
         ) : null}
-        <Button size="sm" variant="secondary" icon={<ExternalLink />} className="ml-auto h-7 rounded-full px-2.5 text-2xs" onClick={() => openLink(item.url)}>
+        <span className="flex-1" />
+        {presented && (
+          <Button
+            size="sm"
+            variant="primary"
+            icon={<GitPullRequest />}
+            className="h-7 rounded-full px-2.5 text-2xs"
+            onClick={() => {
+              closeCard();
+              navigate({ name: "pulls", ...presented, pr: item.number });
+            }}
+          >
+            Open in {words.short} view
+          </Button>
+        )}
+        <Button size="sm" variant="secondary" icon={<ExternalLink />} className="h-7 rounded-full px-2.5 text-2xs" onClick={() => openLink(item.url)}>
           Open on {words.name}
         </Button>
       </div>

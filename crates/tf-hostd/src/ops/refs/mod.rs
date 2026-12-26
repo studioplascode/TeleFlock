@@ -595,9 +595,21 @@ pub(super) fn clip_text(s: &str, max: usize) -> (String, bool) {
     }
 }
 
+/// The title of an alert (`> [!IMPORTANT]`) in GitHub's plain text, which runs it into the text
+/// after it (`ImportantBefore the merge …`).
+static ALERT_TITLE: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(r"(?m)^[ \t]*(Note|Tip|Important|Warning|Caution)([^\s\p{Ll}\p{P}]\S*)")
+        .expect("alert title pattern")
+});
+
 /// A description's start as one line of plain text (at most [`EXCERPT_MAX`] characters); `None`
 /// for an empty one.
 pub(super) fn excerpt(text: &str) -> Option<String> {
+    let text = ALERT_TITLE.replace_all(text, |c: &regex::Captures| match (&c[1], &c[2]) {
+        // Tiptap, the editor.
+        ("Tip", rest) if rest.starts_with("Tap") => c[0].to_string(),
+        (title, rest) => format!("{title}: {rest}"),
+    });
     let line = text.split_whitespace().collect::<Vec<_>>().join(" ");
     if line.is_empty() {
         return None;

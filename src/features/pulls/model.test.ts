@@ -22,6 +22,7 @@ import {
   nextWaiting,
   openWords,
   orderProblems,
+  presentedIn,
   reviewMoved,
   setOfCall,
   setState,
@@ -102,6 +103,18 @@ describe("sets across hosts", () => {
     expect(sets.filter(waits)).toHaveLength(2);
     expect(nextWaiting(sets, "h", "mine")?.id).toBe("next");
     expect(nextWaiting(sets.slice(2), "h", "sent")).toBeUndefined();
+  });
+
+  test("a pull request's set: the one waiting for the user, else the newest; repositories by name on their forge", () => {
+    const of = (id: string, status: PullSetSummary["status"], updatedAt: number, over: Partial<PullSetSummary> = {}) => ({ ...summary(id, status, updatedAt), hostId: "h", ...over });
+    const github = { forge: "github", name: "O/R" } as const;
+    const gitlab = { forge: "gitlab", name: "o/r" } as const;
+    const sets = [of("old", "sent", 10), of("waiting", "review", 20), of("newer", "sent", 30), of("elsewhere", "review", 40, { repo: "o/other" }), of("mr", "review", 50, { repo: "gitlab.com/o/r", forge: "gitlab" })];
+    expect(presentedIn(sets, github, 2)?.id).toBe("waiting");
+    expect(presentedIn(sets.filter((s) => s.id !== "waiting"), github, 2)?.id).toBe("newer");
+    expect(presentedIn([of("over", "review", 60, { finished: { at: 60, merged: 2 } }), ...sets], github, 1)?.id).toBe("waiting");
+    expect(presentedIn(sets, gitlab, 1)?.id).toBe("mr");
+    expect(presentedIn(sets, github, 3)).toBeUndefined();
   });
 
   test("a transcript row finds its set by call id, else the agent's newest set naming its pull requests", () => {

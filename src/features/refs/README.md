@@ -34,7 +34,8 @@ export const CHIP_TONE: Record<RefTone, string>;                  // metric-neut
 export function useComposerRefs({ scope, text, ta, setText, mobile, message, picker?: { onStart(issues, repo, note) } }): ComposerRefs;
 //   { repo, resolved(text), backdrop (Textarea's), pointer (text box handlers), picker: { open, update, onKeyDown, close, element } }
 
-// card.ts, RefCardLayer.tsx, RefCard.tsx — the hover card (one at a time; the layer is mounted with the app's overlays)
+// card.ts, RefCardLayer.tsx, RefCard.tsx — the hover card (one at a time; the layer is mounted with the app's overlays):
+// opens the pull request in TeleFlock's review (`pulls/api.ts` usePresentedSet) if an agent presented it, and on its forge
 export function hoverChip(el, target), leaveChip(), toggleCard(el, target), focusChip(el, target), closeCard(), releaseChip(el);
 export function RefCardLayer(); export function RefCard({ scope, id }); export function stateLook(item); export function ageWords(at, now);
 
